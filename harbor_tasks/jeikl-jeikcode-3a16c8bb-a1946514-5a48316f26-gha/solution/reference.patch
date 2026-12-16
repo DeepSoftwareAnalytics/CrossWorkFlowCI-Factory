@@ -1,0 +1,3794 @@
+diff --git a/crates/jeikcode-capabilities/src/provider/openai_compat.rs b/crates/jeikcode-capabilities/src/provider/openai_compat.rs
+index 22737b7..5c3b216 100644
+--- a/crates/jeikcode-capabilities/src/provider/openai_compat.rs
++++ b/crates/jeikcode-capabilities/src/provider/openai_compat.rs
+@@ -3449,12 +3449,27 @@ mod tests {
+     fn friendly_http_error_wraps_billing_and_auth_codes() {
+         // Shared across provider protocols; lives in the parent `provider` module.
+         use super::super::friendly_http_error;
+-        // 402 欠费: concise actionable headline + the code; raw English detail is
+-        // dropped (redundant, and this short form folds into the summary line).
++        // The headline comes from the i18n catalog, so assert the WRAPPING contract
++        // instead of a fixed language: `{headline} (HTTP <code>)` with the raw
++        // upstream detail dropped (it is redundant next to the headline).
++        // Pinning a literal translation here made this test fail whenever the
++        // active locale was not the one the assertion was written in.
++        let balance = jeikcode_config::i18n::format_agent_status_insufficient_balance();
+         assert_eq!(
+             friendly_http_error(402, "Insufficient Balance"),
+-            "账户余额不足（HTTP 402）"
++            format!("{balance} (HTTP 402)")
+         );
++        assert!(
++            !friendly_http_error(402, "Insufficient Balance").contains("Insufficient Balance"),
++            "raw upstream detail must be folded away"
++        );
++        // 401 is auth. Headline from the catalog, code preserved.
++        let unauthorized = jeikcode_config::i18n::format_agent_status_unauthorized();
++        assert_eq!(
++            friendly_http_error(401, " nope "),
++            format!("{unauthorized} (HTTP 401)")
++        );
++        assert!(!unauthorized.is_empty());
+         // 403 is NOT necessarily auth: JeikCode also uses it for session-concurrency
+         // conflicts. Preserve the structured reason instead of inventing an API-key error.
+         assert_eq!(
+@@ -3464,7 +3479,6 @@ mod tests {
+             ),
+             "HTTP 403: [jeikcode_session_concurrency_conflict/403] 该模型不支持多窗口同时发起请求"
+         );
+-        assert!(friendly_http_error(401, "").contains("API key"));
+         // 429 is NOT wrapped (kernel rate-limit path owns it — must keep the
+         // literal `HTTP 429: ` prefix so `rate_limit_server_message` can strip it).
+         assert_eq!(friendly_http_error(429, "slow down"), "HTTP 429: slow down");
+diff --git a/crates/jeikcode-capabilities/src/session/manager.rs b/crates/jeikcode-capabilities/src/session/manager.rs
+index 61c0341..4f4b4cb 100644
+--- a/crates/jeikcode-capabilities/src/session/manager.rs
++++ b/crates/jeikcode-capabilities/src/session/manager.rs
+@@ -442,6 +442,14 @@ pub struct SessionMeta {
+     /// different models.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub preferred_model: Option<String>,
++    /// Reasoning effort last chosen for this session ("off" / "low" / ... / "max").
++    /// Overrides the provider-wide `config.toml` value for this session only, so
++    /// changing the intensity in one session never rewrites a sibling's.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub reasoning_effort: Option<String>,
++    /// Custom thinking budget paired with [`Self::reasoning_effort`].
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub thinking_budget: Option<u32>,
+     /// Mode last chosen for this session (e.g. "build", "accept_edits", "bypass", "plan").
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub approval_mode: Option<String>,
+@@ -471,6 +479,8 @@ impl SessionMeta {
+             detached_unattributed_tokens: 0,
+             origin: SessionOrigin::Manual,
+             preferred_model: None,
++            reasoning_effort: None,
++            thinking_budget: None,
+             approval_mode: None,
+         }
+     }
+diff --git a/crates/jeikcode-daemon/src/api_git_webhook.rs b/crates/jeikcode-daemon/src/api_git_webhook.rs
+index a5134c2..425dd58 100644
+--- a/crates/jeikcode-daemon/src/api_git_webhook.rs
++++ b/crates/jeikcode-daemon/src/api_git_webhook.rs
+@@ -590,6 +590,9 @@ pub(crate) async fn execute_git_workflow(
+                 false, // interactive_user_input
+                 terminal_sent_inner,
+                 true, // keep_raw_markdown
++                // Webhook-driven automation is API-owned: forced Auto, never the
++                // interactive global mode switch.
++                Some(crate::approval_mode::ApprovalMode::Auto),
+             )
+             .await
+         })
+diff --git a/crates/jeikcode-daemon/src/compat_api.rs b/crates/jeikcode-daemon/src/compat_api.rs
+index 0898bc6..8143091 100644
+--- a/crates/jeikcode-daemon/src/compat_api.rs
++++ b/crates/jeikcode-daemon/src/compat_api.rs
+@@ -525,6 +525,18 @@ fn list_project_sessions(working_dir: &std::path::Path) -> Vec<(String, SessionS
+             .read_meta(&entry.id)
+             .ok()
+             .and_then(|m| m.preferred_model),
++            reasoning_effort: jeikcode_capabilities::session::SessionManager::for_project(
++                &entry.working_dir,
++            )
++            .read_meta(&entry.id)
++            .ok()
++            .and_then(|m| m.reasoning_effort),
++            thinking_budget: jeikcode_capabilities::session::SessionManager::for_project(
++                &entry.working_dir,
++            )
++            .read_meta(&entry.id)
++            .ok()
++            .and_then(|m| m.thinking_budget),
+         };
+         out.push((entry.project_bucket, summary));
+     }
+@@ -1075,6 +1087,9 @@ async fn run_compat_turn(state: AppState, turn: CompatTurn, format: WireFormat)
+                 interactive_user_input,
+                 terminal_sent_inner,
+                 true,
++                // API turns always force Auto: the WebUI global mode switch must
++                // never leak into /v1/* behaviour.
++                policy.force_approval_mode,
+             )
+             .await
+         })
+diff --git a/crates/jeikcode-daemon/src/legacy_convert.rs b/crates/jeikcode-daemon/src/legacy_convert.rs
+index c789ca5..74a1b87 100644
+--- a/crates/jeikcode-daemon/src/legacy_convert.rs
++++ b/crates/jeikcode-daemon/src/legacy_convert.rs
+@@ -543,6 +543,8 @@ fn convert_legacy_session_with_diagnostic(
+         detached_unattributed_tokens: 0,
+         origin: SessionOrigin::Manual,
+         preferred_model: None,
++        reasoning_effort: None,
++        thinking_budget: None,
+         approval_mode: None,
+     };
+     meta.auto_name_from_messages(&snapshot.messages);
+diff --git a/crates/jeikcode-daemon/src/lib.rs b/crates/jeikcode-daemon/src/lib.rs
+index a9924e0..f0093b9 100644
+--- a/crates/jeikcode-daemon/src/lib.rs
++++ b/crates/jeikcode-daemon/src/lib.rs
+@@ -1166,6 +1166,8 @@ mod global_events_tests {
+                 origin: "manual".into(),
+                 approval_mode: None,
+                 preferred_model: None,
++                reasoning_effort: None,
++                thinking_budget: None,
+             },
+         })
+         .unwrap();
+@@ -1408,6 +1410,12 @@ pub struct SessionDetail {
+     /// Per-session approval mode ("build" | "accept_edits" | "bypass" | "plan"). Absent on older sessions.
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub approval_mode: Option<String>,
++    /// Per-session reasoning effort. Absent means "inherit the provider default".
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub reasoning_effort: Option<String>,
++    /// Per-session custom thinking budget.
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub thinking_budget: Option<u32>,
+     /// Footer occupancy from the last completed turn (`used_tokens` / last request).
+     /// Must not be turn-cumulative `model_usage` billing, or restart paints over-budget.
+     #[serde(skip_serializing_if = "Option::is_none")]
+@@ -2792,6 +2800,10 @@ pub(crate) enum GlobalWireEvent {
+         session_id: Option<String>,
+         mode: String,
+     },
++    /// 全局模式开关变更（跨实例全局广播）。`enabled` 为 true 时所有会话统一
++    /// 跟随 `mode`；为 false 时各会话恢复自己的模式。
++    #[serde(rename = "mode_global")]
++    ModeGlobal { enabled: bool, mode: String },
+ }
+ 
+ /// 增量会话行（与 `/sessions` 返回的 `SessionMetaWithProject` 同形），
+@@ -2810,6 +2822,10 @@ pub(crate) struct SessionRowWire {
+     pub approval_mode: Option<String>,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub preferred_model: Option<String>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub reasoning_effort: Option<String>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub thinking_budget: Option<u32>,
+ }
+ 
+ /// Build the incremental session row for one stored session. `None` when the
+@@ -2834,14 +2850,13 @@ pub(crate) fn session_row_wire(
+         updated_at: u64::try_from(meta.updated_at.max(0)).unwrap_or(0),
+         message_count: meta.message_count,
+         origin: origin.to_string(),
+-        approval_mode: meta.approval_mode.clone().or_else(|| {
+-            Some(
+-                live_api::live_session_approval_mode(Some(session_id))
+-                    .wire()
+-                    .to_string(),
+-            )
+-        }),
++        approval_mode: Some(live_api::live_display_approval_mode_wire(
++            session_id,
++            meta.approval_mode.as_deref(),
++        )),
+         preferred_model: meta.preferred_model.clone(),
++        reasoning_effort: meta.reasoning_effort.clone(),
++        thinking_budget: meta.thinking_budget,
+     })
+ }
+ 
+@@ -2868,14 +2883,13 @@ pub(crate) fn session_row_wire_in_bucket(
+         updated_at: u64::try_from(meta.updated_at.max(0)).unwrap_or(0),
+         message_count: meta.message_count,
+         origin: origin.to_string(),
+-        approval_mode: meta.approval_mode.clone().or_else(|| {
+-            Some(
+-                live_api::live_session_approval_mode(Some(session_id))
+-                    .wire()
+-                    .to_string(),
+-            )
+-        }),
++        approval_mode: Some(live_api::live_display_approval_mode_wire(
++            session_id,
++            meta.approval_mode.as_deref(),
++        )),
+         preferred_model: meta.preferred_model.clone(),
++        reasoning_effort: meta.reasoning_effort.clone(),
++        thinking_budget: meta.thinking_budget,
+     })
+ }
+ 
+@@ -4346,10 +4360,34 @@ fn effective_chat_approval_mode(
+     effective_chat_approval_mode_scoped(request_mode, None)
+ }
+ 
++/// Final approval mode for one `/chat` turn.
++///
++/// 优先级：策略强制（API / YOLO）> 全局开关 > 会话级 > 请求体 > 进程级默认。
++/// `forced` 必须压过全局开关：否则 WebUI 切到全局 Plan 会连累 `/v1/*` 自动化。
++fn resolve_turn_approval_mode(
++    forced: Option<crate::approval_mode::ApprovalMode>,
++    request_mode: Option<crate::approval_mode::ApprovalMode>,
++    session_id: Option<&str>,
++) -> crate::approval_mode::ApprovalMode {
++    match forced {
++        Some(forced) => forced,
++        None => effective_chat_approval_mode_scoped(request_mode, session_id),
++    }
++}
++
+ fn effective_chat_approval_mode_scoped(
+     request_mode: Option<crate::approval_mode::ApprovalMode>,
+     session_id: Option<&str>,
+ ) -> crate::approval_mode::ApprovalMode {
++    // 全局开关开启：所有会话统一，请求体里的旧副本也不再影响。
++    if live_api::live_global_mode_enabled() {
++        return live_api::live_current_approval_mode();
++    }
++    // 会话级模式优先：它来自用户显式切换（含异地广播）。请求体里的
++    // `approval_mode` 可能是另一实例上的陈旧副本，绝不能反向覆盖。
++    if let Some(mode) = live_api::live_session_approval_mode_cached(session_id) {
++        return mode;
++    }
+     request_mode.unwrap_or_else(|| live_api::live_session_approval_mode(session_id))
+ }
+ 
+@@ -4511,6 +4549,10 @@ pub struct SessionSummary {
+     pub approval_mode: Option<String>,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub preferred_model: Option<String>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub reasoning_effort: Option<String>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub thinking_budget: Option<u32>,
+ }
+ 
+ fn catalog_scan_in_root(
+@@ -4531,11 +4573,15 @@ fn catalog_scan_in_root(
+ fn catalog_entry_to_session_summary(
+     entry: &jeikcode_capabilities::session::CatalogEntry,
+ ) -> SessionSummary {
+-    let preferred_model =
+-        jeikcode_capabilities::session::SessionManager::for_project(&entry.working_dir)
+-            .read_meta(&entry.id)
+-            .ok()
+-            .and_then(|m| m.preferred_model);
++    let meta = jeikcode_capabilities::session::SessionManager::for_project(&entry.working_dir)
++        .read_meta(&entry.id)
++        .ok();
++    let preferred_model = meta.as_ref().and_then(|m| m.preferred_model.clone());
++    // 全局开关优先，其余情况磁盘元数据 > 内存热态（不再回扫会话目录）。
++    let approval_mode = live_api::live_display_approval_mode_wire(
++        &entry.id,
++        meta.as_ref().and_then(|m| m.approval_mode.as_deref()),
++    );
+     SessionSummary {
+         id: entry.id.clone(),
+         name: entry.name.clone(),
+@@ -4544,12 +4590,10 @@ fn catalog_entry_to_session_summary(
+         updated_at: u64::try_from(entry.updated_at_ms.max(0)).unwrap_or(0) / 1_000,
+         message_count: entry.message_count,
+         file_size: 0,
+-        approval_mode: Some(
+-            live_api::live_session_approval_mode(Some(&entry.id))
+-                .wire()
+-                .to_string(),
+-        ),
++        approval_mode: Some(approval_mode),
+         preferred_model,
++        reasoning_effort: meta.as_ref().and_then(|m| m.reasoning_effort.clone()),
++        thinking_budget: meta.as_ref().and_then(|m| m.thinking_budget),
+     }
+ }
+ 
+@@ -5434,13 +5478,12 @@ async fn get_session_detail(
+                         .rev()
+                         .find_map(|s| s.model_usage.first().map(|m| m.provider_id.clone()))
+                 }),
+-                approval_mode: session.meta.approval_mode.clone().or_else(|| {
+-                    Some(
+-                        live_api::live_session_approval_mode(Some(&id))
+-                            .wire()
+-                            .to_string(),
+-                    )
+-                }),
++                approval_mode: Some(live_api::live_display_approval_mode_wire(
++                    &id,
++                    session.meta.approval_mode.as_deref(),
++                )),
++                reasoning_effort: session.meta.reasoning_effort.clone(),
++                thinking_budget: session.meta.thinking_budget,
+                 token_usage,
+                 origin: session.meta.origin,
+                 todos,
+@@ -5468,6 +5511,8 @@ async fn get_session_detail(
+                         .wire()
+                         .to_string(),
+                 ),
++                reasoning_effort: None,
++                thinking_budget: None,
+                 token_usage: None,
+                 origin: jeikcode_capabilities::session::SessionOrigin::Manual,
+                 todos: Vec::new(),
+@@ -10508,6 +10553,8 @@ async fn chat_stream(
+                     interactive_user_input,
+                     inner_terminal_sent,
+                     false,
++                    // YOLO/native policy wins over the WebUI global switch.
++                    policy.force_approval_mode,
+                 )
+                 .await
+             })
+@@ -10658,9 +10705,15 @@ pub(crate) async fn process_chat_request(
+     interactive_user_input: bool,
+     terminal_sent: Arc<std::sync::atomic::AtomicBool>,
+     keep_raw_markdown: bool,
++    // 策略强制的审批模式（API / YOLO）。非空时压过一切：包括全局开关与会话级
++    // 模式，保证 `/v1/*` 等 API 端点不受 WebUI 全局开关影响。
++    forced_approval_mode: Option<crate::approval_mode::ApprovalMode>,
+ ) -> anyhow::Result<()> {
+-    let approval_mode =
+-        effective_chat_approval_mode_scoped(req.approval_mode, req.session_id.as_deref());
++    let approval_mode = resolve_turn_approval_mode(
++        forced_approval_mode,
++        req.approval_mode,
++        req.session_id.as_deref(),
++    );
+     // Load config
+     let config = jeikcode_config::ConfigStore::default_store().read()?.config;
+     jeikcode_config::proxy::apply_process_proxy_config(&config.network.proxy);
+@@ -10920,6 +10973,7 @@ pub(crate) async fn process_chat_request(
+         let shared_mcp_reg = Some(mcp_pool.registry(&working_dir).await);
+         let mut runtime_cfg =
+             live_api::chat_runtime_config(&config, &provider_name, &working_dir, telemetry.clone());
++        live_api::apply_session_effort_override(&mut runtime_cfg, &working_dir, Some(&session_id));
+         runtime_cfg.shared_mcp_registry = shared_mcp_reg;
+         runtime_cfg.extra_system_append = req.extra_system_append.clone();
+         runtime_cfg.session_display_name = req.session_title.clone();
+@@ -13317,8 +13371,8 @@ async fn chat_pending(
+     let (permission, user_input) = state.active_chats.pending_interactive(&session_id).await;
+     // Auto never parks on tool approval. A leftover pending_permission.json from
+     // Build must not resurrect a ghost card after the user switched to Auto.
+-    let auto_mode =
+-        live_api::live_current_approval_mode() == crate::approval_mode::ApprovalMode::Auto;
++    let auto_mode = live_api::live_session_approval_mode(Some(&session_id))
++        == crate::approval_mode::ApprovalMode::Auto;
+     let mut permission_json = if auto_mode {
+         None
+     } else {
+@@ -18353,6 +18407,7 @@ mod tests {
+             false,
+             Arc::new(std::sync::atomic::AtomicBool::new(false)),
+             false,
++            None,
+         )
+         .await
+         .unwrap();
+@@ -19078,6 +19133,7 @@ mod tests {
+             false,
+             Arc::new(std::sync::atomic::AtomicBool::new(false)),
+             false,
++            None,
+         )
+         .await
+         .expect("chat request succeeds");
+@@ -20562,6 +20618,74 @@ mod channel_mode_tests {
+         );
+     }
+ 
++    /// Regression: switching one session to Auto must gate THAT session's turns,
++    /// even while another instance still posts a stale `approval_mode: build`.
++    /// Previously the request copy won, so the pill said Auto while the runtime
++    /// kept asking for approvals.
++    #[test]
++    fn session_scoped_mode_overrides_a_stale_request_mode() {
++        let _mode_guard = live_api::ScopedApprovalModeForTest::new();
++        live_api::live_set_mode(crate::approval_mode::ApprovalMode::Build);
++        live_api::live_set_session_approval_mode(
++            Some("sess-auto"),
++            crate::approval_mode::ApprovalMode::Auto,
++        );
++
++        assert_eq!(
++            effective_chat_approval_mode_scoped(
++                Some(crate::approval_mode::ApprovalMode::Build),
++                Some("sess-auto"),
++            ),
++            crate::approval_mode::ApprovalMode::Auto
++        );
++        // A sibling session keeps its own (unset → global) truth.
++        assert_eq!(
++            effective_chat_approval_mode_scoped(
++                Some(crate::approval_mode::ApprovalMode::Build),
++                Some("sess-other"),
++            ),
++            crate::approval_mode::ApprovalMode::Build
++        );
++        live_api::live_clear_session_approval_mode("sess-auto");
++    }
++
++    /// API isolation: the WebUI global switch must never change `/v1/*` behaviour.
++    /// Forced (API / YOLO) wins over the global switch; native turns follow it.
++    #[test]
++    fn forced_api_mode_is_immune_to_the_global_switch() {
++        use crate::approval_mode::ApprovalMode;
++        let _mode_guard = live_api::ScopedApprovalModeForTest::new();
++        live_api::live_set_global_mode_enabled(true, Some(ApprovalMode::Plan));
++
++        // Compat API: forced Auto must survive a global Plan switch.
++        assert_eq!(
++            resolve_turn_approval_mode(
++                Some(ApprovalMode::Auto),
++                Some(ApprovalMode::Build),
++                Some("s1")
++            ),
++            ApprovalMode::Auto
++        );
++        // WebUI turn: follows the global switch, ignoring session/request copies.
++        assert_eq!(
++            resolve_turn_approval_mode(None, Some(ApprovalMode::Build), Some("s1")),
++            ApprovalMode::Plan
++        );
++
++        // Global off: the session's own mode is back in charge.
++        live_api::live_set_global_mode_enabled(false, None);
++        live_api::live_set_session_approval_mode(Some("s1"), ApprovalMode::AcceptEdits);
++        assert_eq!(
++            resolve_turn_approval_mode(None, Some(ApprovalMode::Build), Some("s1")),
++            ApprovalMode::AcceptEdits
++        );
++        // Forced still wins.
++        assert_eq!(
++            resolve_turn_approval_mode(Some(ApprovalMode::Auto), None, Some("s1")),
++            ApprovalMode::Auto
++        );
++    }
++
+     #[test]
+     fn interactive_responder_is_required_for_all_non_auto_modes() {
+         use crate::approval_mode::ApprovalMode;
+diff --git a/crates/jeikcode-daemon/src/live_api.rs b/crates/jeikcode-daemon/src/live_api.rs
+index 8abee2e..c5942e9 100644
+--- a/crates/jeikcode-daemon/src/live_api.rs
++++ b/crates/jeikcode-daemon/src/live_api.rs
+@@ -86,6 +86,33 @@ static LIVE_APPROVAL_MODE: StdMutex<ApprovalMode> = StdMutex::new(ApprovalMode::
+ static SESSION_APPROVAL_MODES: StdMutex<Option<HashMap<String, ApprovalMode>>> =
+     StdMutex::new(None);
+ 
++/// 已知磁盘上也没有持久化模式的会话（负缓存）。避免会话列表逐行渲染时反复
++/// 扫描会话目录做无意义的磁盘回填。`live_set_session_approval_mode` 会清除对应项。
++static SESSION_APPROVAL_MODE_MISSES: std::sync::LazyLock<
++    StdMutex<std::collections::HashSet<String>>,
++> = std::sync::LazyLock::new(|| StdMutex::new(std::collections::HashSet::new()));
++
++/// 全局模式开关（默认关闭）。
++///
++/// 开启后 **所有会话** 统一使用 `LIVE_APPROVAL_MODE`，各自记录的会话级模式暂时忽略；
++/// 关闭后各会话恢复自己的模式。只影响交互式会话（WebUI / TUI），
++/// `/v1/*` 等 API 端点始终由 `force_approval_mode` 决定，与本开关无关。
++static GLOBAL_APPROVAL_OVERRIDE: std::sync::atomic::AtomicBool =
++    std::sync::atomic::AtomicBool::new(false);
++
++/// 全局模式开关当前是否开启。
++pub(crate) fn live_global_mode_enabled() -> bool {
++    GLOBAL_APPROVAL_OVERRIDE.load(std::sync::atomic::Ordering::Acquire)
++}
++
++/// 切换全局模式开关。`mode` 提供时同时把该模式设为全局模式。
++pub(crate) fn live_set_global_mode_enabled(enabled: bool, mode: Option<ApprovalMode>) {
++    GLOBAL_APPROVAL_OVERRIDE.store(enabled, std::sync::atomic::Ordering::Release);
++    if let Some(mode) = mode {
++        *LIVE_APPROVAL_MODE.lock().unwrap_or_else(|e| e.into_inner()) = mode;
++    }
++}
++
+ /// 读取当前全局生效的审批模式。`pub(crate)` 以便 `/chat` 路径（非 sync webui）也据此
+ /// 选择 PermissionDecider——否则模式 pill 只在 sync 模式生效。
+ pub(crate) fn live_current_approval_mode() -> ApprovalMode {
+@@ -93,47 +120,135 @@ pub(crate) fn live_current_approval_mode() -> ApprovalMode {
+ }
+ 
+ /// 读取指定 session 的审批模式；若未单独指定则回退到全局默认模式。
++///
++/// 性能：内存命中为 O(1)；磁盘回填只做一次（命中后写入内存，未命中则记入
++/// 负缓存，避免会话列表逐行渲染时反复扫描会话目录）。
+ pub(crate) fn live_session_approval_mode(session_id: Option<&str>) -> ApprovalMode {
+-    if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+-        let sid = sid.trim();
+-        let guard = SESSION_APPROVAL_MODES
+-            .lock()
+-            .unwrap_or_else(|e| e.into_inner());
+-        if let Some(map) = guard.as_ref() {
+-            if let Some(mode) = map.get(sid) {
+-                return *mode;
+-            }
++    // 全局开关开启：所有会话统一跟随全局模式，忽略会话级记录。
++    if live_global_mode_enabled() {
++        return live_current_approval_mode();
++    }
++    let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
++        return live_current_approval_mode();
++    };
++    if let Some(mode) = cached_session_approval_mode(sid) {
++        return mode;
++    }
++    if session_approval_mode_known_absent(sid) {
++        return live_current_approval_mode();
++    }
++    // 磁盘回填需要定位会话所属项目桶（仅首次、且不在列表热路径上）。
++    let resolved = crate::resolve_session_by_id(sid).ok().flatten();
++    let Some(resolved) = resolved else {
++        mark_session_approval_mode_absent(sid);
++        return live_current_approval_mode();
++    };
++    let manager =
++        jeikcode_capabilities::session::SessionManager::for_project(&resolved.meta.working_dir);
++    if let Ok(meta) = manager.read_meta(sid) {
++        if let Some(mode) = parse_approval_mode_wire(meta.approval_mode.as_deref()) {
++            remember_session_approval_mode(sid, mode);
++            return mode;
+         }
+-        drop(guard);
+-        // 若内存未命中，从磁盘会话元数据（SessionMeta）中读取持久化的模式
+-        if let Ok(Some(resolved)) = crate::resolve_session_by_id(sid) {
+-            let manager = jeikcode_capabilities::session::SessionManager::for_project(
+-                &resolved.meta.working_dir,
+-            );
+-            if let Ok(meta) = manager.read_meta(sid) {
+-                if let Some(mode_str) = meta.approval_mode.as_deref() {
+-                    let parsed = match mode_str.trim().to_ascii_lowercase().as_str() {
+-                        "build" => Some(ApprovalMode::Build),
+-                        "accept_edits" => Some(ApprovalMode::AcceptEdits),
+-                        "bypass" | "auto" => Some(ApprovalMode::Auto),
+-                        "plan" => Some(ApprovalMode::Plan),
+-                        _ => None,
+-                    };
+-                    if let Some(mode) = parsed {
+-                        let mut guard = SESSION_APPROVAL_MODES
+-                            .lock()
+-                            .unwrap_or_else(|e| e.into_inner());
+-                        let map = guard.get_or_insert_with(HashMap::new);
+-                        map.insert(sid.to_string(), mode);
+-                        return mode;
+-                    }
+-                }
+-            }
++    }
++    mark_session_approval_mode_absent(sid);
++    live_current_approval_mode()
++}
++
++pub(crate) fn parse_approval_mode_wire(raw: Option<&str>) -> Option<ApprovalMode> {
++    match raw?.trim().to_ascii_lowercase().as_str() {
++        "build" => Some(ApprovalMode::Build),
++        "accept_edits" => Some(ApprovalMode::AcceptEdits),
++        "bypass" | "auto" => Some(ApprovalMode::Auto),
++        "plan" => Some(ApprovalMode::Plan),
++        _ => None,
++    }
++}
++
++/// 已知 working_dir 时的会话模式解析：只读该会话的 meta，不做任何目录扫描。
++fn live_session_approval_mode_in_dir(working_dir: &Path, session_id: &str) -> ApprovalMode {
++    if live_global_mode_enabled() {
++        return live_current_approval_mode();
++    }
++    if let Some(mode) = cached_session_approval_mode(session_id) {
++        return mode;
++    }
++    if session_approval_mode_known_absent(session_id) {
++        return live_current_approval_mode();
++    }
++    let manager = jeikcode_capabilities::session::SessionManager::for_project(working_dir);
++    if let Ok(meta) = manager.read_meta(session_id) {
++        if let Some(mode) = parse_approval_mode_wire(meta.approval_mode.as_deref()) {
++            remember_session_approval_mode(session_id, mode);
++            return mode;
+         }
+     }
++    mark_session_approval_mode_absent(session_id);
+     live_current_approval_mode()
+ }
+ 
++fn cached_session_approval_mode(sid: &str) -> Option<ApprovalMode> {
++    let guard = SESSION_APPROVAL_MODES
++        .lock()
++        .unwrap_or_else(|e| e.into_inner());
++    guard.as_ref().and_then(|map| map.get(sid).copied())
++}
++
++/// 仅查内存热态（不触及磁盘）：供会话列表/增量行等热路径使用。
++pub(crate) fn live_session_approval_mode_cached(session_id: Option<&str>) -> Option<ApprovalMode> {
++    // 全局开关开启时没有“会话级真相”：返回 None 让调用方落到全局模式，
++    // 否则旧的会话级缓存会反向覆盖全局选择。
++    if live_global_mode_enabled() {
++        return None;
++    }
++    session_id
++        .map(str::trim)
++        .filter(|s| !s.is_empty())
++        .and_then(cached_session_approval_mode)
++}
++
++/// 一个会话在 UI 上应该显示的审批模式线格值。
++///
++/// 全局开关优先：开启时任何会话行/详情都必须报全局值，否则客户端冷启动会
++/// 从磁盘读到**自己原来的旧模式**，短暂闪回后再被广播纠正。
++/// 关闭时：磁盘记录 > 内存热态 > 进程默认。
++pub(crate) fn live_display_approval_mode_wire(session_id: &str, meta_mode: Option<&str>) -> String {
++    if live_global_mode_enabled() {
++        return live_current_approval_mode().wire().to_string();
++    }
++    parse_approval_mode_wire(meta_mode)
++        .or_else(|| live_session_approval_mode_cached(Some(session_id)))
++        .unwrap_or_else(live_current_approval_mode)
++        .wire()
++        .to_string()
++}
++
++fn remember_session_approval_mode(sid: &str, mode: ApprovalMode) {
++    let mut guard = SESSION_APPROVAL_MODES
++        .lock()
++        .unwrap_or_else(|e| e.into_inner());
++    guard
++        .get_or_insert_with(HashMap::new)
++        .insert(sid.to_string(), mode);
++    if let Ok(mut misses) = SESSION_APPROVAL_MODE_MISSES.lock() {
++        misses.remove(sid);
++    }
++}
++
++fn session_approval_mode_known_absent(sid: &str) -> bool {
++    SESSION_APPROVAL_MODE_MISSES
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .contains(sid)
++}
++
++fn mark_session_approval_mode_absent(sid: &str) {
++    SESSION_APPROVAL_MODE_MISSES
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .insert(sid.to_string());
++}
++
+ /// Force the process-wide live approval mode (used by `serve --yolo` → Auto).
+ pub(crate) fn live_set_approval_mode(mode: ApprovalMode) {
+     *LIVE_APPROVAL_MODE.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+@@ -142,11 +257,7 @@ pub(crate) fn live_set_approval_mode(mode: ApprovalMode) {
+ /// 设置指定 session 的审批模式；若 session_id 为 None 则更新全局默认模式。
+ pub(crate) fn live_set_session_approval_mode(session_id: Option<&str>, mode: ApprovalMode) {
+     if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+-        let mut guard = SESSION_APPROVAL_MODES
+-            .lock()
+-            .unwrap_or_else(|e| e.into_inner());
+-        let map = guard.get_or_insert_with(HashMap::new);
+-        map.insert(sid.trim().to_string(), mode);
++        remember_session_approval_mode(sid.trim(), mode);
+     } else {
+         *LIVE_APPROVAL_MODE.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+     }
+@@ -162,6 +273,11 @@ pub(crate) fn live_clear_session_approval_mode(session_id: &str) {
+         if let Some(map) = guard.as_mut() {
+             map.remove(sid);
+         }
++        drop(guard);
++        SESSION_APPROVAL_MODE_MISSES
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .remove(sid);
+     }
+ }
+ 
+@@ -469,9 +585,17 @@ pub fn live_set_mode(mode: ApprovalMode) {
+ 
+ /// 设置 live 视图审批模式（可指定 session_id）；若命中活跃 binding 则下发 `SetMode`，
+ /// 同时持久化至会话元数据并通过全局事件总线广播给所有异地客户端。
++///
++/// 全局开关开启时，任何切换都被提升为全局切换：不写会话级记录、不落盘、
++/// 广播也不带 session_id（所有实例将整条视线对齐到同一模式）。
+ pub fn live_set_mode_for_session(session_id: Option<&str>, mode: ApprovalMode) {
+-    live_set_session_approval_mode(session_id, mode);
+-    if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
++    let target: Option<&str> = if live_global_mode_enabled() {
++        None
++    } else {
++        session_id.filter(|s| !s.trim().is_empty())
++    };
++    live_set_session_approval_mode(target, mode);
++    if let Some(sid) = target {
+         let sid = sid.trim();
+         if let Ok(Some(resolved)) = crate::resolve_session_by_id(sid) {
+             let _ = jeikcode_capabilities::session::SessionManager::for_project(
+@@ -483,7 +607,7 @@ pub fn live_set_mode_for_session(session_id: Option<&str>, mode: ApprovalMode) {
+         }
+     }
+     if let Ok(binding) = crate::native_live::binding() {
+-        let affects_binding = match session_id {
++        let affects_binding = match target {
+             Some(sid) => binding.session_id == sid,
+             None => true,
+         };
+@@ -497,7 +621,7 @@ pub fn live_set_mode_for_session(session_id: Option<&str>, mode: ApprovalMode) {
+         }
+     }
+     crate::publish_global(crate::GlobalWireEvent::SessionMode {
+-        session_id: session_id.map(str::to_string),
++        session_id: target.map(str::to_string),
+         mode: mode.wire().to_string(),
+     });
+ }
+@@ -515,6 +639,7 @@ impl ScopedApprovalModeForTest {
+             .get_or_init(|| StdMutex::new(()))
+             .lock()
+             .unwrap_or_else(|e| e.into_inner());
++        live_set_global_mode_enabled(false, None);
+         live_set_mode(ApprovalMode::Build);
+         if let Ok(mut map) = SESSION_APPROVAL_MODES.lock() {
+             *map = None;
+@@ -526,6 +651,7 @@ impl ScopedApprovalModeForTest {
+ #[cfg(test)]
+ impl Drop for ScopedApprovalModeForTest {
+     fn drop(&mut self) {
++        live_set_global_mode_enabled(false, None);
+         live_set_mode(ApprovalMode::Build);
+         if let Ok(mut map) = SESSION_APPROVAL_MODES.lock() {
+             *map = None;
+@@ -803,6 +929,32 @@ pub(crate) fn live_runtime_config(
+     runtime
+ }
+ 
++/// Overlay this session's own reasoning-effort choice onto its runtime config.
++///
++/// Effort is otherwise provider-wide in `config.toml`; scoping it to the session
++/// keeps two concurrently running sessions on the same provider from silently
++/// rewriting each other's thinking intensity.
++pub(crate) fn apply_session_effort_override(
++    runtime: &mut jeikcode_coding::CodingRuntimeConfig,
++    working_dir: &Path,
++    session_id: Option<&str>,
++) {
++    let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
++        return;
++    };
++    // 直接读已知项目桶内的 meta：一次小块读，不做会话目录扫描。
++    let manager = jeikcode_capabilities::session::SessionManager::for_project(working_dir);
++    let Ok(meta) = manager.read_meta(sid) else {
++        return;
++    };
++    if meta.reasoning_effort.is_some() {
++        runtime.reasoning_effort = meta.reasoning_effort;
++    }
++    if meta.thinking_budget.is_some() {
++        runtime.thinking_budget = meta.thinking_budget;
++    }
++}
++
+ fn send_chat_runtime_error(
+     events: &mpsc::UnboundedSender<CodingRuntimeEvent>,
+     message: impl Into<String>,
+@@ -1299,8 +1451,10 @@ pub(crate) async fn run_chat_turn_v2(
+                 // which resolves `rx` below — emitting it after the await would
+                 // deadlock every interactive Build turn (busy cursor, no card).
+                 // Re-read live mode so a mid-turn switch to Auto skips the card
+-                // and unparks a waiter within the poll interval.
+-                let current_mode = live_current_approval_mode();
++                // and unparks a waiter within the poll interval. Session-scoped:
++                // another session's Auto must never bypass THIS session's gate.
++                let session_mode = || live_session_approval_mode(Some(&session_id));
++                let current_mode = session_mode();
+                 let mut accepted_envelope = None;
+                 let (decision, persist_requested) = match &permission_responders {
+                     None => (fallback_approval_decision(current_mode), false),
+@@ -1361,7 +1515,7 @@ pub(crate) async fn run_chat_turn_v2(
+                                                 // alive and ACK only after `handle.respond` succeeds below.
+                                                 let submission = envelope.submission();
+                                                 accepted_envelope = Some(envelope);
+-                                                if live_current_approval_mode() == ApprovalMode::Auto {
++                                                if session_mode() == ApprovalMode::Auto {
+                                                     let _ = handle.set_mode(jeikcode_coding::RuntimeMode::Auto).await;
+                                                 }
+                                                 let persist = submission.persist
+@@ -1381,7 +1535,7 @@ pub(crate) async fn run_chat_turn_v2(
+                                         }
+                                     }
+                                     ChatPermissionDriverEvent::ModePoll => {
+-                                        if live_current_approval_mode() == ApprovalMode::Auto {
++                                        if session_mode() == ApprovalMode::Auto {
+                                             let _ = handle.set_mode(jeikcode_coding::RuntimeMode::Auto).await;
+                                             responders.unregister(&session_id, &approval_id);
+                                             break (PermissionDecision::AllowOnce, false);
+@@ -2295,7 +2449,7 @@ pub(crate) async fn live_stream(
+         wd.clone(),
+         state.telemetry.clone(),
+         live_current_provider(),
+-        native_runtime_mode(live_current_approval_mode()),
++        native_runtime_mode(live_session_approval_mode(sid.as_deref())),
+         sid,
+     )
+     .await
+@@ -2844,7 +2998,7 @@ pub(crate) async fn live_message(
+                     wd.clone(),
+                     state.telemetry.clone(),
+                     bootstrap_provider.clone(),
+-                    native_runtime_mode(live_current_approval_mode()),
++                    native_runtime_mode(live_session_approval_mode(Some(&session_id))),
+                     session_id.clone(),
+                 )
+                 .await
+@@ -2990,7 +3144,7 @@ pub(crate) async fn live_message(
+         live_current_working_dir(&working_dir),
+         state.telemetry.clone(),
+         bootstrap_provider,
+-        native_runtime_mode(live_current_approval_mode()),
++        native_runtime_mode(live_session_approval_mode(sid.as_deref())),
+         sid,
+     )
+     .await
+@@ -3388,6 +3542,10 @@ pub(crate) struct LiveModeReq {
+     /// 目标 session id；提供时将模式隔离记录在该会话上，避免污染其他项目/会话。
+     #[serde(default)]
+     pub session_id: Option<String>,
++    /// 全局模式开关。`Some(true/false)` 表示同时切换开关；`None` 表示只改模式。
++    /// 开启后所有会话统一跟随本模式，且不再写会话级记录。
++    #[serde(default)]
++    pub global: Option<bool>,
+ }
+ 
+ #[derive(serde::Deserialize, Default)]
+@@ -3401,6 +3559,8 @@ pub(crate) struct ApprovalModeQuery {
+ pub(crate) struct ApprovalModeResp {
+     pub ok: bool,
+     pub mode: ApprovalMode,
++    /// 全局模式开关当前是否开启（前端胶囊状态）。
++    pub global: bool,
+ }
+ 
+ pub(crate) async fn approval_mode_get(
+@@ -3409,6 +3569,7 @@ pub(crate) async fn approval_mode_get(
+     Json(ApprovalModeResp {
+         ok: true,
+         mode: live_session_approval_mode(query.session_id.as_deref()),
++        global: live_global_mode_enabled(),
+     })
+ }
+ 
+@@ -3427,9 +3588,23 @@ async fn apply_live_mode_scoped(session_id: Option<&str>, mode: ApprovalMode) ->
+             let _ = crate::native_live::set_mode(native_runtime_mode(mode)).await;
+         }
+     }
+-    if let Some(sid) = session_id {
+-        if let Some(handle) = crate::native_live::existing_runner_handle(sid) {
+-            let _ = handle.set_mode(native_runtime_mode(mode)).await;
++    // Registry-backed runners (background sessions / detached turns) own their own
++    // `mode` gate. A remote switch must reach the EXACT session's running handle,
++    // even while this daemon's live binding is projecting another transcript.
++    let registry = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
++    match session_id.filter(|s| !s.trim().is_empty()) {
++        Some(sid) => {
++            let key = sid.trim().to_string();
++            if let Some(handle) = registry.handle(&key) {
++                let _ = handle.set_mode(native_runtime_mode(mode)).await;
++            }
++        }
++        None => {
++            for entry in registry.list_all() {
++                if let Some(handle) = registry.handle(&entry.session_id) {
++                    let _ = handle.set_mode(native_runtime_mode(mode)).await;
++                }
++            }
+         }
+     }
+     true
+@@ -3440,27 +3615,83 @@ pub(crate) async fn approval_mode_set(
+     Json(req): Json<LiveModeReq>,
+ ) -> impl IntoResponse {
+     let session_id = req.session_id.as_deref();
+-    let ok = apply_live_mode_scoped(session_id, req.mode).await;
++    let ok = apply_mode_request(&state, &req).await;
++    Json(ApprovalModeResp {
++        ok,
++        mode: live_session_approval_mode(session_id),
++        global: live_global_mode_enabled(),
++    })
++}
++
++/// Shared handler body for `/approval_mode` 与 `/live/mode`。
++///
++/// 顺序语义：先切换全局开关（若请求携带），再按“当前是否全局”决定作用域。
++/// 全局开启时，任何模式切换都是全局切换；关闭时恢复各会话自己的模式并重下发给
++/// 正在运行的 runner，保证后台会话不被全局态残留污染。
++async fn apply_mode_request(state: &AppState, req: &LiveModeReq) -> bool {
++    let was_global = live_global_mode_enabled();
++    if let Some(enabled) = req.global {
++        live_set_global_mode_enabled(enabled, Some(req.mode));
++    }
++    let now_global = live_global_mode_enabled();
++    let scope: Option<&str> = if now_global {
++        None
++    } else {
++        req.session_id.as_deref().filter(|s| !s.trim().is_empty())
++    };
++    let ok = apply_live_mode_scoped(scope, req.mode).await;
++
++    if req.global.is_some() && was_global != now_global {
++        if !now_global {
++            // 关闭全局：把每个会话原本记录的模式重新下发给各自的 runner。
++            reapply_per_session_modes().await;
++        }
++        crate::publish_global(crate::GlobalWireEvent::ModeGlobal {
++            enabled: now_global,
++            mode: live_current_approval_mode().wire().to_string(),
++        });
++    }
++
+     if req.mode == ApprovalMode::Auto {
+-        state
+-            .pending_permissions
+-            .deliver_all(PermissionDecision::AllowOnce);
+-        if let Ok(binding) = crate::native_live::binding() {
+-            let affects_binding = match session_id {
+-                Some(sid) => binding.session_id == sid,
+-                None => true,
+-            };
+-            if affects_binding {
++        match scope {
++            Some(sid) => {
++                state
++                    .pending_permissions
++                    .deliver_all_for_session(sid.trim(), PermissionDecision::AllowOnce);
+                 jeikcode_capabilities::session::SessionManager::clear_pending_permission_any_project(
+-                    &binding.session_id,
++                    sid.trim(),
+                 );
+             }
++            None => {
++                state
++                    .pending_permissions
++                    .deliver_all(PermissionDecision::AllowOnce);
++                if let Ok(binding) = crate::native_live::binding() {
++                    jeikcode_capabilities::session::SessionManager::clear_pending_permission_any_project(
++                        &binding.session_id,
++                    );
++                }
++            }
+         }
+     }
+-    Json(ApprovalModeResp {
+-        ok,
+-        mode: live_session_approval_mode(session_id),
+-    })
++    ok
++}
++
++/// 关闭全局开关后，把各会话恢复为自己的模式（仅影响正在运行的 runner）。
++/// 复杂度 = O(当前正在运行的 runtime)，与磁盘上的会话总数无关；
++/// 每个会话只读自己已知 working_dir 下的一个小 meta 文件，不做目录扫描。
++async fn reapply_per_session_modes() {
++    let registry = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
++    for entry in registry.list_all() {
++        if let Some(handle) = registry.handle(&entry.session_id) {
++            let mode = live_session_approval_mode_in_dir(&entry.working_dir, &entry.session_id);
++            let _ = handle.set_mode(native_runtime_mode(mode)).await;
++        }
++    }
++    if let Ok(binding) = crate::native_live::binding() {
++        let mode = live_session_approval_mode_in_dir(&binding.working_dir, &binding.session_id);
++        let _ = crate::native_live::set_mode(native_runtime_mode(mode)).await;
++    }
+ }
+ 
+ /// POST /live/mode — webui 底栏「模式」pill 切换审批模式
+@@ -3476,26 +3707,11 @@ pub(crate) async fn live_mode(
+     Json(req): Json<LiveModeReq>,
+ ) -> impl IntoResponse {
+     let session_id = req.session_id.as_deref();
+-    let ok = apply_live_mode_scoped(session_id, req.mode).await;
+-    if req.mode == ApprovalMode::Auto {
+-        state
+-            .pending_permissions
+-            .deliver_all(PermissionDecision::AllowOnce);
+-        if let Ok(binding) = crate::native_live::binding() {
+-            let affects_binding = match session_id {
+-                Some(sid) => binding.session_id == sid,
+-                None => true,
+-            };
+-            if affects_binding {
+-                jeikcode_capabilities::session::SessionManager::clear_pending_permission_any_project(
+-                    &binding.session_id,
+-                );
+-            }
+-        }
+-    }
++    let ok = apply_mode_request(&state, &req).await;
+     Json(ApprovalModeResp {
+         ok,
+         mode: live_session_approval_mode(session_id),
++        global: live_global_mode_enabled(),
+     })
+ }
+ 
+@@ -3619,14 +3835,34 @@ pub(crate) async fn live_reasoning_effort(
+     };
+     let config = commit.snapshot.config.clone();
+ 
+-    // 多会话 Registry 模式：若提供了 session_id，立即对该活跃会话执行热重载
++    // Session-scoped intensity: remember this session's own choice so a sibling
++    // session on the same provider cannot silently inherit it.
++    if let Some(sid) = req
++        .session_id
++        .as_deref()
++        .map(str::trim)
++        .filter(|s| !s.is_empty())
++    {
++        if let Ok(Some(resolved)) = crate::resolve_session_by_id(sid) {
++            let stored_effort = effort.clone();
++            let stored_budget = if clear_budget { None } else { budget_val };
++            let _ = jeikcode_capabilities::session::SessionManager::for_project(
++                &resolved.meta.working_dir,
++            )
++            .update_meta(sid, |meta| {
++                meta.reasoning_effort = stored_effort.clone();
++                meta.thinking_budget = stored_budget;
++            });
++        }
++    }
+     let registry = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
+     if let Some(ref sid) = req.session_id {
+         if let Some(handle) = registry.handle(sid) {
+             let working_dir = { state.project.read().await.working_dir.clone() };
+             let wd = live_current_working_dir(&working_dir);
+-            let runtime_config =
++            let mut runtime_config =
+                 live_runtime_config(&config, &target, &wd, state.telemetry.clone());
++            apply_session_effort_override(&mut runtime_config, &wd, Some(sid));
+             let next = crate::kernel_runtime::coding_config_from_runtime(&runtime_config);
+             let _ = handle.reassemble_provider(next).await;
+             if let Ok(fp) = crate::native_live::provider_fingerprint(&config, &target) {
+@@ -4239,7 +4475,10 @@ mod tests {
+         let value: serde_json::Value =
+             serde_json::from_slice(&body).expect("approval mode response json");
+ 
+-        assert_eq!(value, serde_json::json!({ "ok": true, "mode": "bypass" }));
++        assert_eq!(
++            value,
++            serde_json::json!({ "ok": true, "mode": "bypass", "global": false })
++        );
+     }
+ 
+     #[tokio::test]
+@@ -4258,7 +4497,7 @@ mod tests {
+         let val_default: serde_json::Value = serde_json::from_slice(&body_default).expect("json");
+         assert_eq!(
+             val_default,
+-            serde_json::json!({ "ok": true, "mode": "build" })
++            serde_json::json!({ "ok": true, "mode": "build", "global": false })
+         );
+ 
+         // Scoped query for session-alpha returns isolated Plan mode.
+@@ -4271,7 +4510,10 @@ mod tests {
+             .await
+             .expect("read response body");
+         let val_alpha: serde_json::Value = serde_json::from_slice(&body_alpha).expect("json");
+-        assert_eq!(val_alpha, serde_json::json!({ "ok": true, "mode": "plan" }));
++        assert_eq!(
++            val_alpha,
++            serde_json::json!({ "ok": true, "mode": "plan", "global": false })
++        );
+ 
+         // Other session without explicit override falls back to global Build mode.
+         let resp_beta = approval_mode_get(axum::extract::Query(ApprovalModeQuery {
+@@ -4283,7 +4525,10 @@ mod tests {
+             .await
+             .expect("read response body");
+         let val_beta: serde_json::Value = serde_json::from_slice(&body_beta).expect("json");
+-        assert_eq!(val_beta, serde_json::json!({ "ok": true, "mode": "build" }));
++        assert_eq!(
++            val_beta,
++            serde_json::json!({ "ok": true, "mode": "build", "global": false })
++        );
+ 
+         // Clearing session-alpha restores fallback to default mode.
+         live_clear_session_approval_mode("session-alpha");
+@@ -4298,8 +4543,93 @@ mod tests {
+         let val_cleared: serde_json::Value = serde_json::from_slice(&body_cleared).expect("json");
+         assert_eq!(
+             val_cleared,
+-            serde_json::json!({ "ok": true, "mode": "build" })
++            serde_json::json!({ "ok": true, "mode": "build", "global": false })
++        );
++    }
++
++    #[test]
++    fn global_mode_switch_overrides_every_session_and_reverts_cleanly() {
++        let _guard = ScopedApprovalModeForTest::new();
++        live_set_session_approval_mode(Some("sess-a"), ApprovalMode::Plan);
++        live_set_session_approval_mode(Some("sess-b"), ApprovalMode::AcceptEdits);
++
++        // 默认关闭：各会话独立。
++        assert!(!live_global_mode_enabled());
++        assert_eq!(
++            live_session_approval_mode(Some("sess-a")),
++            ApprovalMode::Plan
+         );
++
++        // 开启全局：所有会话统一跟随全局模式，会话级记录被暂时忽略。
++        live_set_global_mode_enabled(true, Some(ApprovalMode::Auto));
++        assert!(live_global_mode_enabled());
++        assert_eq!(
++            live_session_approval_mode(Some("sess-a")),
++            ApprovalMode::Auto
++        );
++        assert_eq!(
++            live_session_approval_mode(Some("sess-b")),
++            ApprovalMode::Auto
++        );
++        // 全局开启时不再暴露会话级真相（避免反向覆盖）。
++        assert!(live_session_approval_mode_cached(Some("sess-a")).is_none());
++
++        // 关闭全局：各会话恢复自己的记录。
++        live_set_global_mode_enabled(false, None);
++        assert!(!live_global_mode_enabled());
++        assert_eq!(
++            live_session_approval_mode(Some("sess-a")),
++            ApprovalMode::Plan
++        );
++        assert_eq!(
++            live_session_approval_mode(Some("sess-b")),
++            ApprovalMode::AcceptEdits
++        );
++    }
++
++    /// Session rows/details must report the GLOBAL mode while the switch is on;
++    /// otherwise a cold start reads the session's stale disk value and flashes
++    /// the old mode before the broadcast corrects it.
++    #[test]
++    fn display_mode_helper_reports_global_while_switch_is_on() {
++        let _guard = ScopedApprovalModeForTest::new();
++        live_set_session_approval_mode(Some("s1"), ApprovalMode::Plan);
++        assert_eq!(live_display_approval_mode_wire("s1", Some("plan")), "plan");
++
++        live_set_global_mode_enabled(true, Some(ApprovalMode::Auto));
++        assert_eq!(
++            live_display_approval_mode_wire("s1", Some("plan")),
++            "bypass",
++            "session row must follow the global switch"
++        );
++        assert_eq!(
++            live_display_approval_mode_wire("never-seen", None),
++            "bypass"
++        );
++
++        live_set_global_mode_enabled(false, None);
++        assert_eq!(live_display_approval_mode_wire("s1", Some("plan")), "plan");
++        // Meta absent → in-memory session cache still wins over the process default.
++        assert_eq!(live_display_approval_mode_wire("s1", None), "plan");
++    }
++
++    #[test]
++    fn mode_global_event_serializes_its_switch_state() {
++        let on = serde_json::to_value(crate::GlobalWireEvent::ModeGlobal {
++            enabled: true,
++            mode: "plan".into(),
++        })
++        .unwrap();
++        assert_eq!(on["type"], "mode_global");
++        assert_eq!(on["enabled"], true);
++        assert_eq!(on["mode"], "plan");
++
++        let off = serde_json::to_value(crate::GlobalWireEvent::ModeGlobal {
++            enabled: false,
++            mode: "build".into(),
++        })
++        .unwrap();
++        assert_eq!(off["enabled"], false);
+     }
+ 
+     #[tokio::test]
+diff --git a/crates/jeikcode-daemon/src/native_live.rs b/crates/jeikcode-daemon/src/native_live.rs
+index 8233289..bc964dd 100644
+--- a/crates/jeikcode-daemon/src/native_live.rs
++++ b/crates/jeikcode-daemon/src/native_live.rs
+@@ -378,8 +378,13 @@ pub async fn ensure_registry_runner(
+         return Err(format!("provider {provider_name:?} not found"));
+     }
+     let provider_fingerprint = provider_fingerprint(&config, &provider_name)?;
+-    let runtime_config: CodingRuntimeConfig =
++    let mut runtime_config: CodingRuntimeConfig =
+         crate::live_api::live_runtime_config(&config, &provider_name, &working_dir, telemetry);
++    crate::live_api::apply_session_effort_override(
++        &mut runtime_config,
++        &working_dir,
++        Some(&session_id),
++    );
+ 
+     let session_mode = if let Ok(snapshot) = load_snapshot(&working_dir, &session_id) {
+         let _ = take_session_draft(&session_id);
+@@ -1150,8 +1155,13 @@ pub async fn ensure_headless_runtime(
+         return Err(format!("provider {provider_name:?} not found"));
+     }
+     let provider_fingerprint = provider_fingerprint(&config, &provider_name)?;
+-    let runtime_config: CodingRuntimeConfig =
++    let mut runtime_config: CodingRuntimeConfig =
+         crate::live_api::live_runtime_config(&config, &provider_name, &working_dir, telemetry);
++    crate::live_api::apply_session_effort_override(
++        &mut runtime_config,
++        &working_dir,
++        requested_session_id.as_deref(),
++    );
+     let (session_mode, initial_snapshot) = match requested_session_id {
+         Some(id) => {
+             let snapshot = load_snapshot(&working_dir, &id)?;
+diff --git a/crates/jeikcode-daemon/src/permission_bridge.rs b/crates/jeikcode-daemon/src/permission_bridge.rs
+index bd94b21..3351906 100644
+--- a/crates/jeikcode-daemon/src/permission_bridge.rs
++++ b/crates/jeikcode-daemon/src/permission_bridge.rs
+@@ -304,11 +304,25 @@ impl PermissionResponders {
+     /// Resolve every approval that is pending *now* (used when switching to Auto).
+     /// Expired tombstones remain until turn cleanup.
+     pub fn deliver_all(&self, decision: PermissionDecision) -> usize {
++        self.deliver_all_scoped(None, decision)
++    }
++
++    /// Resolve pending approvals for ONE session only (used when a remote client
++    /// switches that session to Auto). Other sessions waiting on a human decision
++    /// must stay parked — a process-wide sweep here would silently auto-approve
++    /// unrelated background turns.
++    pub fn deliver_all_for_session(&self, session_id: &str, decision: PermissionDecision) -> usize {
++        self.deliver_all_scoped(Some(session_id), decision)
++    }
++
++    fn deliver_all_scoped(&self, session_id: Option<&str>, decision: PermissionDecision) -> usize {
+         let mut guard = self.inner.write().unwrap();
+         let keys: Vec<_> = guard
+             .iter()
+             .filter_map(|(key, value)| {
+-                matches!(value, PermissionResponderEntry::Pending(_)).then(|| key.clone())
++                let in_scope = session_id.is_none_or(|sid| key.0 == sid);
++                (in_scope && matches!(value, PermissionResponderEntry::Pending(_)))
++                    .then(|| key.clone())
+             })
+             .collect();
+         let resolved_keys = keys.clone();
+@@ -568,6 +582,27 @@ mod tests {
+         ));
+     }
+ 
++    #[tokio::test]
++    async fn deliver_all_for_session_leaves_other_sessions_parked() {
++        let reg = PermissionResponders::new();
++        let (tx1, rx1) = tokio::sync::oneshot::channel();
++        let (tx2, mut rx2) = tokio::sync::oneshot::channel();
++        reg.register("sess-1".into(), "call-1".into(), "bash".into(), tx1);
++        reg.register("sess-2".into(), "call-2".into(), "write".into(), tx2);
++
++        // 只放行 sess-1：另一个后台会话必须继续等人决策，绝不能被顺手 auto。
++        let count = reg.deliver_all_for_session("sess-1", PermissionDecision::AllowOnce);
++        assert_eq!(count, 1);
++        assert_eq!(
++            rx1.await.unwrap().accept().decision,
++            PermissionDecision::AllowOnce
++        );
++        assert!(
++            rx2.try_recv().is_err(),
++            "sess-2 must stay parked after a session-scoped Auto switch"
++        );
++    }
++
+     #[tokio::test]
+     async fn deliver_all_wakes_all_waiting_sessions() {
+         let reg = PermissionResponders::new();
+diff --git a/webui/src/api.test.ts b/webui/src/api.test.ts
+index 0693c62..19283f7 100644
+--- a/webui/src/api.test.ts
++++ b/webui/src/api.test.ts
+@@ -112,6 +112,48 @@ test('live mode still rejects protocol-level failures', async () => {
+   }
+ });
+ 
++test('postLiveMode forwards the global switch and reports the confirmed state', async () => {
++  const originalFetch = globalThis.fetch;
++  let sentBody: any = null;
++  globalThis.fetch = (async (_url: any, init: any) => {
++    sentBody = JSON.parse(init.body);
++    return new Response(
++      JSON.stringify({ ok: true, mode: 'plan', global: true }),
++      { status: 200, headers: { 'Content-Type': 'application/json' } },
++    );
++  }) as typeof fetch;
++
++  try {
++    const { postLiveMode } = await import('./api.ts');
++    const mode = await postLiveMode('plan', 'sess-1', true);
++    assert.equal(mode, 'plan');
++    assert.equal(sentBody.global, true);
++    assert.equal(sentBody.session_id, 'sess-1');
++  } finally {
++    globalThis.fetch = originalFetch;
++  }
++});
++
++test('postLiveMode omits the global field when the switch is not being toggled', async () => {
++  const originalFetch = globalThis.fetch;
++  let sentBody: any = null;
++  globalThis.fetch = (async (_url: any, init: any) => {
++    sentBody = JSON.parse(init.body);
++    return new Response(
++      JSON.stringify({ ok: true, mode: 'build', global: false }),
++      { status: 200, headers: { 'Content-Type': 'application/json' } },
++    );
++  }) as typeof fetch;
++
++  try {
++    const { postLiveMode } = await import('./api.ts');
++    await postLiveMode('build', 'sess-1');
++    assert.equal('global' in sentBody, false);
++  } finally {
++    globalThis.fetch = originalFetch;
++  }
++});
++
+ test('postLiveUserInput rejects an answer the runtime did not accept', async () => {
+   const originalFetch = globalThis.fetch;
+   globalThis.fetch = (async () => new Response(
+diff --git a/webui/src/api.ts b/webui/src/api.ts
+index 12233fe..b48f34a 100644
+--- a/webui/src/api.ts
++++ b/webui/src/api.ts
+@@ -951,6 +951,9 @@ export interface SessionMeta {
+   file_size?: number;
+   approval_mode?: ApprovalMode | null;
+   preferred_model?: string | null;
++  /** Per-session reasoning effort; absent means "inherit the provider default". */
++  reasoning_effort?: string | null;
++  thinking_budget?: number | null;
+ }
+ 
+ export interface SessionMetaWithProject extends SessionMeta {
+@@ -1027,6 +1030,9 @@ export interface SessionDetail {
+   preferred_model?: string | null;
+   /** Per-session approval mode ("build" | "accept_edits" | "bypass" | "plan"). Absent on older sessions. */
+   approval_mode?: ApprovalMode | null;
++  /** Per-session reasoning effort; absent means "inherit the provider default". */
++  reasoning_effort?: string | null;
++  thinking_budget?: number | null;
+   /** Last-request occupancy for the footer (persists across restart). Not turn-cumulative billing. */
+   token_usage?: SessionTokenUsage | null;
+   /** `manual` / `scheduled` / `protocol`. Protocol sessions are observed in Auto. */
+@@ -2100,6 +2106,8 @@ export type ApprovalMode = 'build' | 'plan' | 'bypass' | 'accept_edits';
+ export interface ApprovalModeResponse {
+   ok: boolean;
+   mode: ApprovalMode;
++  /** 全局模式开关当前是否开启（所有会话统一跟随 `mode`）。 */
++  global: boolean;
+ }
+ 
+ /**
+@@ -2126,7 +2134,9 @@ export type GlobalWireEvent =
+   /** 终端会话变更（创建 / 关闭 / 清空），跨实例项目级全量广播 */
+   | { type: 'terminal_updated'; cwd: string }
+   /** 会话审批模式变更（跨实例全局广播） */
+-  | { type: 'session_mode'; session_id?: string | null; mode: ApprovalMode };
++  | { type: 'session_mode'; session_id?: string | null; mode: ApprovalMode }
++  /** 全局模式开关变更：开启后所有会话统一跟随 `mode`。 */
++  | { type: 'mode_global'; enabled: boolean; mode: ApprovalMode };
+ 
+ const GLOBAL_EVENTS_IDLE_TIMEOUT_MS = 30_000;
+ 
+@@ -2409,15 +2419,24 @@ function getModeBroadcastChannel(): BroadcastChannel | null {
+   return modeBroadcastChannel;
+ }
+ 
+-export function broadcastApprovalMode(mode: ApprovalMode, sessionId?: string | null): void {
++export function broadcastApprovalMode(
++  mode: ApprovalMode,
++  sessionId?: string | null,
++  global?: boolean,
++): void {
+   if (typeof window !== 'undefined') {
+     window.dispatchEvent(
+       new CustomEvent('jeikcode:approval_mode_changed', {
+-        detail: { mode, session_id: sessionId ?? undefined },
++        detail: { mode, session_id: sessionId ?? undefined, global },
+       }),
+     );
+     try {
+-      getModeBroadcastChannel()?.postMessage({ type: 'mode', mode, session_id: sessionId ?? undefined });
++      getModeBroadcastChannel()?.postMessage({
++        type: 'mode',
++        mode,
++        session_id: sessionId ?? undefined,
++        global,
++      });
+     } catch {
+       // ignore
+     }
+@@ -2426,28 +2445,43 @@ export function broadcastApprovalMode(mode: ApprovalMode, sessionId?: string | n
+ 
+ /** Switch the approval mode (build / accept_edits / bypass / plan). Runtime
+  *  session state — the next turn's PermissionDecider follows it; broadcast to
+- *  other tabs. */
+-export async function postLiveMode(mode: ApprovalMode, sessionId?: string | null): Promise<ApprovalMode> {
++ *  other tabs. `global` toggles the cross-session override switch. */
++export async function postLiveMode(
++  mode: ApprovalMode,
++  sessionId?: string | null,
++  global?: boolean,
++): Promise<ApprovalMode> {
+   const resp = await apiFetch('/approval_mode', {
+     method: 'POST',
+     headers: { 'Content-Type': 'application/json', ...authHeaders() },
+-    body: JSON.stringify({ mode, session_id: sessionId || undefined }),
++    body: JSON.stringify({
++      mode,
++      session_id: sessionId || undefined,
++      global: global === undefined ? undefined : global,
++    }),
+   });
+   if (!resp.ok) throw new Error(`switch mode failed: ${resp.status}`);
+   const body = (await resp.json()) as ApprovalModeResponse;
+   if (!body.ok) throw new Error('live runtime rejected the mode switch');
+-  broadcastApprovalMode(body.mode, sessionId);
++  broadcastApprovalMode(body.mode, sessionId, body.global);
+   return body.mode;
+ }
+ 
+ export async function getApprovalMode(sessionId?: string | null): Promise<ApprovalMode> {
++  return (await getApprovalModeState(sessionId)).mode;
++}
++
++/** Mode + global-switch state in one round-trip (cold start / focus / switch). */
++export async function getApprovalModeState(
++  sessionId?: string | null,
++): Promise<{ mode: ApprovalMode; global: boolean }> {
+   const url = sessionId
+     ? `/approval_mode?session_id=${encodeURIComponent(sessionId)}`
+     : '/approval_mode';
+   const resp = await apiFetch(url, { headers: authHeaders() });
+   if (!resp.ok) throw new Error(`get mode failed: ${resp.status}`);
+   const body = (await resp.json()) as ApprovalModeResponse;
+-  return body.mode;
++  return { mode: body.mode, global: !!body.global };
+ }
+ 
+ /** Set the `reasoning_effort` and optional `thinking_budget` for a provider.
+diff --git a/webui/src/app.tsx b/webui/src/app.tsx
+index 7c85a1d..9ce1115 100644
+--- a/webui/src/app.tsx
++++ b/webui/src/app.tsx
+@@ -107,12 +107,29 @@ export function App() {
+           return;
+         }
+         if (event.type !== 'review_resolved') return;
+-        setPending((cur: any | null) =>
+-          cur && event.approval_id && cur.approval_id === event.approval_id ? null : cur,
+-        );
+-        setLiveReview((cur) =>
+-          cur && cur.sessionId === event.session_id && !cur.userInput ? null : cur,
+-        );
++        setPending((cur: any | null) => {
++          if (!cur) return cur;
++          if (event.approval_id && cur.approval_id === event.approval_id) return null;
++          if (event.request_id != null && cur.request_id === event.request_id) return null;
++          return cur;
++        });
++        setLiveReview((cur) => {
++          if (!cur) return cur;
++          if (!event.session_id || cur.sessionId !== event.session_id) return cur;
++          // 审批卡（permission）与提问卡（user input）都必须能被异地解决事件关掉；
++          // 否则另一实例已放行的卡片会在此永久停留，形成幽灵审批。
++          if (!cur.userInput) {
++            // 审批卡的解析事件带 approval_id；带 request_id 时按调用方请求号精确匹配。
++            if (event.approval_id) return null;
++            if (event.request_id != null && cur.permission?.request_id !== event.request_id) {
++              return cur;
++            }
++            return null;
++          }
++          const rid = (cur.userInput as any)?.request_id;
++          if (event.request_id != null && rid !== event.request_id) return cur;
++          return null;
++        });
+       }),
+     [sessionId],
+   );
+diff --git a/webui/src/components/Chat.tsx b/webui/src/components/Chat.tsx
+index 5c18059..88a92a1 100644
+--- a/webui/src/components/Chat.tsx
++++ b/webui/src/components/Chat.tsx
+@@ -44,7 +44,7 @@ const PROGRAMMATIC_STOP_MARK_TTL_MS = 15000;
+  * （subscribe_live_with_replay），把已画完的正文/思考再落一遍。
+  */
+ const WATCH_REATTACH_AFTER_HIDDEN_MS = 60000;
+-import { postChatPrompt, stopChat, postChatSteer, cancelChatSteer, postSystemNotify, getActiveChatSessions, getChatPending, watchChatSession, SSEEvent, getSession, getSessionFreshness, SessionMetaWithProject, listProjectSessions, getModels, ModelInfo, ImageData, postLiveMessage, postLiveStop, postLiveProvider, postLiveMode, getApprovalMode, ApprovalMode, LiveWireEvent, SessionMessage, SessionTokenUsage, SessionTurnOutline, getSkills, SkillInfo, listDir, changeDir, postConfigReload, postMcpReload, getMcpStatus, postLiveMcpTrust, postCommand, postLiveCompact, setDefaultProvider, uploadSessionFiles, type CommandResult, type UploadProgress, UserInputRequestEvent, getChatQueue, saveChatQueue, type QueuedMessageApiItem, patchSessionMessage, deleteSessionMessage, truncateSession, type SessionMutationEvent } from '../api';
++import { postChatPrompt, stopChat, postChatSteer, cancelChatSteer, postSystemNotify, getActiveChatSessions, getChatPending, watchChatSession, SSEEvent, getSession, getSessionFreshness, SessionMetaWithProject, listProjectSessions, getModels, ModelInfo, ImageData, postLiveMessage, postLiveStop, postLiveProvider, postLiveMode, getApprovalMode, getApprovalModeState, ApprovalMode, LiveWireEvent, SessionMessage, SessionTokenUsage, SessionTurnOutline, getSkills, SkillInfo, listDir, changeDir, postConfigReload, postMcpReload, getMcpStatus, postLiveMcpTrust, postCommand, postLiveCompact, setDefaultProvider, uploadSessionFiles, type CommandResult, type UploadProgress, UserInputRequestEvent, getChatQueue, saveChatQueue, type QueuedMessageApiItem, patchSessionMessage, deleteSessionMessage, truncateSession, type SessionMutationEvent } from '../api';
+ import { InlineBubbleEditor } from './InlineBubbleEditor';
+ import { ConfirmDialog } from './ConfirmDialog';
+ import { showToast } from './Toast';
+@@ -176,6 +176,7 @@ import {
+   saveSessionCache,
+   clearAllSessionCache,
+   getMemorySession,
++  updateSessionCacheMeta,
+ } from '../lib/sessionCache';
+ import { gitStore, type GitProjectState } from '../lib/gitStore';
+ import { isInternalHistoryAssistantMessage, isInternalHistoryUserMessage, stripInjectedRemindersForDisplay, stripSteerEnvelopeForDisplay } from '../lib/historyMessages';
+@@ -1842,7 +1843,11 @@ export function Chat({
+     messagesRef.current = next;
+     messageCacheRef.current.set(sid, next);
+     writeLiveTodo(sid, settled.next);
++    // 归档会把 todo 面板从输入区搬进正文：高度变化必须走阅读锚点事务，
++    // 否则浏览器按像素保留 scrollTop，滚动条会自己跳到中间。
++    timelineFollowRef.current?.beginSwap();
+     setMessages(next);
++    timelineFollowRef.current?.endSwap();
+   }
+   function archiveBackgroundTodos(sessionId: string) {
+     if (!sessionId || sessionId === activeIdRef.current) return;
+@@ -1879,6 +1884,37 @@ export function Chat({
+   const providerCacheRef = useRef(new Map<string, string>());
+   const NEW_SESSION_MODE_KEY = '__new__';
+   const modeCacheRef = useRef(new Map<string, ApprovalMode>());
++  const effortCacheRef = useRef(new Map<string, { effort: string | null; budget: number | null }>());
++  const [sessionEffort, setSessionEffort] = useState<string | null | undefined>(undefined);
++  const [sessionBudget, setSessionBudget] = useState<number | null | undefined>(undefined);
++  const rememberSessionEffort = useCallback(
++    (sid: string | null, effort: string | null, budget: number | null) => {
++      setSessionEffort(effort);
++      setSessionBudget(budget);
++      if (sid) {
++        effortCacheRef.current.set(sid, { effort, budget });
++        const hash = projectHashBySessionRef.current.get(sid) || viewedProjectHashRef.current;
++        if (hash) {
++          updateSessionCacheMeta(hash, sid, { reasoningEffort: effort, thinkingBudget: budget });
++        }
++      }
++    },
++    [],
++  );
++  const restoreSessionEffort = useCallback(
++    (sid: string | null, fallback: { effort?: string | null; budget?: number | null } | null) => {
++      const cached = sid ? effortCacheRef.current.get(sid) : undefined;
++      if (cached) {
++        setSessionEffort(cached.effort);
++        setSessionBudget(cached.budget);
++        return;
++      }
++      // 会话自己存过强度就用它；否则回退到 provider 继承（undefined）。
++      setSessionEffort(fallback?.effort ?? undefined);
++      setSessionBudget(fallback?.budget ?? undefined);
++    },
++    [],
++  );
+   const modeCacheKey = useCallback(
+     (sid: string | null) => sid ?? NEW_SESSION_MODE_KEY,
+     [],
+@@ -1993,6 +2029,12 @@ export function Chat({
+   // 由 /live snapshot + 'mode' 事件同步，切换调 postLiveMode（当前回合立即生效）。
+   // confirmedMode 是 daemon 已确认值。--host 新建会话默认 Build；协议会话观察时显示 Auto。
+   const [modeState, setModeState] = useState(() => initModeState('build' as ApprovalMode));
++  /** 全局模式开关（默认关闭）。开启后所有会话统一跟随 `modeState.confirmedMode`。 */
++  const [globalModeEnabled, setGlobalModeEnabled] = useState(false);
++  const globalModeRef = useRef(false);
++  globalModeRef.current = globalModeEnabled;
++  /** 由渲染作用域赋值；事件处理器通过 ref 调用以拿到最新闭包。 */
++  const applyOwnSessionModeRef = useRef<(sid: string) => void>(() => {});
+   const nativeModeRef = useRef<ApprovalMode>('build');
+   const protocolSessionRef = useRef(false);
+   const [pendingAttach, setPendingAttach] = useState<PendingAttach[]>(() =>
+@@ -2776,7 +2818,9 @@ export function Chat({
+       if (!canvas || canvas.length === 0) {
+         messagesRef.current = disk;
+         messageCacheRef.current.set(id, disk);
++        timelineFollowRef.current?.beginSwap();
+         setMessages(disk);
++        timelineFollowRef.current?.endSwap();
+       }
+     }
+     if (consumesProgrammaticStopMark(programmaticStopMarkRef.current, id, Date.now())) {
+@@ -2792,7 +2836,12 @@ export function Chat({
+     liveLifecycleRef.current = { running: false, terminalConsumed: true };
+     transitionChatRecovery({ type: 'authoritative_terminal' });
+     commitActiveTodosIntoLastAssistant();
+-    writeLiveTodo(id, reduceLiveTodo(null, { type: 'hydrate', items: detail.todos ?? [] }));
++    // 已结束的回合不再把磁盘里“已完成”的历史清单灌回输入区上方（否则 sticky
++    // 面板会在归档之后又弹回来，容器高度来回变化）；仅保留未完成项用于中断恢复。
++    const remainingTodos = (detail.todos ?? []).filter((item) => item.status !== 'completed');
++    if (remainingTodos.length > 0) {
++      writeLiveTodo(id, reduceLiveTodo(null, { type: 'hydrate', items: remainingTodos }));
++    }
+     seedAppliedTodoIds(id, todoCallIdsFromMessages(messagesRef.current));
+     return fresh.running;
+   }
+@@ -2848,8 +2897,11 @@ export function Chat({
+       );
+       if (activeIdRef.current === sid) {
+         messagesRef.current = cleanMerged;
++        // 磁盘对账会整表替换画布：锚定阅读位置，避免终态时滚动条跳走。
++        timelineFollowRef.current?.beginSwap();
+         commitActiveTodosIntoLastAssistant();
+         setMessages(messagesRef.current);
++        timelineFollowRef.current?.endSwap();
+         if (detail.turns && detail.turns.length > 0) {
+           turnOutlineBySessionRef.current.set(sid, detail.turns);
+           setTurnOutline(detail.turns);
+@@ -3312,6 +3364,15 @@ export function Chat({
+           }
+           return;
+         }
++        // 另一个实例刚弹出了待交互卡：对当前会话做一次定向 pending 拉取
++        // （单会话、小请求），避免本实例漏帧而永久看不到卡片。
++        if (event.type === 'review_asked') {
++          const sid = activeIdRef.current;
++          if (sid && event.session_id === sid) {
++            restorePendingInteractive(sid, sessionGenerationRef.current);
++          }
++          return;
++        }
+         if (event.type === 'activity') {
+           const sid = activeIdRef.current;
+           if (sid && event.session_id === sid) {
+@@ -3522,10 +3583,22 @@ export function Chat({
+         sessionId,
+         activeSession?.id === sessionId ? activeSession.preferred_model : null,
+       );
++      restoreSessionEffort(
++        sessionId,
++        activeSession?.id === sessionId
++          ? { effort: activeSession.reasoning_effort, budget: activeSession.thinking_budget }
++          : null,
++      );
+       restoreModeForSession(
+         sessionId,
+         activeSession?.id === sessionId ? (activeSession.approval_mode as ApprovalMode) : null,
+       );
++      // 全局开关开启时，所有会话共用同一个模式：忽略会话级缓存/元数据，
++      // 直接沿用当前已确认的全局模式，避免切回旧会话时退回旧值。
++      if (globalModeRef.current) {
++        nativeModeRef.current = modeState.confirmedMode;
++        setModeState(initModeState(modeState.confirmedMode));
++      }
+ 
+       // 恢复新会话的输入框草稿
+       const nextDraft = loadComposerDraft(sessionId);
+@@ -3707,7 +3780,7 @@ export function Chat({
+         setMessages(displayTail);
+         canvasReadySessionIdRef.current = sessionId;
+         flushPreMountStreamBuffer(sessionId);
+-        pinTimelineToBottom(1200);
++        pinTimelineToBottom();
+       } else {
+         const localActive = sessionId && (localTurnSessionsRef.current.has(sessionId) || backgroundRunningSessionsRef.current.has(sessionId));
+         if (localActive && messagesRef.current.length > 0) {
+@@ -3860,7 +3933,11 @@ export function Chat({
+       const cachedMode =
+         modeCacheRef.current.get(sessionId) ||
+         (activeSession?.id === sessionId ? (activeSession.approval_mode as ApprovalMode) : null);
+-      if (cachedMode) {
++      if (globalModeRef.current) {
++        // 全局开关开启：所有会话共用同一模式，忽略会话级残留。
++        nativeModeRef.current = modeState.confirmedMode;
++        setModeState(initModeState(modeState.confirmedMode));
++      } else if (cachedMode) {
+         nativeModeRef.current = cachedMode;
+         setModeState(initModeState(cachedMode));
+       } else {
+@@ -3996,6 +4073,13 @@ export function Chat({
+               providerPinnedRef.current = true;
+             }
+           }
++          if (idb.reasoningEffort !== undefined || idb.thinkingBudget !== undefined) {
++            rememberSessionEffort(
++              loadId,
++              (idb.reasoningEffort as string | null) ?? null,
++              (idb.thinkingBudget as number | null) ?? null,
++            );
++          }
+           if (idb.tokenUsage) {
+             applySessionTokens(loadId, idb.messages, idb.tokenUsage);
+           }
+@@ -4050,6 +4134,17 @@ export function Chat({
+               restoreProviderForSession(loadId);
+             }
+           }
++          if (
++            !effortCacheRef.current.has(loadId) &&
++            (sessionResult.value.reasoning_effort !== undefined ||
++              sessionResult.value.thinking_budget !== undefined)
++          ) {
++            rememberSessionEffort(
++              loadId,
++              sessionResult.value.reasoning_effort ?? null,
++              sessionResult.value.thinking_budget ?? null,
++            );
++          }
+           // 无论当前会话是否处于实时推流（serverActive），服务端的全局元数据（大纲、总数、偏移）
+           // 始终具有权威完整性，必须立刻更新！不能锁在 canvasEmpty / serverActive 门禁内部，
+           // 否则异地冷启动接入运行中会话时大纲会丢失（退化为仅有推流的 3-5 条）且无法向上加载历史！
+@@ -4144,7 +4239,7 @@ export function Chat({
+               setMessages(displayMessages);
+               canvasReadySessionIdRef.current = loadId;
+               flushPreMountStreamBuffer(loadId);
+-              pinTimelineToBottom(1200);
++              pinTimelineToBottom();
+             } else {
+               canvasReadySessionIdRef.current = loadId;
+               flushPreMountStreamBuffer(loadId);
+@@ -4188,7 +4283,11 @@ export function Chat({
+           const origin = sessionResult.value.origin;
+           protocolSessionRef.current = origin === 'protocol';
+           const sessionMode = sessionResult.value.approval_mode;
+-          if (!modeState.pendingMode) {
++          if (!modeState.pendingMode && globalModeRef.current) {
++            // 全局开关开启：不读会话级记录，统一沿用当前全局模式。
++            nativeModeRef.current = modeState.confirmedMode;
++            setModeState(initModeState(modeState.confirmedMode));
++          } else if (!modeState.pendingMode) {
+             const targetMode = sessionMode
+               ? sessionMode
+               : origin === 'protocol'
+@@ -4335,8 +4434,9 @@ export function Chat({
+ 
+   // History responses may arrive after the user starts reading: only the
+   // session reset (above), or an explicit jump/send, may re-enable following.
+-  const pinTimelineToBottom = (_forceDuration = 1200) => timelineFollow.changed();
+-  const scrollToBottom = (_behavior: ScrollBehavior = 'auto') => timelineFollow.jump();
++  const pinTimelineToBottom = () => timelineFollow.changed();
++  const scrollToBottom = (behavior: ScrollBehavior = 'smooth') =>
++    timelineFollow.jump({ smooth: behavior === 'smooth' });
+   useEffect(() => {
+     timelineFollow.changed();
+   }, [messages, tokens, timelineFollow]);
+@@ -4426,13 +4526,22 @@ export function Chat({
+     let cancelled = false;
+     const initialSid = activeIdRef.current;
+     if (!modeCacheRef.current.has(initialSid || '')) {
+-      getApprovalMode(initialSid || undefined)
++      getApprovalModeState(initialSid || undefined)
+         .then((current) => {
+-          if (cancelled || protocolSessionRef.current) return;
++          if (cancelled) return;
++          setGlobalModeEnabled(current.global);
++          if (protocolSessionRef.current) return;
+           if (initialSid && modeCacheRef.current.has(initialSid)) return;
+-          nativeModeRef.current = current;
+-          setModeState(initModeState(current));
+-          if (initialSid) modeCacheRef.current.set(initialSid, current);
++          nativeModeRef.current = current.mode;
++          setModeState(initModeState(current.mode));
++          if (initialSid) modeCacheRef.current.set(initialSid, current.mode);
++        })
++        .catch(() => {});
++    } else {
++      // 缓存命中也要对齐全局开关（例如刷新前已开启全局）。
++      getApprovalModeState(initialSid || undefined)
++        .then((current) => {
++          if (!cancelled) setGlobalModeEnabled(current.global);
+         })
+         .catch(() => {});
+     }
+@@ -4450,13 +4559,20 @@ export function Chat({
+       });
+     };
+ 
++    // 远程模式变更：无论当前视口在哪，都先落地到会话级缓存（内存 + IndexedDB），
++    // 这样切回该会话时立即命中，不会退回旧值。广播是低频事件，写一次可忽略不计。
++    const persistRemoteMode = (sid: string | null | undefined, mode: ApprovalMode) => {
++      if (!sid) return;
++      modeCacheRef.current.set(sid, mode);
++      const hash = projectHashBySessionRef.current.get(sid) || viewedProjectHashRef.current;
++      if (hash) updateSessionCacheMeta(hash, sid, { approvalMode: mode });
++    };
++
+     const handleCustomEvent = (e: Event) => {
+       const detail = (e as CustomEvent<ApprovalMode | { mode: ApprovalMode; session_id?: string }>).detail;
+       const mode = typeof detail === 'string' ? detail : detail?.mode;
+       const targetSessionId = typeof detail === 'object' ? detail?.session_id : undefined;
+-      if (targetSessionId && mode) {
+-        modeCacheRef.current.set(targetSessionId, mode);
+-      }
++      if (targetSessionId && mode) persistRemoteMode(targetSessionId, mode);
+       if (!targetSessionId || targetSessionId === activeIdRef.current) {
+         if (mode) applyIncomingMode(mode);
+       }
+@@ -4465,16 +4581,32 @@ export function Chat({
+     const handleRemoteSessionMode = (e: Event) => {
+       const detail = (e as CustomEvent<{ session_id?: string | null; mode: ApprovalMode }>).detail;
+       if (!detail || !detail.mode) return;
+-      if (detail.session_id) {
+-        modeCacheRef.current.set(detail.session_id, detail.mode);
+-      }
++      persistRemoteMode(detail.session_id, detail.mode);
+       if (!detail.session_id || detail.session_id === activeIdRef.current) {
+         applyIncomingMode(detail.mode);
+       }
+     };
+ 
++    // 全局开关播：开启时所有会话统一跟随广播模式；关闭时把当前会话恢复成
++    // 自己的模式（向服务端定向拉一次，成本极小，不会轮询）。
++    const handleGlobalModeSwitch = (e: Event) => {
++      const detail = (e as CustomEvent<{ enabled: boolean; mode: ApprovalMode }>).detail;
++      if (!detail) return;
++      setGlobalModeEnabled(!!detail.enabled);
++      if (detail.enabled) {
++        if (detail.mode) applyIncomingMode(detail.mode);
++        return;
++      }
++      const sid = activeIdRef.current;
++      if (!sid) return;
++      // 恢复本会话自己的模式。优先用本地已知值（0 请求），只有在缓存与会话
++      // 元数据都缺失时才拉一次，避免「关闭全局」引发多端请求风暴。
++      applyOwnSessionModeRef.current(sid);
++    };
++
+     window.addEventListener('jeikcode:approval_mode_changed', handleCustomEvent);
+     window.addEventListener('jeikcode:session_mode_changed', handleRemoteSessionMode);
++    window.addEventListener('jeikcode:mode_global_changed', handleGlobalModeSwitch);
+ 
+     let bc: BroadcastChannel | null = null;
+     try {
+@@ -4482,9 +4614,10 @@ export function Chat({
+         bc = new BroadcastChannel('jeikcode_approval_mode');
+         bc.onmessage = (ev) => {
+           if (ev.data?.type === 'mode' && ev.data.mode) {
+-            if (ev.data.session_id) {
+-              modeCacheRef.current.set(ev.data.session_id, ev.data.mode);
++            if (typeof ev.data.global === 'boolean') {
++              setGlobalModeEnabled(ev.data.global);
+             }
++            persistRemoteMode(ev.data.session_id, ev.data.mode);
+             if (!ev.data.session_id || ev.data.session_id === activeIdRef.current) {
+               applyIncomingMode(ev.data.mode);
+             }
+@@ -4506,9 +4639,11 @@ export function Chat({
+         Date.now() - pageHiddenSinceRef.current >= WATCH_REATTACH_AFTER_HIDDEN_MS;
+       pageHiddenSinceRef.current = null;
+       {
+-        getApprovalMode(activeIdRef.current ?? undefined)
++        getApprovalModeState(activeIdRef.current ?? undefined)
+           .then((current) => {
+-            if (!cancelled) applyIncomingMode(current);
++            if (cancelled) return;
++            setGlobalModeEnabled(current.global);
++            applyIncomingMode(current.mode);
+           })
+           .catch(() => {});
+ 
+@@ -4560,6 +4695,7 @@ export function Chat({
+       cancelled = true;
+       window.removeEventListener('jeikcode:approval_mode_changed', handleCustomEvent);
+       window.removeEventListener('jeikcode:session_mode_changed', handleRemoteSessionMode);
++      window.removeEventListener('jeikcode:mode_global_changed', handleGlobalModeSwitch);
+       window.removeEventListener('focus', refreshOnFocus);
+       document.removeEventListener('visibilitychange', refreshOnFocus);
+       try {
+@@ -4957,6 +5093,13 @@ export function Chat({
+   );
+   const turnNavPinUntilRef = useRef(0);
+   const turnNavScrollCleanupRef = useRef<(() => void) | null>(null);
++  /** Absolute turn offsets are scroll-invariant; only re-measure when the
++   *  transcript height or the outline changes. Avoids O(turns) forced layout
++   *  on every scroll event while the reader browses history. */
++  const turnNavOffsetCacheRef = useRef<{ key: string; tops: Map<string, number> }>({
++    key: '',
++    tops: new Map(),
++  });
+ 
+   // Track whether the current workspace has any git repositories (single repo or multi-repo)
+   const [hasGitRepos, setHasGitRepos] = useState<boolean>(false);
+@@ -5451,12 +5594,21 @@ export function Chat({
+     const items = turnNavItemsRef.current;
+     if (!root || items.length === 0) return;
+     const rootRect = root.getBoundingClientRect();
++    const cacheKey = `${root.scrollHeight}|${items.length}`;
++    if (turnNavOffsetCacheRef.current.key !== cacheKey) {
++      turnNavOffsetCacheRef.current = { key: cacheKey, tops: new Map() };
++    }
++    const tops = turnNavOffsetCacheRef.current.tops;
+     const next = resolveActiveTurnId(
+       items,
+       (id) => {
++        const cached = tops.get(id);
++        if (cached !== undefined) return cached;
+         const el = root.querySelector(`[data-turn-nav="${id}"]`);
+         if (!el) return undefined;
+-        return el.getBoundingClientRect().top - rootRect.top + root.scrollTop;
++        const top = el.getBoundingClientRect().top - rootRect.top + root.scrollTop;
++        tops.set(id, top);
++        return top;
+       },
+       { scrollTop: root.scrollTop, clientHeight: root.clientHeight, scrollHeight: root.scrollHeight },
+     );
+@@ -6026,21 +6178,35 @@ export function Chat({
+     if (modeState.pendingMode) return;
+     const nextState = beginModeSwitch(modeState, m);
+     if (nextState === modeState) return;
++    // Capture the origin session: the round-trip may outlive a view switch and
++    // must never apply its result to whichever session the user moved to.
++    const targetSid = sessionId ?? null;
++    const stillOnTarget = () => (activeIdRef.current ?? null) === targetSid;
++    // 全局开启时，切换改变的是全局模式，不写入任何会话级缓存：
++    // 关掉全局后各会话必须能回到自己原来的模式。
++    const writeSessionCache = !globalModeRef.current;
+     setModeState(nextState);
+     if (!protocolSessionRef.current) nativeModeRef.current = m;
+-    if (sessionId) {
+-      modeCacheRef.current.set(sessionId, m);
++    if (targetSid && writeSessionCache) {
++      modeCacheRef.current.set(targetSid, m);
++      const hash = projectHashBySessionRef.current.get(targetSid) || viewedProjectHashRef.current;
++      if (hash) updateSessionCacheMeta(hash, targetSid, { approvalMode: m });
+     }
+     if (m === 'bypass') {
+       setLivePending(null);
+       onPermissionResolved?.(null);
+     }
+-    void postLiveMode(m, sessionId)
++    void postLiveMode(m, targetSid, undefined)
+       .then((confirmed) => {
++        // The cache is per-session and always authoritative for that session.
++        if (targetSid && writeSessionCache) {
++          modeCacheRef.current.set(targetSid, confirmed);
++          const hash =
++            projectHashBySessionRef.current.get(targetSid) || viewedProjectHashRef.current;
++          if (hash) updateSessionCacheMeta(hash, targetSid, { approvalMode: confirmed });
++        }
++        if (!stillOnTarget()) return;
+         setModeState((cur) => completeModeSwitch(cur, confirmed));
+-        if (sessionId) {
+-          modeCacheRef.current.set(sessionId, confirmed);
+-        }
+         onConfirmed?.(confirmed);
+         if (confirmed === 'bypass') {
+           setLivePending(null);
+@@ -6054,15 +6220,79 @@ export function Chat({
+         }
+       })
+       .catch(() => {
++        if (targetSid && writeSessionCache) {
++          modeCacheRef.current.set(targetSid, modeState.confirmedMode);
++        }
++        if (!stillOnTarget()) return;
+         setModeState((cur) => failModeSwitch(cur));
+         pushCommandNotice(t('cmd.mode.failed'));
+       });
+   }
+ 
++  /**
++   * 全局关闭后恢复该会话自己的模式。
++   *
++   * 优先读本地已知值（会话级缓存 → 会话列表元数据），均为 0 网络；
++   * 只有两者都缺失（例如本端从未看过该会话）时才拉一次 `/approval_mode`。
++   * 这样「关闭全局」的代价是一条广播帧，而不是 N 个会话的请求。
++   */
++  function applyOwnSessionMode(sid: string) {
++    // 只用会话级缓存：会话列表元数据在全局开启期间被服务端报成了全局值，
++    // 此刻读它会拿到刚刚失效的全局模式。缓存缺失时多拉一次，依然是一次小请求。
++    const local = modeCacheRef.current.get(sid) ?? null;
++    if (local) {
++      if (activeIdRef.current !== sid) return;
++      nativeModeRef.current = local;
++      setModeState(initModeState(local));
++      return;
++    }
++    getApprovalModeState(sid)
++      .then((cur) => {
++        if (activeIdRef.current !== sid) return;
++        modeCacheRef.current.set(sid, cur.mode);
++        nativeModeRef.current = cur.mode;
++        setModeState(initModeState(cur.mode));
++      })
++      .catch(() => {});
++  }
++  applyOwnSessionModeRef.current = applyOwnSessionMode;
++
++  /**
++   * 切换「全局」胶囊开关。
++   *
++   * 开启：把当前确认模式提升为全局，所有会话（含后台运行中）立即跟随；
++   * 关闭：各会话恢复自己记录的模式（本地已知值即可，无需逐会话拉取）。
++   * 两次都是单次 RPC + 一条广播，无轮询。
++   */
++  function toggleGlobalMode(enabled: boolean) {
++    const previous = globalModeRef.current;
++    if (previous === enabled) return;
++    setGlobalModeEnabled(enabled);
++    const targetSid = sessionId ?? null;
++    const requested = modeState.confirmedMode;
++    void postLiveMode(requested, targetSid, enabled)
++      .then((confirmed) => {
++        setModeState(initModeState(confirmed));
++        nativeModeRef.current = confirmed;
++        if (enabled) return;
++        // 关闭全局：恢复当前会话自己的模式（服务端已按会话重下发）。
++        if (targetSid) applyOwnSessionMode(targetSid);
++      })
++      .catch(() => {
++        setGlobalModeEnabled(previous);
++        pushCommandNotice(t('cmd.mode.failed'));
++      });
++  }
++
+   /** Switch the active provider and notify the backend immediately so default model persists and syncs. */
+   function switchProvider(name: string) {
+     providerPinnedRef.current = true;
+     providerCacheRef.current.set(providerCacheKey(sessionId), name);
++    const targetSid = sessionId ?? null;
++    if (targetSid) {
++      const hash = projectHashBySessionRef.current.get(targetSid) || viewedProjectHashRef.current;
++      if (hash) updateSessionCacheMeta(hash, targetSid, { preferredModel: name });
++    }
+     const previous = provider;
+     setProvider(name);
+     void postLiveProvider(name, sessionId).then((res) => {
+@@ -6422,11 +6652,22 @@ export function Chat({
+   }
+ 
+   function finalizePendingToolsOnCanvas() {
+-    setMessages((prev) =>
+-      prev.map((m) =>
+-        m.role === 'assistant' ? { ...m, parts: finalizeToolsAfterTurn(m.parts) } : m,
+-      ),
+-    );
++    const follow = timelineFollowRef.current;
++    follow?.beginSwap();
++    setMessages((prev) => {
++      let changed = false;
++      const next = prev.map((m) => {
++        if (m.role !== 'assistant') return m;
++        const parts = finalizeToolsAfterTurn(m.parts);
++        if (parts === m.parts) return m;
++        changed = true;
++        return { ...m, parts };
++      });
++      if (!changed) return prev;
++      messagesRef.current = next;
++      return next;
++    });
++    follow?.endSwap();
+   }
+ 
+   function closeOpenArtifactFence() {
+@@ -7956,7 +8197,7 @@ export function Chat({
+     approvalMode: ApprovalMode = modeState.confirmedMode,
+     onAccepted?: (acceptedSessionId?: string) => void,
+     overrideProvider?: string,
+-    opts?: { alreadyOnCanvas?: boolean; preserveCanvasOnBusy?: boolean },
++    opts?: { alreadyOnCanvas?: boolean; preserveCanvasOnBusy?: boolean; jumpToBottom?: boolean },
+   ): Promise<'ok' | 'busy' | 'error'> {
+     if (!chatRecoveryPolicy(chatRecoveryRef.current).allowSend) {
+       pushCommandNotice(
+@@ -7968,10 +8209,10 @@ export function Chat({
+     }
+     // 画到上一条消息尾部只发生在正式 stop 且全部勾完之后，不在发送下一条时提前归档。
+     if (sessionId) idleWatchFlashDisconnectsRef.current.delete(sessionId);
+-    // Actually sending a message (immediate OR drained from the queue) re-engages
+-    // auto-follow — the user wants to see their message + the reply. Placed HERE, not in
+-    // sendMessage, so merely QUEUEING a message while reading history doesn't yank them.
+-    timelineFollow.jump();
++    // Actually sending a message re-engages auto-follow when the user asked for
++    // it. Queue cards drained in the background must NOT yank a reader who is
++    // scrolled up; the explicit jump fires only for real sends.
++    if (opts?.jumpToBottom !== false) timelineFollow.jump();
+ 
+     // 后台静默检测 Git 仓库支持情况（更新 hasGitRepos 标识，严格保留用户当前选择的右侧面板游标/Tab，禁止重置）
+     if (effectiveWorkingDir) {
+@@ -8739,8 +8980,8 @@ export function Chat({
+     if (!queuedRef.current.some((entry) => entry.id === item.id)) return;
+     setQueued((current) => current.filter((entry) => entry.id !== item.id));
+     const opts = item.forceSend
+-      ? { alreadyOnCanvas: true, preserveCanvasOnBusy: true as const }
+-      : undefined;
++      ? { alreadyOnCanvas: true, preserveCanvasOnBusy: true as const, jumpToBottom: false as const }
++      : { jumpToBottom: false as const };
+     void deliver(item.text, item.images ?? [], item.approvalMode ?? modeState.confirmedMode, undefined, undefined, opts)
+       .then((outcome) => {
+         // Only the "send now" path returns busy without entering the generic
+@@ -10373,6 +10614,8 @@ export function Chat({
+           <ModeSelector
+             value={modeState.displayMode}
+             disabled={Boolean(modeState.pendingMode)}
++            globalEnabled={globalModeEnabled}
++            onToggleGlobal={toggleGlobalMode}
+             onChange={(m) => switchMode(m)}
+           />
+           <div class="input-turn-controls">
+@@ -10439,6 +10682,11 @@ export function Chat({
+           onChange={(p) => switchProvider(p)}
+           onDefaultChange={followDefaultProvider}
+           sessionId={sessionId ?? activeIdRef.current}
++          sessionEffort={sessionEffort}
++          sessionBudget={sessionBudget}
++          onEffortChange={(effort, budget) =>
++            rememberSessionEffort(sessionId ?? activeIdRef.current, effort, budget)
++          }
+           direction="down"
+           onOpenModelConfig={onOpenModelConfig}
+         />
+@@ -11145,6 +11393,20 @@ export function Chat({
+         </div>
+       </div>
+ 
++      {/* Jump-to-bottom: anchored inside the chat column (never over the
++          inspector panel or the composer) and only on the chat tab. */}
++      {showJumpBtn && activeMainTabId === 'chat' && (
++        <button
++          type="button"
++          class={'jump-to-bottom' + (busy ? ' is-streaming' : '')}
++          onClick={() => scrollToBottom('smooth')}
++          title={t('chat.jumpToBottom')}
++          aria-label={t('chat.jumpToBottom')}
++        >
++          <span class="jump-to-bottom-arrow" aria-hidden="true">↓</span>
++        </button>
++      )}
++
+       {/* VSCode Diff Viewer or Code Editor Stage */}
+       {activeMainTabId !== 'chat' && (() => {
+         const currentDiffTab = diffTabs.find((t) => t.id === activeMainTabId);
+@@ -11558,18 +11820,6 @@ export function Chat({
+         </div>
+       )}
+ 
+-      {/* Jump-to-bottom: shown only when the user has scrolled up (follow released). */}
+-      {showJumpBtn && (
+-        <button
+-          class="jump-to-bottom"
+-          onClick={() => scrollToBottom('smooth')}
+-          title={t('chat.jumpToBottom')}
+-          aria-label={t('chat.jumpToBottom')}
+-        >
+-          ↓
+-        </button>
+-      )}
+-
+       {/* Floating input */}
+       {persistenceWarning && (
+         <div class="persistence-warning" role="status">
+@@ -11853,7 +12103,7 @@ function AssistantMessageView({
+           </span>
+         )}
+         {isLastInTurn && streaming && liveElapsedMs != null && (
+-          <span class="msg-time is-live" aria-live="polite">
++          <span class="msg-time is-live">
+             <span class="msg-turn-elapsed">
+               {t('chat.turnElapsedLive', { time: formatTurnElapsed(liveElapsedMs) })}
+             </span>
+@@ -12423,6 +12673,9 @@ function ToolRowView({
+   const userCollapsedRef = useRef(false);
+   const userManuallyExpandedRef = useRef(false);
+   const outputRef = useRef<HTMLPreElement>(null);
++  /** 输出窗自己也有滚动条：用户上滑阅读时必须停止自动贴底，否则每个 chunk
++   *  都会把他弹回底部，和外层时间线一起形成逐帧抖动。 */
++  const outputFollowRef = useRef(true);
+   const hasSubtasks = !!(tool.subtasks && tool.subtasks.length > 0);
+   const category = toolCategory(tool.name);
+   const glyph = toolGlyph(tool.name);
+@@ -12467,8 +12720,20 @@ function ToolRowView({
+     }
+   }, [tool.status]);
+ 
++  useEffect(() => {
++    const el = outputRef.current;
++    if (!el) return;
++    const onScroll = () => {
++      outputFollowRef.current =
++        el.scrollHeight - el.scrollTop - el.clientHeight <= 48;
++    };
++    el.addEventListener('scroll', onScroll, { passive: true });
++    return () => el.removeEventListener('scroll', onScroll);
++  }, [expanded]);
++
+   useEffect(() => {
+     if (!expanded || !tool.output || !outputRef.current) return;
++    if (!outputFollowRef.current) return;
+     outputRef.current.scrollTop = outputRef.current.scrollHeight;
+   }, [expanded, tool.output]);
+ 
+diff --git a/webui/src/components/ModeSelector.tsx b/webui/src/components/ModeSelector.tsx
+index c634b59..287a102 100644
+--- a/webui/src/components/ModeSelector.tsx
++++ b/webui/src/components/ModeSelector.tsx
+@@ -16,10 +16,16 @@ const MODE_OPTIONS: { val: ApprovalMode; label: MsgKey; desc: MsgKey }[] = [
+ export function ModeSelector({
+   value,
+   disabled = false,
++  globalEnabled = false,
++  onToggleGlobal,
+   onChange,
+ }: {
+   value: ApprovalMode;
+   disabled?: boolean;
++  /** 全局开关当前状态：开启后所有会话统一使用 `value`。 */
++  globalEnabled?: boolean;
++  /** 切换全局开关；未提供时不渲染底部开关。 */
++  onToggleGlobal?: (enabled: boolean) => void;
+   onChange: (m: ApprovalMode) => void;
+ }) {
+   const t = useT();
+@@ -71,6 +77,30 @@ export function ModeSelector({
+               <span class="mode-item-desc">{t(o.desc)}</span>
+             </button>
+           ))}
++          {onToggleGlobal && (
++            <div class="mode-global-row">
++              <div class="mode-global-text">
++                <span class="mode-global-label">{t('mode.global')}</span>
++                <span class="mode-global-desc">{t('mode.global.desc')}</span>
++              </div>
++              <button
++                type="button"
++                role="switch"
++                aria-checked={globalEnabled ? 'true' : 'false'}
++                aria-label={t('mode.global')}
++                title={t('mode.global.desc')}
++                class={'mode-global-switch' + (globalEnabled ? ' on' : '')}
++                disabled={disabled}
++                onClick={(e) => {
++                  e.stopPropagation();
++                  if (disabled) return;
++                  onToggleGlobal(!globalEnabled);
++                }}
++              >
++                <span class="mode-global-knob" />
++              </button>
++            </div>
++          )}
+         </div>
+       )}
+     </div>
+diff --git a/webui/src/components/ModelSelector.tsx b/webui/src/components/ModelSelector.tsx
+index 9334dde..82a29a1 100644
+--- a/webui/src/components/ModelSelector.tsx
++++ b/webui/src/components/ModelSelector.tsx
+@@ -85,6 +85,9 @@ export function ModelSelector({
+   onChange,
+   onDefaultChange,
+   sessionId,
++  sessionEffort,
++  sessionBudget,
++  onEffortChange,
+   direction = 'down',
+   onOpenModelConfig,
+ }: {
+@@ -92,6 +95,12 @@ export function ModelSelector({
+   onChange: (p: string) => void;
+   onDefaultChange?: (p: string) => void;
+   sessionId?: string | null;
++  /** This session's own reasoning effort; `undefined` inherits the provider default. */
++  sessionEffort?: string | null;
++  /** This session's own thinking budget; `undefined` inherits the provider default. */
++  sessionBudget?: number | null;
++  /** Mirror a local effort choice into the per-session cache (survives view switches). */
++  onEffortChange?: (effort: string | null, budget: number | null) => void;
+   direction?: 'up' | 'down';
+   onOpenModelConfig?: () => void;
+ }) {
+@@ -266,26 +275,39 @@ export function ModelSelector({
+   useEffect(() => {
+     setEffortOverride(undefined);
+     setBudgetOverride(undefined);
+-    // 初始化当前模型的 budget 状态：仅当模型确实配置了大于 0 的 thinking_budget 时才标记为 checked
+-    if (current?.thinking_budget && current.thinking_budget > 0) {
+-      const eff = current.reasoning_effort?.toLowerCase() || 'medium';
++    // 初始化当前会话/模型的 budget 状态：会话自带预算优先，否则继承 provider 默认。
++    const effectiveBudget = sessionBudget !== undefined ? sessionBudget : current?.thinking_budget;
++    if (effectiveBudget && effectiveBudget > 0) {
++      const eff =
++        (sessionEffort !== undefined ? sessionEffort : current?.reasoning_effort)?.toLowerCase() ||
++        'medium';
+       setBudgetChecked({ [eff]: true });
+-      setBudgetInputs({ [eff]: current.thinking_budget });
++      setBudgetInputs({ [eff]: effectiveBudget });
+     } else {
+       setBudgetChecked({});
+       setBudgetInputs({});
+     }
+-  }, [current?.provider, current?.thinking_budget, current?.reasoning_effort]);
++  }, [
++    current?.provider,
++    current?.thinking_budget,
++    current?.reasoning_effort,
++    sessionEffort,
++    sessionBudget,
++  ]);
+ 
+   const effort =
+     effortOverride !== undefined
+       ? effortOverride
+-      : (current?.reasoning_effort ?? null);
++      : (sessionEffort !== undefined
++        ? sessionEffort
++        : (current?.reasoning_effort ?? null));
+ 
+   const activeBudget =
+     budgetOverride !== undefined
+       ? budgetOverride
+-      : (current?.thinking_budget ?? null);
++      : (sessionBudget !== undefined
++        ? sessionBudget
++        : (current?.thinking_budget ?? null));
+ 
+   // 提供商与模型按提供商分组
+   const providerGroups = useMemo(() => {
+@@ -413,6 +435,11 @@ export function ModelSelector({
+       setBudgetOverride(budgetVal);
+     }
+     if (!keepOpen) setEffortOpen(false);
++    // 先就地回写会话级缓存，切走再切回时不被其他会话的强度覆盖。
++    onEffortChange?.(
++      lvl,
++      lvl === 'off' || lvl === null || clearBudget ? null : (budgetVal ?? activeBudget ?? null),
++    );
+ 
+     if (current) {
+       void postLiveReasoningEffort(
+@@ -424,6 +451,7 @@ export function ModelSelector({
+       ).catch((err) => {
+         setEffortOverride(prevEffort);
+         setBudgetOverride(prevBudget);
++        onEffortChange?.(prevEffort, prevBudget);
+         console.error('Failed to update reasoning effort', err);
+       });
+     }
+diff --git a/webui/src/i18n.ts b/webui/src/i18n.ts
+index 2be632d..d165098 100644
+--- a/webui/src/i18n.ts
++++ b/webui/src/i18n.ts
+@@ -353,6 +353,8 @@ const zh = {
+   'mode.auto.desc': '⚠ 自动批准所有操作，含改文件/跑命令',
+   'mode.plan': 'Plan',
+   'mode.plan.desc': '只读探索，先出方案',
++  'mode.global': '全局',
++  'mode.global.desc': '所有会话统一使用此模式（API 端点不受影响）',
+ 
+   // Reasoning effort selector（中英文同一套英文文案，避免「关闭思考 (off)」这类夹杂）
+   'effort.label': 'Effort',
+@@ -1454,6 +1456,8 @@ export const en: Record<MsgKey, string> = {
+   'mode.auto.desc': '⚠ Auto-approve everything, incl. edits/commands',
+   'mode.plan': 'Plan',
+   'mode.plan.desc': 'Read-only — explore and plan first',
++  'mode.global': 'Global',
++  'mode.global.desc': 'All sessions follow this mode (API endpoints unaffected)',
+ 
+   // Reasoning effort selector
+   'effort.label': 'Effort',
+diff --git a/webui/src/lib/globalEvents.ts b/webui/src/lib/globalEvents.ts
+index dd06dcb..0a2bf67 100644
+--- a/webui/src/lib/globalEvents.ts
++++ b/webui/src/lib/globalEvents.ts
+@@ -50,6 +50,15 @@ export function emitGlobalEvent(event: GlobalWireEvent): void {
+       );
+     } catch {}
+   }
++  if (event.type === 'mode_global') {
++    try {
++      window.dispatchEvent(
++        new CustomEvent('jeikcode:mode_global_changed', {
++          detail: { enabled: event.enabled, mode: event.mode },
++        }),
++      );
++    } catch {}
++  }
+   for (const listener of [...listeners]) {
+     try {
+       listener(event);
+diff --git a/webui/src/lib/sessionCache.ts b/webui/src/lib/sessionCache.ts
+index d67d1da..dbf746d 100644
+--- a/webui/src/lib/sessionCache.ts
++++ b/webui/src/lib/sessionCache.ts
+@@ -29,6 +29,8 @@ export interface CachedSessionData {
+   mtime_ms?: number;
+   approvalMode?: string | null;
+   preferredModel?: string | null;
++  reasoningEffort?: string | null;
++  thinkingBudget?: number | null;
+ }
+ 
+ const DB_NAME = 'jeikcode_cache';
+@@ -203,21 +205,28 @@ export async function saveSessionCache(
+   historyTotal?: number,
+   approvalMode?: string | null,
+   preferredModel?: string | null,
++  reasoningEffort?: string | null,
++  thinkingBudget?: number | null,
+ ): Promise<void> {
++  // 保留上一次写入的会话级配置：调用方大多只更新消息，不能因未传而抹掉
++  // approvalMode / preferredModel / reasoningEffort 等持久字段。
++  const previous = memoryCache.get(makeKey(projectHash, sessionId));
+   const data: CachedSessionData = {
+     sessionId,
+     projectHash,
+     displayVersion: CACHE_DISPLAY_VERSION,
+     messages,
+     todos: todos ?? undefined,
+-    turns: turns ?? undefined,
++    turns: turns ?? previous?.turns,
+     tokenUsage: tokenUsage ?? undefined,
+-    historyOffset,
+-    historyTotal,
++    historyOffset: historyOffset ?? previous?.historyOffset,
++    historyTotal: historyTotal ?? previous?.historyTotal,
+     timestamp: Date.now(),
+     mtime_ms,
+-    approvalMode: approvalMode ?? undefined,
+-    preferredModel: preferredModel ?? undefined,
++    approvalMode: approvalMode ?? previous?.approvalMode,
++    preferredModel: preferredModel ?? previous?.preferredModel,
++    reasoningEffort: reasoningEffort ?? previous?.reasoningEffort,
++    thinkingBudget: thinkingBudget ?? previous?.thinkingBudget,
+   };
+ 
+   // 1. 同步更新 L1 内存
+@@ -239,6 +248,46 @@ export async function saveSessionCache(
+   }
+ }
+ 
++/**
++ * 就地更新会话缓存中的“会话级配置”字段（模型 / 模式 / 强度），不触碰消息画布。
++ *
++ * 用于下拉框一行变更就立即落库：即使随后切走会话或刷新，也不会被另一会话的
++ * 选择或全局默认值覆盖。若尚无缓存条目则静默跳过（首屏拉取会补全）。
++ */
++export function updateSessionCacheMeta(
++  projectHash: string,
++  sessionId: string,
++  patch: {
++    approvalMode?: string | null;
++    preferredModel?: string | null;
++    reasoningEffort?: string | null;
++    thinkingBudget?: number | null;
++  },
++): void {
++  const key = makeKey(projectHash, sessionId);
++  const current = memoryCache.get(key);
++  if (!current) return;
++  const next: CachedSessionData = {
++    ...current,
++    approvalMode:
++      patch.approvalMode !== undefined ? (patch.approvalMode ?? undefined) : current.approvalMode,
++    preferredModel:
++      patch.preferredModel !== undefined
++        ? (patch.preferredModel ?? undefined)
++        : current.preferredModel,
++    reasoningEffort:
++      patch.reasoningEffort !== undefined
++        ? (patch.reasoningEffort ?? undefined)
++        : current.reasoningEffort,
++    thinkingBudget:
++      patch.thinkingBudget !== undefined
++        ? (patch.thinkingBudget ?? undefined)
++        : current.thinkingBudget,
++    timestamp: Date.now(),
++  };
++  setMemorySession(projectHash, sessionId, next);
++}
++
+ /**
+  * 删除某会话的本地缓存（L1 内存 + L2 IndexedDB）。
+  *
+diff --git a/webui/src/lib/timelineFollow.test.ts b/webui/src/lib/timelineFollow.test.ts
+index fb9ee74..f215e8f 100644
+--- a/webui/src/lib/timelineFollow.test.ts
++++ b/webui/src/lib/timelineFollow.test.ts
+@@ -42,13 +42,16 @@ function setup(resize = true) {
+   const following = { current: true };
+   let jump = false;
+   const follow = createTimelineFollow(following, (show) => { jump = show; });
+-  const flush = () => {
++  const flushOnce = () => {
+     const pending = [...frames.values()];
+     frames.clear();
+     for (const callback of pending) callback(0);
+   };
++  const flush = () => {
++    for (let i = 0; i < 16 && frames.size > 0; i += 1) flushOnce();
++  };
+   return {
+-    element, following, follow, frames, observers, flush,
++    element, following, follow, frames, observers, flushOnce, flush,
+     get jump() { return jump; },
+     attach() { follow.attach(element as unknown as HTMLElement); },
+     cleanup() {
+@@ -113,19 +116,24 @@ test('programmatic scroll events after content growth do not pause follow', () =
+   } finally { s.cleanup(); }
+ });
+ 
+-test('manual scrollbar and touch release follow; manual bottom resumes', () => {
++test('manual scrollbar and touch release follow; a gesture at the true bottom resumes', () => {
+   const s = setup();
+   try {
+     s.attach(); s.flush();
++    // A scrollbar drag starts with pointerdown; the initial follow only ignores
++    // layout-driven deltas, not gestures.
++    s.element.emit('pointerdown');
+     s.element.top = 250; s.element.emit('scroll');
+     assert.equal(s.following.current, false);
+-    s.element.top = 780; s.element.emit('scroll');
++    // A held scrollbar thumb is a gesture; only the true bottom re-pins.
++    s.element.emit('pointerdown');
++    s.element.top = 800; s.element.emit('scroll');
+     assert.equal(s.following.current, true);
+     s.element.emit('touchstart', { touches: [{ clientY: 10 }] });
+     s.element.emit('touchmove', { touches: [{ clientY: 40 }] });
+     assert.equal(s.following.current, false);
+     s.follow.changed(); s.flush();
+-    assert.equal(s.element.scrollTop, 780);
++    assert.equal(s.element.scrollTop, 800);
+   } finally { s.cleanup(); }
+ });
+ 
+@@ -152,7 +160,7 @@ test('session reset cancels stale RAF; late history does not reset reading inten
+   } finally { s.cleanup(); }
+ });
+ 
+-test('near-bottom upward wheel stays paused until downward scroll or explicit jump', () => {
++test('near-bottom upward wheel stays paused until a gesture reaches the true bottom or jumps', () => {
+   const s = setup();
+   try {
+     s.attach(); s.flush();
+@@ -169,7 +177,8 @@ test('near-bottom upward wheel stays paused until downward scroll or explicit ju
+     assert.equal(s.following.current, false);
+     s.element.top = 770; s.element.emit('scroll');
+     assert.equal(s.following.current, false);
+-    s.element.top = 800; s.element.emit('scroll');
++    // 820 is the true bottom (1020 - 200).
++    s.element.top = 820; s.element.emit('scroll');
+     assert.equal(s.following.current, true);
+     s.element.emit('wheel', { deltaY: -10 });
+     s.element.top = 790; s.element.emit('scroll');
+@@ -216,7 +225,7 @@ test('plain pointer click does not suspend follow; undelivered scrollbar movemen
+   } finally { s.cleanup(); }
+ });
+ 
+-test('prevented and independently consumed nested wheels do not pause the timeline', () => {
++test('prevented wheels are ignored; wheels consumed inside a nested pane release the outer follow', () => {
+   const s = setup();
+   const saved = Object.getOwnPropertyDescriptor(globalThis, 'getComputedStyle');
+   try {
+@@ -234,7 +243,10 @@ test('prevented and independently consumed nested wheels do not pause the timeli
+     Object.assign(wheel, { deltaY: -20 });
+     Object.defineProperty(wheel, 'target', { value: child });
+     s.element.dispatchEvent(wheel);
+-    assert.equal(s.following.current, true);
++    // Reading inside a tool output / reasoning pane is reader intent.
++    assert.equal(s.following.current, false);
++    assert.equal(s.jump, true);
++    // At the child's edge the movement hands off to the outer timeline.
+     child.scrollTop = 0;
+     s.element.dispatchEvent(wheel);
+     assert.equal(s.following.current, false);
+@@ -245,7 +257,7 @@ test('prevented and independently consumed nested wheels do not pause the timeli
+   }
+ });
+ 
+-test('nested touch scrolling preserves follow until the child hands off at its edge', () => {
++test('nested touch starts inside the child but hands off at its edge', () => {
+   const s = setup();
+   const saved = Object.getOwnPropertyDescriptor(globalThis, 'getComputedStyle');
+   try {
+@@ -262,15 +274,14 @@ test('nested touch scrolling preserves follow until the child hands off at its e
+     };
+     s.element.emit('touchstart', { touches: [{ clientY: 10 }] });
+     move(40);
+-    assert.equal(s.following.current, true);
+-    assert.equal(s.jump, false);
++    assert.equal(s.following.current, false);
++    assert.equal(s.jump, true);
+     child.scrollTop = 0;
+-    // Đổi hướng sau khi con cuộn phải dùng vị trí chạm mới nhất.
++    // Moving back down does not resurrect follow; the outer stays released.
+     move(30);
+-    assert.equal(s.following.current, true);
+-    move(35);
+     assert.equal(s.following.current, false);
+-    assert.equal(s.jump, true);
++    s.follow.jump(); s.flush();
++    assert.equal(s.following.current, true);
+   } finally {
+     if (saved) Object.defineProperty(globalThis, 'getComputedStyle', saved);
+     else Reflect.deleteProperty(globalThis, 'getComputedStyle');
+@@ -320,10 +331,12 @@ test('without ResizeObserver mutations and captured resource load still follow',
+   try {
+     s.attach(); s.flush();
+     s.element.scrollHeight = 1400;
+-    s.observers[0].callback(); s.flush();
++    s.observers[0].callback();
++    s.flush();
+     assert.equal(s.element.scrollTop, 1200);
+     s.element.scrollHeight = 1700;
+-    s.element.emit('load'); s.flush();
++    s.element.emit('load');
++    s.flush();
+     assert.equal(s.element.scrollTop, 1500);
+   } finally { s.cleanup(); }
+ });
+@@ -342,12 +355,15 @@ test('upward wheel at distance 30 cancels pending resize; downward wheel waits f
+     s.flush();
+     assert.equal(s.element.scrollTop, 770);
+     s.element.emit('wheel', { deltaY: 10 });
+-    s.observers[0].callback(); s.flush();
++    s.observers[0].callback();
++    s.flush();
+     assert.equal(s.following.current, false);
+     assert.equal(s.element.scrollTop, 770);
+-    s.element.top = 780; s.element.emit('scroll');
++    // 1000 - 200 is the true bottom; a gesture there resumes.
++    s.element.top = 800; s.element.emit('scroll');
+     assert.equal(s.following.current, true);
+-    s.observers[0].callback(); s.flush();
++    s.observers[0].callback();
++    s.flush();
+     assert.equal(s.element.scrollTop, 800);
+   } finally { s.cleanup(); }
+ });
+@@ -383,13 +399,13 @@ test('nested geometry without DOM styles consumes wheels until its directional e
+       s.element.dispatchEvent(event);
+     };
+     emit(-10);
+-    assert.equal(s.following.current, true);
++    assert.equal(s.following.current, false);
+     child.scrollTop = 0; emit(-10);
+     assert.equal(s.following.current, false);
+     child.scrollTop = 400; emit(10);
+     assert.equal(s.following.current, false);
+-    s.element.top = 790; s.element.emit('scroll');
+-    assert.equal(s.following.current, false);
++    s.element.emit('pointerdown');
++    s.element.top = 700; s.element.emit('scroll');
+     s.element.top = 800; s.element.emit('scroll');
+     assert.equal(s.following.current, true);
+   } finally {
+@@ -456,7 +472,8 @@ test('streaming content growth while scrolled to middle stays completely station
+     s.attach(); s.flush();
+     assert.equal(s.element.scrollTop, 800);
+ 
+-    // User scrolls up to middle (scrollTop = 400)
++    // User scrolls up to middle (scrollTop = 400) with a scrollbar drag.
++    s.element.emit('pointerdown');
+     s.element.top = 400;
+     s.element.emit('scroll');
+     assert.equal(s.following.current, false);
+@@ -476,3 +493,116 @@ test('streaming content growth while scrolled to middle stays completely station
+     assert.equal(s.following.current, false);
+   } finally { s.cleanup(); }
+ });
++
++// ── New regression coverage ────────────────────────────────────────────────
++
++test('hiding the container (display:none) never releases follow', () => {
++  const s = setup();
++  try {
++    s.attach(); s.flush();
++    assert.equal(s.element.scrollTop, 800);
++
++    // Chrome zeroes scrollTop and dispatches a scroll event when a scrollable
++    // element becomes display:none.
++    s.element.clientHeight = 0;
++    s.element.scrollHeight = 0;
++    s.element.top = 0;
++    s.element.emit('scroll');
++    assert.equal(s.following.current, true);
++
++    // Returning restores the old position; that must not look like intent.
++    s.element.clientHeight = 200;
++    s.element.scrollHeight = 1200;
++    s.element.top = 1000;
++    s.observers[0].callback();
++    s.element.emit('scroll');
++    s.flush();
++    assert.equal(s.following.current, true);
++    assert.equal(s.element.scrollTop, 1000);
++  } finally { s.cleanup(); }
++});
++
++test('layout clamp while following is not reader intent', () => {
++  const s = setup();
++  try {
++    s.attach(); s.flush();
++    // Content above shrinks (panel toggle / markdown reflow) -> browser clamps.
++    s.element.scrollHeight = 700;
++    s.element.top = 500;
++    s.element.emit('scroll');
++    assert.equal(s.following.current, true);
++    s.follow.changed(); s.flush();
++    assert.equal(s.element.scrollTop, 500);
++  } finally { s.cleanup(); }
++});
++
++test('initial follow survives position loss but a real gesture still releases', () => {
++  const s = setup();
++  try {
++    s.attach(); s.flush();
++    // Cache canvas was replaced by a shorter live snapshot (no gesture).
++    s.element.top = 400;
++    s.element.emit('scroll');
++    assert.equal(s.following.current, true);
++
++    s.element.emit('wheel', { deltaY: -20 });
++    assert.equal(s.following.current, false);
++  } finally { s.cleanup(); }
++});
++
++test('ctrl/cmd wheel (page zoom) is not reader intent', () => {
++  const s = setup();
++  try {
++    s.attach(); s.flush();
++    s.element.emit('wheel', { deltaY: -120, ctrlKey: true });
++    assert.equal(s.following.current, true);
++    s.element.emit('wheel', { deltaY: -120, metaKey: true });
++    assert.equal(s.following.current, true);
++  } finally { s.cleanup(); }
++});
++
++test('a programmatic descent cannot re-enable follow; a gesture can', () => {
++  const s = setup();
++  try {
++    s.attach(); s.flush();
++    s.follow.pause();
++    s.element.top = 600; s.element.emit('scroll');
++    assert.equal(s.following.current, false);
++    // No gesture: still released.
++    s.element.top = 800; s.element.emit('scroll');
++    assert.equal(s.following.current, false);
++    // Pointer drag is a gesture and the true bottom re-pins.
++    s.element.emit('pointerdown');
++    s.element.top = 700; s.element.emit('scroll');
++    s.element.top = 800; s.element.emit('scroll');
++    assert.equal(s.following.current, true);
++  } finally { s.cleanup(); }
++});
++
++test('a single huge insertion glides instead of whipping a whole screen', () => {
++  const s = setup();
++  try {
++    s.attach(); s.flush();
++    assert.equal(s.element.scrollTop, 800);
++    // One batch adds ten viewports of content.
++    s.element.scrollHeight = 3000;
++    s.follow.changed();
++    s.flushOnce();
++    assert.equal(s.element.scrollTop, 1000);
++    assert.ok(s.frames.size > 0);
++    s.flush();
++    assert.equal(s.element.scrollTop, 2800);
++  } finally { s.cleanup(); }
++});
++
++test('canvas swap keeps the reader pinned when the viewport was at the bottom', () => {
++  const s = setup();
++  try {
++    s.attach(); s.flush();
++    s.follow.beginSwap();
++    s.element.scrollHeight = 2000;
++    s.follow.endSwap();
++    s.flush();
++    assert.equal(s.element.scrollTop, 1800);
++  } finally { s.cleanup(); }
++});
+diff --git a/webui/src/lib/timelineFollow.ts b/webui/src/lib/timelineFollow.ts
+index cb446a2..90bc2b3 100644
+--- a/webui/src/lib/timelineFollow.ts
++++ b/webui/src/lib/timelineFollow.ts
+@@ -1,4 +1,46 @@
+-/** Container-local sticky scrolling. Content growth is not user intent. */
++/**
++ * Container-local sticky scrolling for the chat timeline.
++ *
++ * Contract (user intent is the only thing that changes the viewport):
++ *   - `initial`   first entry / session reset: keep the latest output pinned
++ *                 until the reader's first REAL gesture. Layout clamps that
++ *                 happen while the cache is replaced by the live snapshot must
++ *                 never release the follow.
++ *   - `following` pinned to the bottom; content growth writes scrollTop.
++ *   - `reading`   the reader owns the viewport; never write, never yank, even
++ *                 when a turn settles. Only a gesture that lands exactly at the
++ *                 bottom, or an explicit jump, re-pins.
++ *   - `hidden`    the container has no layout box (`display:none` while a diff
++ *                 tab is open). Geometry is meaningless there: a hidden
++ *                 scrollable reports scrollTop 0 and fires a scroll event, so
++ *                 treating it as reader intent used to kill follow forever.
++ *
++ * A scrollTop delta is NOT intent by itself: removing/merging rows makes the
++ * browser clamp the position, which looks exactly like a small scroll-up.
++ * Those are recognised by a shrinking scrollHeight and ignored.
++ *
++ * Layout transactions (`beginSwap` / `endSwap`) capture a reading anchor (the
++ * nearest user turn at/above the viewport plus its offset) and restore it after
++ * the commit, so turn-end settlement no longer lands the scrollbar anywhere.
++ */
++export type ScrollAnchor = {
++  /** Stable turn-nav id of the anchor row (null when the canvas has none). */
++  id: string | null;
++  /** Anchor row's offset from the scroll container's top edge. */
++  offset: number;
++  /** Distance from the bottom at capture time, used as a fallback. */
++  distanceFromBottom: number;
++  /** Whether the viewport was pinned when the transaction started. */
++  atBottom: boolean;
++} | null;
++
++type FollowState = 'initial' | 'following' | 'reading';
++
++/** "Really at the bottom" for re-pinning (allows fractional zoom values). */
++const BOTTOM_EPS = 4;
++/** How long after a wheel/touch/key/pointer event a delta counts as a gesture. */
++const GESTURE_WINDOW_MS = 400;
++
+ export function createTimelineFollow(
+   following: { current: boolean },
+   showJump: (show: boolean) => void,
+@@ -7,41 +49,63 @@ export function createTimelineFollow(
+   let frame: number | null = null;
+   let disconnect: (() => void) | null = null;
+   let lastTop = 0;
++  let lastHeight = 0;
+   let writtenTop: number | null = null;
+   let touchY: number | null = null;
+-  let upwardIntentSuspended = false;
++  let state: FollowState = 'initial';
++  let visible = true;
+   let generation = 0;
+-  const nearBottom = () => !!element &&
+-    element.scrollHeight - element.scrollTop - element.clientHeight <= 80;
+-  const pause = () => {
+-    upwardIntentSuspended = true;
+-    following.current = false;
+-    writtenTop = null;
+-    cancel();
+-    showJump(true);
+-  };
++  let gestureUntil = 0;
++  let suppressWritesUntil = 0;
++  let txDepth = 0;
++  let txAnchor: ScrollAnchor = null;
++  let anchorFrame: number | null = null;
++  /** The next write snaps instead of gliding (mount / session reset / jump). */
++  let snapNext = true;
++  /** Writes inside this window always snap, even after the first one. */
++  let snapUntil = 0;
++
++  const now = () =>
++    typeof performance !== 'undefined' ? performance.now() : Date.now();
++  const reducedMotion = () =>
++    typeof window !== 'undefined' &&
++    typeof window.matchMedia === 'function' &&
++    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
++  const hasBox = () => !!element && element.clientHeight > 0;
++  const bottomDistance = () =>
++    !element ? Number.POSITIVE_INFINITY
++      : element.scrollHeight - element.scrollTop - element.clientHeight;
++  const atBottom = () => bottomDistance() <= BOTTOM_EPS;
++
+   const cancel = () => {
+     generation++;
+     if (frame !== null) cancelAnimationFrame(frame);
+     frame = null;
+   };
+-  const write = () => {
+-    if (!element || !following.current) return;
+-    // Scroll delivery can lag behind RAF/ResizeObserver: inspect the visible
+-    // position before overwriting a scrollbar move that has not fired yet.
+-    scroll();
+-    if (!following.current) return;
+-    // If user has scrolled upward away from bottom, do not yank their view down!
+-    if (!nearBottom() && upwardIntentSuspended) {
+-      pause();
++
++  /** Reader owns the viewport from now on. Idempotent. */
++  const release = () => {
++    writtenTop = null;
++    if (state === 'reading') {
++      showJump(true);
+       return;
+     }
+-    element.scrollTop = element.scrollHeight;
+-    writtenTop = element.scrollTop;
+-    lastTop = element.scrollTop;
++    state = 'reading';
++    following.current = false;
++    cancel();
++    showJump(true);
+   };
+-  const changed = () => {
+-    if (!element || !following.current || frame !== null) return;
++
++  const pin = () => {
++    state = 'following';
++    following.current = true;
++    showJump(false);
++  };
++
++  const schedule = () => {
++    if (!element || frame !== null) return;
++    if (state === 'reading') return;
++    if (now() < suppressWritesUntil) return;
+     const ticket = generation;
+     frame = requestAnimationFrame(() => {
+       if (ticket !== generation) return;
+@@ -49,55 +113,156 @@ export function createTimelineFollow(
+       write();
+     });
+   };
++
++  const isReading = () => state === 'reading';
++
++  /**
++   * Follow the tail. A single content insertion larger than one viewport is
++   * caught up over a few frames instead of whipping the reader a whole screen.
++   * Explicit jumps pass `instant`.
++   */
++  const write = (instant = false) => {
++    if (!element) return;
++    if (!hasBox()) {
++      visible = false;
++      return;
++    }
++    if (isReading()) return;
++    if (!instant && now() < suppressWritesUntil) return;
++    const prevHeight = lastHeight;
++    // Scroll delivery can lag behind RAF/ResizeObserver: inspect the visible
++    // position before overwriting a scrollbar move that has not fired yet.
++    if (!instant) scroll();
++    if (isReading()) return;
++    const height = element.scrollHeight;
++    const viewport = element.clientHeight;
++    const top = element.scrollTop;
++    const target = Math.max(0, height - viewport);
++    if (target - top <= 0.5) {
++      lastTop = top;
++      lastHeight = height;
++      writtenTop = null;
++      snapNext = false;
++      return;
++    }
++    // A single insertion larger than one viewport is caught up over a few
++    // frames; ordinary token growth still lands in one frame.
++    const grew = prevHeight > 0 ? height - prevHeight : 0;
++    const capped = !instant && !snapNext && now() >= snapUntil && grew > viewport;
++    const step = capped ? Math.min(target - top, Math.max(viewport, 1)) : target - top;
++    snapNext = false;
++    element.scrollTop = top + step;
++    writtenTop = element.scrollTop;
++    lastTop = element.scrollTop;
++    lastHeight = element.scrollHeight;
++    if (!instant && element.scrollTop < element.scrollHeight - viewport - 0.5) schedule();
++  };
++
++  const changed = () => {
++    if (!element) return;
++    if (!hasBox()) {
++      visible = false;
++      return;
++    }
++    schedule();
++  };
++
++  /**
++   * Classify a scroll delta. `shrank` means the browser clamped the position
++   * because the transcript got shorter - a layout event, not a reader.
++   */
+   const scroll = () => {
+     if (!element) return;
++    if (!hasBox()) {
++      visible = false;
++      return;
++    }
++    if (!visible) {
++      visible = true;
++      lastTop = element.scrollTop;
++      lastHeight = element.scrollHeight;
++      writtenTop = null;
++      return;
++    }
+     const top = element.scrollTop;
+-    // A queued event from our own write, or a layout-only event, must not
+-    // release follow when streaming has already increased scrollHeight.
+-    const ownWrite = writtenTop !== null && Math.abs(top - writtenTop) < 0.5;
+-    if (!ownWrite && top !== lastTop) {
+-      // Moving away is reading intent even inside the bottom 80px. Only a
+-      // subsequent downward movement into that zone may resume following.
++    const height = element.scrollHeight;
++    // A queued event from our own write, or fractional values under page zoom,
++    // must not be mistaken for reader movement.
++    const ownWrite = writtenTop !== null && Math.abs(top - writtenTop) < 1.5;
++    if (!ownWrite && Math.abs(top - lastTop) >= 0.5) {
++      const shrank = height < lastHeight - 0.5;
++      const gesture = now() < gestureUntil;
+       if (top < lastTop) {
+-        upwardIntentSuspended = true;
+-        following.current = false;
+-        showJump(true);
+-      } else if (top > lastTop) {
+-        if (nearBottom()) {
+-          upwardIntentSuspended = false;
+-          following.current = true;
+-          showJump(false);
++        if (state === 'initial' && !gesture) {
++          // First-entry hydration replaces the cache canvas; a clamp here is
++          // not the reader leaving. Keep following the live snapshot.
++        } else if (shrank && !gesture) {
++          // Layout clamp (window resize, panel toggle, markdown reflow).
+         } else {
+-          following.current = false;
+-          showJump(true);
++          release();
+         }
++      } else if (gesture && atBottom()) {
++        // Only a real gesture that lands exactly at the bottom re-pins.
++        pin();
+       }
+     }
+     writtenTop = null;
+     lastTop = top;
++    lastHeight = height;
+   };
+-  const canConsumeScroll = (target: EventTarget | null, deltaY: number) => {
+-    // Nested terminals/code panes consume their own wheel movement. Avoid DOM
+-    // constructors here so geometry-only tests and detached targets work too.
++
++  type Consume = 'none' | 'edge' | 'inside';
++  const isScrollable = (node: HTMLElement) =>
++    node.scrollHeight > node.clientHeight + 1 &&
++    (typeof getComputedStyle === 'undefined' ||
++      /^(auto|scroll|overlay)$/.test(getComputedStyle(node).overflowY));
++
++  /**
++   * Nested panes (tool output, terminal, reasoning) own the gesture while they
++   * can still move in that direction. Reading inside one is reader intent, so
++   * the outer follow is released; at the edge the movement hands off to the
++   * timeline and the normal scroll delta decides.
++   */
++  const consumeScroll = (target: EventTarget | null, deltaY: number): Consume => {
+     let child = target as HTMLElement | null;
+     while (child && child !== element) {
+-      if (child.scrollHeight > child.clientHeight &&
+-          (typeof getComputedStyle === 'undefined' ||
+-            /^(auto|scroll|overlay)$/.test(getComputedStyle(child).overflowY)) &&
+-          (deltaY < 0 ? child.scrollTop > 0 :
+-            child.scrollTop < child.scrollHeight - child.clientHeight)) return true;
++      if (isScrollable(child)) {
++        const edge = deltaY < 0
++          ? child.scrollTop <= 0.5
++          : child.scrollTop >= child.scrollHeight - child.clientHeight - 0.5;
++        return edge ? 'edge' : 'inside';
++      }
+       child = child.parentElement;
+     }
+-    return false;
++    return 'none';
+   };
++
+   const wheel = (event: WheelEvent) => {
+-    if (event.defaultPrevented || canConsumeScroll(event.target, event.deltaY)) return;
++    // Ctrl/Cmd + wheel is page zoom (see pageZoom.ts) or a trackpad pinch - it
++    // is never reader intent.
++    if (event.ctrlKey || event.metaKey) return;
++    if (event.defaultPrevented) return;
++    const consumed = consumeScroll(event.target, event.deltaY);
++    gestureUntil = now() + GESTURE_WINDOW_MS;
+     writtenTop = null;
++    if (consumed === 'inside') {
++      release();
++      return;
++    }
++    if (consumed === 'edge') return;
++    if (state === 'reading') return;
+     // Only explicit upward intent suspends. Downward intent alone does not
+-    // resume: a subsequent downward position change must reach near-bottom.
+-    if (element && element.scrollTop > 0 && event.deltaY < 0) pause();
++    // resume: the position must actually reach the bottom afterwards.
++    if (element && element.scrollTop > 0 && event.deltaY < 0) release();
++  };
++
++  const pointer = (event: PointerEvent) => {
++    writtenTop = null;
++    if (event.type === 'pointerdown' || (event.buttons ?? 0) > 0) {
++      gestureUntil = now() + GESTURE_WINDOW_MS;
++    }
+   };
+-  const pointer = () => { writtenTop = null; };
++
+   const key = (event: KeyboardEvent) => {
+     let target = event.target as HTMLElement | null;
+     while (target && target !== element) {
+@@ -105,62 +270,148 @@ export function createTimelineFollow(
+           target.isContentEditable || target.getAttribute?.('contenteditable') === 'true') return;
+       target = target.parentElement;
+     }
+-    if (event.defaultPrevented) return;
++    if (event.defaultPrevented || !element) return;
+ 
+     if (event.key === 'Home') {
+-      if (!canConsumeScroll(event.target, -1) && element) {
+-        event.preventDefault();
+-        pause();
+-        if (typeof element.scrollTo === 'function') {
+-          element.scrollTo({ top: 0, behavior: 'smooth' });
+-        } else {
+-          element.scrollTop = 0;
+-        }
+-        lastTop = 0;
++      if (consumeScroll(event.target, -1) !== 'none') return;
++      event.preventDefault();
++      release();
++      gestureUntil = now() + GESTURE_WINDOW_MS;
++      if (typeof element.scrollTo === 'function' && !reducedMotion()) {
++        element.scrollTo({ top: 0, behavior: 'smooth' });
++      } else {
++        element.scrollTop = 0;
+       }
++      lastTop = 0;
+       return;
+     }
+ 
+     if (event.key === 'End') {
+-      if (!canConsumeScroll(event.target, 1) && element) {
+-        event.preventDefault();
+-        jump();
+-        if (typeof element.scrollTo === 'function') {
+-          element.scrollTo({ top: element.scrollHeight, behavior: 'smooth' });
+-        }
+-      }
++      if (consumeScroll(event.target, 1) !== 'none') return;
++      event.preventDefault();
++      gestureUntil = now() + GESTURE_WINDOW_MS;
++      jump({ smooth: !reducedMotion() });
+       return;
+     }
+ 
+     if (['ArrowUp', 'PageUp'].includes(event.key) ||
+         (event.key === ' ' && event.shiftKey)) {
+-      if (!canConsumeScroll(event.target, -1) && element && element.scrollTop > 0) pause();
++      gestureUntil = now() + GESTURE_WINDOW_MS;
++      if (consumeScroll(event.target, -1) === 'none' && element.scrollTop > 0) release();
+     }
+   };
++
+   const touchStart = (event: TouchEvent) => {
+     touchY = event.touches[0]?.clientY ?? null;
++    gestureUntil = now() + GESTURE_WINDOW_MS;
+   };
+   const touchMove = (event: TouchEvent) => {
+     const y = event.touches[0]?.clientY ?? null;
+-    if (y !== null && touchY !== null && !event.defaultPrevented &&
+-        !canConsumeScroll(event.target, touchY - y) && y > touchY) pause();
++    if (y !== null && touchY !== null && !event.defaultPrevented) {
++      gestureUntil = now() + GESTURE_WINDOW_MS;
++      const consumed = consumeScroll(event.target, y > touchY ? -1 : 1);
++      if (y > touchY) {
++        if (consumed === 'inside') release();
++        else if (consumed === 'none' && element && element.scrollTop > 0) release();
++      }
++    }
+     touchY = y;
+   };
++
++  /** Capture what the reader is looking at; used around canvas replacements. */
++  const captureAnchor = (): ScrollAnchor => {
++    if (!element || !hasBox()) return null;
++    const distance = bottomDistance();
++    const anchor: Exclude<ScrollAnchor, null> = {
++      id: null,
++      offset: 0,
++      distanceFromBottom: distance,
++      atBottom: distance <= BOTTOM_EPS,
++    };
++    if (typeof element.getBoundingClientRect !== 'function' ||
++        typeof element.querySelectorAll !== 'function') return anchor;
++    const rootTop = element.getBoundingClientRect().top;
++    const nodes = element.querySelectorAll<HTMLElement>('[data-turn-nav]');
++    let above: HTMLElement | null = null;
++    let below: HTMLElement | null = null;
++    for (let i = 0; i < nodes.length; i += 1) {
++      const node = nodes[i]!;
++      if (typeof node.getBoundingClientRect !== 'function') continue;
++      if (node.getBoundingClientRect().top - rootTop <= 4) above = node;
++      else { below = node; break; }
++    }
++    const row = above ?? below;
++    if (row) {
++      anchor.id = row.getAttribute('data-turn-nav');
++      anchor.offset = row.getBoundingClientRect().top - rootTop;
++    }
++    return anchor;
++  };
++
++  const restoreAnchor = (target: ScrollAnchor) => {
++    if (!target || !element || !hasBox()) return;
++    if (state !== 'reading' && target.atBottom) {
++      write(true);
++      return;
++    }
++    let restored = false;
++    if (target.id && typeof element.querySelector === 'function' &&
++        typeof element.getBoundingClientRect === 'function') {
++      const node = element.querySelector<HTMLElement>(`[data-turn-nav="${target.id}"]`);
++      if (node) {
++        const rootTop = element.getBoundingClientRect().top;
++        const delta = node.getBoundingClientRect().top - rootTop - target.offset;
++        if (Number.isFinite(delta) && Math.abs(delta) > 0.5) {
++          element.scrollTop = Math.max(0, element.scrollTop + delta);
++        }
++        restored = true;
++      }
++    }
++    if (!restored) {
++      element.scrollTop = Math.max(
++        0,
++        element.scrollHeight - element.clientHeight - target.distanceFromBottom,
++      );
++    }
++    lastTop = element.scrollTop;
++    lastHeight = element.scrollHeight;
++    writtenTop = null;
++  };
++
++  const restoreAnchorSoon = (target: ScrollAnchor) => {
++    if (!target) return;
++    if (anchorFrame !== null) cancelAnimationFrame(anchorFrame);
++    anchorFrame = requestAnimationFrame(() => {
++      anchorFrame = null;
++      restoreAnchor(target);
++    });
++  };
++
+   const attach = (next: HTMLElement | null) => {
+     if (element === next) return;
+     cancel();
++    if (anchorFrame !== null) cancelAnimationFrame(anchorFrame);
++    anchorFrame = null;
+     disconnect?.();
+     disconnect = null;
+     element = next;
+     writtenTop = null;
+     lastTop = 0;
++    lastHeight = 0;
+     touchY = null;
+-    upwardIntentSuspended = false;
+-    if (!next) return;
++    gestureUntil = 0;
++    suppressWritesUntil = 0;
++    if (!next) {
++      visible = false;
++      return;
++    }
++    visible = next.clientHeight > 0;
+     lastTop = next.scrollTop;
++    lastHeight = next.scrollHeight;
+     next.addEventListener('scroll', scroll);
+     next.addEventListener('wheel', wheel, { passive: true });
+     next.addEventListener('pointerdown', pointer, { passive: true });
++    next.addEventListener('pointermove', pointer, { passive: true });
+     next.addEventListener('keydown', key);
+     next.addEventListener('touchstart', touchStart, { passive: true });
+     next.addEventListener('touchmove', touchMove, { passive: true });
+@@ -168,31 +419,55 @@ export function createTimelineFollow(
+     next.addEventListener('load', changed, true);
+ 
+     const onWindowKey = (e: KeyboardEvent) => {
+-      if (!element || element.style.display === 'none') return;
++      if (!element || !hasBox()) return;
+       const active = (typeof document !== 'undefined' ? document.activeElement : null) as HTMLElement | null;
+       if (active && (/^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName ?? '') ||
+           active.isContentEditable || active.getAttribute?.('contenteditable') === 'true')) {
+         return;
+       }
++      // Own Home/End only while the timeline itself (or the page body) holds
++      // focus. A focused sidebar/panel/button keeps its native behaviour.
++      if (active && active !== document.body && !element.contains(active)) return;
+       key(e);
+     };
+     if (typeof window !== 'undefined') {
+       window.addEventListener('keydown', onWindowKey);
+     }
+ 
++    const onResize = () => {
++      if (!element) return;
++      if (element.clientHeight > 0) {
++        if (!visible) {
++          // `display:none` ends: Chrome restores the old scrollTop and fires a
++          // scroll event. Rebase instead of reading it as reader movement.
++          visible = true;
++          lastTop = element.scrollTop;
++          lastHeight = element.scrollHeight;
++          writtenTop = null;
++          if (state !== 'reading') changed();
++          return;
++        }
++        changed();
++      } else {
++        visible = false;
++      }
++    };
+     const observer = typeof ResizeObserver !== 'undefined'
+-      ? new ResizeObserver(changed) : null;
++      ? new ResizeObserver(onResize) : null;
+     observer?.observe(next);
+     observer?.observe(next.querySelector('.timeline-inner') ?? next);
+     const mutations = typeof MutationObserver !== 'undefined'
+       ? new MutationObserver(changed) : null;
+-    mutations?.observe(next, { subtree: true, childList: true, characterData: true, attributes: true });
++    // Attributes are intentionally excluded: class/aria churn does not change
++    // height, and the whole transcript is observed.
++    mutations?.observe(next, { subtree: true, childList: true, characterData: true });
+     disconnect = () => {
+       observer?.disconnect();
+       mutations?.disconnect();
+       next.removeEventListener('scroll', scroll);
+       next.removeEventListener('wheel', wheel);
+       next.removeEventListener('pointerdown', pointer);
++      next.removeEventListener('pointermove', pointer);
+       next.removeEventListener('keydown', key);
+       next.removeEventListener('touchstart', touchStart);
+       next.removeEventListener('touchmove', touchMove);
+@@ -203,29 +478,95 @@ export function createTimelineFollow(
+     };
+     changed();
+   };
+-  const jump = () => {
+-    upwardIntentSuspended = false;
+-    following.current = true;
+-    showJump(false);
++
++  const jump = (opts?: { smooth?: boolean }) => {
++    pin();
++    cancel();
++    if (!element) return;
++    if (!hasBox()) {
++      visible = false;
++      return;
++    }
+     // An explicit jump overrides any unreported reader movement.
+-    if (element) lastTop = element.scrollTop;
++    lastTop = element.scrollTop;
+     writtenTop = null;
+-    write();
++    const target = Math.max(0, element.scrollHeight - element.clientHeight);
++    const distance = target - element.scrollTop;
++    if (opts?.smooth && distance > 0 && !reducedMotion() &&
++        typeof element.scrollTo === 'function') {
++      // Do not let content growth teleport over the animation. Smooth scrolling
++      // loses the eye's anchor far less than an instant multi-screen jump.
++      suppressWritesUntil = now() + 1200;
++      element.scrollTo({ top: target, behavior: 'smooth' });
++      const ticket = generation;
++      let settled = false;
++      const settle = () => {
++        if (settled || ticket !== generation) return;
++        settled = true;
++        suppressWritesUntil = 0;
++        if (!element) return;
++        lastTop = element.scrollTop;
++        lastHeight = element.scrollHeight;
++        writtenTop = null;
++        changed();
++      };
++      if (typeof element.addEventListener === 'function') {
++        element.addEventListener('scrollend', settle, { once: true });
++      }
++      if (typeof window !== 'undefined') {
++        window.setTimeout(settle, 1200);
++      }
++      return;
++    }
++    write(true);
+     changed();
+   };
++
+   return {
+-    attach, changed, jump, pause,
++    attach,
++    changed,
++    jump,
++    /** Explicit release used by turn-nav / search jumps. */
++    pause: release,
++    /** Capture an anchor before replacing the canvas, restore after commit. */
++    beginSwap() {
++      if (txDepth === 0) txAnchor = captureAnchor();
++      txDepth += 1;
++    },
++    endSwap() {
++      if (txDepth === 0) return;
++      txDepth -= 1;
++      if (txDepth > 0) return;
++      const anchor = txAnchor;
++      txAnchor = null;
++      restoreAnchorSoon(anchor);
++    },
++    captureAnchor,
++    restoreAnchorSoon,
++    isFollowing: () => state !== 'reading',
+     // Reset intent once per session, not each late history response.
+     reset() {
+       cancel();
++      suppressWritesUntil = 0;
+       writtenTop = null;
+-      if (element) lastTop = element.scrollTop;
++      if (element) {
++        lastTop = element.scrollTop;
++        lastHeight = element.scrollHeight;
++      }
+       touchY = null;
+-      upwardIntentSuspended = false;
++      gestureUntil = 0;
++      snapNext = true;
++      snapUntil = now() + 300;
++      state = 'initial';
+       following.current = true;
+       showJump(false);
+       changed();
+     },
+-    dispose() { attach(null); cancel(); },
++    dispose() {
++      attach(null);
++      cancel();
++      if (anchorFrame !== null) cancelAnimationFrame(anchorFrame);
++      anchorFrame = null;
++    },
+   };
+ }
+diff --git a/webui/src/lib/turnNav.test.ts b/webui/src/lib/turnNav.test.ts
+index 0557d43..3de2a5a 100644
+--- a/webui/src/lib/turnNav.test.ts
++++ b/webui/src/lib/turnNav.test.ts
+@@ -8,6 +8,7 @@ import {
+   hasOlderVisibleMessages,
+   remainingUnloadedTurns,
+   resolveActiveTurnId,
++  TURN_NAV_LABEL_SAFETY_MAX,
+   truncateTurnNavLabel,
+   turnNavId,
+   turnNavScrollTop,
+@@ -25,6 +26,26 @@ test('truncateTurnNavLabel collapses whitespace and ellipsizes', () => {
+   assert.equal(truncateTurnNavLabel('   '), '');
+ });
+ 
++// The rail is user-resizable: the visual ellipsis belongs to CSS at the real
++// available width, not to a fixed character count baked into the label.
++test('outline labels are not hard-truncated at the old fixed width', () => {
++  const long = '这是一个很长很长的提问'.repeat(10);
++  const fromMessages = buildTurnNavItems([{ role: 'user', text: long, sourceIndex: 0 }]);
++  assert.equal(fromMessages[0].label, long);
++  assert.equal(fromMessages[0].text, long);
++
++  const fromOutline = buildTurnNavItemsFromOutline([{ index: 0, text: long }]);
++  assert.equal(fromOutline[0].label, long);
++});
++
++test('outline labels keep a safety ceiling for pathological prompts', () => {
++  const huge = 'z'.repeat(TURN_NAV_LABEL_SAFETY_MAX + 40);
++  const items = buildTurnNavItems([{ role: 'user', text: huge }]);
++  assert.equal(items[0].label.length, TURN_NAV_LABEL_SAFETY_MAX);
++  assert.ok(items[0].label.endsWith('…'));
++  assert.equal(items[0].text, huge);
++});
++
+ test('buildTurnNavItems keeps user questions in order and skips empty/system', () => {
+   const items = buildTurnNavItems([
+     { role: 'user', text: '你好 今天天气' },
+diff --git a/webui/src/lib/turnNav.ts b/webui/src/lib/turnNav.ts
+index 19048b5..d190219 100644
+--- a/webui/src/lib/turnNav.ts
++++ b/webui/src/lib/turnNav.ts
+@@ -15,7 +15,9 @@ export interface TurnNavItem {
+   /** Absolute index in the raw persisted transcript, used for history loading
+    *  and as the canonical anchor identity (unique across pages). */
+   index: number;
+-  /** Truncated label shown in the outline. */
++  /** Outline label. Kept (near-)intact on purpose: the rail is resizable, so the
++   *  visual ellipsis must be decided by CSS at the real available width instead
++   *  of a fixed character count. */
+   label: string;
+   /** Full compacted question text for search. */
+   text: string;
+@@ -23,6 +25,16 @@ export interface TurnNavItem {
+ 
+ const DEFAULT_MAX_LABEL = 28;
+ 
++/**
++ * Safety ceiling for the outline label (characters).
++ *
++ * The rail is user-resizable, so truncation belongs to CSS
++ * (`text-overflow: ellipsis` on the real width). This cap only exists to keep a
++ * pathological multi-KB prompt from becoming a huge layout box; normal
++ * questions never reach it.
++ */
++export const TURN_NAV_LABEL_SAFETY_MAX = 500;
++
+ /**
+  * Anchor DOM id for one user turn.
+  *
+@@ -117,7 +129,7 @@ export function buildTurnNavItemsFromOutline(
+     const text = compactTurnNavText(
+       stripSteerEnvelopeForDisplay(stripInjectedRemindersForDisplay(turn.text)),
+     );
+-    const label = truncateTurnNavLabel(text);
++    const label = truncateTurnNavLabel(text, TURN_NAV_LABEL_SAFETY_MAX);
+     if (!label) continue;
+     const ordinal = turn.ordinal ?? items.length;
+     items.push({ id: turnNavId(turn.index), ordinal, index: turn.index, label, text });
+@@ -136,7 +148,7 @@ export function buildTurnNavItems(
+     const text = compactTurnNavText(
+       stripSteerEnvelopeForDisplay(stripInjectedRemindersForDisplay(msg.text)),
+     );
+-    const label = truncateTurnNavLabel(text);
++    const label = truncateTurnNavLabel(text, TURN_NAV_LABEL_SAFETY_MAX);
+     if (!label) continue;
+     // History rendering filters synthetic messages and folds tool-result rows
+     // into their assistant. Prefer the raw transcript index carried through
+diff --git a/webui/src/locales/ar.ts b/webui/src/locales/ar.ts
+index e3450a0..15cd4da 100644
+--- a/webui/src/locales/ar.ts
++++ b/webui/src/locales/ar.ts
+@@ -595,6 +595,8 @@ export const ar: Record<keyof typeof en, string> = {
+   'mode.label': 'Mode',
+   'mode.plan': 'Plan',
+   'mode.plan.desc': 'Read-only — explore and plan first',
++  'mode.global': 'عام',
++  'mode.global.desc': 'تتبع جميع الجلسات هذا الوضع (لا تتأثر نقاط نهاية API)',
+   'model.label': 'Model',
+   'model.searchPlaceholder': 'Search providers or models...',
+   'notify.action.collapse': 'Collapse ▲',
+diff --git a/webui/src/locales/de.ts b/webui/src/locales/de.ts
+index 960d72d..de690cb 100644
+--- a/webui/src/locales/de.ts
++++ b/webui/src/locales/de.ts
+@@ -595,6 +595,8 @@ export const de: Record<keyof typeof en, string> = {
+   'mode.label': 'Mode',
+   'mode.plan': 'Plan',
+   'mode.plan.desc': 'Read-only — explore and plan first',
++  'mode.global': 'Global',
++  'mode.global.desc': 'Alle Sitzungen folgen diesem Modus (API-Endpunkte sind nicht betroffen)',
+   'model.label': 'Model',
+   'model.searchPlaceholder': 'Search providers or models...',
+   'notify.action.collapse': 'Collapse ▲',
+diff --git a/webui/src/locales/es.ts b/webui/src/locales/es.ts
+index 7273966..f31446f 100644
+--- a/webui/src/locales/es.ts
++++ b/webui/src/locales/es.ts
+@@ -595,6 +595,8 @@ export const es: Record<keyof typeof en, string> = {
+   'mode.label': 'Mode',
+   'mode.plan': 'Plan',
+   'mode.plan.desc': 'Read-only — explore and plan first',
++  'mode.global': 'Global',
++  'mode.global.desc': 'Todas las sesiones siguen este modo (los endpoints de API no se ven afectados)',
+   'model.label': 'Model',
+   'model.searchPlaceholder': 'Search providers or models...',
+   'notify.action.collapse': 'Collapse ▲',
+diff --git a/webui/src/locales/fr.ts b/webui/src/locales/fr.ts
+index 634499b..44036b5 100644
+--- a/webui/src/locales/fr.ts
++++ b/webui/src/locales/fr.ts
+@@ -595,6 +595,8 @@ export const fr: Record<keyof typeof en, string> = {
+   'mode.label': 'Mode',
+   'mode.plan': 'Plan',
+   'mode.plan.desc': 'Read-only — explore and plan first',
++  'mode.global': 'Global',
++  'mode.global.desc': 'Toutes les sessions suivent ce mode (les points de terminaison API ne sont pas affectés)',
+   'model.label': 'Model',
+   'model.searchPlaceholder': 'Search providers or models...',
+   'notify.action.collapse': 'Collapse ▲',
+diff --git a/webui/src/locales/ja.ts b/webui/src/locales/ja.ts
+index 05c2090..4b2949a 100644
+--- a/webui/src/locales/ja.ts
++++ b/webui/src/locales/ja.ts
+@@ -595,6 +595,8 @@ export const ja: Record<keyof typeof en, string> = {
+   'mode.label': 'Mode',
+   'mode.plan': 'Plan',
+   'mode.plan.desc': 'Read-only — explore and plan first',
++  'mode.global': 'グローバル',
++  'mode.global.desc': 'すべてのセッションがこのモードに従います（API エンドポイントは影響を受けません）',
+   'model.label': 'Model',
+   'model.searchPlaceholder': 'Search providers or models...',
+   'notify.action.collapse': 'Collapse ▲',
+diff --git a/webui/src/locales/ko.ts b/webui/src/locales/ko.ts
+index b79f6f4..40fe75f 100644
+--- a/webui/src/locales/ko.ts
++++ b/webui/src/locales/ko.ts
+@@ -595,6 +595,8 @@ export const ko: Record<keyof typeof en, string> = {
+   'mode.label': 'Mode',
+   'mode.plan': 'Plan',
+   'mode.plan.desc': 'Read-only — explore and plan first',
++  'mode.global': '전역',
++  'mode.global.desc': '모든 세션이 이 모드를 따릅니다 (API 엔드포인트는 영향을 받지 않음)',
+   'model.label': 'Model',
+   'model.searchPlaceholder': 'Search providers or models...',
+   'notify.action.collapse': 'Collapse ▲',
+diff --git a/webui/src/locales/ru.ts b/webui/src/locales/ru.ts
+index e89f86f..9463aea 100644
+--- a/webui/src/locales/ru.ts
++++ b/webui/src/locales/ru.ts
+@@ -595,6 +595,8 @@ export const ru: Record<keyof typeof en, string> = {
+   'mode.label': 'Mode',
+   'mode.plan': 'Plan',
+   'mode.plan.desc': 'Read-only — explore and plan first',
++  'mode.global': 'Глобально',
++  'mode.global.desc': 'Все сессии следуют этому режиму (конечные точки API не затрагиваются)',
+   'model.label': 'Model',
+   'model.searchPlaceholder': 'Search providers or models...',
+   'notify.action.collapse': 'Collapse ▲',
+diff --git a/webui/src/locales/zh-TW.ts b/webui/src/locales/zh-TW.ts
+index dd88648..917d361 100644
+--- a/webui/src/locales/zh-TW.ts
++++ b/webui/src/locales/zh-TW.ts
+@@ -595,6 +595,8 @@ export const zhTw: Record<keyof typeof en, string> = {
+   'mode.label': '模式',
+   'mode.plan': 'Plan',
+   'mode.plan.desc': '只讀探索，先出方案',
++  'mode.global': '全域',
++  'mode.global.desc': '所有工作階段統一使用此模式（API 端點不受影響）',
+   'model.label': '模型',
+   'model.searchPlaceholder': '搜尋提供商或模型...',
+   'notify.action.collapse': '收起 ▲',
+diff --git a/webui/src/styles/app.css b/webui/src/styles/app.css
+index 6b52081..ee86357 100644
+--- a/webui/src/styles/app.css
++++ b/webui/src/styles/app.css
+@@ -2185,6 +2185,9 @@ body {
+   overflow-y: auto;
+   overflow-x: hidden;
+   overflow-anchor: none;
++  /* Trackpad rubber-band must not emit rebound deltas that look like a
++     reader scrolling up. */
++  overscroll-behavior: contain;
+   padding: 20px 24px 8px;
+   gap: 0;
+   min-width: 0;
+@@ -11014,6 +11017,68 @@ body {
+ }
+ .mode-selector-trigger.mode-bypass .effort-prefix { color: inherit; }
+ 
++/* ── Global override switch (bottom of the mode dropdown) ───────────────
++   Pinned to the bottom of the list; a hairline separator makes it read as a
++   setting rather than a fifth mode. Off by default. */
++.mode-global-row {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 10px;
++  margin-top: 4px;
++  padding: 8px 8px 4px;
++  border-top: 1px solid var(--app-border-subtle, color-mix(in srgb, var(--app-secondary-foreground) 18%, transparent));
++  cursor: default;
++  /* 菜单最大高度 280px 且可滚动：开关钉在底部，永远无需滚动才能看到。 */
++  position: sticky;
++  bottom: -4px;
++  z-index: 1;
++  background: var(--app-menu-background);
++}
++.mode-global-text {
++  display: flex;
++  flex-direction: column;
++  gap: 2px;
++  min-width: 0;
++}
++.mode-global-label {
++  font-size: 13px;
++  color: var(--app-primary-foreground);
++}
++.mode-global-desc {
++  font-size: 11px;
++  line-height: 1.3;
++  color: var(--app-secondary-foreground);
++}
++.mode-global-switch {
++  flex: 0 0 auto;
++  position: relative;
++  width: 34px;
++  height: 18px;
++  padding: 0;
++  border: 1px solid var(--app-input-border);
++  border-radius: 999px;
++  background: color-mix(in srgb, var(--app-secondary-foreground) 20%, transparent);
++  cursor: pointer;
++  transition: background 120ms ease, border-color 120ms ease;
++}
++.mode-global-switch.on {
++  background: var(--app-brand, #2563eb);
++  border-color: var(--app-brand, #2563eb);
++}
++.mode-global-switch:disabled { opacity: 0.5; cursor: not-allowed; }
++.mode-global-knob {
++  position: absolute;
++  top: 2px;
++  left: 2px;
++  width: 12px;
++  height: 12px;
++  border-radius: 50%;
++  background: #fff;
++  transition: transform 120ms ease;
++}
++.mode-global-switch.on .mode-global-knob { transform: translateX(16px); }
++
+ .model-item.active {
+   background: var(--app-list-active-background);
+   color: var(--app-primary-foreground);
+@@ -12588,12 +12653,13 @@ body {
+   margin-right: 2px;
+ }
+ 
+-/* Jump-to-bottom pill: shown when the user scrolls up during streaming (auto-follow
+-   released). Fixed above the input bar; theme-safe via var fallbacks. */
++/* Jump-to-bottom pill: anchored inside `.chat-main-column` (which is
++   position:relative), so it can never cover the inspector panel or the
++   composer. It is rendered only on the chat tab. */
+ .jump-to-bottom {
+-  position: fixed;
+-  right: 28px;
+-  bottom: 96px;
++  position: absolute;
++  right: 20px;
++  bottom: 16px;
+   z-index: 20;
+   width: 36px;
+   height: 36px;
+@@ -12612,6 +12678,34 @@ body {
+   transition: opacity 0.15s ease, transform 0.15s ease;
+ }
+ .jump-to-bottom:hover { opacity: 1; transform: translateY(-1px); }
++.jump-to-bottom:focus-visible {
++  outline: 2px solid var(--app-brand, #38bdf8);
++  outline-offset: 2px;
++}
++/* Still generating while the reader is parked above the tail. */
++.jump-to-bottom.is-streaming::after {
++  content: '';
++  position: absolute;
++  top: 2px;
++  right: 2px;
++  width: 8px;
++  height: 8px;
++  border-radius: 50%;
++  background: var(--app-brand, #38bdf8);
++  animation: jump-to-bottom-pulse 1.2s ease-in-out infinite;
++}
++@keyframes jump-to-bottom-pulse {
++  0%, 100% { opacity: 0.35; transform: scale(0.85); }
++  50% { opacity: 1; transform: scale(1.1); }
++}
++@media (max-width: 720px) {
++  .jump-to-bottom { right: 12px; bottom: 12px; width: 32px; height: 32px; font-size: 16px; }
++}
++@media (prefers-reduced-motion: reduce) {
++  .jump-to-bottom,
++  .jump-to-bottom:hover { transition: none; transform: none; }
++  .jump-to-bottom.is-streaming::after { animation: none; opacity: 1; }
++}
+ 
+ .top-model-row {
+   display: inline-flex;
+diff --git a/webui/src/vi.ts b/webui/src/vi.ts
+index 5f46c89..b82e6ca 100644
+--- a/webui/src/vi.ts
++++ b/webui/src/vi.ts
+@@ -307,6 +307,8 @@ export const vi: Record<keyof typeof en, string> = {
+   'mode.auto.desc': '⚠ Tự duyệt tất cả, kể cả chỉnh sửa và lệnh',
+   'mode.plan': 'Lập kế hoạch',
+   'mode.plan.desc': 'Chỉ đọc — tìm hiểu và lập kế hoạch trước',
++  'mode.global': 'Toàn cục',
++  'mode.global.desc': 'Mọi phiên dùng chung chế độ này (API không bị ảnh hưởng)',
+   'effort.label': 'Mức suy luận',
+   'effort.default': 'Mặc định',
+   'effort.off': 'Off',
