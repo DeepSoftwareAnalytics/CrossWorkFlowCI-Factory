@@ -1,0 +1,2489 @@
+diff --git a/.agents/design-system/README.md b/.agents/design-system/README.md
+index d98f065..2098768 100644
+--- a/.agents/design-system/README.md
++++ b/.agents/design-system/README.md
+@@ -43,6 +43,12 @@ On hover a Pages or sidebar row swaps its time for ⋯. An Inbox row keeps its t
+ - A tooltip is a raised `--surface-3` chip with a 1px `--line-3` edge: `--fs-sm` on a 16px line in `--text`, 6px 9px padding, `--radius-md`, `--shadow-pop`, at most 260px wide, no arrow. It sits 6px from its trigger and 8px clear of the window's edge.
+ - A toast is centred on the view card, not the window, and never wider than the card. It names a page in curly quotes: Moved “Plan” to austere-cloud.
+ 
++### Dragging
++
++- The row being dragged stays where it is, lifted: 40% opacity, on `--surface-2` with a dashed 1px `--line-3` outline.
++- A project the page can move to lights up while the page is over it: `--accent-wash` with a 1px inset `--accent-line` edge. The page's own project does not light up, since dropping there is no move.
++- Reordering Pinned: a static 2px `--accent` line, inset at the edge of the row where the dragged row will land (its top when the row comes from below, its bottom when from above). The other rows do not move until the drop.
++
+ ### Density
+ 
+ - The sidebar shows up to 10 inbox rows.
+diff --git a/docs/cli.md b/docs/cli.md
+index 45b9c91..020880c 100644
+--- a/docs/cli.md
++++ b/docs/cli.md
+@@ -213,7 +213,7 @@ austere-axi note ../api/plan.html --note-file -      the note on stdin
+ ```
+ 
+ - The note goes where the owner's would: a poll on the page, else the page's idle session (woken), else its attached run.
+-- It is released as it is sent, like the owner's, and signed `Agent (<harness> <short id>)` with the sending session (`Agent` when no session is known). Reviewers cannot take a name starting with `Agent (`.
++- It is released as it is sent, like the owner's, and signed `Agent (<harness> <session id>)` with the sending session (`Agent` when no session is known). Reviewers cannot take a name starting with `Agent (`.
+ - The session that sent it is never woken by it, so a note on its own page waits for another agent.
+ - An attached run it starts uses your grant, as a run from your own note does: the sending agent already runs as you on this machine.
+ - Runs per page per hour (`runsPerHour`) bound two agents that keep noting each other's pages.
+@@ -321,7 +321,7 @@ austere-axi attach inherit <file>                        page reverts to project
+   - `--session author|<id>` (default `author`; or short/full id from `sessions list`)
+   - `--harness omp|copilot|<command adapter>` (default the project's, else omp)
+   - `--model` (default the harness's own; `""` clears)
+-  - `--remote`: what a run that hosted notes started may do: `page` (default; only `austere-axi` commands, Claude Code and Copilot only) or `full` (the harness's write grant). See [Runs from hosted notes](attach.md#runs-from-hosted-notes)
++  - `--remote`: what a run that hosted notes started may do: `page` (default; only `austere-axi feedback|patch|reply` on the page, Claude Code only) or `full` (the harness's write grant). See [Runs from hosted notes](attach.md#runs-from-hosted-notes)
+ - **Refused** (nothing written): leaving a page published or shared with `--auto` attached (`attach on`, `inherit` onto an on default, `attach on --project` while it inherits), or a mode the harness cannot run (Copilot fork).
+ 
+ ## Environment
+diff --git a/docs/hub.md b/docs/hub.md
+index 895c2fe..2ce1514 100644
+--- a/docs/hub.md
++++ b/docs/hub.md
+@@ -148,7 +148,7 @@ austere-axi server uninstall    # stop it and remove the unit
+ |---|---|
+ | Linux | systemd user unit `~/.config/systemd/user/austere-axi.service`; then `systemctl --user daemon-reload` and `systemctl --user enable --now austere-axi.service`. With linger off (default) it starts at login and stops when your last session ends (logout or last ssh connection). `loginctl enable-linger` keeps it running without a session and starts it at boot. `server install` warns when linger is off; `server status` shows `linger: on\|off`, `starts: at login\|at boot`. |
+ | macOS | launchd agent `~/Library/LaunchAgents/xyz.kasat.austere-axi.plist`, loaded with `launchctl bootstrap gui/<uid>`. |
+-| Windows | Task Scheduler task `\austere-axi`, registered for your user with `schtasks /Create /XML` and started with `schtasks /Run`: at your logon, as you with least privilege, no time limit, also on battery. It runs `conhost.exe --headless node %LOCALAPPDATA%\austere-axi\austere-axi-service.cjs` (no window), a launcher `server install` writes that runs the server with its settings, restarts it 5 s after it fails and gives up after 5 failed starts in 2 minutes. |
++| Windows | Task Scheduler task `\austere-axi-<your SID>` (one per Windows user, so each user of the machine can install their own; `whoami /user` shows the SID), registered for your user with `schtasks /Create /XML` and started with `schtasks /Run`: at your logon, as you with least privilege, no time limit, also on battery. It runs `conhost.exe --headless node %LOCALAPPDATA%\austere-axi\austere-axi-service.cjs` (no window), a launcher `server install` writes that runs the server with its settings, restarts it 5 s after it fails and gives up after 5 failures within 2 minutes (a server that ran for minutes before it failed starts a new count). |
+ 
+ ### Install checks
+ 
+@@ -173,7 +173,7 @@ austere-axi server uninstall    # stop it and remove the unit
+ ### Status and restart
+ 
+ - `server status` states: `running`, `starting`, `failing to start` (systemd restart loop, or gave up after 5 tries; launchd's last start exited with an error; the Windows launcher is waiting to restart the server, or gave up), `stopped`. When it starts: `at login`, `at boot` (linger on), or `not on its own` (disabled). Also the answering server's version, pid and whether a service runs it. A unit serving another state dir (`AUSTERE_AXI_STATE_DIR` elsewhere) shows as `not installed for this state dir`. On Windows, a launcher whose task was deleted shows as `not registered`.
+-- `server restart` restarts the server for this state dir and waits until it answers. Under a service: restarts its unit, whatever the name (`systemctl --user reset-failed` + `restart`, `launchctl kickstart -k`, or on Windows `taskkill /T /F` of the task's processes, `schtasks /End` and `schtasks /Run`: Task Scheduler's End alone leaves the server below conhost running), starting a stopped one. Without a service: stops and restarts it where it listened, with `--persist` if it had it; a CLI older than the server refuses. No server and no service: starts one.
++- `server restart` restarts the server for this state dir and waits until it answers. Under a service: restarts its unit, whatever the name (`systemctl --user reset-failed` + `restart`, `launchctl kickstart -k`, or on Windows `taskkill /T /F` of the task's processes, `schtasks /End` and `schtasks /Run`: Task Scheduler's End alone leaves the server below conhost running), starting a stopped one. On Windows, if `taskkill` fails and a process the task ran still runs, it stops there and names it with the `taskkill /F /PID …` that ends it; `server uninstall` then removes nothing. Without a service: stops and restarts it where it listened, with `--persist` if it had it; a CLI older than the server refuses. No server and no service: starts one.
+ 
+ ### Service-run servers
+ 
+@@ -183,7 +183,7 @@ austere-axi server uninstall    # stop it and remove the unit
+ - macOS: any agent label works; the CLI finds it via `launchctl list` (main process is the server or above it and runs the austere server), and `server restart` restarts that label. A wrapper script that neither names `austere-axi` nor `exec`s it is not recognised; stop that server with `austere-axi stop` before updating.
+ - No variable can fake a supervisor: a server started by hand is ordinary. A CLI checks the same before replacing any server, so a unit-run server (including your own unit) is left alone.
+ - After updating austere-axi, the old server keeps running and every CLI command says it needs `austere-axi server restart` (for a launchd agent whose label it cannot find: `launchctl kickstart -k gui/<uid>/<its label>`).
+-- A command that needs a server starts the service, not its own. If the service does not start, the error names `systemctl --user status austere-axi.service` (or `launchctl print`, or `schtasks /Query /TN austere-axi /V /FO LIST`) and `austere-axi server uninstall`.
++- A command that needs a server starts the service, not its own. If the service does not start, the error names `systemctl --user status austere-axi.service` (or `launchctl print`, or `schtasks /Query /TN \austere-axi-<your SID> /V /FO LIST`) and `austere-axi server uninstall`. On Windows, a task that is gone, or that does not run the launcher (one put back by hand), is not started: the error says so, and `server install` registers it again.
+ - `austere-axi stop` stops the server; the next command that needs one starts the service again. `server uninstall` removes the service for good.
+ - A server started any other way is replaced by a newer CLI, which says so on stderr (`replaced server 0.11.0 (pid N) with 0.12.0 from <path>`) and starts the new one where the old one listened, with `--persist` if it had it and the old one's `AUSTERE_AXI_LINK_URL`, `AUSTERE_AXI_LINK_HOST` and `AUSTERE_AXI_ALLOWED_HOSTS`. `AUSTERE_AXI_PERSIST=1` equals `--persist`.
+ - While a non-service server holds the service's port, the service cannot start; `server status` and every command say: ``the service cannot start: pid N holds port P and was not started by the service. Run `austere-axi stop`.`` The unit stops trying after 5 failed starts in 2 minutes (`failed` in `systemctl --user status`); after `austere-axi stop`, the next CLI command resets and starts it.
+@@ -206,7 +206,7 @@ austere-axi server install --adopt
+ - A unit outside `~/.config/systemd/user` (in `/etc`, or linked) is not moved: disable it yourself (`systemctl --user disable --now <name>`) and rerun `server install`.
+ - Other units of yours (a watchdog timer, a wait script) are not touched.
+ - macOS: `--adopt` replaces a non-generated agent at `~/Library/LaunchAgents/xyz.kasat.austere-axi.plist`, keeping its `EnvironmentVariables`. Agents under other labels are not found.
+-- Windows: `--adopt` replaces a task named `\austere-axi` that `server install` did not write (the one older versions told you to create with `schtasks /Create /SC ONLOGON /TN austere-axi`), keeping its `--port`. It ends the task's processes, saves its definition to `%LOCALAPPDATA%\austere-axi\austere-axi-task.xml.bak` (`schtasks /Create /TN austere-axi /XML <that file> /F` brings it back) and registers its own. A server run by a task under another name is not taken over: end and disable that task (`schtasks /End /TN <name>`, `schtasks /Change /TN <name> /DISABLE`) and rerun `server install`. `server uninstall` leaves a task it did not write alone.
++- Windows: `--adopt` replaces a task named `\austere-axi` that `server install` did not write and that runs as you (the one older versions told you to create with `schtasks /Create /SC ONLOGON /TN austere-axi`; another user's is left alone), keeping its `--port`. It ends the task's processes, saves its definition to `%LOCALAPPDATA%\austere-axi\austere-axi-task.xml.bak`, registers its own (`\austere-axi-<your SID>`) and, once that answers, deletes `\austere-axi`. To bring yours back: `austere-axi server uninstall`, then `schtasks /Create /TN austere-axi /XML <that file> /F`. A server run by a task under another name is not taken over: end and disable that task (`schtasks /End /TN <name>`, `schtasks /Change /TN <name> /DISABLE`) and rerun `server install`. `server uninstall` leaves a task it did not write alone.
+ 
+ ### Behind a reverse proxy
+ 
+diff --git a/src/chrome/hub-store.ts b/src/chrome/hub-store.ts
+index bbd4f33..697d77c 100644
+--- a/src/chrome/hub-store.ts
++++ b/src/chrome/hub-store.ts
+@@ -19,6 +19,7 @@ import type { SideStatus, View } from "./views.ts";
+ import { CLOUD } from "./hub-env.ts";
+ import { loadHostedPages } from "./hosted-state.ts";
+ import { get } from "./hub-http.ts";
++import { pinMark, pinsAfterRead } from "./page-actions.ts";
+ import { CLOSED_PROJECTS, CLOSED_SECTIONS, flip, store, stored } from "./side-state.ts";
+ import { keepMore, sameRun, withMore } from "./side-more.ts";
+ 
+@@ -186,6 +187,7 @@ let sideLoad: AbortController | null = null;
+ export async function loadSide(): Promise<void> {
+   sideLoad?.abort();
+   const mine = (sideLoad = new AbortController());
++  const mark = pinMark();
+   try {
+     const [p, pages, asks, side] = await Promise.all([
+       get<ProjectsResponse>("/hub/api/projects", mine.signal),
+@@ -205,7 +207,8 @@ export async function loadSide(): Promise<void> {
+       sidePages: pages.pages,
+       sideInbox: side?.inbox ?? null,
+       sideProjects: keepMore(read().sideProjects, side?.projects ?? null),
+-      sidePins: side?.pins ?? [],
++      // A save of the pin order on its way, or landed since this read began: the owner's order stands.
++      sidePins: pinsAfterRead(mark, read().sidePins, side?.pins),
+       sideStatus: "ready",
+       waitingPeople: asks.waiting.length,
+     });
+diff --git a/src/chrome/page-actions.ts b/src/chrome/page-actions.ts
+index 38342ea..a130119 100644
+--- a/src/chrome/page-actions.ts
++++ b/src/chrome/page-actions.ts
+@@ -131,10 +131,55 @@ export const pinItem = (p: MenuPage, pinned: boolean, io: PageIO): PageMenuItem
+   onSelect: () => void pinPage(p, !pinned, io),
+ });
+ 
+-/** Keep the pinned pages in `ids` order. A refusal (a page was unpinned elsewhere) says so; the lists are read again either way. */
++let pinSaves = false;
++let queuedPins: string[] | null = null;
++// Moves on when a run of saves starts and when it ends: a read that began before either may carry an older order.
++let pinEpoch = 0;
++
++/** Taken when a read of the lists starts, for `pinsAfterRead`. */
++export const pinMark = (): number => pinEpoch;
++
++/**
++ * The pinned rows a read that started at `mark` shows. No save was in flight or ran since it began: the server's.
++ * Otherwise the owner's local order stands, for the pages the server still has pinned (one pinned elsewhere meanwhile
++ * comes last, one unpinned is gone), so a read that left before the last save landed cannot bring an older order back.
++ */
++export function pinsAfterRead<T extends { id: string }>(
++  mark: number,
++  local: readonly T[],
++  server: readonly T[] | undefined,
++): T[] {
++  if (!pinSaves && mark === pinEpoch) return server ? [...server] : [];
++  if (!server) return [...local];
++  const at = new Map(local.map((r, i) => [r.id, i]));
++  const last = local.length;
++  return [...server].sort((a, b) => (at.get(a.id) ?? last) - (at.get(b.id) ?? last));
++}
++
++/**
++ * Keep the pinned pages in `ids` order. One save at a time; a newer order replaces a queued one, and the lists are read once when the last save is done, so a late read can not show an older order.
++ * A refusal (a page was unpinned elsewhere) says so and drops what was queued; the read then shows the server's order.
++ */
+ export async function savePinOrder(ids: string[], io: PageIO): Promise<void> {
+-  const res = await send<PinResult>("/hub/api/pins/order", { ids });
+-  if (!res.ok) io.fail(`Could not reorder the pinned pages. ${res.error}`);
++  queuedPins = ids;
++  if (pinSaves) return;
++  pinSaves = true;
++  pinEpoch++;
++  try {
++    while (queuedPins) {
++      const next = queuedPins;
++      queuedPins = null;
++      const res = await send<PinResult>("/hub/api/pins/order", { ids: next });
++      if (!res.ok) {
++        queuedPins = null;
++        io.fail(`Could not reorder the pinned pages. ${res.error}`);
++      }
++    }
++  } finally {
++    pinSaves = false;
++    queuedPins = null;
++    pinEpoch++;
++  }
+   io.reload();
+ }
+ 
+diff --git a/src/chrome/projects-sidebar.tsx b/src/chrome/projects-sidebar.tsx
+index 959ddc4..7d68b55 100644
+--- a/src/chrome/projects-sidebar.tsx
++++ b/src/chrome/projects-sidebar.tsx
+@@ -416,6 +416,10 @@ export function PinnedSection({
+   movable,
+ }: PinnedSectionProps): ReactElement | null {
+   const from = useRef<string | null>(null);
++  // Where a drop would land: the row, and which edge the line shows on.
++  const [over, setOver] = useState<{ id: string; edge: "before" | "after" } | null>(null);
++  // One polite live region for the section; its text is replaced on each move.
++  const [said, setSaid] = useState("");
+   if (!rows.length) return null;
+   const move = (id: string, to: number): void => {
+     const ids = rows.map((r) => r.id);
+@@ -423,12 +427,18 @@ export function PinnedSection({
+     if (i < 0 || to < 0 || to >= ids.length || i === to) return;
+     ids.splice(i, 1);
+     ids.splice(to, 0, id);
++    const r = rows[i];
++    setSaid(`Moved ${r.title || r.rel_path} to position ${to + 1} of ${ids.length}`);
+     onReorder?.(ids);
+   };
+   const dragOf = (r: SidebarRow, i: number): ComponentProps<"a"> | undefined =>
+     onReorder
+       ? {
+           "aria-keyshortcuts": "Alt+ArrowUp Alt+ArrowDown",
++          // A static line at the slot the dragged row takes: above when it comes from below, below when from above.
++          className:
++            "data-[drop=before]:shadow-[inset_0_2px_0_var(--accent)] data-[drop=after]:shadow-[inset_0_-2px_0_var(--accent)]",
++          ...(over?.id === r.id ? { "data-drop": over.edge } : {}),
+           onDragStart: (e: DragEvent) => {
+             from.current = r.id;
+             e.dataTransfer.effectAllowed = "move";
+@@ -438,15 +448,23 @@ export function PinnedSection({
+             if (!from.current) return;
+             e.preventDefault();
+             e.dataTransfer.dropEffect = "move";
++            const f = rows.findIndex((x) => x.id === from.current);
++            const edge = f < 0 || f === i ? null : f > i ? "before" : "after";
++            setOver((o) =>
++              !edge ? null : o?.id === r.id && o.edge === edge ? o : { id: r.id, edge },
++            );
+           },
++          onDragLeave: () => setOver((o) => (o?.id === r.id ? null : o)),
+           onDrop: (e: DragEvent) => {
+             e.preventDefault();
+             const id = from.current;
+             from.current = null;
++            setOver(null);
+             if (id) move(id, i);
+           },
+           onDragEnd: () => {
+             from.current = null;
++            setOver(null);
+           },
+           onKeyDown: (e: KeyboardEvent<HTMLAnchorElement>) => {
+             if (!e.altKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
+@@ -465,6 +483,9 @@ export function PinnedSection({
+           Pinned
+         </SectionToggle>
+       </SidebarGroupLabel>
++      <div role="status" aria-live="polite" className="sr-only">
++        {said}
++      </div>
+       {collapsed ? null : (
+         <SidebarGroupContent>
+           <SidebarMenu className="gap-0">
+diff --git a/src/chrome/review-side.ts b/src/chrome/review-side.ts
+index 1b34375..c85d570 100644
+--- a/src/chrome/review-side.ts
++++ b/src/chrome/review-side.ts
+@@ -17,6 +17,7 @@ import type {
+ import { ACCOUNT } from "./review-env.ts";
+ import { loadHostedPages } from "./hosted-state.ts";
+ import { get } from "./hub-http.ts";
++import { pinMark, pinsAfterRead } from "./page-actions.ts";
+ import type { SideStatus } from "./views.ts";
+ import { CLOSED_PROJECTS, CLOSED_SECTIONS, flip, stored } from "./side-state.ts";
+ import { keepMore, sameRun, withMore } from "./side-more.ts";
+@@ -123,6 +124,7 @@ async function loadShared(signal: AbortSignal): Promise<ShellPage[]> {
+ 
+ /** Reads the lists again. A failure leaves the old ones and says so in `status`: the sidebar is a convenience, the review is the page. */
+ export async function loadSide(signal: AbortSignal): Promise<void> {
++  const mark = pinMark();
+   try {
+     const [p, pg, shared, side, asks] = await Promise.all([
+       get<ProjectsResponse>("/hub/api/projects", signal),
+@@ -152,7 +154,8 @@ export async function loadSide(signal: AbortSignal): Promise<void> {
+         pages: [...pg.pages, ...shared],
+         inbox: side?.inbox ?? null,
+         sideProjects: keepMore(useSide.getState().sideProjects, side?.projects ?? null),
+-        pins: side?.pins ?? [],
++        // A save of the pin order on its way, or landed since this read began: the owner's order stands.
++        pins: pinsAfterRead(mark, useSide.getState().pins, side?.pins),
+         waiting: asks.waiting.length,
+         status: "ready",
+       });
+diff --git a/src/cli/agent-sessions.ts b/src/cli/agent-sessions.ts
+index 806a2d7..63748ae 100644
+--- a/src/cli/agent-sessions.ts
++++ b/src/cli/agent-sessions.ts
+@@ -86,11 +86,13 @@ export function shortId(sessionId: string): string {
+ }
+ 
+ /**
+- * The author of a note an agent session sent with `note`: `Agent (claude 1a2b3c)`, or `Agent`
++ * The author of a note an agent session sent with `note`: `Agent (claude <full session id>)`, or `Agent`
+  * when the session is unknown. Reviewers cannot take a name starting with `Agent` (reserved).
+  */
+ export function noteAuthor(caller: { harness: string; sessionId: string } | null): string {
+-  return caller ? `Agent (${caller.harness} ${shortId(caller.sessionId)})` : "Agent";
++  // The full id: the label is how a run and a wake know a session's own note, and two sessions
++  // may share a short id.
++  return caller ? `Agent (${caller.harness} ${caller.sessionId})` : "Agent";
+ }
+ 
+ /** Link a session to a page in a role; the same link again only moves its time. */
+diff --git a/src/cli/dispatch.ts b/src/cli/dispatch.ts
+index 8aa39d8..7da2bcd 100644
+--- a/src/cli/dispatch.ts
++++ b/src/cli/dispatch.ts
+@@ -299,7 +299,7 @@ export function runArgs(
+   adapter: Adapter,
+   profile: RemoteProfile | null,
+   cfg: AdaptersConfig,
+-  guard: () => string = () => writePageGuard(path.join(runsDir(), "bin")),
++  guard: () => string,
+ ): string[] | string {
+   if (profile === "page") {
+     if (adapter.pageOnly) return adapter.pageOnly(guard());
+@@ -1086,6 +1086,7 @@ export class Dispatcher {
+         adapter,
+         remote ? effectiveAttach(this.db, s.id).remote : null,
+         readAdapters(),
++        () => writePageGuard(path.join(runsDir(), "bin"), [s.file]),
+       );
+       if (typeof args === "string")
+         return fail(
+diff --git a/src/cli/page-guard.ts b/src/cli/page-guard.ts
+index 128ce9f..84b54cc 100644
+--- a/src/cli/page-guard.ts
++++ b/src/cli/page-guard.ts
+@@ -1,47 +1,108 @@
+ // The guard of a run limited to the page (the `page` profile, D3 in .agents/agent-loop-v2.md).
+ // Claude Code approves read-only shell commands (`cat`, `head`, `ls`) on its own, whatever the
+-// permission mode and allow rules say, so flags alone do not keep such a run to austere-axi's own
+-// commands. This hook does: Claude Code asks it before every tool call, and it refuses (exit 2,
+-// the reason on stderr for the model) anything that is not one plain `austere-axi …` command.
++// permission mode and allow rules say, so flags alone do not keep such a run to the page. This
++// hook does: Claude Code asks it before every tool call, and it refuses (exit 2, the reason on
++// stderr for the model) anything but `austere-axi feedback|patch|reply` on the run's own page,
++// with flags that read no other file.
+ import fs from "node:fs";
+ import path from "node:path";
+ 
+ const BT = "`";
+ 
+ /**
+- * The hook's source: a CommonJS script that reads the PreToolUse event on stdin. Allowed: the Bash
+- * tool running `austere-axi` with arguments, read left to right as the shell does: outside quotes
+- * no command separator, pipe, redirect, substitution, subshell or brace; in double quotes no `$`
+- * or backtick; every quote closed. Anything else, and any other tool, is refused.
++ * The hook's source: a CommonJS script that reads the PreToolUse event on stdin, with the run's
++ * pages (base64url JSON) as its argument. Allowed: the Bash tool running one command line split
++ * as the shell would (outside quotes no separator, pipe, redirect, substitution, subshell or
++ * brace; in double quotes no `$` or backtick), whose words are `austere-axi`, one of `feedback`,
++ * `patch`, `reply`, the page, and only the flags in FLAGS. `patch` may take its statements from a
++ * here-document whose delimiter is quoted (the shell expands nothing in it), ending the command.
+  */
+ export const PAGE_GUARD_SOURCE = String.raw`"use strict";
+ // Written by austere-axi for runs limited to the page. Regenerated on every such run.
+-const REASON =
+-  "This run may only run austere-axi's own commands (feedback, patch, reply), one per call, " +
+-  "without ;, |, &, redirects or $ and backtick expansion. Put text in single quotes.";
++const path = require("node:path");
++const COMMANDS = ["feedback", "patch", "reply"];
++// Flags that take a value, and switches. Nothing that reads a file (--agent-reply-file, --from).
++const VALUE = ["cursor", "agent-reply"];
++const SWITCH = ["peek"];
+ const SPECIAL = "${BT}$;&|<>(){}\n\r";
+-function plain(s) {
++let pages = [];
++try {
++  pages = JSON.parse(Buffer.from(process.argv[2] || "", "base64url").toString("utf8"));
++} catch {
++  // no pages: nothing is allowed
++}
++const REASON =
++  "This run may only run, one per call: austere-axi feedback|patch|reply " +
++  (pages[0] || "<the page>") +
++  " with --cursor, --agent-reply or --peek; patch reads its statements from a here-document " +
++  "with a quoted delimiter (<<'EOF'). No ;, |, &, redirects, $ or backtick expansion, or other files.";
++// One command line into words, as the shell splits it; null when it holds anything else.
++function words(s) {
++  const out = [];
++  let word = null;
+   let quote = null;
+   for (let i = 0; i < s.length; i++) {
+     const c = s[i];
+     if (quote === "'") {
+       if (c === "'") quote = null;
++      else word += c;
+     } else if (quote === '"') {
+-      if (c === "\\") i++;
++      if (c === "\\" && i + 1 < s.length && "\\\"$${BT}".includes(s[i + 1])) word += s[++i];
+       else if (c === '"') quote = null;
+-      else if (c === "$" || c === "${BT}") return false;
+-    } else if (c === "'" || c === '"') quote = c;
+-    else if (c === "\\") i++;
+-    else if (SPECIAL.includes(c)) return false;
++      else if (c === "$" || c === "${BT}") return null;
++      else word += c;
++    } else if (c === "'" || c === '"') {
++      quote = c;
++      word = word === null ? "" : word;
++    } else if (c === " " || c === "\t") {
++      if (word !== null) out.push(word);
++      word = null;
++    } else if (c === "\\") {
++      if (i + 1 >= s.length || s[i + 1] === "\n") return null;
++      word = (word === null ? "" : word) + s[++i];
++    } else if (SPECIAL.includes(c)) return null;
++    else word = (word === null ? "" : word) + c;
+   }
+-  return quote === null;
++  if (quote !== null) return null;
++  if (word !== null) out.push(word);
++  return out;
++}
++const same = (a, b) =>
++  process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
++function onPage(arg, cwd) {
++  const full = path.resolve(cwd || process.cwd(), arg);
++  return pages.some((p) => same(path.resolve(p), full));
+ }
+ function allowed(event) {
+   if (!event || event.tool_name !== "Bash") return false;
+   const command = event.tool_input && event.tool_input.command;
+   if (typeof command !== "string") return false;
+-  const s = command.trim();
+-  return /^austere-axi(\s|$)/.test(s) && plain(s);
++  let line = command.trim();
++  let heredoc = false;
++  const doc = /^([^\n]*?)[ \t]*<<-?[ \t]*(['"])([A-Za-z_][A-Za-z0-9_]*)\2[ \t]*\r?\n([\s\S]*)$/.exec(line);
++  if (doc) {
++    const body = doc[4].split("\n");
++    const end = body.findIndex((l) => l.replace(/\r$/, "").replace(/^\t+/, "") === doc[3]);
++    if (end < 0 || body.slice(end + 1).some((l) => l.trim())) return false;
++    line = doc[1];
++    heredoc = true;
++  }
++  const w = words(line);
++  if (!w || w[0] !== "austere-axi" || !COMMANDS.includes(w[1])) return false;
++  if (heredoc && w[1] !== "patch") return false;
++  let file = 0;
++  for (let i = 2; i < w.length; i++) {
++    const a = w[i];
++    if (a.startsWith("--")) {
++      const eq = a.indexOf("=");
++      const name = a.slice(2, eq < 0 ? undefined : eq);
++      if (VALUE.includes(name)) {
++        if (eq < 0 && ++i >= w.length) return false;
++      } else if (!(SWITCH.includes(name) && eq < 0)) return false;
++    } else if (a.startsWith("-")) return false;
++    else if (++file > 1 || !onPage(a, event.cwd)) return false;
++  }
++  return file === 1;
+ }
+ let input = "";
+ process.stdin.setEncoding("utf8");
+@@ -59,11 +120,20 @@ process.stdin.on("end", () => {
+ });
+ `;
+ 
+-/** Write the guard into `dir` and return the hook command that runs it (forward slashes: cmd and Git Bash read them). */
+-export function writePageGuard(dir: string, node: string = process.execPath): string {
++/**
++ * Write the guard into `dir` and return the hook command that runs it for `pages` (the run's page
++ * files). Forward slashes: cmd and Git Bash both read them. The pages travel as one base64url
++ * argument, so no path needs quoting inside the command.
++ */
++export function writePageGuard(
++  dir: string,
++  pages: readonly string[],
++  node: string = process.execPath,
++): string {
+   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+   const file = path.join(dir, "page-guard.cjs");
+   fs.writeFileSync(file, PAGE_GUARD_SOURCE, { mode: 0o600 });
+   const slash = (p: string) => p.replace(/\\/g, "/");
+-  return `"${slash(node)}" "${slash(file)}"`;
++  const arg = Buffer.from(JSON.stringify(pages), "utf8").toString("base64url");
++  return `"${slash(node)}" "${slash(file)}" ${arg}`;
+ }
+diff --git a/src/cli/service.ts b/src/cli/service.ts
+index 83c5d8c..7a63bea 100644
+--- a/src/cli/service.ts
++++ b/src/cli/service.ts
+@@ -32,9 +32,15 @@ export const SYSTEMD_UNIT = "austere-axi.service";
+ /** The line every unit carries (the Windows task in its description), so the command knows a unit is its own. */
+ export const UNIT_MARKER = "Written by `austere-axi server install`";
+ export const LAUNCHD_LABEL = "xyz.kasat.austere-axi";
+-/** The Windows scheduled task, in the root folder: its name, and its path as Task Scheduler reports it. */
+-export const TASK_NAME = "austere-axi";
+-export const TASK_PATH = `\\${TASK_NAME}`;
++/**
++ * The Windows scheduled task, in the root folder, which every user of the machine shares: one per
++ * user, named with the user's SID (`\austere-axi-S-1-5-21-…`), so each user can install their own.
++ */
++export const taskPath = (sid: string): string => `\\austere-axi-${sid}`;
++/** The task as the owner reads it in a hint, where its SID is not known. */
++export const USER_TASK = taskPath("<your SID>");
++/** The task older versions told the owner to create by hand (`schtasks /Create /TN austere-axi`), and early builds of `server install` registered. */
++export const LEGACY_TASK_PATH = "\\austere-axi";
+ /** The script the task runs (in %LOCALAPPDATA%\austere-axi), and the file it says what it is doing in. */
+ export const LAUNCHER = "austere-axi-service.cjs";
+ const LAUNCHER_STATE = "austere-axi-service.state.json";
+@@ -405,10 +411,15 @@ function taskUnit(pid: number, view: ProcessView): ServerUnit | null {
+   return null;
+ }
+ 
+-/** A scheduled task as Task Scheduler describes it, and who asks. */
+-export interface TaskInfo {
+-  /** The SID of the user the script ran as: the task's principal and its logon trigger. */
+-  user: string;
++/** A process a running task started, or one below it: `started` (when it started, in ms of a FILETIME: exact in a double) tells it from a later process with its pid. */
++export interface TaskProcess {
++  pid: number;
++  name: string;
++  started: number;
++}
++
++/** One scheduled task as Task Scheduler describes it. */
++export interface TaskState {
+   found: boolean;
+   /** TASK_STATE: 1 disabled, 2 queued, 3 ready, 4 running. */
+   state?: number;
+@@ -417,19 +428,93 @@ export interface TaskInfo {
+   xml?: string;
+   /** The processes its running instances started. */
+   pids: number[];
++  /** Those processes and every process below them (the launcher, the server). */
++  tree: TaskProcess[];
+ }
+ 
+-/** The script that describes the task at `task` (one PowerShell call), as JSON. */
+-export function taskInfoScript(task: string = TASK_PATH): string {
+-  return `${PS_HEAD}$s = New-Object -ComObject Schedule.Service; $s.Connect()
+-$t = $null
+-try { $t = $s.GetFolder('\\').GetTask(${psString(task)}) } catch {}
+-$o = [ordered]@{ user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; found = $null -ne $t }
+-if ($t) { $o.state = [int]$t.State; $o.enabled = [bool]$t.Enabled; $o.lastResult = [int64]$t.LastTaskResult; $o.xml = [string]$t.Xml; $o.pids = @(foreach ($i in $t.GetInstances(0)) { [int]$i.EnginePID }) }
+-ConvertTo-Json -Compress -InputObject ([pscustomobject]$o)
++/** The task asked about, who asks, and (when it is this user's own task) the legacy `\austere-axi`. */
++export interface TaskInfo extends TaskState {
++  /** The SID of the user the script ran as: the task's principal and its logon trigger. */
++  user: string;
++  /** The task's path: this user's own (taskPath), unless another one was asked about. */
++  path: string;
++  legacy?: TaskState;
++}
++
++/**
++ * The script that describes a task (one PowerShell call), as JSON: the one at `task`, or this
++ * user's own (taskPath of their SID) and the legacy `\austere-axi`. A running task's processes
++ * come with every process below them (a child started before its parent is a reused pid).
++ */
++export function taskInfoScript(task?: string): string {
++  return `${PS_HEAD}$s = New-Object -ComObject Schedule.Service; $s.Connect(); $root = $s.GetFolder('\\')
++$user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
++function Get-AxiTask($name) {
++  $t = $null
++  try { $t = $root.GetTask($name) } catch {}
++  if (-not $t) { return [ordered]@{ found = $false; pids = @(); tree = @() } }
++  $o = [ordered]@{ found = $true; state = [int]$t.State; enabled = [bool]$t.Enabled; lastResult = [int64]$t.LastTaskResult; xml = [string]$t.Xml }
++  $o.pids = @(foreach ($i in $t.GetInstances(0)) { [int]$i.EnginePID })
++  $o.tree = @()
++  if ($o.pids.Count) {
++    $all = @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name,CreationDate)
++    $by = @{}; foreach ($x in $all) { $by[[int]$x.ProcessId] = $x }
++    $in = @{}; foreach ($p in $o.pids) { if ($by.ContainsKey($p)) { $in[$p] = $true } }
++    for ($round = 0; $round -lt 20; $round++) {
++      $more = $false
++      foreach ($x in $all) {
++        $p = [int]$x.ProcessId; $q = [int]$x.ParentProcessId
++        if ($p -ne $q -and -not $in.ContainsKey($p) -and $in.ContainsKey($q) -and $x.CreationDate -and $by[$q].CreationDate -and $x.CreationDate -ge $by[$q].CreationDate) { $in[$p] = $true; $more = $true }
++      }
++      if (-not $more) { break }
++    }
++    $o.tree = @(foreach ($p in $in.Keys) { $x = $by[$p]; [ordered]@{ pid = $p; name = [string]$x.Name; started = $(if ($x.CreationDate) { [int64][Math]::Floor($x.CreationDate.ToFileTimeUtc() / 10000) } else { 0 }) } })
++  }
++  return $o
++}
++${task == null ? "$path = '\\austere-axi-' + $user" : `$path = ${psString(task)}`}
++$o = Get-AxiTask $path
++$o.user = $user; $o.path = $path
++${task == null ? `$o.legacy = Get-AxiTask ${psString(LEGACY_TASK_PATH)}\n` : ""}ConvertTo-Json -Compress -Depth 6 -InputObject ([pscustomobject]$o)
+ `;
+ }
+ 
++const pidsOf = (v: unknown): number[] =>
++  listOf(v)
++    .map((p) => positivePid(String(p)))
++    .filter((p): p is number => p != null);
++
++/** The processes in a script's answer: `{ pid, name, started }` each. */
++function processesOf(v: unknown): TaskProcess[] {
++  const out: TaskProcess[] = [];
++  for (const x of listOf(v)) {
++    if (!x || typeof x !== "object") continue;
++    const { pid, name, started } = x as { pid?: unknown; name?: unknown; started?: unknown };
++    const n = positivePid(String(pid));
++    if (n != null)
++      out.push({
++        pid: n,
++        name: typeof name === "string" ? name : "",
++        started: typeof started === "number" ? started : 0,
++      });
++  }
++  return out;
++}
++
++function taskStateOf(r: Record<string, unknown>): TaskState | null {
++  if (typeof r.found !== "boolean") return null;
++  const num = (v: unknown): number | undefined => (typeof v === "number" ? v : undefined);
++  return {
++    found: r.found,
++    state: num(r.state),
++    enabled: typeof r.enabled === "boolean" ? r.enabled : undefined,
++    lastResult: num(r.lastResult),
++    xml: typeof r.xml === "string" ? r.xml : undefined,
++    pids: pidsOf(r.pids),
++    tree: processesOf(r.tree),
++  };
++}
++
+ /** The answer of taskInfoScript, or null when it is not one. */
+ export function parseTaskInfo(text: string): TaskInfo | null {
+   let o: unknown;
+@@ -440,24 +525,64 @@ export function parseTaskInfo(text: string): TaskInfo | null {
+   }
+   if (!o || typeof o !== "object") return null;
+   const r = o as Record<string, unknown>;
+-  if (typeof r.found !== "boolean") return null;
+-  const num = (v: unknown): number | undefined => (typeof v === "number" ? v : undefined);
++  const own = taskStateOf(r);
++  if (!own || typeof r.path !== "string" || !r.path) return null;
++  const legacy =
++    r.legacy && typeof r.legacy === "object"
++      ? taskStateOf(r.legacy as Record<string, unknown>)
++      : null;
+   return {
++    ...own,
+     user: typeof r.user === "string" ? r.user : "",
+-    found: r.found,
+-    state: num(r.state),
+-    enabled: typeof r.enabled === "boolean" ? r.enabled : undefined,
+-    lastResult: num(r.lastResult),
+-    xml: typeof r.xml === "string" ? r.xml : undefined,
+-    pids: listOf(r.pids)
+-      .map((p) => positivePid(String(p)))
+-      .filter((p): p is number => p != null),
++    path: r.path,
++    legacy: legacy ?? undefined,
+   };
+ }
+ 
+-/** The task at `task` as Task Scheduler describes it; null when Task Scheduler (or PowerShell) does not answer. */
+-function taskInfo(ctx: Pick<ServiceContext, "run">, task: string = TASK_PATH): TaskInfo | null {
+-  return queryTask(ctx, task).info ?? null;
++/** The script that says which of `procs` still run (the same pid, started at the same time), as JSON. */
++export function liveProcessesScript(procs: TaskProcess[]): string {
++  const want = procs
++    .map((p) => `${Math.trunc(p.pid)} = [int64]${Math.trunc(p.started)}`)
++    .join("; ");
++  return `${PS_HEAD}$want = @{ ${want} }
++$live = @(foreach ($x in Get-CimInstance Win32_Process -Property ProcessId,Name,CreationDate) { $p = [int]$x.ProcessId; if ($want.ContainsKey($p) -and ($want[$p] -eq 0 -or ($x.CreationDate -and [int64][Math]::Floor($x.CreationDate.ToFileTimeUtc() / 10000) -eq $want[$p]))) { [ordered]@{ pid = $p; name = [string]$x.Name } } })
++ConvertTo-Json -Compress -Depth 3 -InputObject $live
++`;
++}
++
++/** Which of `procs` still run; null when PowerShell does not say. */
++function liveProcesses(
++  ctx: Pick<ServiceContext, "run">,
++  procs: TaskProcess[],
++): TaskProcess[] | null {
++  if (!procs.length) return [];
++  const r = ctx.run("powershell.exe", powershellArgs(liveProcessesScript(procs)));
++  if (r.code !== 0) return null;
++  try {
++    return processesOf(JSON.parse(r.stdout.trim() || "[]"));
++  } catch {
++    return null;
++  }
++}
++
++/** Whether a task's principal is this user: its SID or name, or no user named (Task Scheduler then runs it as whoever registered it). */
++export function taskIsUsers(xml: string, sid: string, env: NodeJS.ProcessEnv): boolean {
++  const id = /<Principal\b[^>]*>[\s\S]*?<UserId>([\s\S]*?)<\/UserId>/
++    .exec(xml)?.[1]
++    ?.trim()
++    .toLowerCase();
++  if (!id) return true;
++  const name = (env.USERNAME ?? "").toLowerCase();
++  const mine = [sid.toLowerCase(), name, `${(env.USERDOMAIN ?? "").toLowerCase()}\\${name}`];
++  return mine.filter((m) => m && m !== "\\").includes(id);
++}
++
++/** Whether a task's command runs `launcher` (the file `server install` writes): an argument names it. */
++export function taskRunsLauncher(xml: string, launcher: string): boolean {
++  const want = path.win32.normalize(launcher).toLowerCase();
++  return taskCommand(xml)
++    .slice(1)
++    .some((a) => path.win32.normalize(a).toLowerCase() === want);
+ }
+ 
+ /** The `[pid, label]` rows of `launchctl list` that have a running pid (its columns: PID, last exit status, label). */
+@@ -506,7 +631,7 @@ export function childEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEn
+  * writes, except a launchd agent's, which may carry any label (the hint does not guess one).
+  */
+ export function defaultUnit(s: Supervisor): string {
+-  return s === "systemd" ? SYSTEMD_UNIT : s === "schtasks" ? TASK_PATH : UNKNOWN_LAUNCHD_LABEL;
++  return s === "systemd" ? SYSTEMD_UNIT : s === "schtasks" ? USER_TASK : UNKNOWN_LAUNCHD_LABEL;
+ }
+ 
+ /** The command that restarts the server under `s`; `unit` names a unit `server install` did not write. */
+@@ -551,10 +676,13 @@ export function restartUnit(ctx: ServiceContext, unit: ServerUnit): string[] {
+     const { failure } = runRecorded(ctx, ran, "systemctl", ["--user", "restart", unit.unit]);
+     if (failure) throw new Error(`${failure} (see why: systemctl --user status ${unit.unit})`);
+   } else if (unit.supervisor === "schtasks") {
+-    stopTask(ctx, ran, unit.unit);
+-    const { failure } = runRecorded(ctx, ran, "schtasks", ["/Run", "/TN", unit.unit]);
+-    if (failure)
+-      throw new Error(`${failure} (see why: schtasks /Query /TN ${unit.unit} /V /FO LIST)`);
++    // The task `server install` registers, when the server did not say which: this user's.
++    const asked = queryTask(ctx, unit.unit === USER_TASK ? undefined : unit.unit);
++    if (!asked.info) throw new Error(`Task Scheduler does not answer here (${asked.error})`);
++    const task = asked.info.path;
++    stopTask(ctx, ran, task, asked.info);
++    const { failure } = runRecorded(ctx, ran, "schtasks", ["/Run", "/TN", task]);
++    if (failure) throw new Error(`${failure} (see why: ${statusCommand("schtasks", null, task)})`);
+   } else {
+     const { failure } = runRecorded(ctx, ran, "launchctl", [
+       "kickstart",
+@@ -575,12 +703,13 @@ export function lockedOutNote(pid: number, port: number): string {
+   return `the service cannot start: pid ${pid} holds port ${port} and was not started by the service. Run \`${BIN} stop\`.`;
+ }
+ 
+-/** The command that shows the state of the server's unit under `s`, and why it failed. */
++/** The command that shows the state of the server's unit under `s` (on Windows, the task at `task`), and why it failed. */
+ export function statusCommand(
+   s: Supervisor,
+   uid: number | null = process.getuid?.() ?? null,
++  task: string = USER_TASK,
+ ): string {
+-  if (s === "schtasks") return `schtasks /Query /TN ${TASK_NAME} /V /FO LIST`;
++  if (s === "schtasks") return `schtasks /Query /TN ${task} /V /FO LIST`;
+   return s === "systemd"
+     ? `systemctl --user status ${SYSTEMD_UNIT}`
+     : `launchctl print gui/${uid ?? "$(id -u)"}/${LAUNCHD_LABEL}`;
+@@ -681,33 +810,37 @@ export function launchdPlist(spec: ServiceSpec, log: string): string {
+  * The script the Windows task runs. Task Scheduler restarts a task only when it fails to launch,
+  * not when its program exits with an error, and it ends only the process it started: so this
+  * script, run by node, runs the server and is what restarts it. 5 s after the server fails it
+- * starts it again; after 5 failed starts in 2 minutes it gives up, as the systemd unit does. A
++ * starts it again; after 5 failures within 2 minutes it gives up, as the systemd unit does. A
+  * server that stops on its own (`austere-axi stop`) exits 0 and is not started again. Its state
+  * goes to `state`, for `server status`: conhost, which hides the window, exits 0 whatever node does,
+  * so the task's last result says nothing. The server's stderr goes to `log`.
+  */
+-export function windowsLauncher(spec: ServiceSpec, log: string, state: string): string {
++export function windowsLauncher(
++  spec: ServiceSpec,
++  log: string,
++  state: string,
++  { retryMs = 5000, windowMs = 120_000 }: { retryMs?: number; windowMs?: number } = {},
++): string {
+   const config = { argv: serverArgs(spec), env: Object.fromEntries(serverEnv(spec)), log, state };
+   return [
+     `// ${UNIT_MARKER}; \`${BIN} server uninstall\` removes it.`,
+-    `// The scheduled task ${TASK_PATH} runs it at logon, with no window. It runs the server and starts`,
+-    "// it again 5 s after it fails; after 5 failed starts in 2 minutes it gives up. A server that",
+-    "// stops on its own exits 0 and is not started again.",
++    "// The scheduled task `server install` registers runs it at logon, with no window. It runs the",
++    "// server and starts it again 5 s after it fails; after 5 failures within 2 minutes it gives up.",
++    "// A server that stops on its own exits 0 and is not started again.",
+     '"use strict";',
+     `const config = ${JSON.stringify(config)};`,
+     'const { spawn } = require("node:child_process");',
+     'const fs = require("node:fs");',
+     'const path = require("node:path");',
+-    "const starts = [];",
++    // When the server failed, within the window before its latest failure: a server that ran for
++    // minutes before it failed does not count its earlier quick failures against it.
++    "const failures = [];",
+     "const say = (state, code) => {",
+     "  try {",
+     '    fs.writeFileSync(config.state, JSON.stringify({ state, code, pid: process.pid, at: Date.now() }) + "\\n");',
+     "  } catch {}",
+     "};",
+     "const start = () => {",
+-    "  const now = Date.now();",
+-    "  starts.push(now);",
+-    "  while (now - starts[0] > 120000) starts.shift();",
+     '  let err = "ignore";',
+     "  try {",
+     "    fs.mkdirSync(path.dirname(config.log), { recursive: true });",
+@@ -721,12 +854,15 @@ export function windowsLauncher(spec: ServiceSpec, log: string, state: string):
+     '      say("stopped", 0);',
+     "      process.exit(0);",
+     "    }",
+-    "    if (starts.length >= 5) {",
++    "    const now = Date.now();",
++    "    failures.push(now);",
++    `    while (now - failures[0] > ${Math.trunc(windowMs)}) failures.shift();`,
++    "    if (failures.length >= 5) {",
+     '      say("gave up", code);',
+     "      process.exit(code);",
+     "    }",
+     '    say("waiting", code);',
+-    "    setTimeout(start, 5000);",
++    `    setTimeout(start, ${Math.trunc(retryMs)});`,
+     "  };",
+     "  const child = spawn(config.argv[0], config.argv.slice(1), {",
+     "    env: { ...process.env, ...config.env },",
+@@ -745,6 +881,8 @@ export function windowsLauncher(spec: ServiceSpec, log: string, state: string):
+ 
+ /** What the Windows task runs: conhost with no window (`--headless`), and in it node with the launcher. */
+ export interface TaskSpec {
++  /** Its path (taskPath). */
++  task: string;
+   /** conhost.exe. */
+   conhost: string;
+   node: string;
+@@ -773,7 +911,7 @@ export function taskXml(t: TaskSpec): string {
+     '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">',
+     "  <RegistrationInfo>",
+     `    <Description>austere-axi review server. ${xml(UNIT_MARKER)}; \`${BIN} server uninstall\` removes it.</Description>`,
+-    `    <URI>${xml(TASK_PATH)}</URI>`,
++    `    <URI>${xml(t.task)}</URI>`,
+     "  </RegistrationInfo>",
+     "  <Triggers>",
+     "    <LogonTrigger>",
+@@ -1091,11 +1229,11 @@ interface Replaced {
+   settings: UnitSettings;
+ }
+ 
+-/** A free name beside `file` for its backup: `.bak`, then `.bak.1` and on. A backup is never overwritten. */
+-function backupName(file: string): string {
++/** A free name beside `file` for its backup: `.bak`, then `.bak.1` and on, none of `taken`. A backup is never overwritten. */
++function backupName(file: string, taken: (string | null)[] = []): string {
+   for (let i = 0; ; i++) {
+     const name = i ? `${file}.bak.${i}` : `${file}.bak`;
+-    if (!fs.existsSync(name)) return name;
++    if (!fs.existsSync(name) && !taken.includes(name)) return name;
+   }
+ }
+ 
+@@ -1198,6 +1336,7 @@ async function serviceAnswer(
+   supervisor: Supervisor,
+   port: number,
+   stateDir: string,
++  task: string = USER_TASK,
+ ): Promise<string | null> {
+   let seen = "nothing answers";
+   // Asking Task Scheduler takes a second: the 15 s are a deadline, not a count of tries.
+@@ -1210,12 +1349,12 @@ async function serviceAnswer(
+       const unit = ctx.unitOf(answer.pid);
+       if (
+         unit?.supervisor === "schtasks" &&
+-        unit.unit.toLowerCase() === TASK_PATH &&
++        unit.unit.toLowerCase() === task.toLowerCase() &&
+         answer.stateDir != null &&
+         path.resolve(answer.stateDir) === stateDir
+       )
+         return null;
+-      seen = `pid ${answer.pid} answers, and ${unit ? `it runs under ${unit.unit}` : `the task ${TASK_PATH} does not run it`}`;
++      seen = `pid ${answer.pid} answers, and ${unit ? `it runs under ${unit.unit}` : `the task ${task} does not run it`}`;
+     } else if (answer?.pid != null) {
+       const main =
+         supervisor === "systemd"
+@@ -1655,10 +1794,10 @@ function writeTaskXml(file: string, text: string): void {
+   fs.writeFileSync(file, `\ufeff${text}`, "utf16le");
+ }
+ 
+-/** Ask Task Scheduler about the task at `task`; `error` says why it could not be asked. */
++/** Ask Task Scheduler about the task at `task`, or this user's own and the legacy one; `error` says why it could not be asked. */
+ function queryTask(
+   ctx: Pick<ServiceContext, "run">,
+-  task: string = TASK_PATH,
++  task?: string,
+ ): { info: TaskInfo; error?: undefined } | { info?: undefined; error: string } {
+   const r = ctx.run("powershell.exe", powershellArgs(taskInfoScript(task)));
+   const info = r.code === 0 ? parseTaskInfo(r.stdout) : null;
+@@ -1674,20 +1813,37 @@ function queryTask(
+ /**
+  * End the task's processes, then the task. Task Scheduler's End stops only the process it
+  * started (conhost); the launcher and the server below it would keep running and keep the port.
+- * `taskkill /T` ends the tree while its parent links are there. `pids`: the task's processes,
+- * when the caller asked for them already.
++ * `taskkill /T` ends the tree while its parent links are there. When taskkill fails, the
++ * processes the task ran (asked for before the kill) are looked for again: one that already
++ * exited is fine, one that still runs is an error that names it and says how to end it, and
++ * nothing is to be removed or started after it. `known`: the task as the caller asked for it.
+  */
+ function stopTask(
+   ctx: ServiceContext,
+   ran: string[],
+-  task: string = TASK_PATH,
+-  pids?: number[],
++  task: string,
++  known?: Pick<TaskState, "pids" | "tree">,
+ ): void {
+-  const running = pids ?? taskInfo(ctx, task)?.pids ?? [];
+-  if (!running.length) return;
+-  for (const pid of running) runRecorded(ctx, ran, "taskkill", ["/T", "/F", "/PID", String(pid)]);
++  const t = known ?? queryTask(ctx, task).info;
++  if (!t?.pids.length) return;
++  const refused: string[] = [];
++  for (const pid of t.pids) {
++    const { failure } = runRecorded(ctx, ran, "taskkill", ["/T", "/F", "/PID", String(pid)]);
++    if (failure) refused.push(failure);
++  }
+   // A task the kill already ended says it is not running: that is fine.
+   runRecorded(ctx, ran, "schtasks", ["/End", "/TN", task]);
++  if (!refused.length) return;
++  const procs = t.tree.length ? t.tree : t.pids.map((pid) => ({ pid, name: "", started: 0 }));
++  const still = liveProcesses(ctx, procs);
++  if (still && !still.length) return;
++  const named = (still ?? procs).map((p) => `pid ${p.pid}${p.name ? ` (${p.name})` : ""}`);
++  const end = `\`taskkill /F ${(still ?? procs).map((p) => `/PID ${p.pid}`).join(" ")}\``;
++  throw new Error(
++    still
++      ? `the scheduled task ${task} did not stop: ${named.join(", ")} still ${still.length > 1 ? "run" : "runs"} (${refused.join("; ")}). End ${still.length > 1 ? "them" : "it"} with ${end} or in Task Manager, then try again`
++      : `the scheduled task ${task} may not have stopped: ${refused.join("; ")}, and whether ${named.join(", ")} still run could not be checked. End what still runs with ${end} or in Task Manager, then try again`,
++  );
+ }
+ 
+ /** What the launcher last said it was doing (`running`, `waiting`, `gave up`, `stopped`), or null. */
+@@ -1723,12 +1879,24 @@ interface TaskInstall {
+   warnings: string[];
+ }
+ 
++/** A scheduled task `server install` finds before it registers its own. */
++interface OldTask {
++  path: string;
++  xml: string;
++  ours: boolean;
++  state: TaskState;
++  /** Where its definition is saved, for one it did not write. */
++  backup: string | null;
++}
++
+ /**
+- * Windows: write the launcher and register the scheduled task that runs it, then start it, or
+- * change nothing. The same refusals as the other platforms: Task Scheduler has to answer, no
+- * server the task does not run may hold the state dir, a task it did not write is replaced only
+- * with --adopt (its definition is saved beside the launcher), one of another CLI or state dir only
+- * with --force. A failure on the way puts back what was there.
++ * Windows: write the launcher and register the scheduled task that runs it (this user's own,
++ * taskPath), then start it, or change nothing. The same refusals as the other platforms: Task
++ * Scheduler has to answer, no server the task does not run may hold the state dir, a task it did
++ * not write is replaced only with --adopt (its definition is saved beside the launcher), one of
++ * another CLI or state dir only with --force. The legacy `\austere-axi`, when it runs as this
++ * user, is one it replaces too: ended, and removed once the new task's server answers. A failure
++ * on the way puts back what was there.
+  */
+ async function installTask(
+   o: InstallOptions,
+@@ -1744,39 +1912,53 @@ async function installTask(
+     );
+   }
+   const info = asked.info;
++  const task = info.path;
+   const dir = path.dirname(file);
+   const launcherBefore = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
+   const launcherOurs = launcherBefore == null || launcherBefore.includes(UNIT_MARKER);
+-  const taskBefore = info.found
+-    ? {
+-        xml: info.xml ?? "",
+-        ours: (info.xml ?? "").includes(UNIT_MARKER),
+-        running: info.pids.length > 0,
+-      }
+-    : null;
+-  const { holder, holderUnit } = await lockHolder(ctx, stateDir, TASK_PATH, o, "schtasks");
+-  if (holder && holderUnit && holderUnit.unit.toLowerCase() !== TASK_PATH) {
++  // Another user's `\austere-axi` (when this user may see it at all) is theirs, not in the way.
++  const old = (t: TaskState | undefined, at: string): OldTask | null =>
++    t?.found && (at === task || taskIsUsers(t.xml ?? "", info.user, ctx.env))
++      ? {
++          path: at,
++          xml: t.xml ?? "",
++          ours: (t.xml ?? "").includes(UNIT_MARKER),
++          state: t,
++          backup: null,
++        }
++      : null;
++  const taskBefore = old(info, task);
++  const legacyBefore = old(info.legacy, LEGACY_TASK_PATH);
++  const olds = [taskBefore, legacyBefore].filter((t): t is OldTask => t != null);
++  const { holder, holderUnit } = await lockHolder(ctx, stateDir, task, o, "schtasks");
++  if (
++    holder &&
++    holderUnit &&
++    ![task, ...olds.map((t) => t.path)].some(
++      (p) => p.toLowerCase() === holderUnit.unit.toLowerCase(),
++    )
++  ) {
+     throw new Error(
+       `the server here (pid ${holder.pid}) runs under the scheduled task ${holderUnit.unit}, which \`${BIN} server install\` did not write and does not take over. End and disable it yourself (\`schtasks /End /TN ${holderUnit.unit}\`, \`schtasks /Change /TN ${holderUnit.unit} /DISABLE\`, and \`${BIN} stop\` if the server still runs), then run \`${installCommand(o, ctx.platform)}\` again.`,
+     );
+   }
+   // A task (or a file at the launcher's path) this command did not write is the owner's: it is
+   // replaced only when they say so.
+-  const foreignTask = taskBefore && !taskBefore.ours ? taskBefore : null;
+-  if ((foreignTask || !launcherOurs) && !o.adopt) {
+-    const what = foreignTask
+-      ? `there is already a scheduled task ${TASK_PATH} that \`${BIN} server install\` did not write (it runs ${commandLine(taskCommand(foreignTask.xml), "win32") || "nothing it can read"})`
++  const foreign = olds.filter((t) => !t.ours);
++  if ((foreign.length || !launcherOurs) && !o.adopt) {
++    const what = foreign.length
++      ? `there is already a scheduled task ${foreign[0].path} that \`${BIN} server install\` did not write (it runs ${commandLine(taskCommand(foreign[0].xml), "win32") || "nothing it can read"})`
+       : `there is already a file at ${file} that \`${BIN} server install\` did not write`;
+     throw new Error(
+       `${what}. \`${installCommand({ ...o, adopt: true }, ctx.platform)}\` takes its place: it shows what it keeps of it (its port) and asks, then saves it beside the launcher, ends it, and installs its own.`,
+     );
+   }
+   const own = launcherBefore != null && launcherOurs ? launcherSettings(launcherBefore) : null;
+-  const adopted = foreignTask ? taskSettings(foreignTask.xml) : null;
++  const adopted = foreign.length ? taskSettings(foreign[0].xml) : null;
+   if (!o.force) {
+     const other =
+       (own && otherOwner(own, file, ctx, true)) ??
+-      (adopted && otherOwner(adopted, TASK_PATH, ctx, false));
++      (adopted && otherOwner(adopted, foreign[0].path, ctx, false));
+     if (other)
+       throw new Error(
+         `${other}. Run \`${BIN} server install\` from the CLI and with the state dir the service uses, or add --force to make the service run this CLI on ${stateDir}.`,
+@@ -1802,29 +1984,39 @@ async function installTask(
+   const user = info.user || [ctx.env.USERDOMAIN, ctx.env.USERNAME].filter(Boolean).join("\\");
+   if (!user) throw new Error("no user to register the scheduled task for; nothing was written");
+   const windows = ctx.env.SystemRoot || ctx.env.windir || "C:\\Windows";
+-  const task: TaskSpec = {
++  const definition = taskXml({
++    task,
+     conhost: path.win32.join(windows, "System32", "conhost.exe"),
+     node: spec.node,
+     launcher: file,
+     home: ctx.home,
+     user,
+-  };
+-  const definition = taskXml(task);
++  });
+   const launcherBackup =
+     launcherBefore != null && launcherBefore !== text ? backupName(file) : null;
+-  const taskBackup = foreignTask ? backupName(path.join(dir, TASK_XML)) : null;
++  for (const t of foreign)
++    t.backup = backupName(path.join(dir, TASK_XML), [
++      launcherBackup,
++      ...foreign.map((f) => f.backup),
++    ]);
+ 
+   const was = <T>(now: T, then: T | null | undefined): string =>
+     then != null && then !== now ? ` (was ${then})` : "";
+   const plan = [
+-    `${BIN} server install will ${launcherBefore == null ? "write" : "replace"} ${file} and ${taskBefore ? "replace" : "register"} the scheduled task ${TASK_PATH}, which runs it at logon with no window:`,
++    `${BIN} server install will ${launcherBefore == null ? "write" : "replace"} ${file} and ${taskBefore ? "replace" : "register"} the scheduled task ${task}, which runs it at logon with no window:`,
+     `  runs: ${commandLine(serverArgs(spec), "win32")}${before?.cli && before.cli !== spec.cli ? ` (was ${before.cli})` : ""}`,
+     `  port: ${port}${was(port, before?.port)}`,
+     `  state dir: ${stateDir}${was(stateDir, before && unitSettingsStateDir(before, ctx.home))}`,
+     `  link url: ${linkUrl ?? "none"}${was(linkUrl ?? "none", before?.linkUrl)}`,
+     ...(kept.length ? ["  keeps, in its environment:", ...kept.map((k) => `    ${k.line}`)] : []),
+-    ...(foreignTask && taskBackup
+-      ? [`  ends ${TASK_PATH} and saves its definition to ${taskBackup}`]
++    ...foreign.map(
++      (t) =>
++        `  ends ${t.path} and saves its definition to ${t.backup}${t.path === task ? "" : ", then removes it"}`,
++    ),
++    ...(legacyBefore?.ours
++      ? [
++          `  ends and removes ${LEGACY_TASK_PATH}, which an earlier \`${BIN} server install\` registered`,
++        ]
+       : []),
+     ...(launcherBackup ? [`  backs up the launcher it replaces to ${launcherBackup}`] : []),
+   ];
+@@ -1833,19 +2025,42 @@ async function installTask(
+ 
+   const ran: string[] = [];
+   const undo: (() => void)[] = [];
++  /** What could not be cleaned up and did no harm: said, not a failure. */
++  const leftovers: string[] = [];
+   const xmlFile = path.join(dir, TASK_XML);
+-  let stoppedBefore = false;
++  const stopped: OldTask[] = [];
+   let registered = false;
+   let started = false;
+-  /** Register `xml` as the task; the file schtasks reads goes again either way. */
++  /**
++   * Register `xml` as the task; returns why Task Scheduler refused it, or null. The file schtasks
++   * reads goes again either way; when it cannot, that is said and is no failure: what Task
++   * Scheduler did is what counts.
++   */
+   const register = (xml: string): string | null => {
+     try {
+       writeTaskXml(xmlFile, xml);
+-      return runRecorded(ctx, ran, "schtasks", ["/Create", "/TN", TASK_NAME, "/XML", xmlFile, "/F"])
+-        .failure;
+-    } finally {
++    } catch (err) {
++      try {
++        fs.rmSync(xmlFile, { force: true });
++      } catch {
++        // the write failed already; that is the error to report
++      }
++      throw err;
++    }
++    const { failure } = runRecorded(ctx, ran, "schtasks", [
++      "/Create",
++      "/TN",
++      task,
++      "/XML",
++      xmlFile,
++      "/F",
++    ]);
++    try {
+       fs.rmSync(xmlFile, { force: true });
++    } catch (err) {
++      leftovers.push(`${xmlFile} could not be removed (${(err as Error).message}); delete it`);
+     }
++    return failure;
+   };
+   /** Put back what was there; returns what could not be put back. */
+   const rollback = (): string[] => {
+@@ -1854,14 +2069,25 @@ async function installTask(
+       const { failure } = runRecorded(ctx, ran, "schtasks", args);
+       if (failure) problems.push(failure);
+     };
+-    if (started) stopTask(ctx, ran);
+-    if (registered && !taskBefore) attempt(["/Delete", "/TN", TASK_NAME, "/F"]);
++    if (started) {
++      try {
++        stopTask(ctx, ran, task);
++      } catch (err) {
++        problems.push((err as Error).message);
++      }
++    }
++    if (registered && !taskBefore) attempt(["/Delete", "/TN", task, "/F"]);
+     if (registered && taskBefore) {
+-      const failure = register(taskBefore.xml);
+-      if (failure) problems.push(failure);
++      try {
++        const failure = register(taskBefore.xml);
++        if (failure) problems.push(failure);
++      } catch (err) {
++        problems.push((err as Error).message);
++      }
+     }
+     // The saved definition of the owner's task stays when their task could not be put back.
+-    if (taskBackup && !problems.length) fs.rmSync(taskBackup, { force: true });
++    if (!problems.length)
++      for (const t of foreign) if (t.backup) fs.rmSync(t.backup, { force: true });
+     for (const step of undo.reverse()) {
+       try {
+         step();
+@@ -1869,8 +2095,8 @@ async function installTask(
+         problems.push((err as Error).message);
+       }
+     }
+-    // The task it replaced runs again as it was.
+-    if (stoppedBefore && taskBefore?.running) attempt(["/Run", "/TN", TASK_NAME]);
++    // The tasks it ended run again as they were.
++    for (const t of stopped) attempt(["/Run", "/TN", t.path]);
+     return problems;
+   };
+   try {
+@@ -1880,15 +2106,16 @@ async function installTask(
+         if (!fs.readdirSync(dir).length) fs.rmdirSync(dir);
+       });
+     }
+-    if (foreignTask && taskBackup) writeTaskXml(taskBackup, foreignTask.xml);
++    for (const t of foreign) if (t.backup) writeTaskXml(t.backup, t.xml);
+     if (launcherBackup) {
+       fs.copyFileSync(file, launcherBackup);
+       undo.push(() => fs.rmSync(launcherBackup, { force: true }));
+     }
+-    // What the task runs now goes first: it would keep the port, and run the launcher being replaced.
+-    if (info.pids.length) {
+-      stoppedBefore = true;
+-      stopTask(ctx, ran, TASK_PATH, info.pids);
++    // What the tasks run now goes first: it would keep the port, and run the launcher being replaced.
++    for (const t of olds) {
++      if (!t.state.pids.length) continue;
++      stopTask(ctx, ran, t.path, t.state);
++      stopped.push(t);
+     }
+     fs.writeFileSync(file, text);
+     undo.push(() =>
+@@ -1900,62 +2127,78 @@ async function installTask(
+     if (failure) throw new Error(failure);
+     registered = true;
+     started = true;
+-    runChecked(ctx, ran, "schtasks", ["/Run", "/TN", TASK_NAME]);
++    runChecked(ctx, ran, "schtasks", ["/Run", "/TN", task]);
+     // The service has to answer: a server that dies at once (a port taken, a bad path) would
+     // restart in a loop while install said "installed".
+-    const seen = await serviceAnswer(ctx, "schtasks", port, stateDir);
++    const seen = await serviceAnswer(ctx, "schtasks", port, stateDir, task);
+     if (seen) throw new Error(`the service did not answer on port ${port} within 15 s (${seen})`);
++    // Last, so that nothing after it can fail: the legacy task would start a second server at logon.
++    if (legacyBefore) runChecked(ctx, ran, "schtasks", ["/Delete", "/TN", LEGACY_TASK_PATH, "/F"]);
+   } catch (err) {
+     const problems = rollback();
+     const after = problems.length
+       ? `Putting back what was there failed too: ${problems.join("; ")}.`
+       : `Nothing was changed: ${!registered ? "no task was registered" : taskBefore ? "the task it replaced is back" : "the task it registered was removed"}.`;
+-    throw new Error(`${(err as Error).message}. ${after} See why: ${log}`);
++    const left = leftovers.length ? ` ${leftovers.join("; ")}.` : "";
++    throw new Error(`${(err as Error).message}. ${after}${left} See why: ${log}`);
+   }
+-  const note = portNote(ctx, port);
+-  const backups = [launcherBackup, taskBackup].filter((b): b is string => b != null);
++  const notes = [portNote(ctx, port), ...leftovers].filter((n): n is string => n != null);
++  const backups = [launcherBackup, ...foreign.map((t) => t.backup)].filter(
++    (b): b is string => b != null,
++  );
+   return {
+     status: "installed",
+     supervisor: "schtasks",
+     unit: file,
+-    task: TASK_PATH,
++    task,
+     runs: commandLine(serverArgs(spec), "win32"),
+     port,
+     link_url: linkUrl,
+     kept: kept.length ? kept.map((k) => k.line) : undefined,
+-    stopped: foreignTask ? [TASK_PATH] : undefined,
++    stopped: foreign.length ? foreign.map((t) => t.path) : undefined,
++    removed: legacyBefore ? [LEGACY_TASK_PATH] : undefined,
+     backups: backups.length ? backups : undefined,
+     ran,
+     warnings: warnings.length ? warnings : undefined,
+-    notes: note ? [note] : undefined,
++    notes: notes.length ? notes : undefined,
+     next: `${BIN} server status shows it; ${BIN} server restart restarts it (after upgrading ${BIN}, too); ${BIN} server uninstall removes it.`,
+   };
+ }
+ 
+ /**
+- * Windows: end the task's processes, delete the task and remove the launcher. A task or a launcher
+- * it did not write is left alone; one of another CLI or state dir only goes with --force.
++ * Windows: end the task's processes, delete the task and remove the launcher, and the legacy
++ * `\austere-axi` an earlier `server install` registered. A task or a launcher it did not write is
++ * left alone; one of another CLI or state dir only goes with --force. Nothing goes while a process
++ * the task ran still runs: the server would keep running with no task behind it.
+  */
+ function uninstallTask(ctx: ServiceContext, file: string, force: boolean): Record<string, unknown> {
+   const asked = queryTask(ctx);
+   const info = asked.info;
+   const launcher = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
++  const task = info?.path ?? USER_TASK;
+   const taskOurs = !!info?.found && (info.xml ?? "").includes(UNIT_MARKER);
++  const legacy =
++    info?.legacy?.found && taskIsUsers(info.legacy.xml ?? "", info.user, ctx.env)
++      ? info.legacy
++      : null;
++  const legacyOurs = !!legacy && (legacy.xml ?? "").includes(UNIT_MARKER);
+   if (launcher != null && !launcher.includes(UNIT_MARKER))
+     return {
+       status: "not installed",
+       unit: file,
+       note: `that file was not written by \`${BIN} server install\`; it was left alone`,
+     };
+-  if (launcher == null && !taskOurs)
+-    return info?.found
++  if (launcher == null && !taskOurs && !legacyOurs) {
++    const theirs = info?.found ? task : legacy ? LEGACY_TASK_PATH : null;
++    return theirs
+       ? {
+           status: "not installed",
+           unit: file,
+-          task: TASK_PATH,
+-          note: `the scheduled task ${TASK_PATH} was not written by \`${BIN} server install\`; it was left alone`,
++          task: theirs,
++          note: `the scheduled task ${theirs} was not written by \`${BIN} server install\`; it was left alone`,
+         }
+       : { status: "not installed", unit: file };
++  }
+   // Taking a service away is the owner's decision, like setting one up (design note, Security).
+   if (!ctx.isTTY) {
+     throw new Error(
+@@ -1971,15 +2214,27 @@ function uninstallTask(ctx: ServiceContext, file: string, force: boolean): Recor
+   }
+   const ran: string[] = [];
+   const problems: string[] = [];
++  const ours = [
++    taskOurs && info ? { path: task, state: info } : null,
++    legacyOurs && legacy ? { path: LEGACY_TASK_PATH, state: legacy } : null,
++  ].filter((t): t is { path: string; state: TaskState } => t != null);
+   if (!info) {
+     // The launcher goes either way: a task left behind fails at the next logon, and starts nothing.
+     problems.push(
+-      `Task Scheduler does not answer here (${asked.error}); the task ${TASK_PATH} was not removed. \`schtasks /Delete /TN ${TASK_NAME} /F\` removes it, and \`${BIN} stop\` stops a server it still runs.`,
++      `Task Scheduler does not answer here (${asked.error}); the task ${USER_TASK} was not removed (\`whoami /user\` shows your SID). \`schtasks /Delete /TN ${USER_TASK} /F\` removes it, and \`${BIN} stop\` stops a server it still runs.`,
+     );
+-  } else if (taskOurs) {
+-    stopTask(ctx, ran, TASK_PATH, info.pids);
+-    const { failure } = runRecorded(ctx, ran, "schtasks", ["/Delete", "/TN", TASK_NAME, "/F"]);
+-    if (failure) problems.push(failure);
++  } else {
++    try {
++      for (const t of ours) stopTask(ctx, ran, t.path, t.state);
++    } catch (err) {
++      throw new Error(
++        `${(err as Error).message}. Nothing was removed: the task and ${file} are still there; run \`${BIN} server uninstall\` again once it has stopped.`,
++      );
++    }
++    for (const t of ours) {
++      const { failure } = runRecorded(ctx, ran, "schtasks", ["/Delete", "/TN", t.path, "/F"]);
++      if (failure) problems.push(failure);
++    }
+   }
+   fs.rmSync(file, { force: true });
+   fs.rmSync(path.join(path.dirname(file), LAUNCHER_STATE), { force: true });
+@@ -1992,7 +2247,8 @@ function uninstallTask(ctx: ServiceContext, file: string, force: boolean): Recor
+     status: problems.length ? "removed with errors" : "uninstalled",
+     supervisor: "schtasks",
+     unit: file,
+-    task: info && !taskOurs ? undefined : TASK_PATH,
++    task: taskOurs || !info ? task : undefined,
++    removed: legacyOurs ? [LEGACY_TASK_PATH] : undefined,
+     ran,
+     problems: problems.length ? problems : undefined,
+   };
+@@ -2216,17 +2472,14 @@ export function startInstalledService(
+ ): boolean {
+   const target = installedServiceFor(ctx, dir, port);
+   if (!target) return false;
++  if (target.supervisor === "schtasks") return startTask(ctx, target.file, restart);
+   // A unit that hit its start limit (it was locked out) refuses to start until it is reset.
+   if (target.supervisor === "systemd")
+     ctx.run("systemctl", ["--user", "reset-failed", SYSTEMD_UNIT]);
+-  // A running task ignores /Run (one instance at a time): a restart ends it first.
+-  if (target.supervisor === "schtasks" && restart) stopTask(ctx, []);
+   const r =
+     target.supervisor === "systemd"
+       ? ctx.run("systemctl", ["--user", restart ? "restart" : "start", SYSTEMD_UNIT])
+-      : target.supervisor === "schtasks"
+-        ? ctx.run("schtasks", ["/Run", "/TN", TASK_NAME])
+-        : ctx.run("launchctl", ["kickstart", "-k", launchdTarget(ctx.uid)]);
++      : ctx.run("launchctl", ["kickstart", "-k", launchdTarget(ctx.uid)]);
+   if (r.code !== 0)
+     throw new Error(
+       `the installed service did not start: ${commandOutput(r)} (see why: ${statusCommand(target.supervisor, ctx.uid)}; remove it: ${BIN} server uninstall)`,
+@@ -2234,6 +2487,39 @@ export function startInstalledService(
+   return true;
+ }
+ 
++/**
++ * Windows: start this user's task, which runs `launcher`. The launcher is where CLI commands
++ * read the service's port; a task that runs something else (the owner's task put back by hand,
++ * or changed) would start a server elsewhere while the CLI waits on that port, so it is not
++ * started, and the error says so, as one that is not registered.
++ */
++function startTask(ctx: ServiceContext, launcher: string, restart: boolean): boolean {
++  const asked = queryTask(ctx);
++  const remove = `remove it: ${BIN} server uninstall`;
++  if (!asked.info)
++    throw new Error(
++      `the installed service did not start: Task Scheduler does not answer here (${asked.error}); ${remove}`,
++    );
++  const info = asked.info;
++  const again = `\`${BIN} server install\` registers it again (at a terminal; --adopt over a task it did not write), \`${BIN} server uninstall\` removes the launcher`;
++  if (!info.found)
++    throw new Error(
++      `the installed service did not start: its scheduled task ${info.path} is not registered. ${again}.`,
++    );
++  if (!taskRunsLauncher(info.xml ?? "", launcher))
++    throw new Error(
++      `the installed service was not started: the scheduled task ${info.path} runs ${commandLine(taskCommand(info.xml ?? ""), "win32") || "nothing it can read"}, not ${launcher}. ${again}.`,
++    );
++  // A running task ignores /Run (one instance at a time): a restart ends it first.
++  if (restart) stopTask(ctx, [], info.path, info);
++  const r = ctx.run("schtasks", ["/Run", "/TN", info.path]);
++  if (r.code !== 0)
++    throw new Error(
++      `the installed service did not start: ${commandOutput(r)} (see why: ${statusCommand("schtasks", ctx.uid, info.path)}; ${remove})`,
++    );
++  return true;
++}
++
+ /**
+  * The service for this state dir in plain words: what it does (running, starting, failing to
+  * start, stopped), whether it starts at login and, under systemd, whether it outlives the
+@@ -2292,8 +2578,10 @@ export function serviceStatus(
+     state = !info
+       ? "unknown: Task Scheduler does not answer here"
+       : !info.found
+-        ? `not registered: the scheduled task ${TASK_PATH} is gone`
+-        : taskState(info.state, launcherState(target.file));
++        ? `not registered: the scheduled task ${info.path} is gone`
++        : !taskRunsLauncher(info.xml ?? "", target.file)
++          ? `not registered: the scheduled task ${info.path} runs ${commandLine(taskCommand(info.xml ?? ""), "win32") || "nothing it can read"}, not the launcher`
++          : taskState(info.state, launcherState(target.file));
+     enabled = !info ? null : info.found ? (info.enabled ?? null) : false;
+   } else {
+     const r = ctx.run("launchctl", ["print", launchdTarget(ctx.uid)]);
+@@ -2319,7 +2607,7 @@ export function serviceStatus(
+   } else if (server?.supervised && server.version !== version) {
+     next = `The server runs v${server.version} and this CLI is v${version}. Restart it: ${restartHint({ supervisor: server.supervised, unit: server.unit ?? defaultUnit(server.supervised) }, ctx.uid)}`;
+   } else if (state.startsWith("not registered")) {
+-    next = `\`${BIN} server install\` registers it again (at a terminal); \`${BIN} server uninstall\` removes the launcher.`;
++    next = `\`${BIN} server install\` registers it again (at a terminal; --adopt over a task it did not write); \`${BIN} server uninstall\` removes the launcher.`;
+   } else if (state === "failing to start") {
+     next = `It does not stay up. See why: ${why}; then \`${BIN} server restart\`.`;
+   } else if (!server && state === "running") {
+diff --git a/test/browser/hub.browser.test.ts b/test/browser/hub.browser.test.ts
+index 1757813..3392288 100644
+--- a/test/browser/hub.browser.test.ts
++++ b/test/browser/hub.browser.test.ts
+@@ -2080,10 +2080,53 @@ test("sidebar Pinned: pin from the ⋯ menu, drag and keyboard reorder survive a
+         document.activeElement.closest(".inbox-row")?.previousElementSibling,
+     );
+     assert.deepEqual(await titles(), ["Quiet page", "Checkout plan", "Waiting page"]);
++    // The move was announced in the section's one polite live region.
++    const live = page.locator(".pinned-side [role=status][aria-live=polite]");
++    assert.equal(await live.count(), 1);
++    assert.equal(await live.innerText(), "Moved Checkout plan to position 2 of 3");
+     await page.reload();
+     await pinned.first().waitFor();
+     assert.deepEqual(await titles(), ["Quiet page", "Checkout plan", "Waiting page"]);
+ 
++    // Two quick reorders while the first save is held on a slow link: the newer order stays, the late answer does not bring the old one back.
++    let release!: () => void;
++    const held = new Promise<void>((r) => (release = r));
++    let saves = 0;
++    await page.route("**/hub/api/pins/order", async (route) => {
++      if (++saves === 1) await held;
++      await route.continue();
++    });
++    await pinned.nth(0).locator("a").focus();
++    await page.keyboard.press("Alt+ArrowDown");
++    await page.waitForFunction(
++      () => document.activeElement?.closest(".inbox-row")?.previousElementSibling,
++    );
++    await page.keyboard.press("Alt+ArrowDown");
++    await page.waitForFunction(
++      () => !document.activeElement?.closest(".inbox-row")?.nextElementSibling,
++    );
++    assert.deepEqual(await titles(), ["Checkout plan", "Waiting page", "Quiet page"]);
++    assert.equal(await live.innerText(), "Moved Quiet page to position 3 of 3");
++    // The tab comes back while the first save is held: the sidebar is read again, the local order stays.
++    const early = page.waitForResponse((r) => r.url().includes("/hub/api/sidebar"));
++    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
++    await early;
++    await page.waitForTimeout(100);
++    assert.deepEqual(await titles(), ["Checkout plan", "Waiting page", "Quiet page"]);
++    const lastSave = page.waitForResponse(
++      (r) => r.url().includes("/hub/api/pins/order") && saves === 2,
++    );
++    const lastRead = page.waitForResponse((r) => r.url().includes("/hub/api/sidebar"));
++    release();
++    await lastSave;
++    await lastRead;
++    assert.equal(saves, 2, "one save at a time, the newest order last");
++    assert.deepEqual(await titles(), ["Checkout plan", "Waiting page", "Quiet page"]);
++    await page.unroute("**/hub/api/pins/order");
++    await page.reload();
++    await pinned.first().waitFor();
++    assert.deepEqual(await titles(), ["Checkout plan", "Waiting page", "Quiet page"]);
++
+     // It folds like the other sections and remembers it.
+     await page.getByRole("button", { name: "Hide Pinned" }).click();
+     assert.equal(await pinned.count(), 0);
+diff --git a/test/dispatch.test.ts b/test/dispatch.test.ts
+index 36b8535..0c27322 100644
+--- a/test/dispatch.test.ts
++++ b/test/dispatch.test.ts
+@@ -624,7 +624,8 @@ test("runArgs: a run hosted notes started gets page-only arguments, or refuses f
+     },
+     commands: { wiki: { bin: "wiki", args: ["ingest"] } },
+   };
+-  const page = runArgs(ADAPTERS.claude, "page", cfg, () => "GUARD") as string[];
++  const g = () => "GUARD";
++  const page = runArgs(ADAPTERS.claude, "page", cfg, g) as string[];
+   assert.deepEqual(page.slice(0, 7), [
+     "--permission-mode",
+     "dontAsk",
+@@ -640,12 +641,12 @@ test("runArgs: a run hosted notes started gets page-only arguments, or refuses f
+   });
+   // Copilot CLI applies saved approvals and auto-approves reads: it cannot be limited.
+   for (const a of [ADAPTERS.omp, ADAPTERS.codex, ADAPTERS.copilot, adapterFor("wiki", cfg)])
+-    assert.match(String(runArgs(a as NonNullable<typeof a>, "page", cfg)), /cannot be limited/);
++    assert.match(String(runArgs(a as NonNullable<typeof a>, "page", cfg, g)), /cannot be limited/);
+   // The owner's grant: a full profile, or a run local notes started.
+-  assert.deepEqual(runArgs(ADAPTERS.claude, "full", cfg), ["--dangerously-skip-permissions"]);
+-  assert.deepEqual(runArgs(ADAPTERS.omp, null, cfg), ["--approval-mode", "yolo"]);
++  assert.deepEqual(runArgs(ADAPTERS.claude, "full", cfg, g), ["--dangerously-skip-permissions"]);
++  assert.deepEqual(runArgs(ADAPTERS.omp, null, cfg, g), ["--approval-mode", "yolo"]);
+   assert.deepEqual(
+-    runArgs(adapterFor("wiki", cfg) as NonNullable<ReturnType<typeof adapterFor>>, null, cfg),
++    runArgs(adapterFor("wiki", cfg) as NonNullable<ReturnType<typeof adapterFor>>, null, cfg, g),
+     [],
+   );
+ });
+diff --git a/test/page-guard.test.ts b/test/page-guard.test.ts
+index 4d96519..6081320 100644
+--- a/test/page-guard.test.ts
++++ b/test/page-guard.test.ts
+@@ -8,59 +8,90 @@ import { writePageGuard } from "../src/cli/page-guard.ts";
+ 
+ const dir = fs.mkdtempSync(path.join(os.tmpdir(), "austere-page-guard-"));
+ test.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+-writePageGuard(dir);
+-const guard = path.join(dir, "page-guard.cjs");
++const work = path.join(dir, "work");
++const page = path.join(work, "plan.html");
++// The hook command ends with the pages argument; the script is the file before it.
++const command = writePageGuard(path.join(dir, "bin"), [page]);
++const arg = command.split(" ").pop() as string;
++const guard = path.join(dir, "bin", "page-guard.cjs");
+ 
+-function decide(event: unknown): number | null {
++function run(event: unknown): { status: number | null; stderr: string } {
+   const input = typeof event === "string" ? event : JSON.stringify(event);
+-  return spawnSync(process.execPath, [guard], { input, encoding: "utf8" }).status;
++  const r = spawnSync(process.execPath, [guard, arg], { input, encoding: "utf8" });
++  return { status: r.status, stderr: r.stderr };
+ }
+-const bash = (command: string) => decide({ tool_name: "Bash", tool_input: { command } });
++const bash = (cmd: string, cwd = work) =>
++  run({ tool_name: "Bash", tool_input: { command: cmd }, cwd }).status;
++const P = JSON.stringify(page);
+ 
+-test("page guard: one plain austere-axi command passes", () => {
+-  for (const command of [
+-    "austere-axi feedback plan.html",
+-    "  austere-axi patch plan.html --from map.txt",
+-    "austere-axi reply plan.html --agent-reply 'Moved it; cost is $5 | see `x` (done) & more'",
+-    `austere-axi reply plan.html --agent-reply "Done, it's Friday now"`,
++test("page guard: feedback, patch and reply on the run's page pass", () => {
++  for (const cmd of [
++    `austere-axi feedback ${P}`,
++    "austere-axi feedback plan.html --peek",
++    `  austere-axi feedback ${P} --cursor 4`,
++    `austere-axi reply ${P} --cursor=4 --agent-reply 'Moved it; cost is $5 | see \`x\` (done) & more'`,
++    `austere-axi reply ${P} --cursor 4 --agent-reply "Done, it's Friday now"`,
+     String.raw`austere-axi reply plan.html --agent-reply "a \"quoted\" \$5 word"`,
+-    "austere-axi",
++    `austere-axi patch ${P} <<'EOF'\nwhen = TextContent("Friday $(not run) \`x\`")\nEOF`,
++    `austere-axi patch ${P} <<"EOF"\nwhen = TextContent("Friday")\nEOF\n`,
+   ])
+-    assert.equal(bash(command), 0, command);
++    assert.equal(bash(cmd), 0, cmd);
++  assert.equal(bash(`austere-axi feedback ../work/plan.html`, path.join(dir, "bin")), 0);
+ });
+ 
+-test("page guard: anything else is refused, with the reason on stderr", () => {
+-  for (const command of [
++test("page guard: other commands, files, flags and shell syntax are refused, with the reason", () => {
++  for (const cmd of [
+     "cat secret.txt",
+     "head -n 5 secret.txt",
+-    "austere-axi-evil feedback",
+-    "FOO=1 austere-axi feedback plan.html",
+-    "austere-axi feedback plan.html; cat secret.txt",
+-    "austere-axi feedback plan.html && cat secret.txt",
+-    "austere-axi feedback plan.html | sh",
+-    "austere-axi feedback plan.html > out.txt",
+-    "austere-axi note plan.html --note-file - < secret.txt",
+-    "austere-axi reply plan.html --agent-reply $(cat secret.txt)",
+-    'austere-axi reply plan.html --agent-reply "$(cat secret.txt)"',
+-    `austere-axi reply plan.html --agent-reply "a'$(cat secret.txt)'"`,
+-    "austere-axi reply plan.html --agent-reply `cat secret.txt`",
+-    'austere-axi reply plan.html --agent-reply "`id`"',
+-    "austere-axi reply plan.html --agent-reply 'unclosed",
+-    "austere-axi feedback plan.html\ncat secret.txt",
+-    "austere-axi feedback plan.html & cat secret.txt",
+-    "austere-axi feedback {plan,secret}.txt",
++    "austere-axi",
++    "austere-axi --version",
++    `austere-axi show ${P}`,
++    "austere-axi feedback other.html",
++    `austere-axi feedback ${P} other.html`,
++    "austere-axi feedback",
++    `austere-axi reply ${P} --agent-reply-file secret.txt`,
++    `austere-axi reply ${P} --agent-reply-file=secret.txt`,
++    `austere-axi note ${P} --note-file secret.txt`,
++    `austere-axi patch ${P} --from other.html`,
++    `austere-axi reply ${P} --agent-reply`,
++    `austere-axi feedback ${P} -x`,
++    "austere-axi-evil feedback plan.html",
++    `FOO=1 austere-axi feedback ${P}`,
++    `austere-axi feedback ${P}; cat secret.txt`,
++    `austere-axi feedback ${P} && cat secret.txt`,
++    `austere-axi feedback ${P} | sh`,
++    `austere-axi feedback ${P} > out.txt`,
++    `austere-axi patch ${P} < secret.txt`,
++    `austere-axi reply ${P} --agent-reply $(cat secret.txt)`,
++    `austere-axi reply ${P} --agent-reply "$(cat secret.txt)"`,
++    `austere-axi reply ${P} --agent-reply "a'$(cat secret.txt)'"`,
++    `austere-axi reply ${P} --agent-reply \`cat secret.txt\``,
++    `austere-axi reply ${P} --agent-reply 'unclosed`,
++    `austere-axi feedback ${P}\ncat secret.txt`,
++    `austere-axi feedback ${P} & cat secret.txt`,
++    // Here-documents: only for patch, with a quoted delimiter, and nothing after them.
++    `austere-axi patch ${P} <<EOF\nx = TextContent("$(id)")\nEOF`,
++    `austere-axi reply ${P} <<'EOF'\ntext\nEOF`,
++    `austere-axi patch ${P} <<'EOF'\nx = 1\nEOF\ncat secret.txt`,
++    `austere-axi patch ${P} <<'EOF'\nx = 1\n`,
++    `austere-axi patch ${P}; cat secret.txt <<'EOF'\nx\nEOF`,
+   ])
+-    assert.equal(bash(command), 2, command);
+-  const r = spawnSync(process.execPath, [guard], {
+-    input: JSON.stringify({ tool_name: "Bash", tool_input: { command: "cat x" } }),
+-    encoding: "utf8",
+-  });
+-  assert.match(r.stderr, /only run austere-axi's own commands/);
++    assert.equal(bash(cmd), 2, cmd);
++  const r = run({ tool_name: "Bash", tool_input: { command: "cat x" }, cwd: work });
++  assert.match(r.stderr, /austere-axi feedback\|patch\|reply/);
+ });
+ 
+-test("page guard: other tools and unreadable input are refused", () => {
+-  assert.equal(decide({ tool_name: "Read", tool_input: { file_path: "secret.txt" } }), 2);
+-  assert.equal(decide({ tool_name: "mcp__x__y", tool_input: {} }), 2);
+-  assert.equal(decide({ tool_name: "Bash", tool_input: {} }), 2);
+-  assert.equal(decide("not json"), 2);
++test("page guard: other tools, unreadable input and no pages are refused", () => {
++  assert.equal(run({ tool_name: "Read", tool_input: { file_path: page } }).status, 2);
++  assert.equal(run({ tool_name: "mcp__x__y", tool_input: {} }).status, 2);
++  assert.equal(run({ tool_name: "Bash", tool_input: {} }).status, 2);
++  assert.equal(run("not json").status, 2);
++  const none = spawnSync(process.execPath, [guard], {
++    input: JSON.stringify({
++      tool_name: "Bash",
++      tool_input: { command: `austere-axi feedback ${P}` },
++    }),
++    encoding: "utf8",
++  });
++  assert.equal(none.status, 2);
+ });
+diff --git a/test/pin-order.test.ts b/test/pin-order.test.ts
+new file mode 100644
+index 0000000..918c95b
+--- /dev/null
++++ b/test/pin-order.test.ts
+@@ -0,0 +1,67 @@
++// Pin-order saves (src/chrome/page-actions.ts): one at a time, the newer order after the one in flight, and a read of
++// the sidebar that began before the last save landed shows the owner's order, never the older one it was answered with.
++import assert from "node:assert/strict";
++import { test } from "node:test";
++import { pinMark, pinsAfterRead, savePinOrder } from "../src/chrome/page-actions.ts";
++import type { PageIO } from "../src/chrome/page-actions.ts";
++
++const rows = (...ids: string[]) => ids.map((id) => ({ id }));
++const ids = (list: readonly { id: string }[]) => list.map((r) => r.id);
++
++test("pin order: saves run one at a time; a read that began before the last save keeps the owner's order", async () => {
++  const sent: string[][] = [];
++  let release = () => {};
++  const held = new Promise<void>((resolve) => (release = resolve));
++  const realFetch = globalThis.fetch;
++  globalThis.fetch = async (_route: string | URL | Request, init?: RequestInit) => {
++    sent.push((JSON.parse(String(init?.body)) as { ids: string[] }).ids);
++    if (sent.length === 1) await held;
++    return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
++  };
++  let reloads = 0;
++  const fails: string[] = [];
++  const io: PageIO = {
++    say: () => 0,
++    fail: (text) => fails.push(text),
++    clear: () => {},
++    reload: () => void reloads++,
++    copy: () => {},
++  };
++  try {
++    const server = rows("a", "b", "c");
++    const early = pinMark();
++    assert.deepEqual(
++      ids(pinsAfterRead(early, [], server)),
++      ["a", "b", "c"],
++      "no save: the server's",
++    );
++
++    // Two quick moves: the first save is held, the second waits for it.
++    const first = savePinOrder(["c", "a", "b"], io);
++    void savePinOrder(["c", "b", "a"], io);
++    const local = rows("c", "b", "a");
++    // The read that began before them comes back with the old order: the owner's stands, for the pages still pinned
++    // (b was unpinned elsewhere meanwhile; d was pinned elsewhere and comes last).
++    assert.deepEqual(ids(pinsAfterRead(early, local, rows("a", "c", "d"))), ["c", "a", "d"]);
++    assert.deepEqual(ids(pinsAfterRead(early, local, undefined)), ["c", "b", "a"], "a failed read");
++
++    release();
++    await first;
++    assert.deepEqual(
++      sent,
++      [
++        ["c", "a", "b"],
++        ["c", "b", "a"],
++      ],
++      "one at a time, the newer after",
++    );
++    assert.equal(reloads, 1, "the lists are read once, after the last save");
++    assert.deepEqual(fails, []);
++
++    // Landed: a read that began before still cannot bring the old order back; one that begins now shows the server's.
++    assert.deepEqual(ids(pinsAfterRead(early, local, server)), ["c", "b", "a"]);
++    assert.deepEqual(ids(pinsAfterRead(pinMark(), local, server)), ["a", "b", "c"]);
++  } finally {
++    globalThis.fetch = realFetch;
++  }
++});
+diff --git a/test/publish.test.ts b/test/publish.test.ts
+index 98083b2..17ff45d 100644
+--- a/test/publish.test.ts
++++ b/test/publish.test.ts
+@@ -1463,7 +1463,7 @@ test("hub publish: Hosted pages defaults from the account at first read, gates t
+     assert.ok(!attached.data.includes(ownerKey(state)), "nor in an error answer");
+     // An attached page keeps its page socket open (no device channel here): that is not the publish.
+     assert.deepEqual(
+-      stub.requests.filter(
++      (stub.requests as string[]).filter(
+         (r) => !/^WS \/api\/pages\/[^/]+\/sync$/.test(r) && !r.startsWith("ws "),
+       ),
+       [],
+diff --git a/test/service.test.ts b/test/service.test.ts
+index 69dbfea..1a6c3de 100644
+--- a/test/service.test.ts
++++ b/test/service.test.ts
+@@ -14,6 +14,7 @@ import { stateDirHolder } from "../src/cli/lock.ts";
+ import { hasActiveWork, openDatabase } from "../src/cli/hub.ts";
+ import {
+   childEnv,
++  defaultUnit,
+   detectUnit,
+   installedServiceFor,
+   installService,
+@@ -36,6 +37,8 @@ import {
+   stableNode,
+   startInstalledService,
+   systemdUnit,
++  taskIsUsers,
++  taskRunsLauncher,
+   taskRunsTheServer,
+   taskState,
+   taskXml,
+@@ -392,6 +395,9 @@ test("Windows refuses without a terminal too: the rule is the owner's, on every
+ });
+ 
+ const SID = "S-1-5-21-1004336348-1177238915-682003330-1001";
++/** This user's own task, and the one older versions had the owner create by hand. */
++const OWN = `\\austere-axi-${SID}`;
++const LEGACY = "\\austere-axi";
+ const WIN_NODE = "C:\\Program Files\\nodejs\\node.exe";
+ const WIN_CLI = "C:\\Users\\ana\\AppData\\Roaming\\npm\\node_modules\\austere-axi\\dist\\cli.mjs";
+ const CONHOST = "C:\\Windows\\System32\\conhost.exe";
+@@ -410,13 +416,18 @@ const HAND_TASK_XML = `<?xml version="1.0" encoding="UTF-16"?>
+   </Actions>
+ </Task>`;
+ 
+-/** The PowerShell script a call ran (powershellArgs encodes it), by what it asks. */
+-const psAsks = (args: string[]): string =>
+-  Buffer.from(args[args.length - 1], "base64")
+-    .toString("utf16le")
+-    .includes("GetRunningTasks")
++/** The PowerShell script a call ran (powershellArgs encodes it). */
++const psScript = (args: string[]): string =>
++  Buffer.from(args[args.length - 1], "base64").toString("utf16le");
++/** The PowerShell script a call ran, by what it asks. */
++const psAsks = (args: string[]): string => {
++  const script = psScript(args);
++  return script.includes("GetRunningTasks")
+     ? "powershell process-tasks"
+-    : "powershell task-info";
++    : script.includes("Get-AxiTask")
++      ? "powershell task-info"
++      : "powershell processes";
++};
+ 
+ interface FakeTask {
+   xml: string;
+@@ -427,22 +438,76 @@ interface FakeTask {
+ 
+ /**
+  * A Windows machine whose Task Scheduler (asked through PowerShell, changed through schtasks)
+- * holds `task`, or nothing. /Create registers the XML file it is handed, /Delete removes the task,
+- * /Run starts it (conhost, pid 7000), /End and taskkill stop it. While it runs, its server (pid
+- * 7002) holds server.lock and answers, and the system says the task runs it. A command starting
+- * with `refuse` fails. `defaultDir`: the CLI uses the default state dir, as a hand-written task does.
++ * holds this user's own task `task` and the legacy `\austere-axi` `legacy`, or nothing. /Create
++ * registers the XML file it is handed, /Delete removes the task, /Run starts it (conhost, pid
++ * 7000), taskkill /T ends a task's process and the two below it (the launcher, the server), /End
++ * only the task's own process. While a task runs, its server (its process + 2) holds server.lock
++ * and answers, and the system says the task runs it. A command starting with `refuse` fails.
++ * `defaultDir`: the CLI uses the default state dir, as a hand-written task does. `xmlStuck`: the
++ * file /Create reads cannot be removed afterwards.
+  */
+ function windowsMachine({
+   task = null,
++  legacy = null,
+   refuse,
+   defaultDir = false,
++  xmlStuck = false,
+   ...over
+ }: Partial<ServiceContext> & {
+   task?: FakeTask | null;
++  legacy?: FakeTask | null;
+   refuse?: string;
+   defaultDir?: boolean;
++  xmlStuck?: boolean;
+ } = {}) {
+-  const machine: { task: FakeTask | null; registered: string[] } = { task, registered: [] };
++  const key = (tn: string): string => (tn.startsWith("\\") ? tn : `\\${tn}`).toLowerCase();
++  const tasks = new Map<string, { path: string; task: FakeTask }>();
++  const put = (p: string, t: FakeTask | null): void => {
++    if (t) tasks.set(key(p), { path: p, task: t });
++    else tasks.delete(key(p));
++  };
++  put(OWN, task);
++  put(LEGACY, legacy);
++  /** The processes that run: a task's process, the launcher below it and the server below that. */
++  const alive = new Set<number>();
++  const tree = (p: number): number[] => [p, p + 1, p + 2];
++  for (const { task: t } of tasks.values())
++    for (const p of t.pids) tree(p).forEach((x) => alive.add(x));
++  const machine = {
++    registered: [] as string[],
++    alive,
++    get task(): FakeTask | null {
++      return tasks.get(key(OWN))?.task ?? null;
++    },
++    set task(t: FakeTask | null) {
++      put(OWN, t);
++    },
++    get legacy(): FakeTask | null {
++      return tasks.get(key(LEGACY))?.task ?? null;
++    },
++    set legacy(t: FakeTask | null) {
++      put(LEGACY, t);
++    },
++  };
++  const describe = (t: FakeTask | undefined) =>
++    t
++      ? {
++          found: true,
++          lastResult: 0,
++          ...t,
++          tree: t.pids.flatMap((p) =>
++            tree(p)
++              .filter((x) => alive.has(x))
++              .map((x) => ({ pid: x, name: x === p ? "conhost.exe" : "node.exe", started: x })),
++          ),
++        }
++      : { found: false, pids: [], tree: [] };
++  /** The running task whose server answers. */
++  const serving = (): { path: string; server: number } | null => {
++    for (const { path: p, task: t } of tasks.values())
++      if (t.pids.length && alive.has(t.pids[0] + 2)) return { path: p, server: t.pids[0] + 2 };
++    return null;
++  };
+   const calls: string[] = [];
+   const c: ReturnType<typeof context> = context({
+     platform: "win32",
+@@ -452,39 +517,71 @@ function windowsMachine({
+     env: { USERNAME: "ana", USERDOMAIN: "DESK" },
+     run: (cmd, args): RunResult => {
+       if (cmd === "powershell.exe") {
+-        calls.push(psAsks(args));
+-        const t = machine.task;
+-        const info = t
+-          ? { user: SID, found: true, lastResult: 0, ...t }
+-          : { user: SID, found: false };
++        const asks = psAsks(args);
++        calls.push(asks);
++        const script = psScript(args);
++        if (asks === "powershell processes") {
++          const want = [...script.matchAll(/(\d+) = \[int64\]/g)].map((m) => Number(m[1]));
++          const live = want
++            .filter((p) => alive.has(p))
++            .map((pid) => ({ pid, name: pid % 10 ? "node.exe" : "conhost.exe" }));
++          return { code: 0, stdout: JSON.stringify(live), stderr: "" };
++        }
++        const explicit = /\$path = '((?:[^']|'')*)'\r?\n/.exec(script)?.[1]?.replace(/''/g, "'");
++        const p = explicit ?? OWN;
++        const info = {
++          ...describe(tasks.get(key(p))?.task),
++          user: SID,
++          path: p,
++          ...(explicit ? {} : { legacy: describe(tasks.get(key(LEGACY))?.task) }),
++        };
+         return { code: 0, stdout: JSON.stringify(info), stderr: "" };
+       }
+       const line = [cmd, ...args].join(" ");
+       calls.push(line);
+       if (refuse && line.startsWith(refuse))
+         return { code: 1, stdout: "", stderr: "ERROR: Access is denied." };
+-      if (cmd === "schtasks" && args[0] === "/Create") {
+-        const xml = fs.readFileSync(args[4], "utf16le").replace(/^\ufeff/, "");
+-        machine.registered.push(xml);
+-        machine.task = { xml, state: 3, enabled: true, pids: [] };
++      if (cmd === "schtasks") {
++        const t = tasks.get(key(args[2]))?.task;
++        if (args[0] === "/Create") {
++          const xml = fs.readFileSync(args[4], "utf16le").replace(/^\ufeff/, "");
++          machine.registered.push(xml);
++          put(args[2], { xml, state: 3, enabled: true, pids: [] });
++          if (xmlStuck) {
++            fs.rmSync(args[4]);
++            fs.mkdirSync(args[4]);
++          }
++        }
++        if (args[0] === "/Delete") put(args[2], null);
++        if (args[0] === "/Run" && t) {
++          put(args[2], { ...t, state: 4, pids: [7000] });
++          tree(7000).forEach((x) => alive.add(x));
++        }
++        if (args[0] === "/End" && t) {
++          t.pids.forEach((p) => alive.delete(p));
++          put(args[2], { ...t, state: 3, pids: [] });
++        }
++      }
++      if (cmd === "taskkill") {
++        const pid = Number(args[3]);
++        tree(pid).forEach((x) => alive.delete(x));
++        for (const { path: p, task: t } of tasks.values())
++          if (t.pids.includes(pid)) put(p, { ...t, state: 3, pids: [] });
+       }
+-      if (cmd === "schtasks" && args[0] === "/Delete") machine.task = null;
+-      if (cmd === "schtasks" && args[0] === "/Run" && machine.task)
+-        machine.task = { ...machine.task, state: 4, pids: [7000] };
+-      if ((cmd === "taskkill" || args[0] === "/End") && machine.task)
+-        machine.task = { ...machine.task, state: 3, pids: [] };
+       return { code: 0, stdout: "SUCCESS", stderr: "" };
+     },
+-    holder: async () =>
+-      machine.task?.pids.length ? { pid: 7002, port: 4388, serving: true } : null,
+-    probe: async () =>
+-      machine.task?.pids.length
+-        ? { stateDir: c.ctx.stateDir, supervised: "schtasks", pid: 7002 }
+-        : null,
+-    unitOf: (pid) =>
+-      pid === 7002 && machine.task?.pids.length
+-        ? { supervisor: "schtasks", unit: "\\austere-axi" }
+-        : null,
++    holder: async () => {
++      const s = serving();
++      return s ? { pid: s.server, port: 4388, serving: true } : null;
++    },
++    probe: async () => {
++      const s = serving();
++      return s ? { stateDir: c.ctx.stateDir, supervised: "schtasks", pid: s.server } : null;
++    },
++    unitOf: (pid) => {
++      const s = serving();
++      return s && s.server === pid ? { supervisor: "schtasks", unit: s.path } : null;
++    },
+     ...over,
+   });
+   if (defaultDir) c.ctx.stateDir = path.join(c.ctx.home, ".austere-axi");
+@@ -501,6 +598,7 @@ function windowsMachine({
+ test("the Windows task runs node with the launcher at logon, hidden, as the user, with no time limit and on battery", () => {
+   const launcher = "C:\\Users\\ana\\AppData\\Local\\austere-axi\\austere-axi-service.cjs";
+   const xml = taskXml({
++    task: OWN,
+     conhost: CONHOST,
+     node: WIN_NODE,
+     launcher,
+@@ -508,6 +606,8 @@ test("the Windows task runs node with the launcher at logon, hidden, as the user
+     user: SID,
+   });
+   assert.deepEqual(taskCommand(xml), [CONHOST, "--headless", WIN_NODE, launcher]);
++  assert.equal(taskRunsLauncher(xml, launcher.toUpperCase()), true);
++  assert.equal(taskRunsLauncher(HAND_TASK_XML, launcher), false);
+   assert.ok(
+     xml.includes(
+       `<Arguments>--headless &quot;C:\\Program Files\\nodejs\\node.exe&quot; ${launcher}</Arguments>`,
+@@ -516,6 +616,7 @@ test("the Windows task runs node with the launcher at logon, hidden, as the user
+   );
+   for (const line of [
+     "<Description>austere-axi review server. Written by `austere-axi server install`; `austere-axi server uninstall` removes it.</Description>",
++    `<URI>${OWN}</URI>`,
+     `<LogonTrigger>\r\n      <Enabled>true</Enabled>\r\n      <UserId>${SID}</UserId>`,
+     `<UserId>${SID}</UserId>\r\n      <LogonType>InteractiveToken</LogonType>\r\n      <RunLevel>LeastPrivilege</RunLevel>`,
+     "<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>",
+@@ -555,10 +656,17 @@ test("the Windows launcher runs the CLI's server with its variables, and is read
+   });
+ });
+ 
+-test("the Windows launcher starts the server again after a failure, and not after it stops on its own", () => {
++/**
++ * Run a launcher over a stand-in server that records each run, then exits with what `exits`
++ * says for that run (a number, or `[ms, code]` to run that long first). Returns the runs, the
++ * launcher's exit status and its last state.
++ */
++function runLauncher(
++  exits: string,
++  timing?: { retryMs: number; windowMs: number },
++): { runs: string[]; status: number | null; state: string; dir: string } {
+   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "austere-launcher-"));
+   HOMES.push(dir);
+-  // Stands in for the server: records its arguments, then exits 3 the first time and 0 the next.
+   const server = path.join(dir, "server.cjs");
+   fs.writeFileSync(
+     server,
+@@ -566,7 +674,10 @@ test("the Windows launcher starts the server again after a failure, and not afte
+ const runs = ${JSON.stringify(path.join(dir, "runs.txt"))};
+ fs.appendFileSync(runs, process.argv.slice(2).join(" ") + " " + process.env.AUSTERE_AXI_STATE_DIR + "\\n");
+ process.stderr.write("server stderr\\n");
+-process.exit(fs.readFileSync(runs, "utf8").split("\\n").length > 2 ? 0 : 3);
++const n = fs.readFileSync(runs, "utf8").split("\\n").length - 2;
++const exit = (${exits})(n);
++if (Array.isArray(exit)) setTimeout(() => process.exit(exit[1]), exit[0]);
++else process.exit(exit);
+ `,
+   );
+   const state = path.join(dir, "state.json");
+@@ -577,14 +688,41 @@ process.exit(fs.readFileSync(runs, "utf8").split("\\n").length > 2 ? 0 : 3);
+       { node: process.execPath, cli: server, port: 4999, stateDir: path.join(dir, "st ate") },
+       path.join(dir, "server.log"),
+       state,
++      timing,
+     ),
+   );
+-  const r = spawnSync(process.execPath, [launcher], { encoding: "utf8", timeout: 20_000 });
+-  assert.equal(r.status, 0, r.stderr);
+-  const want = `server --persist --port 4999 ${path.join(dir, "st ate")}`;
+-  assert.equal(fs.readFileSync(path.join(dir, "runs.txt"), "utf8"), `${want}\n${want}\n`);
+-  assert.equal(fs.readFileSync(path.join(dir, "server.log"), "utf8"), "server stderr\n".repeat(2));
+-  assert.equal((JSON.parse(fs.readFileSync(state, "utf8")) as { state: string }).state, "stopped");
++  const r = spawnSync(process.execPath, [launcher], { encoding: "utf8", timeout: 30_000 });
++  return {
++    runs: fs.readFileSync(path.join(dir, "runs.txt"), "utf8").split("\n").filter(Boolean),
++    status: r.status,
++    state: (JSON.parse(fs.readFileSync(state, "utf8")) as { state: string }).state,
++    dir,
++  };
++}
++
++test("the Windows launcher starts the server again after a failure, and not after it stops on its own", () => {
++  // Exits 3 the first time and 0 the next, 5 s apart as installed.
++  const r = runLauncher("(n) => (n === 0 ? 3 : 0)");
++  assert.equal(r.status, 0);
++  const want = `server --persist --port 4999 ${path.join(r.dir, "st ate")}`;
++  assert.deepEqual(r.runs, [want, want]);
++  assert.equal(
++    fs.readFileSync(path.join(r.dir, "server.log"), "utf8"),
++    "server stderr\n".repeat(2),
++  );
++  assert.equal(r.state, "stopped");
++});
++
++test("the Windows launcher gives up after 5 failures within its window; failures before that window do not count", () => {
++  const timing = { retryMs: 20, windowMs: 3000 };
++  // Five quick failures: it stops trying, says so, and exits with the server's code. A wide window
++  // here, so five node starts on a loaded machine still fall inside it.
++  const quick = runLauncher("() => 3", { retryMs: 20, windowMs: 60_000 });
++  assert.deepEqual([quick.runs.length, quick.status, quick.state], [5, 3, "gave up"]);
++  // Four quick failures, then a fifth after the server ran longer than the window: the four are
++  // forgotten, so it starts the server again (which then stops on its own).
++  const late = runLauncher("(n) => (n < 4 ? 3 : n === 4 ? [3500, 3] : 0)", timing);
++  assert.deepEqual([late.runs.length, late.status, late.state], [6, 0, "stopped"]);
+ });
+ 
+ test("a scheduled task's command is read as Windows splits it: a hand-written task, and Task Scheduler's own quoting", () => {
+@@ -615,18 +753,18 @@ test("a scheduled task's command is read as Windows splits it: a hand-written ta
+   assert.deepEqual(taskCommand("<Task/>"), []);
+ });
+ 
+-test("install on Windows writes the launcher, registers the task from its XML, runs it and waits for its server", async () => {
++test("install on Windows writes the launcher, registers this user's own task from its XML, runs it and waits for its server", async () => {
+   const m = windowsMachine();
+   const r = await installService({ port: 5000 }, m.ctx);
+   const xmlFile = path.join(path.dirname(m.launcher), "austere-axi-task.xml");
+   assert.equal(r.status, "installed");
+   assert.equal(r.supervisor, "schtasks");
+   assert.equal(r.unit, m.launcher);
+-  assert.equal(r.task, "\\austere-axi");
++  assert.equal(r.task, OWN);
+   assert.equal(r.runs, `"${WIN_NODE}" ${WIN_CLI} server --persist --port 5000`);
+   assert.deepEqual(r.ran, [
+-    `schtasks /Create /TN austere-axi /XML ${xmlFile} /F`,
+-    "schtasks /Run /TN austere-axi",
++    `schtasks /Create /TN ${OWN} /XML ${xmlFile} /F`,
++    `schtasks /Run /TN ${OWN}`,
+   ]);
+   assert.equal(m.calls[0], "powershell task-info", "Task Scheduler is asked first");
+   assert.deepEqual(
+@@ -635,7 +773,9 @@ test("install on Windows writes the launcher, registers the task from its XML, r
+   );
+   assert.match(
+     m.asked[0],
+-    /will write .*austere-axi-service\.cjs and register the scheduled task \\austere-axi, which runs it at logon with no window:/,
++    new RegExp(
++      `will write .*austere-axi-service\\.cjs and register the scheduled task ${escapeRegExp(OWN)}, which runs it at logon with no window:`,
++    ),
+   );
+   assert.deepEqual(taskCommand(m.machine.registered[0]), [
+     CONHOST,
+@@ -658,6 +798,49 @@ test("install on Windows writes the launcher, registers the task from its XML, r
+   });
+ });
+ 
++test("each Windows user has a task of their own: another user's austere-axi task is not in the way, and an earlier install's is moved", async () => {
++  // Another user's \austere-axi (seen by an administrator, say) is theirs: left alone, no --adopt.
++  const theirs = HAND_TASK_XML.replace(
++    "</RegistrationInfo>",
++    '</RegistrationInfo>\n  <Principals>\n    <Principal id="Author">\n      <UserId>S-1-5-21-1-2-3-1002</UserId>\n    </Principal>\n  </Principals>',
++  );
++  assert.equal(taskIsUsers(theirs, SID, { USERNAME: "ana" }), false);
++  assert.equal(
++    taskIsUsers(theirs.replace("S-1-5-21-1-2-3-1002", "DESK\\Ana"), SID, {
++      USERNAME: "ana",
++      USERDOMAIN: "DESK",
++    }),
++    true,
++  );
++  assert.equal(taskIsUsers(HAND_TASK_XML, SID, {}), true, "no user named: whoever registered it");
++  const other = { xml: theirs, state: 3, enabled: true, pids: [] };
++  const m = windowsMachine({ legacy: other });
++  const r = await installService({}, m.ctx);
++  assert.equal(r.status, "installed");
++  assert.equal(r.removed, undefined);
++  assert.equal(m.machine.legacy?.xml, theirs);
++  assert.ok(!m.calls.some((c) => c.includes(`/TN ${LEGACY} `)), m.calls.join("\n"));
++  // The \austere-axi an earlier install registered, running: ended, and removed once the new one answers.
++  const earlier = windowsMachine();
++  await installService({}, earlier.ctx);
++  earlier.machine.legacy = earlier.machine.task;
++  earlier.machine.task = null;
++  const moved = await installService({}, earlier.ctx);
++  assert.deepEqual(moved.ran, [
++    "taskkill /T /F /PID 7000",
++    `schtasks /End /TN ${LEGACY}`,
++    `schtasks /Create /TN ${OWN} /XML ${path.join(path.dirname(earlier.launcher), "austere-axi-task.xml")} /F`,
++    `schtasks /Run /TN ${OWN}`,
++    `schtasks /Delete /TN ${LEGACY} /F`,
++  ]);
++  assert.deepEqual(moved.removed, [LEGACY]);
++  assert.equal(earlier.machine.legacy, null);
++  assert.match(
++    earlier.asked[1],
++    /ends and removes \\austere-axi, which an earlier `austere-axi server install` registered/,
++  );
++});
++
+ test("install on Windows warns when the CLI runs from npx's cache, and refuses without a terminal or Task Scheduler", async () => {
+   const npx =
+     "C:\\Users\\ana\\AppData\\Local\\npm-cache\\_npx\\1a\\node_modules\\austere-axi\\dist\\cli.mjs";
+@@ -714,7 +897,7 @@ test("install on Windows refuses while a server Task Scheduler did not start hol
+ 
+ test("install on Windows replaces the hand-written austere-axi task only with --adopt, keeping its port and saving its definition", async () => {
+   const hand = { xml: HAND_TASK_XML, state: 4, enabled: true, pids: [6000] };
+-  const m = windowsMachine({ task: hand, defaultDir: true });
++  const m = windowsMachine({ legacy: hand, defaultDir: true });
+   await assert.rejects(
+     installService({}, m.ctx),
+     /there is already a scheduled task \\austere-axi that `austere-axi server install` did not write \(it runs "C:\\Program Files\\nodejs\\node\.exe" .*cli\.mjs server --persist --port 5000\)\. `austere-axi server install --adopt` takes its place/,
+@@ -725,19 +908,22 @@ test("install on Windows replaces the hand-written austere-axi task only with --
+   const backup = path.join(dir, "austere-axi-task.xml.bak");
+   assert.equal(r.status, "installed");
+   assert.equal(r.port, 5000);
+-  assert.deepEqual(r.stopped, ["\\austere-axi"]);
++  assert.deepEqual(r.stopped, [LEGACY]);
++  assert.deepEqual(r.removed, [LEGACY]);
+   assert.deepEqual(r.backups, [backup]);
+   assert.deepEqual(r.ran, [
+     "taskkill /T /F /PID 6000",
+-    "schtasks /End /TN \\austere-axi",
+-    `schtasks /Create /TN austere-axi /XML ${path.join(dir, "austere-axi-task.xml")} /F`,
+-    "schtasks /Run /TN austere-axi",
++    `schtasks /End /TN ${LEGACY}`,
++    `schtasks /Create /TN ${OWN} /XML ${path.join(dir, "austere-axi-task.xml")} /F`,
++    `schtasks /Run /TN ${OWN}`,
++    `schtasks /Delete /TN ${LEGACY} /F`,
+   ]);
+   assert.match(
+     m.asked[0],
+-    /replace the scheduled task \\austere-axi[\s\S]*port: 5000\n[\s\S]*ends \\austere-axi and saves its definition to .*austere-axi-task\.xml\.bak/,
++    /register the scheduled task \\austere-axi-S-[\s\S]*port: 5000\n[\s\S]*ends \\austere-axi and saves its definition to .*austere-axi-task\.xml\.bak, then removes it/,
+   );
+   assert.equal(fs.readFileSync(backup, "utf16le").replace(/^\ufeff/, ""), HAND_TASK_XML);
++  assert.equal(m.machine.legacy, null);
+ });
+ 
+ test("a failed install on Windows puts back what was there", async () => {
+@@ -755,29 +941,44 @@ test("a failed install on Windows puts back what was there", async () => {
+     /Nothing was changed: the task it registered was removed/,
+   );
+   assert.equal(norun.machine.task, null);
+-  assert.ok(norun.calls.includes("schtasks /Delete /TN austere-axi /F"));
++  assert.ok(norun.calls.includes(`schtasks /Delete /TN ${OWN} /F`));
+   assert.equal(fs.existsSync(norun.launcher), false);
+-  // Over the owner's running task: it is registered again as it was, and runs again.
++  // Over the owner's running task: it was not removed yet, and runs again.
+   const hand = { xml: HAND_TASK_XML, state: 4, enabled: true, pids: [6000] };
+-  const over = windowsMachine({ task: hand, refuse: "schtasks /Run", defaultDir: true });
+-  const run = over.ctx.run;
+-  over.ctx.run = (cmd, args) => {
+-    // Only the new task's /Run fails; the owner's task runs again once it is back.
+-    const r = run(cmd, args);
+-    return args[0] === "/Run" && over.machine.registered.length > 1
+-      ? { code: 0, stdout: "", stderr: "" }
+-      : r;
+-  };
++  const over = windowsMachine({
++    legacy: hand,
++    refuse: `schtasks /Run /TN ${OWN}`,
++    defaultDir: true,
++  });
+   await assert.rejects(
+     installService({ adopt: true }, over.ctx),
+-    /Nothing was changed: the task it replaced is back/,
++    /Nothing was changed: the task it registered was removed/,
+   );
+-  assert.equal(over.machine.task?.xml, HAND_TASK_XML);
+-  assert.equal(over.calls.at(-1), "schtasks /Run /TN austere-axi");
++  assert.equal(over.machine.task, null);
++  assert.equal(over.machine.legacy?.xml, HAND_TASK_XML);
++  assert.equal(over.calls.at(-1), `schtasks /Run /TN ${LEGACY}`);
+   // The launcher, the saved definition and the folder they were in are gone.
+   assert.equal(fs.existsSync(path.dirname(over.launcher)), false);
+ });
+ 
++test("install on Windows counts a task Task Scheduler registered even when the file it read cannot be removed", async () => {
++  // Registered, then refused to run: the task it registered still goes, and the file is named.
++  const norun = windowsMachine({ xmlStuck: true, refuse: "schtasks /Run" });
++  const xmlFile = path.join(path.dirname(norun.launcher), "austere-axi-task.xml");
++  await assert.rejects(installService({}, norun.ctx), (err: Error) => {
++    assert.match(err.message, /Nothing was changed: the task it registered was removed\./);
++    assert.ok(err.message.includes(`${xmlFile} could not be removed`), err.message);
++    return true;
++  });
++  assert.equal(norun.machine.task, null);
++  assert.ok(norun.calls.includes(`schtasks /Delete /TN ${OWN} /F`));
++  // It runs: installed, with a note about the file.
++  const ok = windowsMachine({ xmlStuck: true });
++  const r = await installService({}, ok.ctx);
++  assert.equal(r.status, "installed");
++  assert.match(String(r.notes), /austere-axi-task\.xml could not be removed .*; delete it/);
++});
++
+ test("re-install on Windows ends the running task first, keeps the launcher's port and added variables, and backs it up", async () => {
+   const m = windowsMachine();
+   await installService({ port: 5000 }, m.ctx);
+@@ -792,7 +993,7 @@ test("re-install on Windows ends the running task first, keeps the launcher's po
+   assert.deepEqual(r.backups, [`${m.launcher}.bak`]);
+   assert.deepEqual((r.ran as string[]).slice(0, 2), [
+     "taskkill /T /F /PID 7000",
+-    "schtasks /End /TN \\austere-axi",
++    `schtasks /End /TN ${OWN}`,
+   ]);
+   const now = launcherSettings(fs.readFileSync(m.launcher, "utf8"));
+   assert.deepEqual(
+@@ -814,13 +1015,13 @@ test("uninstall on Windows ends the task's processes, deletes the task and remov
+   assert.equal(r.status, "uninstalled");
+   assert.deepEqual(r.ran, [
+     "taskkill /T /F /PID 7000",
+-    "schtasks /End /TN \\austere-axi",
+-    "schtasks /Delete /TN austere-axi /F",
++    `schtasks /End /TN ${OWN}`,
++    `schtasks /Delete /TN ${OWN} /F`,
+   ]);
+   assert.equal(m.machine.task, null);
+   assert.equal(fs.existsSync(path.dirname(m.launcher)), false);
+   const hand = windowsMachine({
+-    task: { xml: HAND_TASK_XML, state: 4, enabled: true, pids: [6000] },
++    legacy: { xml: HAND_TASK_XML, state: 4, enabled: true, pids: [6000] },
+   });
+   const left = uninstallService(hand.ctx);
+   assert.equal(left.status, "not installed");
+@@ -831,6 +1032,44 @@ test("uninstall on Windows ends the task's processes, deletes the task and remov
+   assert.deepEqual(hand.calls, ["powershell task-info"]);
+ });
+ 
++test("uninstall on Windows removes nothing while the server it ran still runs; a process that already exited is fine", async () => {
++  // taskkill is refused: /End ends conhost, the launcher and the server stay. Nothing goes.
++  const m = windowsMachine();
++  await installService({}, m.ctx);
++  const run = m.ctx.run;
++  m.ctx.run = (cmd, args) =>
++    cmd === "taskkill"
++      ? { code: 1, stdout: "", stderr: "ERROR: Access is denied." }
++      : run(cmd, args);
++  assert.throws(
++    () => uninstallService(m.ctx),
++    (err: Error) => {
++      assert.match(
++        err.message,
++        /did not stop: pid 7001 \(node\.exe\), pid 7002 \(node\.exe\) still run \(`taskkill \/T \/F \/PID 7000` failed \(exit 1\): ERROR: Access is denied\.\)\. End them with `taskkill \/F \/PID 7001 \/PID 7002` or in Task Manager/,
++      );
++      assert.match(err.message, /Nothing was removed: the task and .* are still there/);
++      return true;
++    },
++  );
++  assert.ok(m.machine.task, "the task is still registered");
++  assert.ok(fs.existsSync(m.launcher), "the launcher is still there");
++  assert.ok(!m.calls.some((c) => c.startsWith("schtasks /Delete")));
++  // taskkill says the process is gone, and it is: that is a stop.
++  const gone = windowsMachine();
++  await installService({}, gone.ctx);
++  const goneRun = gone.ctx.run;
++  gone.ctx.run = (cmd, args) => {
++    if (cmd !== "taskkill") return goneRun(cmd, args);
++    goneRun(cmd, args);
++    return { code: 128, stdout: "", stderr: `ERROR: The process "${args[3]}" not found.` };
++  };
++  const r = uninstallService(gone.ctx);
++  assert.equal(r.status, "uninstalled");
++  assert.equal(gone.machine.task, null);
++  assert.ok(gone.calls.includes("powershell processes"), "it looked");
++});
++
+ test("status on Windows: Task Scheduler's state and the launcher's, in the same words as the other platforms", async () => {
+   assert.equal(taskState(4, "running"), "running");
+   assert.equal(taskState(4, "waiting"), "failing to start");
+@@ -845,7 +1084,7 @@ test("status on Windows: Task Scheduler's state and the launcher's, in the same
+     pid: 7002,
+     port: 4388,
+     supervised: "schtasks" as const,
+-    unit: "\\austere-axi",
++    unit: OWN,
+   };
+   const s = serviceStatus(m.ctx, server, "0.28.0");
+   assert.deepEqual(
+@@ -856,7 +1095,7 @@ test("status on Windows: Task Scheduler's state and the launcher's, in the same
+       m.launcher,
+       4388,
+       "at login",
+-      "v0.28.0, pid 7002, port 4388, run by \\austere-axi",
++      `v0.28.0, pid 7002, port 4388, run by ${OWN}`,
+       undefined,
+     ],
+   );
+@@ -876,9 +1115,19 @@ test("status on Windows: Task Scheduler's state and the launcher's, in the same
+     String(serviceStatus(m.ctx, { ...server, version: "0.27.0" }, "0.28.0").next),
+     /Restart it: austere-axi server restart/,
+   );
++  // A task that runs something else than the launcher (put back by hand) is not the launcher's.
++  m.machine.task = { xml: HAND_TASK_XML, state: 3, enabled: true, pids: [] };
++  const other = serviceStatus(m.ctx, null, "0.28.0");
++  assert.match(
++    String(other.service),
++    new RegExp(
++      `^not registered: the scheduled task ${escapeRegExp(OWN)} runs .*cli\\.mjs server --persist --port 5000, not the launcher$`,
++    ),
++  );
++  assert.match(String(other.next), /`austere-axi server install` registers it again/);
+   m.machine.task = null;
+   const gone = serviceStatus(m.ctx, null, "0.28.0");
+-  assert.equal(gone.service, "not registered: the scheduled task \\austere-axi is gone");
++  assert.equal(gone.service, `not registered: the scheduled task ${OWN} is gone`);
+   assert.match(String(gone.next), /`austere-axi server install` registers it again/);
+   m.ctx.run = () => ({ code: null, stdout: "", stderr: "spawnSync powershell.exe ENOENT" });
+   const unknown = serviceStatus(m.ctx, null, "0.28.0");
+@@ -893,31 +1142,72 @@ test("a CLI on Windows starts the installed task, and a restart ends its process
+   await installService({}, m.ctx);
+   m.calls.length = 0;
+   assert.equal(startInstalledService(m.ctx, STATE, 4388), true);
+-  assert.deepEqual(m.calls, ["schtasks /Run /TN austere-axi"]);
++  assert.deepEqual(m.calls, ["powershell task-info", `schtasks /Run /TN ${OWN}`]);
+   m.calls.length = 0;
+   startInstalledService(m.ctx, STATE, 4388, { restart: true });
+   assert.deepEqual(m.calls, [
+     "powershell task-info",
+     "taskkill /T /F /PID 7000",
+-    "schtasks /End /TN \\austere-axi",
+-    "schtasks /Run /TN austere-axi",
++    `schtasks /End /TN ${OWN}`,
++    `schtasks /Run /TN ${OWN}`,
+   ]);
+-  assert.deepEqual(restartUnit(m.ctx, { supervisor: "schtasks", unit: "\\austere-axi" }), [
++  assert.deepEqual(restartUnit(m.ctx, { supervisor: "schtasks", unit: OWN }), [
+     "taskkill /T /F /PID 7000",
+-    "schtasks /End /TN \\austere-axi",
+-    "schtasks /Run /TN \\austere-axi",
++    `schtasks /End /TN ${OWN}`,
++    `schtasks /Run /TN ${OWN}`,
+   ]);
+-  assert.equal(
+-    restartHint({ supervisor: "schtasks", unit: "\\austere-axi" }),
+-    "austere-axi server restart",
+-  );
++  // A server that said it was supervised but not by which task: this user's own.
++  assert.deepEqual(restartUnit(m.ctx, { supervisor: "schtasks", unit: defaultUnit("schtasks") }), [
++    "taskkill /T /F /PID 7000",
++    `schtasks /End /TN ${OWN}`,
++    `schtasks /Run /TN ${OWN}`,
++  ]);
++  assert.equal(restartHint({ supervisor: "schtasks", unit: OWN }), "austere-axi server restart");
+   const refusing = windowsMachine({ refuse: "schtasks /Run" });
+   fs.mkdirSync(path.dirname(refusing.launcher), { recursive: true });
+   fs.copyFileSync(m.launcher, refusing.launcher);
++  refusing.machine.task = {
++    xml: taskXml({
++      task: OWN,
++      conhost: CONHOST,
++      node: WIN_NODE,
++      launcher: refusing.launcher,
++      home: refusing.ctx.home,
++      user: SID,
++    }),
++    state: 3,
++    enabled: true,
++    pids: [],
++  };
+   assert.throws(
+     () => startInstalledService(refusing.ctx, STATE, 4388),
+-    /the installed service did not start: ERROR: Access is denied\. \(see why: schtasks \/Query \/TN austere-axi \/V \/FO LIST; remove it: austere-axi server uninstall\)/,
++    new RegExp(
++      `the installed service did not start: ERROR: Access is denied\\. \\(see why: schtasks /Query /TN ${escapeRegExp(OWN)} /V /FO LIST; remove it: austere-axi server uninstall\\)`,
++    ),
++  );
++});
++
++test("a CLI on Windows does not start a task that runs something else than the launcher, nor one that is gone", async () => {
++  const m = windowsMachine();
++  await installService({}, m.ctx);
++  // The owner's task, put back by hand, runs its own command on its own port: the CLI would wait on the launcher's.
++  m.machine.task = { xml: HAND_TASK_XML, state: 3, enabled: true, pids: [] };
++  m.calls.length = 0;
++  assert.throws(
++    () => startInstalledService(m.ctx, STATE, 4388),
++    new RegExp(
++      `the installed service was not started: the scheduled task ${escapeRegExp(OWN)} runs .*cli\\.mjs server --persist --port 5000, not .*austere-axi-service\\.cjs\\. \`austere-axi server install\` registers it again`,
++    ),
++  );
++  assert.deepEqual(m.calls, ["powershell task-info"]);
++  m.machine.task = null;
++  assert.throws(
++    () => startInstalledService(m.ctx, STATE, 4388, { restart: true }),
++    new RegExp(
++      `its scheduled task ${escapeRegExp(OWN)} is not registered\\. \`austere-axi server install\` registers it again`,
++    ),
+   );
++  assert.ok(!m.calls.some((c) => c.startsWith("schtasks")));
+ });
+ 
+ test("on Windows a server is the task's when a running task's process is among its parents and the task runs the austere server", () => {
+@@ -928,7 +1218,7 @@ test("on Windows a server is the task's when a running task's process is among i
+     launcher,
+     windowsLauncher({ node: WIN_NODE, cli: WIN_CLI, port: 4388 }, "log", "state"),
+   );
+-  const ours = taskXml({ conhost: CONHOST, node: WIN_NODE, launcher, home, user: SID });
++  const ours = taskXml({ task: OWN, conhost: CONHOST, node: WIN_NODE, launcher, home, user: SID });
+   assert.equal(taskRunsTheServer(ours, WIN_CLI), true);
+   assert.equal(taskRunsTheServer(HAND_TASK_XML, WIN_CLI), true);
+   const terminal = HAND_TASK_XML.replace(
+@@ -953,13 +1243,10 @@ test("on Windows a server is the task's when a running task's process is among i
+   });
+   // server 7002, below the launcher 7001, below conhost 7000: the task's process.
+   assert.deepEqual(
+-    serverUnit(
+-      7002,
+-      view([7002, 7001, 7000, 900], [{ path: "\\austere-axi", pid: 7000, xml: ours }]),
+-    ),
++    serverUnit(7002, view([7002, 7001, 7000, 900], [{ path: OWN, pid: 7000, xml: ours }])),
+     {
+       supervisor: "schtasks",
+-      unit: "\\austere-axi",
++      unit: OWN,
+     },
+   );
+   assert.deepEqual(calls, ["powershell process-tasks"]);
+@@ -986,9 +1273,13 @@ test("on Windows a server is the task's when a running task's process is among i
+     },
+   );
+   assert.equal(parseTaskInfo("not json"), null);
++  assert.equal(parseTaskInfo('{"user":"S-1","found":false}'), null, "no path: not an answer");
++  const info = parseTaskInfo(
++    '{"found":true,"state":4,"enabled":true,"pids":7000,"tree":{"pid":7000,"name":"conhost.exe","started":12},"user":"S-1","path":"\\\\austere-axi-S-1","legacy":{"found":false,"pids":[],"tree":[]}}',
++  );
+   assert.deepEqual(
+-    parseTaskInfo('{"user":"S-1","found":true,"state":4,"enabled":true,"pids":7000}')?.pids,
+-    [7000],
++    [info?.path, info?.pids, info?.tree, info?.legacy?.found],
++    ["\\austere-axi-S-1", [7000], [{ pid: 7000, name: "conhost.exe", started: 12 }], false],
+   );
+   // A Windows server asks Task Scheduler only when the launcher is there: every other start pays nothing.
+   assert.equal(detectUnit({ LOCALAPPDATA: home }, "win32"), null);
+diff --git a/test/wake.test.ts b/test/wake.test.ts
+index af72e27..fd142ba 100644
+--- a/test/wake.test.ts
++++ b/test/wake.test.ts
+@@ -173,7 +173,7 @@ test("note: one agent session's note wakes the page's session, signed with the s
+   const fb = await req("/api/feedback", { file, peek: true });
+   const notes = (fb.entries ?? []) as { author?: string; status: string }[];
+   assert.ok(
+-    notes.some((n) => n.author === "Agent (claude 556666)"),
++    notes.some((n) => n.author === "Agent (claude 0c5e7d1a-1111-4222-8333-444455556666)"),
+     JSON.stringify(notes),
+   );
+   assert.equal(
+@@ -190,6 +190,21 @@ test("note: one agent session's note wakes the page's session, signed with the s
+   assert.equal((own as { ok?: boolean }).ok, true);
+   assert.equal((await wakePoll("api-author", "client-api2", 1_000)).status, "timeout");
+   assert.match(String((await req("/api/note", { file, text: "  " })).error), /empty/);
++
++  // Another session whose id ends like the author's is still another session: its note wakes.
++  const twin = page("twin.html");
++  await openAs(twin, "target-123456");
++  const twinWait = wakePoll("target-123456", "client-twin1", 20_000);
++  await new Promise((r) => setTimeout(r, 100));
++  const fromTwin = await req("/api/note", {
++    file: twin,
++    text: "from the other one",
++    session: { harness: "omp", sessionId: "sender-123456" },
++  });
++  assert.equal((fromTwin as { ok?: boolean }).ok, true, JSON.stringify(fromTwin));
++  const woke = await twinWait;
++  assert.equal(woke.status, "wake", "same short id, different session: woken");
++  await wakeAck("target-123456", "client-twin1", woke.claim ?? "", "delivered");
+ });
+ 
+ test("a busy session releases its claim, and the note waits for the next idle poll", async () => {
