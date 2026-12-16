@@ -1,0 +1,308 @@
+diff --git a/core/woml-engine/tests/locks_and_leases.rs b/core/woml-engine/tests/locks_and_leases.rs
+index 19530db..db086d9 100644
+--- a/core/woml-engine/tests/locks_and_leases.rs
++++ b/core/woml-engine/tests/locks_and_leases.rs
+@@ -8,7 +8,7 @@ use woml_engine::{
+   execute_workflow_durable_outcome, CompiledWorkflowDefinition, DurableDagEngine,
+   DurableEventStore, LockStatus, RunEventPayload, RuntimeExecutionOptions,
+   ScriptHostProcessOptions, StepAttemptSucceededData, TriggerAdmissionRequest,
+-  WorkflowRuntimeOutcome,
++  WorkflowRuntimeOutcome, DURABLE_STORE_SCHEMA_VERSION,
+ };
+ 
+ const MODEL: &str =
+@@ -860,7 +860,7 @@ fn cancellation_removes_iteration_waiters_without_releasing_iteration_owners() {
+ }
+ 
+ #[test]
+-fn store_v15_migrates_through_v16_to_v17_and_future_versions_fail_closed() {
++fn store_v15_migrates_to_the_current_store_and_future_versions_fail_closed() {
+   let database = TemporaryDatabase::new();
+   drop(DurableEventStore::open(database.path()).unwrap());
+   {
+@@ -883,7 +883,7 @@ fn store_v15_migrates_through_v16_to_v17_and_future_versions_fail_closed() {
+         |row| row.get(0),
+       )
+       .unwrap();
+-    assert_eq!(version, "17");
++    assert_eq!(version, DURABLE_STORE_SCHEMA_VERSION.to_string());
+     let tables: i64 = connection.query_row(
+       "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('woml_lock_resources', 'woml_lock_waiters')",
+       [], |row| row.get(0),
+diff --git a/core/woml-engine/tests/rich_plan_approval_model.rs b/core/woml-engine/tests/rich_plan_approval_model.rs
+index 682bdf0..d3d4c2f 100644
+--- a/core/woml-engine/tests/rich_plan_approval_model.rs
++++ b/core/woml-engine/tests/rich_plan_approval_model.rs
+@@ -114,7 +114,7 @@ fn typescript_and_rust_share_the_exact_reviewed_model_v20_json() {
+     .env("WOML_FIXTURE", fixture)
+     .args([
+       "-e",
+-      "import {readFileSync} from 'node:fs'; import {parseWoml,compileWoml} from './woml/src/index.ts'; process.stdout.write(JSON.stringify(compileWoml(parseWoml(readFileSync(process.env.WOML_FIXTURE,'utf8')))));",
++      "import {readFileSync} from 'node:fs'; import {parseWoml,compileWoml} from './woml/src/index.ts'; const source=readFileSync(process.env.WOML_FIXTURE,'utf8').replace(/\\r\\n/g,'\\n'); process.stdout.write(JSON.stringify(compileWoml(parseWoml(source))));",
+     ])
+     .output()
+     .expect("run TypeScript compiler");
+diff --git a/woml-cli/scripts/verify-durable-waits-release.ts b/woml-cli/scripts/verify-durable-waits-release.ts
+index 3fd2f41..10c60d1 100644
+--- a/woml-cli/scripts/verify-durable-waits-release.ts
++++ b/woml-cli/scripts/verify-durable-waits-release.ts
+@@ -74,7 +74,7 @@ for (const marker of [
+   'WOML_SIGNAL_PAYLOAD_TOO_LARGE',
+   'woml.wait-inspection/v1',
+   'woml.run-inspection/v8',
+-  'SUPPORTED_BACKUP_STORE_VERSIONS: [u32; 5] = [13, 14, 15, 16, 17]',
++  'SUPPORTED_BACKUP_STORE_VERSIONS: [u32; 6] = [13, 14, 15, 16, 17, 18]',
+   'Usage: woml signal <name>',
+ ]) {
+   if (!joined.includes(marker)) {
+diff --git a/woml-cli/src/cli.ts b/woml-cli/src/cli.ts
+index e947167..da5042d 100644
+--- a/woml-cli/src/cli.ts
++++ b/woml-cli/src/cli.ts
+@@ -3862,7 +3862,8 @@ function workflowSecretReferences(
+     workflow.schemaVersion === 16 ||
+     workflow.schemaVersion === 17 ||
+     workflow.schemaVersion === 18 ||
+-    workflow.schemaVersion === 19
++    workflow.schemaVersion === 19 ||
++    workflow.schemaVersion === 20
+   ) {
+     for (const descriptor of workflow.graph.forEach) {
+       for (const node of descriptor.body.nodes) {
+@@ -3873,7 +3874,7 @@ function workflowSecretReferences(
+       }
+     }
+   }
+-  if (workflow.schemaVersion === 19) {
++  if (workflow.schemaVersion === 19 || workflow.schemaVersion === 20) {
+     for (const saga of workflow.graph.sagas) {
+       for (const action of [...saga.compensations, ...saga.cleanup]) {
+         collectSecretReferences(action.node.inputs, references);
+@@ -3888,7 +3889,8 @@ function workflowSecretReferences(
+   workflow.schemaVersion === 16 ||
+   workflow.schemaVersion === 17 ||
+   workflow.schemaVersion === 18 ||
+-  workflow.schemaVersion === 19
++  workflow.schemaVersion === 19 ||
++  workflow.schemaVersion === 20
+     ? (workflow.reusableDefinitions ?? [])
+     : []) {
+     for (const prop of definition.props) {
+@@ -4033,7 +4035,13 @@ async function runNotificationWorkflow(
+     const waiting = outcome;
+     printNotificationApproval(io, waiting, args.filePath, args.statePath);
+     const hasCustomProvider =
+-      (workflow.schemaVersion === 14 || workflow.schemaVersion === 15) &&
++      (workflow.schemaVersion === 14 ||
++        workflow.schemaVersion === 15 ||
++        workflow.schemaVersion === 16 ||
++        workflow.schemaVersion === 17 ||
++        workflow.schemaVersion === 18 ||
++        workflow.schemaVersion === 19 ||
++        workflow.schemaVersion === 20) &&
+       (workflow.reusableDefinitions ?? []).some(
+         definition => definition.kind === 'notification-provider'
+       );
+@@ -4374,7 +4382,8 @@ async function executeOneShot(
+     workflow.schemaVersion !== 16 &&
+     workflow.schemaVersion !== 17 &&
+     workflow.schemaVersion !== 18 &&
+-    workflow.schemaVersion !== 19
++    workflow.schemaVersion !== 19 &&
++    workflow.schemaVersion !== 20
+   ) {
+     throw new CliInputError(
+       'WOML_RESUME_REQUIRES_DURABLE_WORKFLOW',
+@@ -4408,7 +4417,8 @@ async function executeOneShot(
+     workflow.schemaVersion === 16 ||
+     workflow.schemaVersion === 17 ||
+     workflow.schemaVersion === 18 ||
+-    workflow.schemaVersion === 19
++    workflow.schemaVersion === 19 ||
++    workflow.schemaVersion === 20
+   ) {
+     await mkdir(dirname(args.statePath), { recursive: true });
+     const onProgress = durableRetryProgress(io, args);
+diff --git a/woml-cli/src/compiled-workflow-cache.ts b/woml-cli/src/compiled-workflow-cache.ts
+index 81331a5..4351e91 100644
+--- a/woml-cli/src/compiled-workflow-cache.ts
++++ b/woml-cli/src/compiled-workflow-cache.ts
+@@ -216,7 +216,7 @@ function decodeArtifact(
+     !object(value.workflow) ||
+     !Number.isSafeInteger(value.workflow.schemaVersion) ||
+     Number(value.workflow.schemaVersion) < 1 ||
+-    Number(value.workflow.schemaVersion) > 19 ||
++    Number(value.workflow.schemaVersion) > 20 ||
+     typeof value.workflow.workflowId !== 'string' ||
+     !object(value.workflow.graph) ||
+     !Array.isArray(value.workflow.graph.nodes) ||
+diff --git a/woml-cli/src/production-backup.ts b/woml-cli/src/production-backup.ts
+index a4fd3c2..30b3fac 100644
+--- a/woml-cli/src/production-backup.ts
++++ b/woml-cli/src/production-backup.ts
+@@ -253,7 +253,7 @@ function decodeManifest(value: unknown): BackupManifestV1 {
+     item.deploymentId.length < 1 ||
+     item.deploymentId.length > 320 ||
+     !isDigest(item.activationId) ||
+-    ![13, 14, 15, 16, 17].includes(Number(item.storeVersion)) ||
++    ![13, 14, 15, 16, 17, 18].includes(Number(item.storeVersion)) ||
+     database === null ||
+     typeof database !== 'object' ||
+     Array.isArray(database) ||
+@@ -613,7 +613,7 @@ export async function restoreProductionBackup(
+       throw error;
+     }
+     if (
+-      prepared.storeVersion !== 17 ||
++      prepared.storeVersion !== 18 ||
+       JSON.stringify(prepared.definitionHashes) !== JSON.stringify(manifest.definitionHashes)
+     ) {
+       throw new ProductionBackupError(
+diff --git a/woml-cli/src/runtime-activation.ts b/woml-cli/src/runtime-activation.ts
+index 4fe7918..2a92502 100644
+--- a/woml-cli/src/runtime-activation.ts
++++ b/woml-cli/src/runtime-activation.ts
+@@ -57,10 +57,11 @@ function workflowNodes(
+     ...(workflow.schemaVersion === 16 ||
+     workflow.schemaVersion === 17 ||
+     workflow.schemaVersion === 18 ||
+-    workflow.schemaVersion === 19
++    workflow.schemaVersion === 19 ||
++    workflow.schemaVersion === 20
+       ? [
+           ...workflow.graph.forEach.flatMap(descriptor => descriptor.body.nodes),
+-          ...(workflow.schemaVersion === 19
++          ...(workflow.schemaVersion === 19 || workflow.schemaVersion === 20
+             ? workflow.graph.sagas.flatMap(saga => [
+                 ...saga.compensations.map(action => action.node),
+                 ...saga.cleanup.map(action => action.node),
+diff --git a/woml-cli/src/runtime-inspector.ts b/woml-cli/src/runtime-inspector.ts
+index 5fc63b8..0abeb7d 100644
+--- a/woml-cli/src/runtime-inspector.ts
++++ b/woml-cli/src/runtime-inspector.ts
+@@ -245,7 +245,8 @@ function selectedRuns(snapshot: InspectorSnapshotV1, state: InspectorRenderState
+ function runLines(
+   snapshot: InspectorSnapshotV1,
+   state: InspectorRenderState,
+-  width: number
++  width: number,
++  maximumRows = 100
+ ): { lines: string[]; colors: (keyof typeof COLORS | undefined)[] } {
+   const lines: string[] = [];
+   const colors: (keyof typeof COLORS | undefined)[] = [];
+@@ -259,8 +260,15 @@ function runLines(
+     colors.push('dim');
+     return { lines, colors };
+   }
+-  for (const [index, run] of runs.entries()) {
+-    const marker = index === Math.min(state.selected, runs.length - 1) ? '›' : ' ';
++  const selectedIndex = Math.min(state.selected, runs.length - 1);
++  const firstVisible = Math.max(
++    0,
++    Math.min(selectedIndex, runs.length - maximumRows)
++  );
++  const visibleRuns = runs.slice(firstVisible, firstVisible + maximumRows);
++  for (const [offset, run] of visibleRuns.entries()) {
++    const index = firstVisible + offset;
++    const marker = index === selectedIndex ? '›' : ' ';
+     const loop = run.forEach?.find(item => item.status === 'running') ?? run.forEach?.at(-1);
+     const work = loop === undefined
+       ? run.currentNodeId ?? '—'
+@@ -268,7 +276,7 @@ function runLines(
+     lines.push(
+       `${marker}${pad(run.status, 10)} ${pad(run.workflowId, workflowWidth)} ${pad(run.runId, idWidth)} ${pad(work, 16)} ${duration(run.durationMs)}`
+     );
+-    colors.push(index === Math.min(state.selected, runs.length - 1) ? 'inverse' : statusColor(run.status));
++    colors.push(index === selectedIndex ? 'inverse' : statusColor(run.status));
+   }
+   if (state.expanded) {
+     const run = runs[Math.min(state.selected, runs.length - 1)];
+@@ -355,8 +363,13 @@ function runtimeLines(snapshot: InspectorSnapshotV1) {
+   return { lines, colors };
+ }
+ 
+-function failureLines(snapshot: InspectorSnapshotV1, state: InspectorRenderState, width: number) {
+-  const runs = runLines(snapshot, state, width);
++function failureLines(
++  snapshot: InspectorSnapshotV1,
++  state: InspectorRenderState,
++  width: number,
++  maximumRows: number
++) {
++  const runs = runLines(snapshot, state, width, maximumRows);
+   const lines = [...runs.lines, '', 'RECENT ALERTS'];
+   const colors: (keyof typeof COLORS | undefined)[] = [...runs.colors, undefined, 'cyan'];
+   for (const alert of snapshot.alerts.slice(-20).reverse()) {
+@@ -419,14 +432,18 @@ export function renderInspectorFrame(
+   const health = snapshot.ready ? 'healthy' : snapshot.lifecycle;
+   const header = ` WOML INSPECT  ${health}  uptime ${duration(snapshot.uptimeMs)}  workflows ${snapshot.workflows.length}  active ${active}  queued ${queued}  waiting ${waiting}${state.stale ? '  STALE' : ''}`;
+   const tabs = VIEWS.map(view => view === state.view ? `[${view.toUpperCase()}]` : view).join('  ');
++  const bodyHeight = Math.max(1, height - 7);
+   let content:
+     | { lines: string[]; colors: (keyof typeof COLORS | undefined)[] };
+   if (state.showHelp) content = helpLines();
+   else if (state.view === 'overview') content = workflowLines(snapshot, state, width);
+   else if (state.view === 'triggers') content = triggerLines(snapshot, state);
+   else if (state.view === 'runtime') content = runtimeLines(snapshot);
+-  else if (state.view === 'failures') content = failureLines(snapshot, state, width);
+-  else content = runLines(snapshot, state, width);
++  else if (state.view === 'failures') {
++    content = failureLines(snapshot, state, width, Math.max(1, bodyHeight - 4));
++  } else {
++    content = runLines(snapshot, state, width, Math.max(1, bodyHeight - 1));
++  }
+   if (state.expanded && state.view === 'overview') content = eventLines(state.recentEvents);
+ 
+   const lines: string[] = [
+@@ -435,7 +452,6 @@ export function renderInspectorFrame(
+     color(truncate(tabs, width), 'cyan', colorsEnabled),
+     color('─'.repeat(width), 'cyan', colorsEnabled),
+   ];
+-  const bodyHeight = Math.max(1, height - 7);
+   for (let index = 0; index < Math.min(bodyHeight, content.lines.length); index += 1) {
+     const line = truncate(content.lines[index] ?? '', width);
+     const tone = content.colors[index];
+diff --git a/woml-cli/src/rust-executor.ts b/woml-cli/src/rust-executor.ts
+index baad4f8..2d318c1 100644
+--- a/woml-cli/src/rust-executor.ts
++++ b/woml-cli/src/rust-executor.ts
+@@ -558,7 +558,7 @@ export interface RustRuntimeObservationV1 {
+ }
+ 
+ export interface RustBackupStoreInspection {
+-  readonly storeVersion: 13 | 14 | 15 | 16 | 17;
++  readonly storeVersion: 13 | 14 | 15 | 16 | 17 | 18;
+   readonly definitionHashes: readonly string[];
+   readonly deploymentId?: string;
+   readonly activationId?: string;
+@@ -3946,7 +3946,7 @@ function backupInspection(value: unknown): RustBackupStoreInspection {
+         'runtimeLeaseExpiresAt',
+       ]
+     ) ||
+-    ![13, 14, 15, 16, 17].includes(Number(value.storeVersion)) ||
++    ![13, 14, 15, 16, 17, 18].includes(Number(value.storeVersion)) ||
+     !Array.isArray(value.definitionHashes) ||
+     value.definitionHashes.length < 1 ||
+     value.definitionHashes.length > 10_000 ||
+diff --git a/woml-cli/tests/backup-restore.test.ts b/woml-cli/tests/backup-restore.test.ts
+index 729dac2..020b82e 100644
+--- a/woml-cli/tests/backup-restore.test.ts
++++ b/woml-cli/tests/backup-restore.test.ts
+@@ -106,7 +106,7 @@ describe('Packaged backup and restore', () => {
+     const manifest = JSON.parse(backup.stdout);
+     expect(manifest).toMatchObject({
+       profile: 'woml.backup-manifest/v1',
+-      storeVersion: 17,
++      storeVersion: 18,
+       database: {
+         file: 'state.sqlite',
+         sizeBytes: expect.any(Number),
+@@ -135,7 +135,7 @@ describe('Packaged backup and restore', () => {
+       profile: 'woml.restore-result/v1',
+       backupId: manifest.backupId,
+       statePath: restoredState,
+-      storeVersion: 17,
++      storeVersion: 18,
+     });
+     const restoredRead = await invoke(root, 'test', readerPath, '--state', restoredState);
+     expect(restoredRead.exitCode, restoredRead.stderr).toBe(0);
