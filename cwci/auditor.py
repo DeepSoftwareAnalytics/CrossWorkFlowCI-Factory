@@ -2399,8 +2399,22 @@ def collect(*, publish=True):
             and int(item.get("stars", 0) or 0) < min_stars
         )
         item["is_low_star_backfill"] = is_low_star_backfill
+        _is_rust_or_slow = bool(
+            any(
+                p.endswith((".rs", "Cargo.toml", "Cargo.lock", ".java", "pom.xml", "build.gradle", "build.gradle.kts", "gradlew", ".gradle", ".kt", ".scala", ".cs", ".fs", ".csproj", ".fsproj", "CMakeLists.txt", ".cpp", ".cc", ".cxx"))
+                for p in paths_list
+            )
+            or any(
+                re.search(r"(?:^|/)(?:rust|cargo|clippy|cmake|maven|gradle)[\._-]", str(wf_k), re.I)
+                for wf_k in (item.get("workflows") or {}).keys()
+            )
+        )
+        if _is_rust_or_slow:
+            item["is_rust_or_slow_compile"] = True
         if HEAVY_GUI_ELECTRON_TRAP_RE.search(str(item.get("repository") or "")):
             item["kickoff_priority"] = 5000
+        elif _is_rust_or_slow:
+            item["kickoff_priority"] = 4500
         elif is_low_star_backfill:
             item["kickoff_priority"] = 2500
         else:
@@ -2438,6 +2452,7 @@ def collect(*, publish=True):
     rows = sorted(
         kept_rows,
         key=lambda row: (
+            1 if row.get("is_rust_or_slow_compile") else 0,
             1 if row.get("is_low_star_backfill") else 0,
             -float(row.get("priority_score", 0.0)),
             -min(row.get("fail_streak", 1), 6),

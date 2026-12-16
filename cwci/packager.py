@@ -1820,7 +1820,7 @@ _SLOW_POOL_REPO_RE = re.compile(
     r"(?:kividb|qdrant|quinn|infinity|clickhouse|stacks-core|alloy|boxlite|immich|"
     r"oxicloud|agent-browser|salvo|xerj|duckdb-rs|voltius|sdk-rust|fallow|gajae|"
     r"celeborn|gitea|maestro|cherry-studio|polars|lance|tikv|databend|risingwave|greptimedb|mautic|geoai|"
-    r"mavros|fastflowlm|nvflare|nemo|prisma/prisma|x-minecraft-launcher)",
+    r"mavros|fastflowlm|nvflare|nemo|prisma/prisma|x-minecraft-launcher|halo-dev/halo)",
     re.I,
 )
 _HEAVY_PYTHON_GPU_DEPS_RE = re.compile(
@@ -2024,13 +2024,70 @@ def _classify_repo_build_fs(bdir: Path, wrong_sha: str = "HEAD") -> tuple[bool, 
     return is_pnpm_mono, is_heavy_lang
 
 
+_ROW_SLOW_COMPILE_CACHE: dict[tuple[str, str, str], bool] = {}
+_SLOW_COMPILE_LANGS = {"rust", "c", "c++", "java", "kotlin", "scala", "c#", "f#", "haskell"}
+_SLOW_COMPILE_EXTS = (
+    ".rs", "Cargo.toml", "Cargo.lock", ".java", "pom.xml", "build.gradle", "build.gradle.kts", "gradlew", ".gradle",
+    ".kt", ".scala", ".cs", ".fs", ".csproj", ".fsproj", "CMakeLists.txt", ".cpp", ".cc", ".cxx",
+)
+
+
+def _is_rust_or_slow_compile_row(row: dict) -> bool:
+    """Strictly detect Rust / C++ / JVM / .NET tasks so fast languages (Py/TS/JS/Go/PHP/Ruby) always dispatch first."""
+    if row.get("is_rust_or_slow_compile"):
+        return True
+    repo = str(row.get("repository") or "").strip()
+    if not repo:
+        return False
+    if _is_heavy_compile_repo(repo):
+        return True
+    ck = (repo.casefold(), str(row.get("wrong") or ""), str(row.get("right") or ""))
+    cached = _ROW_SLOW_COMPILE_CACHE.get(ck)
+    if cached is not None:
+        return cached
+    is_slow = False
+    wfs = row.get("workflows") or {}
+    if isinstance(wfs, dict):
+        for wf_k, wf_p in wfs.items():
+            if re.search(r"(?:^|/)(?:rust|cargo|clippy|cmake|maven|gradle)[\._-]", str(wf_k), re.I):
+                is_slow = True
+                break
+            if wf_p and os.path.isfile(str(wf_p)):
+                try:
+                    cand = json.loads(Path(str(wf_p)).read_text(encoding="utf-8", errors="ignore"))
+                    if str(cand.get("language") or "").strip().casefold() in _SLOW_COMPILE_LANGS:
+                        is_slow = True
+                        break
+                    chg = cand.get("changed") or {}
+                    if isinstance(chg, dict) and any(str(p).endswith(_SLOW_COMPILE_EXTS) for p in chg.keys()):
+                        is_slow = True
+                        break
+                except Exception:
+                    pass
+    if not is_slow:
+        up_dir = STORE.parent / "upstream"
+        for key_str in (repo, f"https://api.github.com/repos/{repo}", repo.casefold()):
+            mp = up_dir / (hashlib.sha256(key_str.encode()).hexdigest() + ".json")
+            if mp.is_file():
+                try:
+                    md = json.loads(mp.read_text(encoding="utf-8", errors="ignore"))
+                    lg = str(md.get("language") or (md.get("data") or {}).get("language") or "").strip().casefold()
+                    if lg in _SLOW_COMPILE_LANGS:
+                        is_slow = True
+                    break
+                except Exception:
+                    pass
+    _ROW_SLOW_COMPILE_CACHE[ck] = is_slow
+    return is_slow
+
+
 def _is_slow_build_pool_row(row: dict, has_warm_sib: bool = False) -> bool:
     """Classify unbuilt tasks into Fast-Env Hard Pool (15-20m Go/Python/light-TS or Warm-Sibling) vs Slow-Env Heavy Pool."""
     repo = str(row.get("repository") or "").strip()
     if auditor.HEAVY_GUI_ELECTRON_TRAP_RE.search(repo):
         return True
-    if _LIGHT_RUST_CLI_RE.search(repo):
-        return False
+    if _is_rust_or_slow_compile_row(row):
+        return True
     is_pnpm_mono, is_heavy_lang = False, False
     has_fs_probe = False
     if row.get("wrong") and row.get("right"):
@@ -2359,6 +2416,8 @@ def _hardcore_dispatch_tier(row: dict) -> tuple[int, float]:
     row_stars = int(row.get("stars") or 0)
     if row.get("is_low_star_backfill") or (0 < row_stars < 200):
         tier += 10
+    if _is_rust_or_slow_compile_row(row):
+        tier += 100
 
     pts = (
         (60.0 if clean_env else 0.0)
@@ -2409,7 +2468,7 @@ def _load_build_ready_rows(store: Path) -> list[dict]:
     rows = _prioritize_hardcore_with_repo_diversity(_all_build_ready_rows(store))
     server = os.environ.get("CWCI_KICKOFF_SERVER")
     if not server:
-        return rows
+        return sorted(rows, key=lambda r: (1 if _is_rust_or_slow_compile_row(r) else 0))
     config = read(Path(__file__).resolve().parents[1] / "configs/jty1_near_miss_kickoff.json")
     excluded = {s.split()[0].casefold() for s in config["hard_offline_dead_ends_do_not_retry"]}
     priorities = {(x["repository"].casefold(), x["pair_prefix"]): x["priority"]
@@ -2421,7 +2480,14 @@ def _load_build_ready_rows(store: Path) -> list[dict]:
             continue
         priority = priorities.get((repo, row["wrong"][:8]))
         result.append(dict(row, kickoff_priority=priority) if priority else row)
-    return sorted(result, key=lambda row: (row.get("kickoff_priority", 1000), *_hardcore_dispatch_tier(row)))
+    return sorted(
+        result,
+        key=lambda row: (
+            1 if _is_rust_or_slow_compile_row(row) else 0,
+            max(int(row.get("kickoff_priority", 1000)), 4500) if _is_rust_or_slow_compile_row(row) else int(row.get("kickoff_priority", 1000)),
+            *_hardcore_dispatch_tier(row),
+        ),
+    )
 
 
 _proxy_probe_cache: dict[str, tuple[float, bool, str]] = {}
@@ -2670,7 +2736,10 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                 )
                 if not is_salvage and not is_shared_prio and not _has_local_src_probe and not core.repo_in_shard(row["repository"]):
                     continue
-                _hf_v2_b = os.environ.get("CWCI_HARD_FUNNEL_V2", "").strip().lower() in ("1", "true", "yes")
+                _hf_v2_b = bool(
+                    hard_policy.get("hard_funnel_v2")
+                    or os.environ.get("CWCI_HARD_FUNNEL_V2", "").strip().lower() in ("1", "true", "yes")
+                )
                 _default_min_l = "35" if _hf_v2_b else "80"
                 min_b_lines = int(os.environ.get("CWCI_MIN_BUILD_NON_TEST_LINES", _default_min_l) or 0)
                 min_b_files = int(os.environ.get("CWCI_MIN_BUILD_NON_TEST_FILES", "2") or 0)
