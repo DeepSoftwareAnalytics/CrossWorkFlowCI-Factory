@@ -1,0 +1,401 @@
+diff --git a/crates/tenferro-cpu-basic/src/buffer_pool.rs b/crates/tenferro-cpu-basic/src/buffer_pool.rs
+index 06ecb3b..4d8a13c 100644
+--- a/crates/tenferro-cpu-basic/src/buffer_pool.rs
++++ b/crates/tenferro-cpu-basic/src/buffer_pool.rs
+@@ -267,8 +267,7 @@ impl<T> TypedPool<T> {
+         if masked != 0 {
+             return Some((word_idx << 6) | (masked.trailing_zeros() as usize));
+         }
+-        for w in (word_idx + 1)..BITMAP_WORDS {
+-            let word = self.non_empty[w];
++        for (w, &word) in self.non_empty.iter().enumerate().skip(word_idx + 1) {
+             if word != 0 {
+                 return Some((w << 6) | (word.trailing_zeros() as usize));
+             }
+@@ -287,6 +286,47 @@ impl<T> TypedPool<T> {
+         Some(buf)
+     }
+ 
++    #[inline]
++    fn take_min_at_least(&mut self, idx: usize, min_cap: usize) -> Option<Vec<T>> {
++        if idx < EXACT_BUCKET_LIMIT {
++            return self.pop_from_bucket(idx);
++        }
++        let bucket = &mut self.buckets[idx];
++        if bucket.is_empty() {
++            return None;
++        }
++        if bucket.len() == 1 {
++            return if bucket[0].capacity() >= min_cap {
++                self.pop_from_bucket(idx)
++            } else {
++                None
++            };
++        }
++        // Scan from the back so equal-capacity ties reuse the most recently
++        // released buffer (LIFO hot-buffer discipline).
++        let mut best_pos: Option<(usize, usize)> = None;
++        for (pos, buf) in bucket.iter().enumerate().rev() {
++            let cap = buf.capacity();
++            if cap >= min_cap && best_pos.is_none_or(|(_, best_cap)| cap < best_cap) {
++                best_pos = Some((pos, cap));
++                if cap == min_cap {
++                    break;
++                }
++            }
++        }
++        let (pos, _) = best_pos?;
++        let buf = if pos + 1 == bucket.len() {
++            bucket.pop()?
++        } else {
++            bucket.swap_remove(pos)
++        };
++        self.count -= 1;
++        if bucket.is_empty() {
++            self.non_empty[idx >> 6] &= !(1u64 << (idx & 63));
++        }
++        Some(buf)
++    }
++
+     #[inline]
+     fn take_best_fit(&mut self, len: usize) -> Option<Vec<T>> {
+         if len == 0 || self.count == 0 {
+@@ -294,34 +334,12 @@ impl<T> TypedPool<T> {
+         }
+         let b0 = bucket_index(len);
+         if (self.non_empty[b0 >> 6] & (1u64 << (b0 & 63))) != 0 {
+-            if b0 < EXACT_BUCKET_LIMIT {
+-                return self.pop_from_bucket(b0);
+-            }
+-            let bucket = &mut self.buckets[b0];
+-            if bucket.len() == 1 && bucket[0].capacity() >= len {
+-                return self.pop_from_bucket(b0);
+-            }
+-            let mut best_pos: Option<(usize, usize)> = None;
+-            for (pos, buf) in bucket.iter().enumerate() {
+-                let cap = buf.capacity();
+-                if cap >= len && best_pos.is_none_or(|(_, best_cap)| cap < best_cap) {
+-                    best_pos = Some((pos, cap));
+-                    if cap == len {
+-                        break;
+-                    }
+-                }
+-            }
+-            if let Some((pos, _)) = best_pos {
+-                let buf = bucket.swap_remove(pos);
+-                self.count -= 1;
+-                if bucket.is_empty() {
+-                    self.non_empty[b0 >> 6] &= !(1u64 << (b0 & 63));
+-                }
++            if let Some(buf) = self.take_min_at_least(b0, len) {
+                 return Some(buf);
+             }
+         }
+         let next = self.next_non_empty_bucket(b0 + 1)?;
+-        self.pop_from_bucket(next)
++        self.take_min_at_least(next, 0)
+     }
+ 
+     #[inline]
+@@ -330,28 +348,41 @@ impl<T> TypedPool<T> {
+     }
+ 
+     fn clear(&mut self) {
+-        for w in 0..BITMAP_WORDS {
+-            let mut word = self.non_empty[w];
++        for (w, slot) in self.non_empty.iter_mut().enumerate() {
++            let mut word = *slot;
+             while word != 0 {
+                 let bit = word.trailing_zeros() as usize;
+                 self.buckets[(w << 6) | bit].clear();
+                 word &= word - 1;
+             }
+-            self.non_empty[w] = 0;
++            *slot = 0;
+         }
+         self.count = 0;
+     }
+ 
+     fn evict_one(&mut self) -> Option<usize> {
+         let idx = self.next_non_empty_bucket(0)?;
+-        let buf = self.pop_from_bucket(idx)?;
++        let bucket = &mut self.buckets[idx];
++        let (pos, _) = bucket
++            .iter()
++            .enumerate()
++            .min_by_key(|(_, buf)| buf.capacity())?;
++        let buf = if pos + 1 == bucket.len() {
++            bucket.pop()?
++        } else {
++            bucket.swap_remove(pos)
++        };
++        self.count -= 1;
++        if bucket.is_empty() {
++            self.non_empty[idx >> 6] &= !(1u64 << (idx & 63));
++        }
+         Some(buf.capacity().saturating_mul(size_of::<T>()))
+     }
+ 
+     fn smallest_candidate(&self, kind: TypedPoolKind) -> Option<(usize, TypedPoolKind)> {
+         let idx = self.next_non_empty_bucket(0)?;
+-        let buf = self.buckets[idx].last()?;
+-        Some((buf.capacity().saturating_mul(size_of::<T>()), kind))
++        let min_cap = self.buckets[idx].iter().map(Vec::capacity).min()?;
++        Some((min_cap.saturating_mul(size_of::<T>()), kind))
+     }
+ 
+     #[cfg(test)]
+@@ -362,6 +393,18 @@ impl<T> TypedPool<T> {
+             .sum()
+     }
+ 
++    #[cfg(test)]
++    fn bitmap_mismatch_count(&self) -> usize {
++        let mut mismatches = 0;
++        for (i, bucket) in self.buckets.iter().enumerate() {
++            let bit_set = ((self.non_empty[i >> 6] >> (i & 63)) & 1) != 0;
++            if bit_set != !bucket.is_empty() {
++                mismatches += 1;
++            }
++        }
++        mismatches
++    }
++
+     #[cfg(test)]
+     fn get(&self, cap: &usize) -> Option<&Vec<Vec<T>>> {
+         let idx = bucket_index(*cap);
+@@ -517,13 +560,20 @@ impl BufferPool {
+             + state.c32_pool.active_bucket_count()
+     }
+ 
+-    /// Number of retained capacity bins that hold no buffer.
++    /// Number of buckets whose `non_empty` bit disagrees with `!bucket.is_empty()`.
+     ///
+     /// Bitmask-indexed buckets clear their bit immediately on becoming empty,
+-    /// so no empty bins are ever walked during lookup.
++    /// so this is always zero when the bitmask invariant holds.
+     #[cfg(test)]
+     pub(crate) fn empty_bin_count(&self) -> usize {
+-        0
++        let state = lock_pool(&self.state);
++        state.f64_pool.bitmap_mismatch_count()
++            + state.f32_pool.bitmap_mismatch_count()
++            + state.i32_pool.bitmap_mismatch_count()
++            + state.i64_pool.bitmap_mismatch_count()
++            + state.bool_pool.bitmap_mismatch_count()
++            + state.c64_pool.bitmap_mismatch_count()
++            + state.c32_pool.bitmap_mismatch_count()
+     }
+ 
+     /// Create an empty typed buffer pool.
+diff --git a/crates/tenferro-cpu-basic/src/buffer_pool/tests.rs b/crates/tenferro-cpu-basic/src/buffer_pool/tests.rs
+index b69a562..cc317b5 100644
+--- a/crates/tenferro-cpu-basic/src/buffer_pool/tests.rs
++++ b/crates/tenferro-cpu-basic/src/buffer_pool/tests.rs
+@@ -231,6 +231,7 @@ fn zero_retention_limit_drops_released_buffers() {
+ 
+     assert!(pool.is_empty());
+     assert_eq!(pool.retained_capacity_bytes(), 0);
++    assert_eq!(pool.empty_bin_count(), 0);
+ }
+ 
+ #[test]
+@@ -629,6 +630,92 @@ fn bucket_index_is_monotonic_and_in_bounds() {
+         }
+     }
+     assert!(bucket_index(usize::MAX) < NUM_BUCKETS);
++    // Exact sub-bin boundary checks (4 linear sub-bins per power of two for cap >= 16).
++    assert_eq!(bucket_index(15), 15);
++    assert_eq!(bucket_index(16), 16);
++    assert_eq!(bucket_index(19), 16);
++    assert_eq!(bucket_index(20), 17);
++    assert_eq!(bucket_index(23), 17);
++    assert_eq!(bucket_index(24), 18);
++    assert_eq!(bucket_index(28), 19);
++    assert_eq!(bucket_index(31), 19);
++    assert_eq!(bucket_index(32), 20);
++    #[cfg(target_pointer_width = "64")]
++    assert_eq!(bucket_index(usize::MAX), 255);
++    #[cfg(target_pointer_width = "32")]
++    assert_eq!(bucket_index(usize::MAX), 127);
++}
++
++#[test]
++fn lifo_hot_reuse_within_multi_buffer_bucket() {
++    let mut pool = BufferPool::new();
++    let a = Vec::<f64>::with_capacity(64);
++    let b = Vec::<f64>::with_capacity(64);
++    let ptr_b = b.as_ptr();
++    <f64 as PoolScalar>::pool_release(&mut pool, a);
++    <f64 as PoolScalar>::pool_release(&mut pool, b);
++
++    // Most recently released buffer (`b`) must be reused first (LIFO).
++    let first = pool.acquire_with_capacity::<f64>(64);
++    assert_eq!(first.as_ptr(), ptr_b);
++    <f64 as PoolScalar>::pool_release(&mut pool, first);
++
++    let second = pool.acquire_with_capacity::<f64>(64);
++    assert_eq!(second.as_ptr(), ptr_b);
++}
++
++#[test]
++fn cross_bucket_mixed_capacity_best_fit_selects_smallest_adequate() {
++    let mut pool = BufferPool::new();
++    // 20 and 23 both map to bucket 17.
++    <f64 as PoolScalar>::pool_release(&mut pool, Vec::with_capacity(20));
++    <f64 as PoolScalar>::pool_release(&mut pool, Vec::with_capacity(23));
++
++    // Requesting 19 (bucket 16, empty) must pick 20 (smallest in bucket 17), not 23.
++    let b1 = pool.acquire_with_capacity::<f64>(19);
++    assert_eq!(b1.capacity(), 20);
++
++    // Requesting 22 then reuses the remaining 23-element buffer.
++    let b2 = pool.acquire_with_capacity::<f64>(22);
++    assert_eq!(b2.capacity(), 23);
++    assert!(pool.is_empty());
++    assert_eq!(pool.empty_bin_count(), 0);
++}
++
++#[test]
++fn within_sub_bin_eviction_drops_smallest_and_retains_larger() {
++    // 16 * 8 = 128 B, 19 * 8 = 152 B; both map to bucket 16.
++    // Under a 200 B cap, releasing 16 then 19 must evict 16 and retain 19.
++    let mut pool = BufferPool::with_max_retained_capacity_bytes(200);
++    <f64 as PoolScalar>::pool_release(&mut pool, Vec::with_capacity(16));
++    <f64 as PoolScalar>::pool_release(&mut pool, Vec::with_capacity(19));
++
++    assert_eq!(pool.len(), 1);
++    assert_eq!(pool.retained_capacity_bytes(), 19 * size_of::<f64>());
++    let reused = pool.acquire_with_capacity::<f64>(19);
++    assert_eq!(reused.capacity(), 19);
++    assert!(pool.is_empty());
++    assert_eq!(pool.empty_bin_count(), 0);
++}
++
++#[test]
++fn concurrent_checkout_and_recycle_preserves_accounting() {
++    let pool = BufferPool::new();
++    std::thread::scope(|scope| {
++        for t in 0..4usize {
++            let mut handle = pool.checkout_handle();
++            scope.spawn(move || {
++                for iter in 0..64usize {
++                    let cap = 16 + ((t * 17 + iter * 7) % 128);
++                    let mut buf = handle.acquire_with_capacity::<f64>(cap);
++                    buf.push(cap as f64);
++                    <f64 as PoolScalar>::pool_release(&mut handle, buf);
++                }
++            });
++        }
++    });
++    assert_eq!(pool.empty_bin_count(), 0);
++    assert!(pool.retained_capacity_bytes() <= pool.max_retained_capacity_bytes());
+ }
+ 
+ #[test]
+diff --git a/crates/tenferro-einsum/src/planning/tree.rs b/crates/tenferro-einsum/src/planning/tree.rs
+index 3a6cf8a..2f8b1b4 100644
+--- a/crates/tenferro-einsum/src/planning/tree.rs
++++ b/crates/tenferro-einsum/src/planning/tree.rs
+@@ -7,17 +7,14 @@ use std::mem::{size_of, size_of_val};
+ /// contraction planning (avoids SipHash `RandomState` overhead).
+ #[derive(Default)]
+ pub(crate) struct LabelHasher {
+-    hash: usize,
++    hash: u64,
+ }
+ 
+-#[cfg(target_pointer_width = "64")]
+-const LABEL_HASH_K: usize = 0x517c_c1b7_2722_0a95;
+-#[cfg(target_pointer_width = "32")]
+-const LABEL_HASH_K: usize = 0x9e37_79b9;
++const LABEL_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
+ 
+ impl LabelHasher {
+     #[inline]
+-    fn add_to_hash(&mut self, word: usize) {
++    fn add_to_hash(&mut self, word: u64) {
+         self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(LABEL_HASH_K);
+     }
+ }
+@@ -25,24 +22,25 @@ impl LabelHasher {
+ impl Hasher for LabelHasher {
+     #[inline]
+     fn finish(&self) -> u64 {
+-        self.hash as u64
++        let h = self.hash;
++        (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ (h >> 32)
+     }
+ 
+     #[inline]
+     fn write(&mut self, bytes: &[u8]) {
+         for &byte in bytes {
+-            self.add_to_hash(byte as usize);
++            self.add_to_hash(byte as u64);
+         }
+     }
+ 
+     #[inline]
+     fn write_u32(&mut self, i: u32) {
+-        self.add_to_hash(i as usize);
++        self.add_to_hash(i as u64);
+     }
+ 
+     #[inline]
+     fn write_usize(&mut self, i: usize) {
+-        self.add_to_hash(i);
++        self.add_to_hash(i as u64);
+     }
+ }
+ 
+diff --git a/crates/tenferro-einsum/src/planning/tree/tests.rs b/crates/tenferro-einsum/src/planning/tree/tests.rs
+index bf1c946..e986372 100644
+--- a/crates/tenferro-einsum/src/planning/tree/tests.rs
++++ b/crates/tenferro-einsum/src/planning/tree/tests.rs
+@@ -946,3 +946,46 @@ fn self_greedy_prefers_connected_pairs_and_breaks_ties_by_index() {
+     let pairs = optimize_self_greedy_pairs(&split, &sizes).unwrap();
+     assert_eq!(pairs, vec![(0, 1), (2, 3), (4, 5)]);
+ }
++
++#[test]
++fn self_greedy_handles_sparse_and_repeated_u32_labels_deterministically() {
++    use crate::EinsumOps;
++    use tenferro_cpu::CpuEngine;
++    use tenferro_tensor::Tensor;
++
++    // Sparse high-bit u32 labels (including u32::MAX and k << 16) plus repeated
++    // diagonal label in operand 0.
++    let a_lbl = 1u32 << 16;
++    let b_lbl = 2u32 << 16;
++    let c_lbl = 3u32 << 16;
++    let d_lbl = u32::MAX;
++    let subs = Subscripts::new(
++        &[&[a_lbl, a_lbl, b_lbl], &[b_lbl, c_lbl], &[c_lbl, d_lbl]],
++        &[a_lbl, d_lbl],
++    );
++    let shapes: [&[usize]; 3] = [&[2, 2, 3], &[3, 4], &[4, 2]];
++    let tree1 = ContractionTree::optimize(&subs, &shapes).unwrap();
++    let tree2 = ContractionTree::optimize(&subs, &shapes).unwrap();
++    assert_eq!(tree1.step_count(), 2);
++    for step in 0..tree1.step_count() {
++        assert_eq!(tree1.step_pair(step), tree2.step_pair(step));
++    }
++
++    // Verify numerical parity with dense 0..4 labels.
++    let sparse_spec = crate::EinsumSubscripts::new(
++        &[&[a_lbl, a_lbl, b_lbl], &[b_lbl, c_lbl], &[c_lbl, d_lbl]],
++        &[a_lbl, d_lbl],
++    );
++    let dense_spec = crate::EinsumSubscripts::new(&[&[0, 0, 1], &[1, 2], &[2, 3]], &[0, 3]);
++    let t0 =
++        Tensor::from_vec_col_major(vec![2, 2, 3], (1..=12).map(|v| v as f64).collect()).unwrap();
++    let t1 = Tensor::from_vec_col_major(vec![3, 4], (1..=12).map(|v| v as f64).collect()).unwrap();
++    let t2 = Tensor::from_vec_col_major(vec![4, 2], (1..=8).map(|v| v as f64).collect()).unwrap();
++    let mut backend = CpuEngine::new(tenferro_cpu::Pool::builder().threads(1).build().unwrap());
++    let sparse_out = [&t0, &t1, &t2].einsum(&sparse_spec, &mut backend).unwrap();
++    let dense_out = [&t0, &t1, &t2].einsum(&dense_spec, &mut backend).unwrap();
++    assert_eq!(
++        sparse_out.as_slice::<f64>().unwrap(),
++        dense_out.as_slice::<f64>().unwrap()
++    );
++}

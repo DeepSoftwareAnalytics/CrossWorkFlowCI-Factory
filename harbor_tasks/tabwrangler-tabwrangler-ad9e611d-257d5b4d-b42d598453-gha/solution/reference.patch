@@ -1,0 +1,425 @@
+diff --git a/app/js/LockTab/LockTab.tsx b/app/js/LockTab/LockTab.tsx
+index f899f4a..cd6703c 100644
+--- a/app/js/LockTab/LockTab.tsx
++++ b/app/js/LockTab/LockTab.tsx
+@@ -6,7 +6,9 @@ import { Dropdown } from "react-bootstrap";
+ import MinimumTabsBadge from "./MinimumTabsBadge";
+ import WindowCard from "./WindowCard";
+ import cx from "classnames";
++import { isWithinActiveHours } from "../activeHours";
+ import { useGetTabLockStatus } from "../useTabLockStatus";
++import useSetting from "../useSetting";
+ import { useStorageSyncQuery } from "../storage";
+ import useTabGroupsQuery from "../api/useTabGroupsQuery";
+ import useTabTimesQuery from "../api/useTabTimesQuery";
+@@ -242,9 +244,11 @@ export default function LockTab({ collapsedGroupIds, setCollapsedGroupIds }: Loc
+     lastSelectedTabRef.current = tab;
+   }
+ 
+-  const minTabs = settings.get("minTabs");
+-  const minTabsStrategy = settings.get("minTabsStrategy");
++  const minTabs = useSetting("minTabs");
++  const minTabsStrategy = useSetting("minTabsStrategy");
+   const showMinTabsBadge = minTabsStrategy === "allWindows";
++  const activeHours = useSetting("activeHours");
++  const outsideActiveHours = !isWithinActiveHours(now, activeHours);
+ 
+   return (
+     <div className="tab-pane active">
+@@ -326,6 +330,7 @@ export default function LockTab({ collapsedGroupIds, setCollapsedGroupIds }: Loc
+               isLocked={lockedWindowIds.has(windowId)}
+               isLastFocused={lastFocusedWindowQuery.data?.id === windowId}
+               key={windowId}
++              outsideActiveHours={outsideActiveHours}
+               windowId={windowId}
+               tabGroupsById={tabGroupsById}
+               tabs={tabs}
+diff --git a/app/js/LockTab/OpenTabRow.tsx b/app/js/LockTab/OpenTabRow.tsx
+index 786fc17..aeff8af 100644
+--- a/app/js/LockTab/OpenTabRow.tsx
++++ b/app/js/LockTab/OpenTabRow.tsx
+@@ -3,12 +3,12 @@ import { Button, OverlayTrigger, Tooltip } from "react-bootstrap";
+ import type { TabCondition, TabRule } from "../tabRules";
+ import TabGroupIndicator, { getTabGroupColor } from "./TabGroupIndicator";
+ import { type TabRowHandle, animateRowHeight, fadeIn, rotateChevron } from "./rowAnimations";
+-import { inactiveMs, isWithinActiveHours } from "../activeHours";
+ import { useContext, useImperativeHandle, useRef } from "react";
+ import TabFavicon from "../TabFavicon";
+ import type { TabLockStatus } from "../tabUtil";
+ import { UseNowContext } from "./LockTab";
+ import cx from "classnames";
++import { inactiveMs } from "../activeHours";
+ import settings from "../settings";
+ import { shouldFreezeActiveTabTimer } from "../tabUtil";
+ import usePauseTimesQuery from "../api/usePauseTimesQuery";
+@@ -19,6 +19,7 @@ import useTabLockStatus from "../useTabLockStatus";
+ interface OpenTabRowProps {
+   isFirstInGroup?: boolean;
+   isInLastFocusedWindow?: boolean;
++  outsideActiveHours: boolean;
+   tab: chrome.tabs.Tab;
+   tabGroup?: chrome.tabGroups.TabGroup;
+   tabTime: number | undefined;
+@@ -38,6 +39,7 @@ interface OpenTabRowProps {
+ export default function OpenTabRow({
+   isFirstInGroup = false,
+   isInLastFocusedWindow = false,
++  outsideActiveHours,
+   tab,
+   tabGroup,
+   tabTime: tabTimeProp,
+@@ -55,18 +57,22 @@ export default function OpenTabRow({
+   const now = useContext(UseNowContext);
+   const tabTime = tabTimeProp ?? now;
+   const paused = syncPersistData?.paused;
++
+   // Only use `pausedAt` while paused because unpausing from another browser does not remove it here
+   const pausedAt = paused ? pauseTimes?.pausedAt : null;
+   const idleAt = pauseTimes?.idleAt;
+   const clockCheckedAt = pauseTimes?.clockCheckedAt;
+-  const outsideActiveHours = !isWithinActiveHours(now, activeHours);
++
+   // Timers do not count down while paused or idle, so show them as they were when that began. Tab
+-  // times exclude time outside active hours only up to `clockCheckedAt`, so leave out the rest.
+-  const timersPausedAt =
+-    pausedAt ??
+-    idleAt ??
+-    (clockCheckedAt == null ? now : now - inactiveMs(clockCheckedAt, now, activeHours));
+-  const timerNow = Math.max(timersPausedAt, tabTime);
++  // times exclude time outside active hours only up to `clockCheckedAt`, so leave out the rest
++  // until then, as `excludeInactiveHours` will.
++  const timersPausedAt = pausedAt ?? idleAt ?? now;
++  const timerNow = Math.max(
++    clockCheckedAt == null
++      ? timersPausedAt
++      : timersPausedAt - inactiveMs(Math.max(tabTime, clockCheckedAt), timersPausedAt, activeHours),
++    tabTime,
++  );
+   const staleAfterMs = settings.stayOpen(tab);
+   const cutOff = timerNow - staleAfterMs;
+   const timeRemaining = -1 * Math.round((cutOff - tabTime) / 1000);
+diff --git a/app/js/LockTab/WindowCard.tsx b/app/js/LockTab/WindowCard.tsx
+index 889348e..663112b 100644
+--- a/app/js/LockTab/WindowCard.tsx
++++ b/app/js/LockTab/WindowCard.tsx
+@@ -16,6 +16,7 @@ interface WindowCardProps {
+   isCurrent: boolean;
+   isLocked: boolean;
+   isLastFocused: boolean;
++  outsideActiveHours: boolean;
+   windowId: number;
+   tabGroupsById: Map<number, chrome.tabGroups.TabGroup>;
+   tabs: chrome.tabs.Tab[];
+@@ -36,6 +37,7 @@ export default function WindowCard({
+   isCurrent,
+   isLocked,
+   isLastFocused,
++  outsideActiveHours,
+   windowId,
+   tabGroupsById,
+   tabs,
+@@ -115,6 +117,7 @@ export default function WindowCard({
+             isFirstInGroup={groupId != null && isFirstInGroup}
+             isInLastFocusedWindow={isLastFocused}
+             key={tab.id}
++            outsideActiveHours={outsideActiveHours}
+             ref={(handle) => {
+               if (tab.id == null) return;
+               if (handle == null) tabRowRefs.current.delete(tab.id);
+diff --git a/app/js/OptionsTab/ActiveHours.tsx b/app/js/OptionsTab/ActiveHours.tsx
+index 829f51c..8f6f848 100644
+--- a/app/js/OptionsTab/ActiveHours.tsx
++++ b/app/js/OptionsTab/ActiveHours.tsx
+@@ -45,8 +45,13 @@ export default function ActiveHours({ onSaveSetting }: { onSaveSetting: SaveSett
+       <div className="d-flex gap-2 mt-2">
+         {daysOfWeek.map((dayOfWeek) => {
+           const pressed = activeHours.some((w) => w.dayOfWeek === dayOfWeek);
++          const title = chrome.i18n.getMessage(
++            "options_activeHours_toggleDayLabel",
++            formatDayOfWeek(dayOfWeek, "long"),
++          );
+           return (
+             <button
++              aria-label={title}
+               aria-pressed={pressed}
+               className={cx("btn btn-sm rounded-circle p-0", {
+                 "btn-outline-secondary": !pressed,
+@@ -55,10 +60,7 @@ export default function ActiveHours({ onSaveSetting }: { onSaveSetting: SaveSett
+               key={dayOfWeek}
+               onClick={() => saveWindow(dayOfWeek, pressed ? null : ALL_DAY)}
+               style={{ height: "2rem", width: "2rem" }}
+-              title={chrome.i18n.getMessage(
+-                "options_activeHours_toggleDayLabel",
+-                formatDayOfWeek(dayOfWeek, "long"),
+-              )}
++              title={title}
+               type="button"
+             >
+               {formatDayOfWeek(dayOfWeek, "narrow")}
+diff --git a/app/js/OptionsTab/OptionsTab.tsx b/app/js/OptionsTab/OptionsTab.tsx
+index 29ef29f..103fff5 100644
+--- a/app/js/OptionsTab/OptionsTab.tsx
++++ b/app/js/OptionsTab/OptionsTab.tsx
+@@ -173,20 +173,6 @@ export default function OptionsTab() {
+               </Button>
+             </ButtonGroup>
+           </div>
+-          <div className="form-check form-switch mb-1">
+-            <input
+-              className="form-check-input"
+-              defaultChecked={settings.get("showBadgeCount")}
+-              id="showBadgeCount"
+-              name="showBadgeCount"
+-              onChange={handleSettingsChange}
+-              role="switch"
+-              type="checkbox"
+-            />
+-            <label className="form-check-label" htmlFor="showBadgeCount">
+-              {chrome.i18n.getMessage("options_option_showBadgeCount_label")}
+-            </label>
+-          </div>
+           <div className="form-check form-switch mb-3">
+             <input
+               className="form-check-input"
+@@ -262,7 +248,7 @@ export default function OptionsTab() {
+           <PauseWhenIdleOption onSaveSetting={saveSetting} />
+         </form>
+         <ActiveHours onSaveSetting={saveSetting} />
+-        <h5 className="mt-3">Tab Corral</h5>
++        <h5 className="mt-3">{chrome.i18n.getMessage("tabCorral_name")}</h5>
+         <form>
+           <label className="form-label" htmlFor="maxTabs">
+             <strong>{chrome.i18n.getMessage("options_option_rememberTabs_label")}</strong>
+@@ -310,7 +296,21 @@ export default function OptionsTab() {
+               </div>
+             </div>
+           )}
+-          <div className="form-check form-switch mb-3 mt-2">
++          <div className="form-check form-switch mb-1 mt-2">
++            <input
++              className="form-check-input"
++              defaultChecked={settings.get("showBadgeCount")}
++              id="showBadgeCount"
++              name="showBadgeCount"
++              onChange={handleSettingsChange}
++              role="switch"
++              type="checkbox"
++            />
++            <label className="form-check-label" htmlFor="showBadgeCount">
++              {chrome.i18n.getMessage("options_option_showBadgeCount_label")}
++            </label>
++          </div>
++          <div className="form-check form-switch mb-3">
+             <input
+               className="form-check-input"
+               defaultChecked={settings.get("purgeClosedTabs")}
+diff --git a/app/js/PauseButton.tsx b/app/js/PauseButton.tsx
+index 2d69dec..5bd338c 100644
+--- a/app/js/PauseButton.tsx
++++ b/app/js/PauseButton.tsx
+@@ -21,8 +21,9 @@ export default function PauseButton() {
+     pausedMutation.mutate(false);
+   }
+ 
+-  // Outside active hours the schedule pauses Tab Wrangler, and only editing it resumes early.
+-  if (!activeHoursState.active) {
++  // Outside active hours the schedule pauses Tab Wrangler, and only editing it resumes early. A
++  // manual pause outlasts active hours, so it keeps its own Resume button.
++  if (!activeHoursState.active && !storageSyncPersistData?.paused) {
+     // A disabled button gets no pointer events, so the wrapper shows the tooltip.
+     return (
+       <OverlayTrigger
+diff --git a/app/js/activeHours.test.ts b/app/js/activeHours.test.ts
+index a13fe30..7a11a34 100644
+--- a/app/js/activeHours.test.ts
++++ b/app/js/activeHours.test.ts
+@@ -10,9 +10,6 @@ import {
+   setActiveWindow,
+ } from "./activeHours";
+ 
+-// US Eastern time has DST changes on March 8 and November 1, 2026.
+-process.env.TZ = "America/New_York";
+-
+ const HOUR_MS = 60 * 60 * 1000;
+ 
+ function at(isoLocal: string): number {
+diff --git a/app/js/storage.test.ts b/app/js/storage.test.ts
+index eb04721..8c5442d 100644
+--- a/app/js/storage.test.ts
++++ b/app/js/storage.test.ts
+@@ -89,7 +89,6 @@ describe("excludeTimeOutsideActiveHours", () => {
+   const tabTime = fridayCheckAt - HOUR_MS;
+ 
+   beforeEach(() => {
+-    process.env.TZ = "America/New_York";
+     settings.stayOpen = jest.fn(() => 7 * 24 * HOUR_MS);
+     settings.cache.activeHours = ([1, 2, 3, 4, 5] as DayOfWeek[]).map((dayOfWeek) => ({
+       dayOfWeek,
+@@ -195,6 +194,21 @@ describe("excludeTimeOutsideActiveHours", () => {
+     expect(tabTimes["1"]).toBe(tabTime + 60_000);
+   });
+ 
++  test("shifts tab times kept by persist key so a browser restart keeps the exclusion", async () => {
++    await chrome.storage.local.set({
++      clockCheckedAt: fridayCheckAt,
++      idleAt: saturdayAt,
++      tabTimes: { "1": tabTime },
++      tabTimesByPersistKey: { "https://example.com/": tabTime },
++    });
++    jest.spyOn(Date, "now").mockReturnValue(saturdayAt + 5_000);
++
++    await excludeTimeOutsideActiveHours();
++
++    const { tabTimesByPersistKey } = await chrome.storage.local.get("tabTimesByPersistKey");
++    expect(tabTimesByPersistKey["https://example.com/"]).toBe(tabTime + (saturdayAt - fridayEndAt));
++  });
++
+   test("excludes the time before a pause, which excludes the rest", async () => {
+     await chrome.storage.local.set({ clockCheckedAt: fridayCheckAt, tabTimes: { "1": tabTime } });
+     jest.spyOn(Date, "now").mockReturnValue(saturdayAt);
+diff --git a/app/js/storage.ts b/app/js/storage.ts
+index d2a8c19..21b9d0d 100644
+--- a/app/js/storage.ts
++++ b/app/js/storage.ts
+@@ -184,11 +184,24 @@ function shiftTabTimesForActiveHours(
+       return;
+     }
+ 
+-    const { tabTimes } = await chrome.storage.local.get<{ tabTimes: TabTimes }>({ tabTimes: {} });
+-    const nextTabTimes: TabTimes = {};
+-    for (const [tabId, tabTime] of Object.entries(tabTimes))
+-      nextTabTimes[tabId] = excludeInactiveHours(tabTime, now, clock, paused, activeHours);
+-    await chrome.storage.local.set({ clockCheckedAt: now, tabTimes: nextTabTimes });
++    // Shift the times kept by persist key too: they are only refreshed while Tab Wrangler runs, and
++    // a browser restart measures them from the new `clockCheckedAt`.
++    const { tabTimes, tabTimesByPersistKey } = await chrome.storage.local.get<{
++      tabTimes: TabTimes;
++      tabTimesByPersistKey: { [key: string]: number };
++    }>({ tabTimes: {}, tabTimesByPersistKey: {} });
++    const shift = (times: { [key: string]: number }) =>
++      Object.fromEntries(
++        Object.entries(times).map(([key, time]) => [
++          key,
++          excludeInactiveHours(time, now, clock, paused, activeHours),
++        ]),
++      );
++    await chrome.storage.local.set({
++      clockCheckedAt: now,
++      tabTimes: shift(tabTimes),
++      tabTimesByPersistKey: shift(tabTimesByPersistKey),
++    });
+   });
+ }
+ 
+diff --git a/app/js/useActiveHoursState.test.ts b/app/js/useActiveHoursState.test.ts
+new file mode 100644
+index 0000000..a874d1d
+--- /dev/null
++++ b/app/js/useActiveHoursState.test.ts
+@@ -0,0 +1,45 @@
++import { act, renderHook } from "@testing-library/react";
++import { type DayOfWeek } from "./activeHours";
++import useActiveHoursState from "./useActiveHoursState";
++
++const mockSettings: Record<string, unknown> = {};
++jest.mock("./useSetting", () => (key: string) => mockSettings[key]);
++
++const MINUTE_MS = 60 * 1000;
++
++beforeEach(() => {
++  jest.useFakeTimers();
++  mockSettings.activeHours = ([1, 2, 3, 4, 5] as DayOfWeek[]).map((dayOfWeek) => ({
++    dayOfWeek,
++    startMinute: 9 * 60,
++    endMinute: 17 * 60,
++  }));
++});
++
++afterEach(() => {
++  jest.useRealTimers();
++});
++
++describe("useActiveHoursState", () => {
++  test("changes when active hours end", () => {
++    jest.setSystemTime(new Date("2026-10-07T16:00"));
++    const { result } = renderHook(() => useActiveHoursState());
++    expect(result.current.active).toBe(true);
++
++    act(() => jest.advanceTimersByTime(60 * MINUTE_MS));
++    expect(result.current.active).toBe(false);
++  });
++
++  test("still changes when its timer fires early because the clock was set back", () => {
++    jest.setSystemTime(new Date("2026-10-07T16:00"));
++    const { result } = renderHook(() => useActiveHoursState());
++    act(() => jest.advanceTimersByTime(0));
++
++    jest.setSystemTime(new Date("2026-10-07T15:59"));
++    act(() => jest.advanceTimersByTime(60 * MINUTE_MS));
++    expect(result.current.active).toBe(true);
++
++    act(() => jest.advanceTimersByTime(MINUTE_MS));
++    expect(result.current.active).toBe(false);
++  });
++});
+diff --git a/app/js/useActiveHoursState.ts b/app/js/useActiveHoursState.ts
+index 5bbe82d..99310a8 100644
+--- a/app/js/useActiveHoursState.ts
++++ b/app/js/useActiveHoursState.ts
+@@ -10,16 +10,22 @@ export default function useActiveHoursState(): ActiveHoursState & { now: number
+   const [now, setNow] = useState(() => Date.now());
+   const state = getActiveHoursState(now, activeHours);
+ 
++  // `now` is stale when the schedule changes, so refresh it right away.
+   useEffect(() => {
+-    function refresh() {
+-      setNow(Date.now());
+-    }
+-    // `now` is stale when the schedule changes, so refresh it right away too.
+-    const timeouts = [window.setTimeout(refresh, 0)];
+-    if (state.nextChangeAt != null)
+-      timeouts.push(window.setTimeout(refresh, state.nextChangeAt - Date.now()));
+-    return () => timeouts.forEach((timeout) => window.clearTimeout(timeout));
+-  }, [activeHours, state.nextChangeAt]);
++    const timeout = window.setTimeout(() => setNow(Date.now()), 0);
++    return () => window.clearTimeout(timeout);
++  }, [activeHours]);
++
++  // Re-armed after every refresh because a timer can fire before `nextChangeAt` by the wall clock,
++  // like when the clock is set back, and refreshing then changes nothing else.
++  useEffect(() => {
++    if (state.nextChangeAt == null) return undefined;
++    const timeout = window.setTimeout(
++      () => setNow(Date.now()),
++      Math.max(0, state.nextChangeAt - Date.now()),
++    );
++    return () => window.clearTimeout(timeout);
++  }, [now, state.nextChangeAt]);
+ 
+   return { ...state, now };
+ }
+diff --git a/jest.config.js b/jest.config.js
+index ee961a4..55a2e65 100644
+--- a/jest.config.js
++++ b/jest.config.js
+@@ -22,6 +22,9 @@ module.exports = {
+     "^lodash-es$": "lodash",
+   },
+ 
++  // A path to a module which exports an async function that is triggered once before all test suites
++  globalSetup: "./jest.globalSetup.js",
++
+   // A preset that is used as a base for Jest's configuration
+   preset: "ts-jest",
+ 
+diff --git a/jest.globalSetup.js b/jest.globalSetup.js
+new file mode 100644
+index 0000000..9a07f01
+--- /dev/null
++++ b/jest.globalSetup.js
+@@ -0,0 +1,5 @@
++// Test files get a copy of `process.env`, so setting `TZ` in one does not change the time zone.
++// Tests use US Eastern time for its DST changes.
++module.exports = () => {
++  process.env.TZ = "America/New_York";
++};
