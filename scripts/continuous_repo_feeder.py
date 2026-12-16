@@ -30,9 +30,9 @@ from cwci import auditor, core, miner, packager
 
 STATE_205 = Path("/var/tmp/huangy956-cwci-state")
 FEEDER_STATE_P = STATE_205 / "repo_feeder_cursor.json"
-MIN_ZERO_COV = 1200
+MIN_ZERO_COV = 2200
 MIN_ZERO_COV_205 = 2600
-MIN_GE80_ZERO_COV = 600
+MIN_GE80_ZERO_COV = 1200
 POLL_SEC = 15
 
 STAR_BUCKETS = [
@@ -238,15 +238,64 @@ def _ge100_new_langs_and_100_199_queries(pushed_cutoff: str) -> list[tuple[str, 
     return queries
 
 
+def _ge50_199_deep_orthogonal_queries(pushed_cutoff: str) -> list[tuple[str, str, str, int]]:
+    """Deep zero-truncation 50..199* discovery matrix (~35,000+ active fast-CI repos):
+    1) Exact 1-star slices (199..50) x 7 core/mainstream fast languages across pages 1..5 (desc) + 1..2 (asc);
+    2) 6-day pushed:start..end subwindows across 0..90d x 50..199* bands x 14 fast languages.
+    """
+    queries: list[tuple[str, str, str, int]] = []
+    exact_langs = [
+        ("Python", "size:100..350000"),
+        ("TypeScript", "size:100..350000"),
+        ("Go", "size:100..350000"),
+        ("JavaScript", "size:100..350000"),
+        ("Rust", "size:100..32000"),
+        ("Ruby", "size:100..280000"),
+        ("PHP", "size:100..280000"),
+    ]
+    # 1) Exact 1-star x language sweep (zero 1000-item truncation!)
+    for pg, od in ((1, "desc"), (2, "desc"), (3, "desc"), (4, "desc"), (5, "desc"), (1, "asc"), (2, "asc")):
+        for s in range(199, 49, -1):
+            for lg, sz_q in exact_langs:
+                q = f'language:"{lg}" stars:{s}..{s} {sz_q} fork:false archived:false is:public pushed:>={pushed_cutoff}'
+                queries.append((q, "updated", od, pg))
+
+    # 2) 6-day pushed subwindows across 0..90d for 50..199* across all 14 fast languages
+    today = datetime.now(timezone.utc).date()
+    pushed_windows: list[str] = []
+    end_d = today
+    floor_d = today - timedelta(days=89)
+    while end_d >= floor_d:
+        start_d = max(floor_d, end_d - timedelta(days=5))
+        pushed_windows.append(f"pushed:{start_d.isoformat()}..{end_d.isoformat()}")
+        end_d = start_d - timedelta(days=1)
+    sub_langs = exact_langs + [
+        ("Elixir", "size:100..250000"),
+        ("Vue", "size:100..250000"),
+        ("Svelte", "size:100..250000"),
+        ("Astro", "size:100..250000"),
+        ("HCL", "size:100..250000"),
+        ("Shell", "size:100..250000"),
+        ("Lua", "size:100..250000"),
+    ]
+    for pg in (1, 2, 3, 4):
+        for pw in pushed_windows:
+            for st in ("140..199", "100..139", "70..99", "50..69"):
+                for lg, sz_q in sub_langs:
+                    q = f'language:"{lg}" stars:{st} {sz_q} fork:false archived:false is:public {pw}'
+                    queries.append((q, "updated", "desc", pg))
+    return queries
+
+
 def _ge200_untouched_fast_queries(pushed_cutoff: str) -> list[tuple[str, str, str, int]]:
-    """Fresh >=200* fast-CI queries across untouched light-Rust/polyglot ecosystems & today's active PR pushes."""
+    """Fresh >=50* fast-CI queries across untouched light-Rust/polyglot ecosystems & today's active PR pushes."""
     queries: list[tuple[str, str, str, int]] = []
     recent_2d = (datetime.now(timezone.utc).date() - timedelta(days=2)).isoformat()
     star_slices = [
-        "100..149", "150..199", "200..249", "250..319", "320..419", "420..579", "580..849",
+        "50..74", "75..99", "100..149", "150..199", "200..249", "250..319", "320..419", "420..579", "580..849",
         "850..1399", "1400..2799", "2800..7999", "8000..350000",
     ]
-    # 1) Untouched fast/light languages (including light Rust <=35MB!) across >=100*
+    # 1) Untouched fast/light languages (including light Rust <=32MB!) across >=50*
     untouched_langs = [
         ("Rust", "size:100..32000"),
         ("Ruby", "size:100..280000"),
@@ -267,13 +316,13 @@ def _ge200_untouched_fast_queries(pushed_cutoff: str) -> list[tuple[str, str, st
             for st in star_slices:
                 q = f'language:"{lg}" stars:{st} {sz_q} fork:false archived:false is:public pushed:>={pushed_cutoff}'
                 queries.append((q, "updated", "desc", pg))
-    # 2) Topic-orthogonal >=100* fast repos
-    for pg in (1, 2):
+    # 2) Topic-orthogonal >=50* fast repos
+    for pg in (1, 2, 3):
         for tp in FAST_TOPICS:
-            for st in ("100..199", "200..499", "500..1999", "2000..350000"):
+            for st in ("50..99", "100..199", "200..499", "500..1999", "2000..350000"):
                 q = f"topic:{tp} stars:{st} size:100..280000 fork:false archived:false is:public pushed:>={pushed_cutoff}"
                 queries.append((q, "updated", "desc", pg))
-    # 3) Last-48h freshly pushed >=100* core fast repos
+    # 3) Last-48h freshly pushed >=50* core fast repos
     for pg in (1, 2, 3, 4, 5):
         for lg in FAST_LANGS:
             for st in star_slices:
@@ -285,8 +334,9 @@ def _ge200_untouched_fast_queries(pushed_cutoff: str) -> list[tuple[str, str, st
 def build_all_queries() -> list[tuple[str, str, str, int]]:
     pushed_cutoff = (datetime.now(timezone.utc).date() - timedelta(days=90)).isoformat()
     out: list[tuple[str, str, str, int]] = []
-    # Strictly >=100* across every single phase (matching policy.json minimum_stars=100)!
+    # Strictly >=50* across every single phase (matching policy.json minimum_stars=50)!
     out.extend(_ge100_new_langs_and_100_199_queries(pushed_cutoff))
+    out.extend(_ge50_199_deep_orthogonal_queries(pushed_cutoff))
     out.extend(_ge200_untouched_fast_queries(pushed_cutoff))
     out.extend(_ge200_pushed_subwindow_queries())
     out.extend(_ge200_orthogonal_queries(pushed_cutoff))
@@ -704,7 +754,7 @@ print(json.dumps({"added": len(add_names), "total": len(d["repos"]), "skip": ski
             max_pg = dict(list(max_pg.items())[-12000:])
         fstate["max_pg"] = max_pg
         FEEDER_STATE_P.write_text(json.dumps(fstate))
-    print(f"[repofeeder {ts}] ok_queries={ok_cnt}/{batch_size} net_topped_up +{net_205} (205 Shard 0/2) and +{net_236} (236 Shard 1/2) >=100* fast repos!", flush=True)
+    print(f"[repofeeder {ts}] ok_queries={ok_cnt}/{batch_size} net_topped_up +{net_205} (205 Shard 0/2) and +{net_236} (236 Shard 1/2) >=50* fast repos!", flush=True)
 
 
 def main() -> None:
