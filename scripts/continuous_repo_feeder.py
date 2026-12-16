@@ -191,7 +191,7 @@ def _orthogonal_infinite_fast_queries(pushed_cutoff: str) -> list[tuple[str, str
     ]
     size_bands = ["size:250..2500", "size:2501..18000", "size:100..249", "size:18001..180000"]
     star_bands = [
-        "120..499", "60..119", "35..59", "22..34", "15..21", "10..14", "500..3000",
+        "10..14", "15..21", "22..34", "35..59", "60..119", "120..499", "500..3000",
     ]
     for pg in (1, 2, 3, 4, 5):
         for st in star_bands:
