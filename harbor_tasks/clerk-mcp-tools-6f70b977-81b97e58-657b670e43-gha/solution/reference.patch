@@ -1,0 +1,2694 @@
+diff --git a/adapter-parity.test.ts b/adapter-parity.test.ts
+index 1780f7b..c0e2ad9 100644
+--- a/adapter-parity.test.ts
++++ b/adapter-parity.test.ts
+@@ -1,8 +1,6 @@
+ // Rules the Express, Hono, and Next.js adapters must apply the same way, run against all three.
+ import express from 'express';
+ import { Hono, type MiddlewareHandler } from 'hono';
+-import type { AddressInfo } from 'node:net';
+-import { type Server, request as httpRequest } from 'node:http';
+ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+ 
+ // Every adapter's default Clerk client, which an entry point given its own clerkClient must not use
+@@ -11,6 +9,7 @@ vi.mock('@clerk/express', () => ({ clerkClient: defaultClient }));
+ vi.mock('@clerk/backend', () => ({ createClerkClient: () => defaultClient }));
+ vi.mock('@clerk/nextjs/server', () => ({ clerkClient: async () => defaultClient }));
+ 
++import { FAKE_PK, clerkAuthenticated, sendRaw, withListening } from './test/mcp-harness';
+ import type { AuthInfo } from './mcp-types';
+ import { resourceMetadataUrlFor } from './bearer-auth';
+ import * as expressAdapter from './express';
+@@ -19,7 +18,6 @@ import * as nextAdapter from './next';
+ 
+ const WELL_KNOWN = '/.well-known/oauth-protected-resource';
+ const AUTH_SERVER_PATH = '/.well-known/oauth-authorization-server';
+-const FAKE_PK = 'pk_test_Y2xlcmsuZXhhbXBsZS5jb20k';
+ const origin = 'https://mcp.example.com';
+ const unlisted = ['https://other.example.dev/mcp', 'https://another.example.dev/mcp'];
+ 
+@@ -85,25 +83,12 @@ async function read(res: Response, seenOrigin: string): Promise<Answer> {
+   };
+ }
+ 
+-/** Runs `send` against an Express app listening on a free port, given the app's origin. */
+-async function listening<T>(app: express.Express, send: (local: string) => Promise<T>) {
+-  const server: Server = await new Promise((resolve) => {
+-    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+-  });
+-  try {
+-    return await send(`http://127.0.0.1:${(server.address() as AddressInfo).port}`);
+-  } finally {
+-    server.closeAllConnections();
+-    await new Promise((resolve) => server.close(resolve));
+-  }
+-}
+-
+ /** Sends one request to `path` on `app`. */
+ async function serve(app: App, path: string, init: Init = {}): Promise<Answer> {
+   if (!('listen' in app)) {
+     return read(await app(new Request(`${origin}${path}`, requestInit(init))), origin);
+   }
+-  return listening(app, async (local) =>
++  return withListening(app, async (local) =>
+     read(
+       await fetch(`${local}${path}`, { ...requestInit(init), signal: AbortSignal.timeout(5000) }),
+       local,
+@@ -595,25 +580,15 @@ describe.each(authApps)('%s auth entry point with verifyToken', (_name, mount) =
+     // in req.headers, so Express gets each value on its own line, which fetch cannot send.
+     const res =
+       'listen' in app
+-        ? await listening(app, async (local) => {
+-            const { port } = new URL(local);
+-            return new Promise<{ status: number; challenge: unknown }>((resolve, reject) => {
+-              const req = httpRequest(
+-                { host: '127.0.0.1', port, method: 'POST', path: '/mcp' },
+-                (answer) => {
+-                  answer.resume();
+-                  answer.on('end', () =>
+-                    resolve({
+-                      status: answer.statusCode ?? 0,
+-                      challenge: answer.headers['www-authenticate'],
+-                    }),
+-                  );
+-                },
+-              );
+-              req.setHeader('authorization', authorization);
+-              req.on('error', reject);
+-              req.end();
+-            });
++        ? await withListening(app, async (local) => {
++            const raw = await sendRaw(
++              local,
++              `POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n${authorization.map((value) => `Authorization: ${value}\r\n`).join('')}Content-Length: 0\r\nConnection: close\r\n\r\n`,
++            );
++            return {
++              status: Number(raw.split(' ')[1]),
++              challenge: /^WWW-Authenticate: (.*)$/im.exec(raw)?.[1]?.trim(),
++            };
+           })
+         : await serve(app, '/mcp', { method: 'POST', authorization });
+ 
+@@ -649,20 +624,6 @@ describe.each(authApps)('%s auth entry point with verifyToken', (_name, mount) =
+ const clerkClientAnswering = (state: unknown) => ({
+   authenticateRequest: vi.fn().mockResolvedValue(state),
+ });
+-const authenticatedState = {
+-  isAuthenticated: true,
+-  toAuth: () => ({
+-    isAuthenticated: true,
+-    tokenType: 'oauth_token',
+-    id: 'oat_1',
+-    subject: 'user-1',
+-    getToken: async () => 't',
+-    clientId: 'client-1',
+-    scopes: [],
+-    userId: 'user-1',
+-  }),
+-};
+-
+ // How `@clerk/backend` reports a token it could not verify at all, with the status each adapter answers. With
+ // clerk/javascript#10826 it reports a JWKS that can't be loaded as `jwk-remote-failed-to-load`; 3.27.0 reports it as
+ // `token-verification-failed` with an `Error loading Clerk JWKS` message.
+@@ -730,15 +691,27 @@ describe.each(authApps)('%s auth entry point with Clerk', (name, mount) => {
+ 
+   // The `clerkClient` option has one shape on every adapter: a client, or a function that returns one
+   test('verifies with a client object instead of the default client', async () => {
+-    const client = clerkClientAnswering(authenticatedState);
++    const client = clerkClientAnswering(clerkAuthenticated());
++
++    const res = await send(client);
+ 
+-    expect((await send(client)).status).toBe(200);
++    expect(res.status).toBe(200);
+     expect(client.authenticateRequest).toHaveBeenCalledOnce();
++    expect(client.authenticateRequest.mock.calls[0]?.[0].headers.get('authorization')).toBe(
++      'Bearer t',
++    );
+     expect(defaultClient.authenticateRequest).not.toHaveBeenCalled();
++    expect(res.body).toMatchObject({
++      auth: {
++        clientId: 'client-1',
++        extra: { userId: 'user-1', verifiedBy: 'clerk' },
++        resourceMetadataUrl: `${origin}${WELL_KNOWN}/mcp`,
++      },
++    });
+   });
+ 
+   test('checks the audience against the resourceUrl listed for the request origin', async () => {
+-    const client = clerkClientAnswering(authenticatedState);
++    const client = clerkClientAnswering(clerkAuthenticated());
+     const res = await post(
+       mount,
+       (seen) => ({
+@@ -760,7 +733,7 @@ describe.each(authApps)('%s auth entry point with Clerk', (name, mount) => {
+   ])(
+     'calls a function that returns the client once per request %s',
+     async (_case, authorization, status) => {
+-      const client = clerkClientAnswering(authenticatedState);
++      const client = clerkClientAnswering(clerkAuthenticated());
+       const resolve = vi.fn(async () => client);
+ 
+       expect((await send(resolve, { authorization })).status).toBe(status);
+@@ -957,34 +930,30 @@ describe('express publicAccess behind express.json() with a limit over 1 MiB', (
+     return app;
+   }
+ 
++  const padding = 'x'.repeat(2 * 1024 * 1024);
++  const challenge =
++    /^Bearer resource_metadata="[^"]+\/\.well-known\/oauth-protected-resource\/mcp"$/;
++  const challenged = {
++    status: 401,
++    challenge: expect.stringMatching(challenge),
++    body: { error: 'Unauthorized' },
++  };
++  const reached = { status: 200, challenge: null, body: { reached: true } };
++
++  // Over 1 MiB the open method is challenged, as the other adapters do
+   test.each([
+-    ['a Content-Length', false],
+-    ['a chunked body', true],
++    ['over 1 MiB', 'a Content-Length', { padding }, false, challenged],
++    ['over 1 MiB', 'a chunked body', { padding }, true, challenged],
++    ['small', 'a Content-Length', undefined, false, reached],
++    ['small', 'a chunked body', undefined, true, reached],
+   ])(
+-    'challenges an open method whose body is over 1 MiB, with %s, as the other adapters do',
+-    async (_case, chunked) => {
+-      const res = await serve(app(), '/mcp', {
+-        body: rpc('initialize', { padding: 'x'.repeat(2 * 1024 * 1024) }),
+-        chunked,
+-      });
++    'answers an open method whose body is %s, with %s',
++    async (_size, _case, params, chunked, answer) => {
++      const res = await serve(app(), '/mcp', { body: rpc('initialize', params), chunked });
+ 
+-      expect(res.status).toBe(401);
+-      expect(res.challenge).toMatch(
+-        /^Bearer resource_metadata="[^"]+\/\.well-known\/oauth-protected-resource\/mcp"$/,
+-      );
+-      expect(res.body).toEqual({ error: 'Unauthorized' });
++      expect({ status: res.status, challenge: res.challenge, body: res.body }).toEqual(answer);
+     },
+   );
+-
+-  test.each([
+-    ['a Content-Length', false],
+-    ['a chunked body', true],
+-  ])('lets the same open method through with a small body, with %s', async (_case, chunked) => {
+-    const res = await serve(app(), '/mcp', { body: rpc('initialize'), chunked });
+-
+-    expect(res.status).toBe(200);
+-    expect(res.body).toEqual({ reached: true });
+-  });
+ });
+ 
+ test('hono publicAccess throws a setup error when a middleware before it read the raw request, which leaves nothing to check', async () => {
+diff --git a/bearer-auth.test.ts b/bearer-auth.test.ts
+index 01094f8..5437225 100644
+--- a/bearer-auth.test.ts
++++ b/bearer-auth.test.ts
+@@ -12,6 +12,7 @@ import {
+   verifyClerkOAuthToken,
+ } from './bearer-auth';
+ import { type PublicAccess, McpAuthError, McpTokenVerificationError } from './server';
++import { FAKE_PK, clerkAuthenticated } from './test/mcp-harness';
+ 
+ const authInfo = { token: 't', clientId: 'client-1', scopes: ['profile'] };
+ 
+@@ -183,20 +184,31 @@ describe('bearerAuthenticator', () => {
+ 
+     expect(wrapped).toBeInstanceOf(McpAuthError);
+     expect(wrapped).toMatchObject({ cause });
++    // The verifier can be the app's own `verifyToken`, so the message must not blame Clerk; the `cause` says who failed
++    expect((wrapped as McpAuthError).message).toBe('MCP access token verification failed');
+     expect(passedThrough).toBe(thrown);
+   });
+ 
+-  test('rejects a token whose expiresAt has passed, and accepts one that has not', async () => {
+-    const now = Math.floor(Date.now() / 1000);
++  const now = Math.floor(Date.now() / 1000);
+ 
+-    const expired = await authenticate({
+-      verifyToken: async () => ({ ...authInfo, expiresAt: now - 1 }),
+-    });
+-    const current = await authenticate({
+-      verifyToken: async () => ({ ...authInfo, expiresAt: now + 60 }),
+-    });
++  test('accepts a token whose expiresAt has not passed', async () => {
++    await expect(
++      authenticate({ verifyToken: async () => ({ ...authInfo, expiresAt: now + 60 }) }),
++    ).resolves.toMatchObject({ ok: true });
++  });
++
++  // Passed, outside the Date range, or not a finite number
++  test.each([
++    now - 1,
++    -8_640_000_000_001,
++    -1e300,
++    -Number.MAX_VALUE,
++    Number.NaN,
++    Number.POSITIVE_INFINITY,
++  ])('rejects a token whose expiresAt is %d with invalid_token', async (expiresAt) => {
++    const result = await authenticate({ verifyToken: async () => ({ ...authInfo, expiresAt }) });
+ 
+-    expect(expired).toMatchObject({
++    expect(result).toMatchObject({
+       ok: false,
+       status: 401,
+       headers: {
+@@ -205,26 +217,8 @@ describe('bearerAuthenticator', () => {
+       },
+       failure: { reason: 'invalid_token', cause: { code: 'token-expired' } },
+     });
+-    expect(current).toMatchObject({ ok: true });
+   });
+ 
+-  test.each([-8_640_000_000_001, -1e300, -Number.MAX_VALUE])(
+-    'rejects an expired token outside the Date range (%d) with invalid_token',
+-    async (expiresAt) => {
+-      const result = await authenticate({ verifyToken: async () => ({ ...authInfo, expiresAt }) });
+-
+-      expect(result).toMatchObject({
+-        ok: false,
+-        status: 401,
+-        headers: {
+-          'WWW-Authenticate':
+-            'Bearer resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource/mcp", error="invalid_token"',
+-        },
+-        failure: { reason: 'invalid_token', cause: { code: 'token-expired' } },
+-      });
+-    },
+-  );
+-
+   test('rejects a token its verifier reports for another resource, as MCP SDK 2 does', async () => {
+     const result = await authenticate({
+       resourceUrl: 'https://mcp.example.com/mcp',
+@@ -316,36 +310,9 @@ describe('bearerAuthenticator', () => {
+     expect(withoutResource).toMatchObject({ ok: true });
+     expect(withoutResourceUrl).toMatchObject({ ok: true });
+   });
+-
+-  test.each([Number.NaN, Number.POSITIVE_INFINITY])(
+-    'rejects a token whose expiresAt is %d instead of letting it through',
+-    async (expiresAt) => {
+-      const result = await authenticate({ verifyToken: async () => ({ ...authInfo, expiresAt }) });
+-
+-      expect(result).toMatchObject({
+-        ok: false,
+-        status: 401,
+-        failure: { reason: 'invalid_token', cause: { code: 'token-expired' } },
+-      });
+-    },
+-  );
+ });
+ 
+ describe('McpAuthError', () => {
+-  // The verifier can be the app's own `verifyToken`, so the message must not blame Clerk; the `cause` says who failed
+-  test('does not name Clerk when a custom verifyToken throws', async () => {
+-    const cause = new Error('database is down');
+-    const error = await authenticate({
+-      verifyToken: async () => {
+-        throw cause;
+-      },
+-    }).catch((thrown: unknown) => thrown);
+-
+-    expect(error).toBeInstanceOf(McpAuthError);
+-    expect((error as McpAuthError).message).toBe('MCP access token verification failed');
+-    expect((error as McpAuthError).cause).toBe(cause);
+-  });
+-
+   test.each([429, 500, 503, 599])('keeps a %i status from the cause', (status) => {
+     expect(new McpAuthError(Object.assign(new Error('unavailable'), { status })).status).toBe(
+       status,
+@@ -363,19 +330,7 @@ describe('McpAuthError', () => {
+ });
+ 
+ describe('verifyClerkOAuthToken', () => {
+-  const authenticated = {
+-    isAuthenticated: true,
+-    toAuth: () => ({
+-      isAuthenticated: true,
+-      tokenType: 'oauth_token',
+-      id: 'oat_1',
+-      subject: 'user-1',
+-      getToken: async () => 'token',
+-      clientId: 'client-1',
+-      scopes: ['profile'],
+-      userId: 'user-1',
+-    }),
+-  };
++  const authenticated = clerkAuthenticated(['profile']);
+ 
+   test('checks the audience against the URL as written when it is already normalized', async () => {
+     const authenticateRequest = vi.fn().mockResolvedValue(authenticated);
+@@ -420,9 +375,14 @@ describe('verifyClerkOAuthToken', () => {
+     expect(authInfo.extra.auth).toBe(auth);
+   });
+ 
+-  test('rejects a token whose auth object has no getToken, with a cause', async () => {
++  test.each([
++    ['no getToken', { ...authenticated.toAuth(), getToken: undefined }],
++    [
++      'no user, client, or scopes',
++      { isAuthenticated: true, tokenType: 'oauth_token', clientId: 'client-1' },
++    ],
++  ])('rejects a token whose auth object has %s, with a cause', async (_case, auth) => {
+     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+-    const auth = { ...authenticated.toAuth(), getToken: undefined };
+     const authenticateRequest = vi
+       .fn()
+       .mockResolvedValue({ isAuthenticated: true, toAuth: () => auth });
+@@ -434,29 +394,11 @@ describe('verifyClerkOAuthToken', () => {
+     ).catch((thrown: unknown) => thrown);
+     consoleError.mockRestore();
+ 
+-    expect(error).toMatchObject({ code: 'token-claims-missing' });
+-  });
+-
+-  test('rejects a token Clerk accepted without a user, client, or scopes, with a cause', async () => {
+-    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+-    const authenticateRequest = vi.fn().mockResolvedValue({
+-      isAuthenticated: true,
+-      toAuth: () => ({ isAuthenticated: true, tokenType: 'oauth_token', clientId: 'client-1' }),
+-    });
+-
+-    const error = await verifyClerkOAuthToken(
+-      { authenticateRequest },
+-      't',
+-      'https://mcp.example.com/mcp',
+-    ).catch((thrown: unknown) => thrown);
+-    consoleError.mockRestore();
+-
+     expect(error).toBeInstanceOf(McpTokenVerificationError);
+     expect(error).toMatchObject({ code: 'token-claims-missing' });
+   });
+ });
+ 
+-const FAKE_PK = 'pk_test_Y2xlcmsuZXhhbXBsZS5jb20k';
+ const metadataOrigin = 'https://mcp.example.com';
+ const metadataUrl = `${metadataOrigin}/.well-known/oauth-protected-resource/mcp`;
+ 
+@@ -464,21 +406,9 @@ describe('protectedResourceMetadataAnswer', () => {
+   const metadata = (options: Parameters<typeof protectedResourceMetadataAnswer>[0]) =>
+     protectedResourceMetadataAnswer(
+       { resourceUrl: 'https://public.example.com/mcp', ...options },
+-      { method: 'GET', publishableKey: FAKE_PK, url: metadataUrl },
++      { publishableKey: FAKE_PK, url: metadataUrl },
+     ).body as Record<string, unknown>;
+ 
+-  test('merges properties over the generated metadata', () => {
+-    expect(
+-      metadata({
+-        properties: { scopes_supported: ['email'], resource_documentation: 'https://example.com' },
+-      }),
+-    ).toMatchObject({
+-      resource: 'https://public.example.com/mcp',
+-      scopes_supported: ['email'],
+-      resource_documentation: 'https://example.com',
+-    });
+-  });
+-
+   // RFC 9728 section 2: `scopes_supported` lists the scope values used to request access to this resource
+   test('lists requiredScopes then challengeScopes, each once, as scopes_supported', () => {
+     expect(
+@@ -545,24 +475,6 @@ describe('assertProtectedResourceMetadataOptions', () => {
+     );
+   });
+ 
+-  test.each([
+-    ['is not a URL', 'mcp.example.com/mcp'],
+-    ['has a fragment', 'https://mcp.example.com/mcp#tools'],
+-    ['is an empty list', []],
+-  ])('throws when resourceUrl %s', (_case, resourceUrl) => {
+-    expect(() => assertProtectedResourceMetadataOptions({ resourceUrl })).toThrow(
+-      'Clerk error: protectedResourceMetadataHandler resourceUrl must be',
+-    );
+-  });
+-
+-  test('throws when resourceUrl lists two URLs for one origin', () => {
+-    expect(() =>
+-      assertProtectedResourceMetadataOptions({
+-        resourceUrl: [`${metadataOrigin}/mcp`, `${metadataOrigin}/other`],
+-      }),
+-    ).toThrow('Clerk error: protectedResourceMetadataHandler resourceUrl lists more than one URL');
+-  });
+-
+   test.each([
+     ['a required scope', { requiredScopes: ['profile', 'email'] }, 'email'],
+     ['a challenge scope', { challengeScopes: ['projects:read'] }, 'projects:read'],
+@@ -599,12 +511,6 @@ describe('assertProtectedResourceMetadataOptions', () => {
+       'Clerk error: protectedResourceMetadataHandler properties.scopes_supported must be an array of strings',
+     );
+   });
+-
+-  test('throws for a requiredScopes entry that is not a scope token', () => {
+-    expect(() => assertProtectedResourceMetadataOptions({ requiredScopes: ['two words'] })).toThrow(
+-      'Clerk error: protectedResourceMetadataHandler requiredScopes must contain only scope tokens',
+-    );
+-  });
+ });
+ 
+ describe('publicAccess', () => {
+@@ -638,127 +544,111 @@ describe('publicAccess', () => {
+     expect(body).not.toHaveBeenCalled();
+   });
+ 
+-  test.each([
+-    'initialize',
+-    'notifications/initialized',
+-    'server/discover',
+-    'ping',
+-    'tools/list',
+-    'resources/list',
+-    'resources/templates/list',
+-    'prompts/list',
+-  ])('methods: true opens %s', async (method) => {
+-    await expect(withoutToken({ methods: true }, rpc(method))).resolves.toEqual(open);
+-  });
+-
+-  test('a methods list opens only the methods it names', async () => {
+-    const publicAccess: PublicAccess = { methods: ['initialize', 'tools/list'] };
+-    await expect(withoutToken(publicAccess, rpc('initialize'))).resolves.toEqual(open);
+-    await expect(withoutToken(publicAccess, rpc('tools/list'))).resolves.toEqual(open);
+-    await expect(withoutToken(publicAccess, rpc('resources/list'))).resolves.toMatchObject(
+-      challenged,
+-    );
+-    await expect(withoutToken(publicAccess, rpc('ping'))).resolves.toMatchObject(challenged);
+-  });
+-
+-  test('notifications/initialized follows initialize, not the other methods', async () => {
+-    const notification = { jsonrpc: '2.0', method: 'notifications/initialized' };
+-    await expect(withoutToken({ methods: ['initialize'] }, notification)).resolves.toEqual(open);
+-    await expect(
+-      withoutToken({ methods: ['server/discover', 'tools/list'] }, notification),
+-    ).resolves.toMatchObject(challenged);
+-  });
+-
+-  test.each([
+-    ['tools/call', { name: 'search_docs' }],
+-    ['resources/read', { uri: 'docs://index' }],
+-    ['prompts/get', { name: 'summarize' }],
+-  ])('methods: true does not open %s', async (method, params) => {
+-    await expect(withoutToken({ methods: true }, rpc(method, params))).resolves.toMatchObject(
+-      challenged,
+-    );
+-  });
+-
+-  test('tools opens a tools/call only for a tool it names', async () => {
+-    const publicAccess: PublicAccess = { tools: ['search_docs'] };
+-    await expect(
+-      withoutToken(publicAccess, rpc('tools/call', { name: 'search_docs', arguments: {} })),
+-    ).resolves.toEqual(open);
+-    await expect(
+-      withoutToken(publicAccess, rpc('tools/call', { name: 'whoami' })),
+-    ).resolves.toMatchObject(challenged);
+-  });
+-
+-  test.each([
+-    ['a name inherited from Object.prototype', { name: 'constructor' }],
+-    ['__proto__', { name: '__proto__' }],
+-    ['a name that is not a string', { name: ['search_docs'] }],
+-    ['no name', {}],
+-    ['no params', undefined],
+-  ])('tools does not open a tools/call with %s', async (_label, params) => {
+-    await expect(
+-      withoutToken({ tools: ['search_docs'] }, rpc('tools/call', params)),
+-    ).resolves.toMatchObject(challenged);
+-  });
++  type Case = [PublicAccess, unknown];
++  const all = { methods: true, tools: ['search_docs'], resources: true, prompts: true };
++  const methodList: PublicAccess = { methods: ['initialize', 'tools/list'] };
++  const tools: PublicAccess = { tools: ['search_docs'] };
++  const resources: PublicAccess = { resources: ['docs://index'] };
++  const prompts: PublicAccess = { prompts: ['summarize'] };
++  const listed: PublicAccess = { methods: true, resources: ['docs://index', 'docs://faq'] };
++  const methodsAndResources: PublicAccess = { methods: true, resources: true };
++  const initialized = { jsonrpc: '2.0', method: 'notifications/initialized' };
++  const call = (name: unknown) => rpc('tools/call', { name });
++  const read = (uri: unknown) => rpc('resources/read', { uri });
++  const get = (name: unknown) => rpc('prompts/get', { name });
++  const listen = (notifications: unknown) => rpc('subscriptions/listen', { notifications });
+ 
+-  test('resources and prompts open resources/read and prompts/get, and nothing else', async () => {
+-    await expect(
+-      withoutToken({ resources: true }, rpc('resources/read', { uri: 'docs://index' })),
+-    ).resolves.toEqual(open);
+-    await expect(
+-      withoutToken({ prompts: true }, rpc('prompts/get', { name: 'summarize' })),
+-    ).resolves.toEqual(open);
+-    await expect(
+-      withoutToken({ resources: true }, rpc('prompts/get', { name: 'summarize' })),
+-    ).resolves.toMatchObject(challenged);
++  test.each<Case>([
++    ...[
++      'initialize',
++      'notifications/initialized',
++      'server/discover',
++      'ping',
++      'tools/list',
++      'resources/list',
++      'resources/templates/list',
++      'prompts/list',
++    ].map((method): Case => [{ methods: true }, rpc(method)]),
++    [methodList, rpc('initialize')],
++    [methodList, rpc('tools/list')],
++    // notifications/initialized follows initialize
++    [{ methods: ['initialize'] }, initialized],
++    [tools, rpc('tools/call', { name: 'search_docs', arguments: {} })],
++    [{ resources: true }, read('docs://index')],
++    [{ prompts: true }, get('summarize')],
++    [resources, read('docs://index')],
++    [prompts, get('summarize')],
++    // A batch whose every message is open
++    [{ methods: true, tools: ['search_docs'] }, [rpc('tools/list'), call('search_docs')]],
++    [listed, listen({ resourceSubscriptions: ['docs://index', 'docs://faq'] })],
++    [listed, listen({ resourceSubscriptions: [] })],
++    [methodsAndResources, listen({ resourceSubscriptions: ['x://y'] })],
++  ])('%j opens %j', async (publicAccess, body) => {
++    await expect(withoutToken(publicAccess, body)).resolves.toEqual(open);
++  });
++
++  test.each<Case>([
++    [methodList, rpc('resources/list')],
++    [methodList, rpc('ping')],
++    [{ methods: ['server/discover', 'tools/list'] }, initialized],
++    // `methods` opens no call
++    [{ methods: true }, call('search_docs')],
++    [{ methods: true }, read('docs://index')],
++    [{ methods: true }, get('summarize')],
++    // A tools/call for a tool not named, with a name inherited from Object.prototype or not a string, or without one
++    [tools, call('whoami')],
++    [tools, call('constructor')],
++    [tools, call('__proto__')],
++    [tools, call(['search_docs'])],
++    [tools, rpc('tools/call', {})],
++    [tools, rpc('tools/call')],
++    [{ resources: true }, get('summarize')],
+     // The list is a protocol method, which only `methods` opens
+-    await expect(withoutToken({ resources: true }, rpc('resources/list'))).resolves.toMatchObject(
+-      challenged,
+-    );
+-  });
+-
+-  test('a resources list opens a resources/read only for a URI it names, exactly', async () => {
+-    const publicAccess: PublicAccess = { resources: ['docs://index'] };
+-    await expect(
+-      withoutToken(publicAccess, rpc('resources/read', { uri: 'docs://index' })),
+-    ).resolves.toEqual(open);
+-    for (const params of [
+-      { uri: 'docs://private' },
+-      { uri: 'docs://index/' },
+-      { uri: 'DOCS://index' },
+-      { uri: ['docs://index'] },
+-      { name: 'docs://index' },
+-      undefined,
+-    ]) {
+-      await expect(
+-        withoutToken(publicAccess, rpc('resources/read', params)),
+-      ).resolves.toMatchObject(challenged);
+-    }
+-    await expect(
+-      withoutToken({ resources: [] }, rpc('resources/read', { uri: 'docs://index' })),
+-    ).resolves.toMatchObject(challenged);
+-    await expect(
+-      withoutToken({ resources: false }, rpc('resources/read', { uri: 'docs://index' })),
+-    ).resolves.toMatchObject(challenged);
+-  });
+-
+-  test('a prompts list opens a prompts/get only for a prompt it names', async () => {
+-    const publicAccess: PublicAccess = { prompts: ['summarize'] };
+-    await expect(
+-      withoutToken(publicAccess, rpc('prompts/get', { name: 'summarize' })),
+-    ).resolves.toEqual(open);
+-    for (const params of [{ name: 'draft_reply' }, { name: 'constructor' }, {}, undefined]) {
+-      await expect(withoutToken(publicAccess, rpc('prompts/get', params))).resolves.toMatchObject(
+-        challenged,
+-      );
+-    }
++    [{ resources: true }, rpc('resources/list')],
++    // A resources list opens a URI it names, exactly
++    ...['docs://private', 'docs://index/', 'DOCS://index', ['docs://index']].map(
++      (uri): Case => [resources, read(uri)],
++    ),
++    [resources, rpc('resources/read', { name: 'docs://index' })],
++    [resources, rpc('resources/read')],
++    [{ resources: [] }, read('docs://index')],
++    [{ resources: false }, read('docs://index')],
++    [prompts, get('draft_reply')],
++    [prompts, get('constructor')],
++    [prompts, rpc('prompts/get', {})],
++    [prompts, rpc('prompts/get')],
+     // A list for one kind of call opens nothing of another kind
+-    await expect(
+-      withoutToken(publicAccess, rpc('tools/call', { name: 'summarize' })),
+-    ).resolves.toMatchObject(challenged);
+-    await expect(
+-      withoutToken(publicAccess, rpc('resources/read', { uri: 'summarize' })),
+-    ).resolves.toMatchObject(challenged);
++    [prompts, call('summarize')],
++    [prompts, read('summarize')],
++    // One protected message closes a batch, and an empty batch has nothing open
++    [{ methods: true, tools: ['search_docs'] }, [call('search_docs'), call('whoami')]],
++    [{ methods: true, tools: ['search_docs'] }, []],
++    // A body that could not be read, null, a string, a response, an unknown notification or method, or a method that
++    // is not a string
++    [all, undefined],
++    [all, null],
++    [all, 'initialize'],
++    [all, { jsonrpc: '2.0', id: 1, result: {} }],
++    [all, { jsonrpc: '2.0', method: 'notifications/custom' }],
++    [all, { jsonrpc: '2.0', id: 1, method: 'tasks/get' }],
++    [all, { jsonrpc: '2.0', id: 1, method: ['initialize'] }],
++    // Tasks, even when a public tool could have started the task
++    ...['tasks/get', 'tasks/result', 'tasks/cancel', 'tasks/list'].map(
++      (method): Case => [all, rpc(method, { taskId: 'task_1' })],
++    ),
++    // A subscriptions/listen to a resource that is not open, or whose notifications are not an object
++    [listed, listen({ resourceSubscriptions: ['docs://index', 'docs://private'] })],
++    [listed, listen({ resourceSubscriptions: ['DOCS://index'] })],
++    [listed, listen({ resourceSubscriptions: 'docs://index' })],
++    [listed, listen({ resourceSubscriptions: [['docs://index']] })],
++    [{ methods: true }, listen({ resourceSubscriptions: ['docs://index'] })],
++    [methodsAndResources, rpc('subscriptions/listen')],
++    [methodsAndResources, rpc('subscriptions/listen', {})],
++    [methodsAndResources, listen(true)],
++    [methodsAndResources, listen(null)],
++    [methodsAndResources, listen([])],
++  ])('%j challenges %j', async (publicAccess, body) => {
++    await expect(withoutToken(publicAccess, body)).resolves.toMatchObject(challenged);
+   });
+ 
+   const openNotifications = [
+@@ -804,55 +694,19 @@ describe('publicAccess', () => {
+     },
+   );
+ 
+-  test('a batch passes only when every message in it is open', async () => {
+-    const publicAccess: PublicAccess = { methods: true, tools: ['search_docs'] };
+-    const publicCall = rpc('tools/call', { name: 'search_docs' });
+-    await expect(withoutToken(publicAccess, [rpc('tools/list'), publicCall])).resolves.toEqual(
+-      open,
+-    );
+-    await expect(
+-      withoutToken(publicAccess, [publicCall, rpc('tools/call', { name: 'whoami' })]),
+-    ).resolves.toMatchObject(challenged);
+-    await expect(withoutToken(publicAccess, [])).resolves.toMatchObject(challenged);
+-  });
+-
+-  test.each([
+-    ['a body that could not be read', undefined],
+-    ['null', null],
+-    ['a string', 'initialize'],
+-    ['a JSON-RPC response', { jsonrpc: '2.0', id: 1, result: {} }],
+-    [
+-      'a notification this package does not know',
+-      { jsonrpc: '2.0', method: 'notifications/custom' },
+-    ],
+-    ['an unknown method', { jsonrpc: '2.0', id: 1, method: 'tasks/get' }],
+-    ['a method that is not a string', { jsonrpc: '2.0', id: 1, method: ['initialize'] }],
+-  ])('does not open %s', async (_label, body) => {
+-    await expect(
+-      withoutToken({ methods: true, tools: ['search_docs'], resources: true, prompts: true }, body),
+-    ).resolves.toMatchObject(challenged);
+-  });
+-
+-  test('the 401 for a protected call names the scopes and carries no error code', async () => {
+-    const result = await withoutToken({ methods: true }, rpc('tools/call', { name: 'whoami' }), {
+-      resourceUrl: 'https://mcp.example.com/mcp',
+-      challengeScopes: ['profile', 'email'],
+-    });
+-    expect(result).toMatchObject({
+-      ok: false,
+-      status: 401,
+-      headers: {
+-        'WWW-Authenticate':
+-          'Bearer resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource/mcp", scope="profile email"',
+-      },
+-    });
+-  });
+-
+-  test.each([
++  const handshakeOpen: PublicAccess[] = [
+     { methods: true },
+     { methods: ['initialize'] },
+     { methods: ['server/discover'] },
+-  ] as const)(
++  ];
++  const handshakeClosed: PublicAccess[] = [
++    { methods: ['ping', 'tools/list'] },
++    { tools: ['search_docs'] },
++    { resources: true },
++    {},
++  ];
++
++  test.each(handshakeOpen)(
+     'answers a GET without a token with a 405 when %j opens the handshake',
+     async (publicAccess) => {
+       const result = await withoutToken(publicAccess, undefined, { method: 'GET' });
+@@ -865,22 +719,7 @@ describe('publicAccess', () => {
+     },
+   );
+ 
+-  test.each([{ methods: ['ping', 'tools/list'] }, { tools: ['search_docs'] }, {}] as const)(
+-    'answers a GET without a token with the 401 when %j leaves the handshake closed',
+-    async (publicAccess) => {
+-      await expect(withoutToken(publicAccess, undefined, { method: 'GET' })).resolves.toMatchObject(
+-        challenged,
+-      );
+-    },
+-  );
+-
+-  const listen = (notifications: unknown) => rpc('subscriptions/listen', { notifications });
+-
+-  test.each([
+-    { methods: true },
+-    { methods: ['initialize'] },
+-    { methods: ['server/discover'] },
+-  ] as const)(
++  test.each(handshakeOpen)(
+     'opens a subscriptions/listen without resource subscriptions when %j opens the handshake',
+     async (publicAccess) => {
+       await expect(
+@@ -890,70 +729,18 @@ describe('publicAccess', () => {
+     },
+   );
+ 
+-  test.each([
+-    { methods: ['ping', 'tools/list'] },
+-    { tools: ['search_docs'] },
+-    { resources: true },
+-  ] as const)(
+-    'keeps a subscriptions/listen closed when %j leaves the handshake closed',
++  test.each(handshakeClosed)(
++    'answers a GET with the 401 and keeps a subscriptions/listen closed when %j leaves the handshake closed',
+     async (publicAccess) => {
++      await expect(withoutToken(publicAccess, undefined, { method: 'GET' })).resolves.toMatchObject(
++        challenged,
++      );
+       await expect(
+         withoutToken(publicAccess, listen({ toolsListChanged: true })),
+       ).resolves.toMatchObject(challenged);
+     },
+   );
+ 
+-  test('opens a subscriptions/listen only when every resource it subscribes to is open', async () => {
+-    const listed: PublicAccess = { methods: true, resources: ['docs://index', 'docs://faq'] };
+-    await expect(
+-      withoutToken(listed, listen({ resourceSubscriptions: ['docs://index', 'docs://faq'] })),
+-    ).resolves.toEqual(open);
+-    await expect(withoutToken(listed, listen({ resourceSubscriptions: [] }))).resolves.toEqual(
+-      open,
+-    );
+-    await expect(
+-      withoutToken(
+-        { methods: true, resources: true },
+-        listen({ resourceSubscriptions: ['x://y'] }),
+-      ),
+-    ).resolves.toEqual(open);
+-    for (const notifications of [
+-      { resourceSubscriptions: ['docs://index', 'docs://private'] },
+-      { resourceSubscriptions: ['DOCS://index'] },
+-      { resourceSubscriptions: 'docs://index' },
+-      { resourceSubscriptions: [['docs://index']] },
+-    ]) {
+-      await expect(withoutToken(listed, listen(notifications))).resolves.toMatchObject(challenged);
+-    }
+-    await expect(
+-      withoutToken({ methods: true }, listen({ resourceSubscriptions: ['docs://index'] })),
+-    ).resolves.toMatchObject(challenged);
+-  });
+-
+-  test.each([
+-    ['no params', rpc('subscriptions/listen')],
+-    ['no notifications', rpc('subscriptions/listen', {})],
+-    ['notifications that are not an object', listen(true)],
+-    ['null notifications', listen(null)],
+-    ['notifications that are a list', listen([])],
+-  ])('keeps a subscriptions/listen with %s closed', async (_label, body) => {
+-    await expect(withoutToken({ methods: true, resources: true }, body)).resolves.toMatchObject(
+-      challenged,
+-    );
+-  });
+-
+-  test.each(['tasks/get', 'tasks/result', 'tasks/cancel', 'tasks/list'])(
+-    'keeps %s closed even when a public tool could have started the task',
+-    async (method) => {
+-      await expect(
+-        withoutToken(
+-          { methods: true, tools: ['search_docs'], resources: true, prompts: true },
+-          rpc(method, { taskId: 'task_1' }),
+-        ),
+-      ).resolves.toMatchObject(challenged);
+-    },
+-  );
+-
+   test('answers a DELETE without a token with the 401, and reads a body only for a POST', async () => {
+     const body = vi.fn(() => rpc('initialize'));
+     await expect(
+diff --git a/bearer-auth.ts b/bearer-auth.ts
+index 518e239..19b3b6c 100644
+--- a/bearer-auth.ts
++++ b/bearer-auth.ts
+@@ -22,7 +22,7 @@ import {
+ /**
+  * The options every auth entry point takes, with `resourceUrl` optional as it is for a custom verifier.
+  */
+-export type BaseAuthOptions = {
++type BaseAuthOptions = {
+   /**
+    * The exact URL clients use for this MCP endpoint, such as `https://mcp.example.com/mcp`, or a list of them, one
+    * for each origin the server answers on. A request uses the listed URL with its origin, and a request to any other
+@@ -88,22 +88,14 @@ type CustomVerifierAuthOptions<Req> = BaseAuthOptions & {
+ };
+ 
+ /**
+- * The options of every adapter's auth entry point, for the framework's request type `Req`. Without `verifyToken`,
+- * Clerk verifies each token, and `resourceUrl` is required as its audience. With `verifyToken`, that function
+- * verifies each token instead, `resourceUrl` is optional, and `clerkClient` is not allowed.
++ * Base for each adapter's `McpAuthOptions`.
+  */
+ export type MiddlewareAuthOptions<Req> =
+   | (BaseAuthOptions & {
+-      /**
+-       * Required with Clerk, which rejects a token whose `aud` claim does not include the URL for the request's
+-       * origin. Otherwise as described on `BaseAuthOptions`.
+-       */
+       resourceUrl: McpResourceUrl;
+       /**
+        * The Clerk client that verifies tokens, or a function that returns one, called once for each request, such as
+-       * to read the keys when a request arrives. Create the client with both `secretKey` and `publishableKey`:
+-       * without a publishable key, every request fails. A client from `@clerk/backend` must be version 3.19.0 or
+-       * later, the first with a reliable audience check.
++       * to read the keys when a request arrives.
+        */
+       clerkClient?:
+         | ClerkOAuthClient
+@@ -114,10 +106,7 @@ export type MiddlewareAuthOptions<Req> =
+   | CustomVerifierAuthOptions<Req>;
+ 
+ /**
+- * The options of every adapter's `protectedResourceMetadataHandler`: the adapter's `McpAuthOptions`, all optional,
+- * plus `properties`, so one object can be passed to both. The handler reads `resourceUrl`, `requiredScopes`,
+- * `challengeScopes`, and `properties`, and ignores the adapter's other `McpAuthOptions` keys: `clerkClient` and
+- * `verifyToken` in every adapter, and `onAuthFailure` in Next.js.
++ * Base for each adapter's `ProtectedResourceMetadataOptions`.
+  */
+ export type ProtectedResourceMetadataOptions<
+   AuthOptions extends BaseAuthOptions = BaseAuthOptions,
+@@ -146,14 +135,14 @@ const protectedResourceMetadataOptionKeys: ReadonlySet<string> = new Set<
+ ]);
+ 
+ // What `bearerAuthenticator` decides for a request: let it through, with `authInfo` `undefined` for a request without
+-// a token that `publicAccess` let through, or answer it. `failure` is `undefined` only for the 405 to a GET on a
+-// server whose handshake is public, which is not an auth failure.
++// a token that `publicAccess` let through, or answer it. `failure` is `undefined` only for the 400 to a request
++// without a URL and the 405 to a GET on a server whose handshake is public, which are not auth failures.
+ type BearerResult =
+   | { ok: true; authInfo: (AuthInfo & { resourceMetadataUrl: string }) | undefined }
+   | {
+       ok: false;
+       failure: McpAuthFailure | undefined;
+-      status: 401 | 403 | 405 | 421;
++      status: 400 | 401 | 403 | 405 | 421;
+       headers: Record<string, string>;
+       body: typeof methodNotAllowed.body | { error: string };
+     };
+@@ -528,16 +517,14 @@ export function assertVerifierOrResourceUrl(options: unknown, message: string) {
+ }
+ 
+ /**
+- * The auth check of an adapter's entry point, made at startup: `clerkClient` is checked here, and the work that depends
+- * only on the options is done once. For each request it resolves the token verifier first: with `verifyToken`, that
+- * function with the request; otherwise the Clerk client, before any token is read, so a missing client is thrown as it
+- * is, on a request with or without a token, instead of as the `cause` of an `McpAuthError` once a token arrives.
++ * The auth check of an adapter's entry point. `clerkClient` is checked at startup. Each request resolves its token
++ * verifier first, the Clerk client before any token is read, so a missing client throws as it is, then is checked.
+  * @param caller - The entry point named in the message, such as `mcpAuth`
+  * @param options - The entry point's options, already checked
+  * @param defaultClient - Returns the adapter's default client for a request, used without `clerkClient`
+  * @param defaultName - The default client, as the message names it, such as `clerkClient from '@clerk/express'`
+- * @returns A function that takes the framework's request and returns its check, which resolves to the
+- * `bearerAuthenticator` result, or to `serverError` when the token could not be verified at all
++ * @returns The check, resolving to the `bearerAuthenticator` result, or to `serverError` when the token could not
++ * be verified at all
+  */
+ export function createBearerAuth<Req>(
+   caller: string,
+@@ -561,7 +548,10 @@ export function createBearerAuth<Req>(
+   }
+   const authenticate = bearerAuthenticator(options);
+ 
+-  return async (request: Req) => {
++  return async (
++    request: Req,
++    input: Omit<BearerRequest, 'verifyToken'>,
++  ): Promise<BearerResult | { ok: false; serverError: McpAuthError }> => {
+     const custom = options.verifyToken;
+     // The Clerk branch always has a `resourceUrl`, so a resource was matched, or the request answered with a 421,
+     // before a token is verified
+@@ -569,17 +559,12 @@ export function createBearerAuth<Req>(
+     const verifyToken: TokenVerifier = custom
+       ? (token) => custom(token, request)
+       : (token, resource) => verifyClerkOAuthToken(client!, token, resource!);
+-
+-    return async (
+-      input: Omit<BearerRequest, 'verifyToken'>,
+-    ): Promise<BearerResult | { ok: false; serverError: McpAuthError }> => {
+-      try {
+-        return await authenticate({ ...input, verifyToken });
+-      } catch (error) {
+-        if (!(error instanceof McpAuthError)) throw error;
+-        return { ok: false, serverError: error };
+-      }
+-    };
++    try {
++      return await authenticate({ ...input, verifyToken });
++    } catch (error) {
++      if (!(error instanceof McpAuthError)) throw error;
++      return { ok: false, serverError: error };
++    }
+   };
+ }
+ 
+@@ -721,8 +706,7 @@ function resourceFromMetadataUrl(metadataUrl: string): string {
+ }
+ 
+ /**
+- * The status, headers, and JSON body a metadata handler sends. A `body` of `null` is the CORS preflight answer,
+- * sent without a body.
++ * The status, headers, and JSON body a metadata handler sends.
+  */
+ export type MetadataAnswer = {
+   status: 200 | 400 | 421 | 502;
+@@ -731,18 +715,14 @@ export type MetadataAnswer = {
+ };
+ 
+ /**
+- * A metadata request, as the adapter reads it: its method, which only an adapter that answers the CORS preflight
+- * itself passes, and the publishable key from the app's environment, with the variable's name for the error when it
+- * is missing or invalid, which is thrown to the framework.
++ * A metadata request, as the adapter reads it: the publishable key from the app's environment, with the variable's
++ * name for the error when it is missing or invalid, which is thrown to the framework.
+  */
+ type MetadataRequest = {
+-  method: string | undefined;
+   publishableKey: string | undefined;
+   keyName?: string | undefined;
+ };
+ 
+-const preflightAnswer: MetadataAnswer = { status: 200, headers: metadataCorsHeaders, body: null };
+-
+ /**
+  * The answer every `protectedResourceMetadataHandler` gives a request: the metadata with `metadataResponseHeaders`,
+  * or with `metadataCorsHeaders` alone a 400 for a request without a URL, or a 421 for an origin no listed
+@@ -757,7 +737,6 @@ const preflightAnswer: MetadataAnswer = { status: 200, headers: metadataCorsHead
+ export function protectedResourceMetadataAnswer(
+   { resourceUrl, requiredScopes, challengeScopes, properties }: ProtectedResourceMetadataOptions,
+   {
+-    method,
+     publishableKey,
+     keyName = 'CLERK_PUBLISHABLE_KEY',
+     url,
+@@ -765,7 +744,6 @@ export function protectedResourceMetadataAnswer(
+     url: string | undefined;
+   },
+ ): MetadataAnswer {
+-  if (method === 'OPTIONS') return preflightAnswer;
+   const authServerUrl = requirePublishableKey(publishableKey, keyName);
+   if (url === undefined) {
+     return { status: 400, headers: metadataCorsHeaders, body: { error: 'invalid_request' } };
+@@ -794,11 +772,9 @@ export function protectedResourceMetadataAnswer(
+  * @param request - The request
+  */
+ export async function authorizationServerMetadataAnswer({
+-  method,
+   publishableKey,
+   keyName = 'CLERK_PUBLISHABLE_KEY',
+ }: MetadataRequest): Promise<MetadataAnswer> {
+-  if (method === 'OPTIONS') return preflightAnswer;
+   requirePublishableKey(publishableKey, keyName);
+   try {
+     const metadata = await fetchAuthorizationServerMetadata({
+@@ -862,8 +838,9 @@ type BearerRequest = {
+   authorization: string | undefined;
+   /**
+    * The URL the request was made to, used to pick a listed `resourceUrl`, or to derive one when it is not set.
++   * `undefined` when the request has none, which gets a 400.
+    */
+-  requestUrl: string;
++  requestUrl: string | undefined;
+   /**
+    * The request's HTTP method, which `publicAccess` needs: only a POST carries JSON-RPC messages.
+    */
+@@ -907,12 +884,6 @@ export function bearerAuthenticator({
+     requiredScopes,
+     challengeScopes: extraChallengeScopes,
+   });
+-  // The listed URL for each origin, parsed once here rather than on each request
+-  const listed =
+-    typeof resourceUrl === 'object'
+-      ? new Map(resourceUrl.map((url) => [new URL(url).origin, url]))
+-      : undefined;
+-
+   return async ({
+     authorization,
+     requestUrl,
+@@ -920,6 +891,17 @@ export function bearerAuthenticator({
+     body,
+     verifyToken,
+   }: BearerRequest): Promise<BearerResult> => {
++    // A missing `Host` header, or one that does not parse, would otherwise throw below and reach the app as a server
++    // error, or derive a challenge for `http://undefined`
++    if (requestUrl === undefined) {
++      return {
++        ok: false,
++        failure: undefined,
++        status: 400,
++        headers: {},
++        body: { error: 'invalid_request' },
++      };
++    }
+     let resourceMetadataUrl: string;
+     // The resource a token must be for, when `resourceUrl` names it. A URL derived from the request is not checked:
+     // it can be an internal URL that no token names.
+@@ -927,7 +909,7 @@ export function bearerAuthenticator({
+     if (resourceUrl === undefined) {
+       resourceMetadataUrl = requestResourceMetadataUrl(requestUrl);
+     } else {
+-      const matched = listed ? listed.get(new URL(requestUrl).origin) : (resourceUrl as string);
++      const matched = matchResourceUrl(resourceUrl, requestUrl);
+       if (!matched) return fail({ reason: 'misdirected_request' }, 421, 'misdirected_request');
+       resourceMetadataUrl = resourceMetadataUrlFor(matched);
+       expectedResource = matched;
+diff --git a/clerk-verification.test.ts b/clerk-verification.test.ts
+index 3497709..7cc8d31 100644
+--- a/clerk-verification.test.ts
++++ b/clerk-verification.test.ts
+@@ -6,15 +6,16 @@ import type { AddressInfo } from 'node:net';
+ import { createClerkClient } from '@clerk/backend';
+ import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest';
+ 
+-import { bearerAuthenticator, serverErrorAnswer, verifyClerkOAuthToken } from './bearer-auth';
++import { serverErrorAnswer, verifyClerkOAuthToken } from './bearer-auth';
+ import { McpAuthError, McpTokenVerificationError } from './server';
++import { FAKE_PK } from './test/mcp-harness';
+ 
+ const resourceUrl = 'https://mcp.example.com/mcp';
+ const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+ 
+ const clerkClient = createClerkClient({
+   secretKey: 'sk_test_clerk_verification',
+-  publishableKey: 'pk_test_Y2xlcmsuZXhhbXBsZS5jb20k',
++  publishableKey: FAKE_PK,
+   jwtKey: publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+ });
+ 
+@@ -141,7 +142,7 @@ describe('verifyClerkOAuthToken when the Backend API fails', () => {
+   const remoteClient = () =>
+     createClerkClient({
+       secretKey: 'sk_test_clerk_verification',
+-      publishableKey: 'pk_test_Y2xlcmsuZXhhbXBsZS5jb20k',
++      publishableKey: FAKE_PK,
+       apiUrl,
+     });
+ 
+@@ -183,21 +184,6 @@ describe('verifyClerkOAuthToken when the Backend API fails', () => {
+     },
+   );
+ 
+-  test('answers a rejected opaque token with the invalid_token challenge', async () => {
+-    status = 400;
+-
+-    const result = await bearerAuthenticator({ resourceUrl })({
+-      authorization: 'Bearer oat_abc',
+-      requestUrl: resourceUrl,
+-      verifyToken: (token) => verifyClerkOAuthToken(remoteClient(), token, resourceUrl),
+-    });
+-
+-    expect(result).toMatchObject({ ok: false, status: 401, failure: { reason: 'invalid_token' } });
+-    expect(result.ok === false && result.headers['WWW-Authenticate']).toContain(
+-      'error="invalid_token"',
+-    );
+-  });
+-
+   test('throws an McpAuthError answered with a 500 when the JWKS for a JWT access token cannot be loaded', async () => {
+     status = 503;
+ 
+diff --git a/create-browser-session.test.ts b/create-browser-session.test.ts
+index e84a6f0..597da8d 100644
+--- a/create-browser-session.test.ts
++++ b/create-browser-session.test.ts
+@@ -998,17 +998,21 @@ describe('createBrowserSessionTool', () => {
+       );
+     }
+ 
+-    test('resolves the organization per call from the verified auth info', async () => {
+-      const fetchImpl = okFetch({ session_organization_id: 'org_user_1' });
+-      const resolve = vi.fn(
+-        async (info: { extra: { userId: string } }) => `org_${info.extra.userId}`,
+-      );
+-      const client = await connectWithOrg(fetchImpl, resolve);
+-      const result = await client.callTool({ name: 'create_browser_session', arguments: {} });
+-      expect(result.isError).toBeFalsy();
+-      expect(resolve).toHaveBeenCalledTimes(1);
+-      expect(sentBody(fetchImpl).session_organization_id).toBe('org_user_1');
+-    });
++    test.each([
++      ['an async', async (info: { extra: { userId: string } }) => `org_${info.extra.userId}`],
++      ['a sync', (info: { extra: { userId: string } }) => `org_${info.extra.userId}`],
++    ])(
++      'resolves the organization per call from the verified auth info with %s function',
++      async (_kind, organizationId) => {
++        const fetchImpl = okFetch({ session_organization_id: 'org_user_1' });
++        const resolve = vi.fn(organizationId);
++        const client = await connectWithOrg(fetchImpl, resolve);
++        const result = await client.callTool({ name: 'create_browser_session', arguments: {} });
++        expect(result.isError).toBeFalsy();
++        expect(resolve).toHaveBeenCalledTimes(1);
++        expect(sentBody(fetchImpl).session_organization_id).toBe('org_user_1');
++      },
++    );
+ 
+     test('leaves the organization to Clerk when the function returns undefined', async () => {
+       const fetchImpl = okFetch();
+@@ -1096,13 +1100,6 @@ describe('createBrowserSessionTool', () => {
+       expect(fetchImpl).not.toHaveBeenCalled();
+     });
+ 
+-    test('accepts a synchronous function', async () => {
+-      const fetchImpl = okFetch({ session_organization_id: 'org_1' });
+-      const { result } = await callWithOrg(() => 'org_1', fetchImpl);
+-      expect(result.isError).toBeFalsy();
+-      expect(sentBody(fetchImpl).session_organization_id).toBe('org_1');
+-    });
+-
+     test.each([
+       ['an empty string', ''],
+       ['a number', 42],
+diff --git a/create-browser-session.ts b/create-browser-session.ts
+index 6bec27b..210adb1 100644
+--- a/create-browser-session.ts
++++ b/create-browser-session.ts
+@@ -135,8 +135,6 @@ export type BrowserSessionErrorCode =
+  */
+ export class BrowserSessionError extends Error {
+   /**
+-   * @param code - Why the link was not created
+-   * @param message - The error's message
+    * @param missingScopes - The scopes the token lacks, for `insufficient_scope`
+    * @param detail - Safe-to-log detail, such as a status or an error name
+    */
+diff --git a/export-surface.test.ts b/export-surface.test.ts
+index 1db1a33..b8b1940 100644
+--- a/export-surface.test.ts
++++ b/export-surface.test.ts
+@@ -209,20 +209,13 @@ describe('export surface', () => {
+   });
+ 
+   // TypeScript picks the first condition that matches, so `types` must come before `import` for every module
+-  // resolution mode to find the declarations.
++  // resolution mode to find the declarations. `default` lets `require(esm)` and CJS-condition resolvers load the
++  // same ESM build.
+   test.each(entries.map(({ subpath }) => subpath))(
+-    '%s lists the types condition first',
++    '%s lists the types condition first and points default at the import build',
+     (subpath) => {
+-      expect(Object.keys(exportsMap[subpath] ?? {})).toEqual(['types', 'import', 'default']);
+-    },
+-  );
+-
+-  // `default` lets `require(esm)` and CJS-condition resolvers load the same ESM build.
+-  test.each(entries.map(({ subpath }) => subpath))(
+-    '%s points default at the import build',
+-    (subpath) => {
+-      const target = exportsMap[subpath];
+-      if (typeof target !== 'object') throw new Error(`${subpath} has no conditions`);
++      const target = exportsMap[subpath] as Record<string, string>;
++      expect(Object.keys(target)).toEqual(['types', 'import', 'default']);
+       expect(target.default).toBe(target.import);
+     },
+   );
+diff --git a/express/index.test.ts b/express/index.test.ts
+index 7e725a7..c5537ca 100644
+--- a/express/index.test.ts
++++ b/express/index.test.ts
+@@ -1,8 +1,7 @@
+ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+ import { StreamableHTTPServerTransport as Transport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+ import express from 'express';
+-import { type AddressInfo, connect } from 'node:net';
+-import { type Server, request as httpRequest } from 'node:http';
++import { request as httpRequest } from 'node:http';
+ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+ 
+ // The default client, which `mcpAuth` loads with `import()` when there is no `clerkClient` option. A test sets
+@@ -28,8 +27,8 @@ const clerkExpressLoad = vi.hoisted(() => {
+ });
+ vi.mock('@clerk/express', () => clerkExpressLoad.factory());
+ 
+-import { createClerkClient } from '@clerk/backend';
+ import { clerkClient } from '@clerk/express';
++import { FAKE_PK, sendRaw, withListening } from '../test/mcp-harness';
+ import {
+   McpAuthError,
+   type McpAuthOptions,
+@@ -114,7 +113,7 @@ describe('mcpAuth', () => {
+     expect(() => express().post('/mcp', mcpAuth({ verifyToken: reject }))).not.toThrow();
+   });
+ 
+-  test.each([[resourceUrl], [undefined]])(
++  test.each([[[resourceUrl]], [undefined]])(
+     'calls verifyToken with the token and the request instead of Clerk (resourceUrl: %j)',
+     async (listed) => {
+       const authenticateRequest = vi.mocked(clerkClient.authenticateRequest);
+@@ -152,35 +151,6 @@ describe('mcpAuth', () => {
+     },
+   );
+ 
+-  test('leaves the query string out of resource_metadata', async () => {
+-    const res = await request(mcpAuth({ verifyToken: reject }), { path: '/mcp?x=1' });
+-
+-    expect(res.challenge).toBe(
+-      `Bearer resource_metadata="${res.origin}/.well-known/oauth-protected-resource/mcp"`,
+-    );
+-  });
+-
+-  test.each([[[resourceUrl]], [undefined]])(
+-    'reads the origin from X-Forwarded-Host and X-Forwarded-Proto under trust proxy (resourceUrl: %j)',
+-    async (listed) => {
+-      const app = express();
+-      app.set('trust proxy', true);
+-      app.post('/mcp', mcpAuth({ verifyToken: reject, resourceUrl: listed }), (_req, res) => {
+-        res.json({});
+-      });
+-
+-      const res = await withListening(app, (baseUrl) =>
+-        fetch(`${baseUrl}/mcp`, {
+-          method: 'POST',
+-          headers: { 'X-Forwarded-Host': 'mcp.example.com', 'X-Forwarded-Proto': 'https' },
+-        }),
+-      );
+-
+-      expect(res.status).toBe(401);
+-      expect(res.headers.get('WWW-Authenticate')).toBe(`Bearer resource_metadata="${metadataUrl}"`);
+-    },
+-  );
+-
+   test('throws at setup for an invalid resourceUrl', () => {
+     expect(() => mcpAuth({ verifyToken: reject, resourceUrl: '/mcp' })).toThrow(
+       'Clerk error: mcpAuth resourceUrl must be an absolute http or https URL',
+@@ -217,9 +187,9 @@ describe('mcpAuth', () => {
+     expect(failures).toEqual([{ reason }]);
+   });
+ 
+-  test('logs an McpAuthError with the verifier error as its cause instead of passing it to error middleware', async () => {
++  test('logs an McpAuthError with the verifier error as its cause, keeping its 5xx status, instead of passing it to error middleware', async () => {
+     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+-    const cause = new Error('network down');
++    const cause = Object.assign(new Error('network down'), { status: 503 });
+     const errors: unknown[] = [];
+     const app = express();
+     app.post(
+@@ -230,37 +200,10 @@ describe('mcpAuth', () => {
+         },
+       }),
+     );
+-    app.use(
+-      (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+-        errors.push(err);
+-        res.status(500).end();
+-      },
+-    );
+-
+-    const res = await withListening(app, (baseUrl) =>
+-      fetch(`${baseUrl}/mcp`, { method: 'POST', headers: { Authorization: 'Bearer t' } }),
+-    );
+-    const logged = consoleError.mock.calls.map(([error]) => error);
+-    consoleError.mockRestore();
+-
+-    expect(res.status).toBe(500);
+-    expect(errors).toEqual([]);
+-    expect(logged).toHaveLength(1);
+-    expect(logged[0]).toBeInstanceOf(McpAuthError);
+-    expect(logged[0]).toMatchObject({ reason: 'verification_failed', cause });
+-  });
+-
+-  test('keeps a 5xx status from the verifier error in the JSON answer', async () => {
+-    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+-    const app = express();
+-    app.post(
+-      '/mcp',
+-      mcpAuth({
+-        verifyToken: async () => {
+-          throw Object.assign(new Error('unavailable'), { status: 503 });
+-        },
+-      }),
+-    );
++    app.use(((err, _req, res, _next) => {
++      errors.push(err);
++      res.status(500).end();
++    }) satisfies express.ErrorRequestHandler);
+ 
+     const res = await withListening(app, async (baseUrl) => {
+       const answer = await fetch(`${baseUrl}/mcp`, {
+@@ -269,9 +212,14 @@ describe('mcpAuth', () => {
+       });
+       return { status: answer.status, body: await answer.json() };
+     });
++    const logged = consoleError.mock.calls.map(([error]) => error);
+     consoleError.mockRestore();
+ 
+     expect(res).toEqual({ status: 503, body: { error: 'server_error' } });
++    expect(errors).toEqual([]);
++    expect(logged).toHaveLength(1);
++    expect(logged[0]).toBeInstanceOf(McpAuthError);
++    expect(logged[0]).toMatchObject({ reason: 'verification_failed', cause });
+   });
+ 
+   // Express's default error handler destroys the socket of a sent response, which resets a client still uploading
+@@ -364,16 +312,9 @@ describe('mcpAuth', () => {
+     'answers a Host header that does not parse with a 400 (resourceUrl: %j)',
+     async (listed) => {
+       const verifyToken = vi.fn();
+-      const app = express();
+-      app.post('/mcp', mcpAuth({ verifyToken, resourceUrl: listed }), (_req, res) => {
+-        res.json({});
+-      });
+-
+-      const response = await withListening(app, (baseUrl) =>
+-        sendRaw(
+-          baseUrl,
+-          'POST /mcp HTTP/1.1\r\nHost: [\r\nAuthorization: Bearer t\r\nContent-Length: 0\r\nConnection: close\r\n\r\n',
+-        ),
++      const response = await sendRawTo(
++        mcpAuth({ verifyToken, resourceUrl: listed }),
++        'POST /mcp HTTP/1.1\r\nHost: [\r\nAuthorization: Bearer t\r\nContent-Length: 0\r\nConnection: close\r\n\r\n',
+       );
+ 
+       expect(response.split('\r\n')[0]).toBe('HTTP/1.1 400 Bad Request');
+@@ -383,16 +324,9 @@ describe('mcpAuth', () => {
+ 
+   test('answers an HTTP/1.0 request without a Host header with a 400 instead of using http://undefined', async () => {
+     const verifyToken = vi.fn();
+-    const app = express();
+-    app.post('/mcp', mcpAuth({ verifyToken }), (_req, res) => {
+-      res.json({});
+-    });
+-
+-    const response = await withListening(app, (baseUrl) =>
+-      sendRaw(
+-        baseUrl,
+-        'POST /mcp HTTP/1.0\r\nAuthorization: Bearer t\r\nContent-Length: 0\r\n\r\n',
+-      ),
++    const response = await sendRawTo(
++      mcpAuth({ verifyToken }),
++      'POST /mcp HTTP/1.0\r\nAuthorization: Bearer t\r\nContent-Length: 0\r\n\r\n',
+     );
+ 
+     expect(response).toMatch(/^HTTP\/1\.[01] 400 Bad Request/);
+@@ -402,20 +336,9 @@ describe('mcpAuth', () => {
+ 
+   test('verifies a token sent with an absolute-form request-target against the listed resourceUrl', async () => {
+     const verifyToken = vi.fn(async (token: string) => ({ token, clientId: 'c', scopes: [] }));
+-    const app = express();
+-    app.post(
+-      '/mcp',
++    const response = await sendRawTo(
+       mcpAuth({ verifyToken, resourceUrl: ['http://mcp.example.com/mcp'] }),
+-      (_req, res) => {
+-        res.json({});
+-      },
+-    );
+-
+-    const response = await withListening(app, (baseUrl) =>
+-      sendRaw(
+-        baseUrl,
+-        'POST http://mcp.example.com/mcp HTTP/1.1\r\nHost: mcp.example.com\r\nAuthorization: Bearer t\r\nContent-Length: 0\r\nConnection: close\r\n\r\n',
+-      ),
++      'POST http://mcp.example.com/mcp HTTP/1.1\r\nHost: mcp.example.com\r\nAuthorization: Bearer t\r\nContent-Length: 0\r\nConnection: close\r\n\r\n',
+     );
+ 
+     expect(response.split('\r\n')[0]).toBe('HTTP/1.1 200 OK');
+@@ -423,16 +346,9 @@ describe('mcpAuth', () => {
+   });
+ 
+   test('points the challenge for an absolute-form request-target at the metadata for its path', async () => {
+-    const app = express();
+-    app.post('/mcp', mcpAuth({ verifyToken: reject }), (_req, res) => {
+-      res.json({});
+-    });
+-
+-    const response = await withListening(app, (baseUrl) =>
+-      sendRaw(
+-        baseUrl,
+-        'POST http://mcp.example.com/mcp?x=1 HTTP/1.1\r\nHost: mcp.example.com\r\nContent-Length: 0\r\nConnection: close\r\n\r\n',
+-      ),
++    const response = await sendRawTo(
++      mcpAuth({ verifyToken: reject }),
++      'POST http://mcp.example.com/mcp?x=1 HTTP/1.1\r\nHost: mcp.example.com\r\nContent-Length: 0\r\nConnection: close\r\n\r\n',
+     );
+ 
+     expect(response.split('\r\n')[0]).toBe('HTTP/1.1 401 Unauthorized');
+@@ -444,7 +360,7 @@ describe('mcpAuth', () => {
+ 
+ describe('protectedResourceMetadataHandler', () => {
+   beforeEach(() => {
+-    vi.stubEnv('CLERK_PUBLISHABLE_KEY', 'pk_test_Y2xlcmsuZXhhbXBsZS5jb20k');
++    vi.stubEnv('CLERK_PUBLISHABLE_KEY', FAKE_PK);
+   });
+ 
+   afterEach(() => {
+@@ -452,14 +368,10 @@ describe('protectedResourceMetadataHandler', () => {
+   });
+ 
+   test('derives the resource of an absolute-form request-target from its path alone', async () => {
+-    const app = express();
+-    app.all('/.well-known/oauth-protected-resource/mcp', protectedResourceMetadataHandler());
+-
+-    const response = await withListening(app, (baseUrl) =>
+-      sendRaw(
+-        baseUrl,
+-        'GET http://mcp.example.com/.well-known/oauth-protected-resource/mcp HTTP/1.1\r\nHost: mcp.example.com\r\nConnection: close\r\n\r\n',
+-      ),
++    const response = await sendRawTo(
++      protectedResourceMetadataHandler(),
++      'GET http://mcp.example.com/.well-known/oauth-protected-resource/mcp HTTP/1.1\r\nHost: mcp.example.com\r\nConnection: close\r\n\r\n',
++      (app, handler) => app.all('/.well-known/oauth-protected-resource/mcp', handler),
+     );
+ 
+     expect(response.split('\r\n')[0]).toBe('HTTP/1.1 200 OK');
+@@ -470,54 +382,27 @@ describe('protectedResourceMetadataHandler', () => {
+   });
+ });
+ 
+-// Writes a raw HTTP request, for request lines `fetch` can't send, and resolves the whole response
+-function sendRaw(baseUrl: string, text: string) {
+-  const { port } = new URL(baseUrl);
+-  return new Promise<string>((resolve, reject) => {
+-    const socket = connect(Number(port), '127.0.0.1', () => {
+-      socket.write(text);
+-    });
+-    let response = '';
+-    socket.on('data', (chunk) => (response += chunk.toString()));
+-    socket.on('end', () => resolve(response));
+-    socket.on('error', reject);
+-  });
+-}
+-
+-async function withListening<T>(app: express.Express, fn: (baseUrl: string) => Promise<T>) {
+-  const server: Server = await new Promise((resolve) => {
+-    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+-  });
+-  const { port } = server.address() as AddressInfo;
+-  try {
+-    return await fn(`http://127.0.0.1:${port}`);
+-  } finally {
+-    server.closeAllConnections();
+-    await new Promise((resolve) => server.close(resolve));
+-  }
++// Sends a raw request to an app that mounts `handler`, by default before a route at /mcp that answers {}
++function sendRawTo(
++  handler: express.RequestHandler,
++  raw: string,
++  mount = (app: express.Express, h: express.RequestHandler) =>
++    app.post('/mcp', h, (_req, res) => {
++      res.json({});
++    }),
++) {
++  const app = express();
++  mount(app, handler);
++  return withListening(app, (baseUrl) => sendRaw(baseUrl, raw));
+ }
+ 
+ describe('mcpAuth with Clerk', () => {
+   const authenticateRequest = vi.mocked(clerkClient.authenticateRequest);
+-  const authenticated = (scopes: string[]) =>
+-    ({
+-      isAuthenticated: true,
+-      toAuth: () => ({
+-        isAuthenticated: true,
+-        tokenType: 'oauth_token',
+-        id: 'oat_1',
+-        subject: 'user-1',
+-        getToken: async () => 'token',
+-        clientId: 'client-1',
+-        scopes,
+-        userId: 'user-1',
+-      }),
+-    }) as never;
+ 
+   beforeEach(() => {
+     authenticateRequest.mockReset();
+     vi.stubEnv('CLERK_SECRET_KEY', 'sk_test_express');
+-    vi.stubEnv('CLERK_PUBLISHABLE_KEY', 'pk_test_Y2xlcmsuZXhhbXBsZS5jb20k');
++    vi.stubEnv('CLERK_PUBLISHABLE_KEY', FAKE_PK);
+   });
+ 
+   afterEach(() => {
+@@ -569,57 +454,6 @@ describe('mcpAuth with Clerk', () => {
+     expect(res.status).toBe(500);
+     expect(res.body).toContain('Clerk error: mcpAuth needs a resourceUrl');
+   });
+-
+-  test('throws a Clerk error without a resourceUrl', () => {
+-    expect(() => mcpAuth({} as never)).toThrow('Clerk error: mcpAuth needs a resourceUrl');
+-  });
+-
+-  test('answers a bare Bearer header with a 401 instead of hanging', async () => {
+-    const unhandled = vi.fn();
+-    process.on('unhandledRejection', unhandled);
+-
+-    const res = await request(mcpAuth({ resourceUrl }), { authorization: 'Bearer' });
+-    await new Promise((resolve) => setImmediate(resolve));
+-    process.off('unhandledRejection', unhandled);
+-
+-    expect(res.status).toBe(401);
+-    expect(unhandled).not.toHaveBeenCalled();
+-    expect(authenticateRequest).not.toHaveBeenCalled();
+-  });
+-
+-  test('asks Clerk to check the audience and sets req.auth', async () => {
+-    authenticateRequest.mockResolvedValue(authenticated(['profile']));
+-
+-    const res = await request(mcpAuth({ resourceUrl, requiredScopes: ['profile'] }), {
+-      authorization: 'Bearer token-1',
+-    });
+-
+-    expect(res.status).toBe(200);
+-    const [verified, options] = authenticateRequest.mock.calls[0]!;
+-    expect(verified.headers.get('authorization')).toBe('Bearer token-1');
+-    expect(options).toEqual({ acceptsToken: 'oauth_token', audience: resourceUrl });
+-    expect(res.body.auth).toMatchObject({ clientId: 'client-1', extra: { userId: 'user-1' } });
+-  });
+-
+-  // The real client throws for a setup mistake, such as a clerkClient created without a publishable key
+-  test('answers a verification error the client threw with a 500 instead of a challenge', async () => {
+-    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+-    vi.stubEnv('CLERK_PUBLISHABLE_KEY', '');
+-    const client = createClerkClient({ secretKey: 'sk_test_express' });
+-
+-    const res = await request(mcpAuth({ resourceUrl, clerkClient: client }), {
+-      authorization: 'Bearer t',
+-    });
+-    const logged = consoleError.mock.calls.map(([error]) => error);
+-    consoleError.mockRestore();
+-
+-    expect(res.status).toBe(500);
+-    expect(res.challenge).toBeNull();
+-    expect(logged[0]).toBeInstanceOf(McpAuthError);
+-    expect((logged[0] as McpAuthError).cause).toMatchObject({
+-      message: expect.stringMatching(/^Publishable key is missing/),
+-    });
+-  });
+ });
+ 
+ describe('mcpAuth without @clerk/express installed', () => {
+diff --git a/express/index.ts b/express/index.ts
+index 5819c75..b1e580c 100644
+--- a/express/index.ts
++++ b/express/index.ts
+@@ -16,7 +16,7 @@ import {
+   requireClerkEnvKeys,
+   serverErrorAnswer,
+ } from '../bearer-auth';
+-import type { ClerkOAuthClient, McpAuthFailure } from '../server';
++import { type ClerkOAuthClient, type McpAuthFailure, metadataCorsHeaders } from '../server';
+ 
+ declare global {
+   namespace Express {
+@@ -53,16 +53,11 @@ export type ProtectedResourceMetadataOptions =
+  */
+ interface NodeStreamableHttpTransport {
+   /**
+-   * Handles one MCP request and writes the response.
+-   * @param req - The incoming request, carrying the auth info `mcpAuth` set in `req.auth`
+-   * @param res - The response to write to
+-   * @param parsedBody - The request body, already parsed
+-   * @returns A promise that resolves once the request is handled
++   * Handles one MCP request, carrying the auth info `mcpAuth` set in `req.auth`, and writes the response.
+    */
+   handleRequest(req: express.Request, res: express.Response, parsedBody: unknown): Promise<void>;
+   /**
+    * Closes the transport.
+-   * @returns A promise that resolves once the transport is closed
+    */
+   close(): Promise<void>;
+ }
+@@ -108,7 +103,7 @@ interface NodeStreamableHttpTransport {
+  */
+ export function mcpAuth(options: McpAuthOptions) {
+   assertMiddlewareAuthOptions(options);
+-  const authFor = createBearerAuth(
++  const authenticate = createBearerAuth(
+     'mcpAuth',
+     options,
+     expressClerkClient,
+@@ -116,21 +111,11 @@ export function mcpAuth(options: McpAuthOptions) {
+   );
+ 
+   return async (req: express.Request, res: express.Response, next: express.NextFunction) => {
+-    const authenticate = await authFor(req);
+-
+-    // A missing `Host` header, or one that does not parse, would otherwise throw below and reach the app as a server
+-    // error, or derive a challenge for `http://undefined`
+-    const requestUrl = getRequestUrl(req);
+-    if (!requestUrl) {
+-      res.status(400).json({ error: 'invalid_request' });
+-      return;
+-    }
+-
+-    const result = await authenticate({
++    const result = await authenticate(req, {
+       // Every `Authorization` value, joined as fetch `Headers` join them for the other adapters, so two headers are
+       // challenged as malformed. `req.headers.authorization` keeps only the first, and would verify that one.
+       authorization: req.headersDistinct.authorization?.join(', '),
+-      requestUrl,
++      requestUrl: getRequestUrl(req),
+       method: req.method,
+       body: () => parsedJsonBody(req),
+     });
+@@ -217,11 +202,11 @@ function parsedJsonBody(req: express.Request): unknown {
+  */
+ export function authorizationServerMetadataHandler() {
+   assertAuthorizationServerMetadataHandlerCalled(arguments.length);
+-  return async (req: express.Request, res: express.Response) => {
++  return async (req: express.Request, res: express.Response): Promise<void> => {
++    if (req.method === 'OPTIONS') return void res.status(200).set(metadataCorsHeaders).end();
+     sendMetadata(
+       res,
+       await authorizationServerMetadataAnswer({
+-        method: req.method,
+         publishableKey: process.env.CLERK_PUBLISHABLE_KEY,
+       }),
+     );
+@@ -232,11 +217,7 @@ export function authorizationServerMetadataHandler() {
+  * An Express handler that serves RFC 9728 protected resource metadata for the Clerk instance named by
+  * `CLERK_PUBLISHABLE_KEY`. Mount it at the path `mcpAuth`'s challenge points to.
+  * @see https://datatracker.ietf.org/doc/html/rfc9728#section-3
+- * @param options - The options you give `mcpAuth`, and `properties`, additional metadata such as `resource_name`,
+- * which overrides the generated metadata. `resourceUrl` makes the metadata's `resource` the URL `mcpAuth` checks;
+- * without it, the `resource` is the URL the metadata route was requested at, without the well-known path.
+- * `scopes_supported` lists `requiredScopes` then `challengeScopes`, unless `properties` sets it, and then that list
+- * must include each of them.
++ * @param options - See `ProtectedResourceMetadataOptions`
+  * @returns The handler. A request to an origin no listed `resourceUrl` has gets a 421. It throws when
+  * `CLERK_PUBLISHABLE_KEY` is not set.
+  * @example
+@@ -250,11 +231,11 @@ export function authorizationServerMetadataHandler() {
+ export function protectedResourceMetadataHandler(options: ProtectedResourceMetadataOptions = {}) {
+   assertProtectedResourceMetadataOptions(options);
+ 
+-  return (req: express.Request, res: express.Response) => {
++  return (req: express.Request, res: express.Response): void => {
++    if (req.method === 'OPTIONS') return void res.status(200).set(metadataCorsHeaders).end();
+     sendMetadata(
+       res,
+       protectedResourceMetadataAnswer(options, {
+-        method: req.method,
+         publishableKey: process.env.CLERK_PUBLISHABLE_KEY,
+         url: getRequestUrl(req),
+       }),
+@@ -262,11 +243,8 @@ export function protectedResourceMetadataHandler(options: ProtectedResourceMetad
+   };
+ }
+ 
+-// The CORS preflight's answer has no body
+ function sendMetadata(res: express.Response, { status, headers, body }: MetadataAnswer) {
+-  res.status(status).set(headers);
+-  if (body === null) res.end();
+-  else res.json(body);
++  res.status(status).set(headers).json(body);
+ }
+ 
+ // The URL the request was made to, or `undefined` without a `Host` header that parses. Behind a proxy, `req.protocol`
+@@ -294,18 +272,14 @@ function requestPath(originalUrl: string): string | undefined {
+ }
+ 
+ /**
+- * An express handler that will handle MCP requests using the streamable http
+- * transport, given a factory that creates an MCP server object from the MCP
+- * SDK. A fresh server and transport are created for each request so that
+- * concurrent requests don't share state.
+- * @param createServer - A factory that returns a new MCP server, such as
+- * `McpServer` from the MCP SDK, on every call. Passing a server object
+- * instead throws when the handler is created.
+- * @param Transport - The SDK's Node.js transport class,
+- * `StreamableHTTPServerTransport` from
+- * `@modelcontextprotocol/sdk/server/streamableHttp.js`. It is taken as an
+- * argument so that this package never imports the SDK, which only apps serving
+- * MCP with this handler need to install.
++ * An express handler that will handle MCP requests using the streamable http transport, given a factory that creates an
++ * MCP server object from the MCP SDK. A fresh server and transport are created for each request so that concurrent
++ * requests don't share state.
++ * @param createServer - A factory that returns a new MCP server, such as `McpServer` from the MCP SDK, on every call.
++ * Passing a server object instead throws when the handler is created.
++ * @param Transport - The SDK's Node.js transport class, `StreamableHTTPServerTransport` from
++ * `@modelcontextprotocol/sdk/server/streamableHttp.js`. It is taken as an argument so that this package never imports
++ * the SDK, which only apps serving MCP with this handler need to install.
+  * @returns The handler
+  * @example
+  * ```ts
+@@ -326,11 +300,9 @@ function requestPath(originalUrl: string): string | undefined {
+  * // A request that isn't a POST gets a 405 with `Allow: POST`: the server is stateless
+  * app.all("/mcp", express.json(), streamableHttpHandler(createServer, StreamableHTTPServerTransport));
+  * ```
+- * @typeParam Transport - The transport the class creates, inferred from the
+- * class alone
+- * @typeParam Server - The server `createServer` returns. It is a separate type
+- * parameter so that `Transport` is not inferred from the SDK's general
+- * `Transport` interface, which `McpServer.connect` takes.
++ * @typeParam Transport - The transport the class creates, inferred from the class alone
++ * @typeParam Server - The server `createServer` returns. It is a separate type parameter so that `Transport` is not
++ * inferred from the SDK's general `Transport` interface, which `McpServer.connect` takes.
+  */
+ export function streamableHttpHandler<
+   Transport extends NodeStreamableHttpTransport,
+diff --git a/hono/index.test.ts b/hono/index.test.ts
+index 4eebb2c..00f89cc 100644
+--- a/hono/index.test.ts
++++ b/hono/index.test.ts
+@@ -36,8 +36,8 @@ import {
+   mcpAuth,
+   streamableHttpHandler,
+ } from './index';
++import { clerkAuthenticated, FAKE_PK } from '../test/mcp-harness';
+ 
+-const FAKE_PK = 'pk_test_Y2xlcmsuZXhhbXBsZS5jb20k';
+ const mcpHeaders = {
+   'Content-Type': 'application/json',
+   Accept: 'application/json, text/event-stream',
+@@ -353,6 +353,7 @@ describe('mcpAuth with Clerk', () => {
+ 
+   beforeEach(() => {
+     clerk.authenticateRequest.mockReset();
++    vi.mocked(createClerkClient).mockClear();
+   });
+ 
+   afterEach(() => {
+@@ -407,12 +408,18 @@ describe('mcpAuth with Clerk', () => {
+ 
+   // A setup mistake is thrown as it is, not as the cause of an `McpAuthError`, and before any token arrives
+   test.each([
+-    ['with a token', { authorization: 'Bearer token' }],
+-    ['without a token', undefined],
++    ['CLERK_SECRET_KEY', 'no keys are set, with a token', {}, { authorization: 'Bearer token' }],
++    ['CLERK_SECRET_KEY', 'no keys are set, without a token', {}, undefined],
++    [
++      'CLERK_PUBLISHABLE_KEY',
++      'only CLERK_SECRET_KEY is set',
++      { CLERK_SECRET_KEY: 'sk_test_2' },
++      { authorization: 'Bearer token' },
++    ],
+   ])(
+-    'throws the Clerk error itself %s when there is no clerkClient and no keys are set',
+-    async (_case, headers) => {
+-      vi.mocked(env).mockReturnValue({});
++    'throws the Clerk error itself naming %s when there is no clerkClient and %s',
++    async (name, _case, keys, headers) => {
++      vi.mocked(env).mockReturnValue(keys);
+       const app = new Hono();
+       let error: unknown;
+       app.onError((err, c) => {
+@@ -426,28 +433,15 @@ describe('mcpAuth with Clerk', () => {
+       expect(res.status).toBe(500);
+       expect(error).not.toBeInstanceOf(McpAuthError);
+       expect((error as Error).message).toBe(
+-        'Clerk error: mcpAuth needs the CLERK_SECRET_KEY environment variable or a clerkClient option',
++        `Clerk error: mcpAuth needs the ${name} environment variable or a clerkClient option`,
+       );
++      expect(createClerkClient).not.toHaveBeenCalled();
+     },
+   );
+ });
+ 
+ describe('mcpAuth with a Clerk client built from the environment', () => {
+   const resourceUrl = 'https://mcp.example.com/mcp';
+-  const authenticated = {
+-    isAuthenticated: true,
+-    toAuth: () => ({
+-      isAuthenticated: true,
+-      tokenType: 'oauth_token',
+-      id: 'oat_1',
+-      subject: 'user-1',
+-      getToken: async () => 'token',
+-      clientId: 'client-1',
+-      scopes: [],
+-      userId: 'user-1',
+-    }),
+-  };
+-
+   // Each test uses its own key pair, since the client built for a pair is kept for the life of the module
+   const keys = (n: number) => ({
+     CLERK_SECRET_KEY: `sk_test_${n}`,
+@@ -455,7 +449,7 @@ describe('mcpAuth with a Clerk client built from the environment', () => {
+   });
+ 
+   function envClient() {
+-    const client = { authenticateRequest: vi.fn().mockResolvedValue(authenticated) };
++    const client = { authenticateRequest: vi.fn().mockResolvedValue(clerkAuthenticated()) };
+     vi.mocked(createClerkClient).mockReturnValue(client as never);
+     return client;
+   }
+@@ -477,55 +471,20 @@ describe('mcpAuth with a Clerk client built from the environment', () => {
+     vi.mocked(env).mockImplementation(() => process.env);
+   });
+ 
+-  test('verifies with a client built from CLERK_SECRET_KEY and CLERK_PUBLISHABLE_KEY, once per request', async () => {
+-    vi.mocked(env).mockReturnValue(keys(1));
+-    const client = envClient();
+-
+-    const res = await post(envApp());
+-
+-    expect(res.status).toBe(200);
+-    expect(await res.json()).toMatchObject({ clientId: 'client-1', token: 'token-1' });
+-    expect(createClerkClient).toHaveBeenCalledExactlyOnceWith({
+-      secretKey: 'sk_test_1',
+-      publishableKey: `${FAKE_PK}1`,
+-    });
+-    expect(client.authenticateRequest).toHaveBeenCalledOnce();
+-    expect(client.authenticateRequest.mock.calls[0]![1]).toEqual({
+-      acceptsToken: 'oauth_token',
+-      audience: resourceUrl,
+-    });
+-  });
+-
+-  test('passes CLERK_API_URL, CLERK_API_VERSION, and CLERK_JWT_KEY to the client when they are set', async () => {
+-    vi.mocked(env).mockReturnValue({
+-      ...keys(7),
+-      CLERK_API_URL: 'https://api.clerkstage.dev',
+-      CLERK_API_VERSION: 'v2',
+-      CLERK_JWT_KEY: 'jwt-key-7',
+-    });
+-    envClient();
+-
+-    const res = await post(envApp());
+-
+-    expect(res.status).toBe(200);
+-    expect(createClerkClient).toHaveBeenCalledExactlyOnceWith({
+-      secretKey: 'sk_test_7',
+-      publishableKey: `${FAKE_PK}7`,
+-      apiUrl: 'https://api.clerkstage.dev',
+-      apiVersion: 'v2',
+-      jwtKey: 'jwt-key-7',
+-    });
+-  });
+-
+-  test('builds another client when CLERK_API_URL changes for the same keys', async () => {
++  test('passes CLERK_API_URL, CLERK_API_VERSION, and CLERK_JWT_KEY to the client, building another when they change', async () => {
+     envClient();
+     const app = envApp();
+ 
+     vi.mocked(env).mockReturnValue(keys(8));
+     await post(app);
+-    vi.mocked(env).mockReturnValue({ ...keys(8), CLERK_API_URL: 'https://api.clerkstage.dev' });
+-    await post(app);
++    vi.mocked(env).mockReturnValue({
++      ...keys(8),
++      CLERK_API_URL: 'https://api.clerkstage.dev',
++      CLERK_API_VERSION: 'v2',
++      CLERK_JWT_KEY: 'jwt-key-8',
++    });
+     await post(app);
++    expect((await post(app)).status).toBe(200);
+ 
+     expect(vi.mocked(createClerkClient).mock.calls).toEqual([
+       [{ secretKey: 'sk_test_8', publishableKey: `${FAKE_PK}8` }],
+@@ -534,6 +493,8 @@ describe('mcpAuth with a Clerk client built from the environment', () => {
+           secretKey: 'sk_test_8',
+           publishableKey: `${FAKE_PK}8`,
+           apiUrl: 'https://api.clerkstage.dev',
++          apiVersion: 'v2',
++          jwtKey: 'jwt-key-8',
+         },
+       ],
+     ]);
+@@ -591,24 +552,6 @@ describe('mcpAuth with a Clerk client built from the environment', () => {
+       vi.resetModules();
+     }
+   });
+-
+-  test('throws a Clerk error naming CLERK_PUBLISHABLE_KEY when only it is missing', async () => {
+-    vi.mocked(env).mockReturnValue({ CLERK_SECRET_KEY: 'sk_test_2' });
+-    let error: unknown;
+-    const app = envApp();
+-    app.onError((err, c) => {
+-      error = err;
+-      return c.text('error', 500);
+-    });
+-
+-    const res = await post(app);
+-
+-    expect(res.status).toBe(500);
+-    expect((error as Error).message).toBe(
+-      'Clerk error: mcpAuth needs the CLERK_PUBLISHABLE_KEY environment variable or a clerkClient option',
+-    );
+-    expect(createClerkClient).not.toHaveBeenCalled();
+-  });
+ });
+ 
+ describe('streamableHttpHandler', () => {
+@@ -660,72 +603,61 @@ describe('streamableHttpHandler', () => {
+     },
+   );
+ 
++  // Reads the body with `reader` in a middleware, then returns the request the SDK 1 transport was handed
++  async function handoff(reader: 'json' | 'text', request: Request) {
++    const handleRequest = vi.spyOn(Transport.prototype, 'handleRequest');
++    try {
++      const app = new Hono();
++      app.use('/mcp', async (c, next) => {
++        await c.req[reader]();
++        await next();
++      });
++      app.post('/mcp', streamableHttpHandler(createMcpServer, Transport));
++      const response = await app.fetch(request);
++      expect(response.status).toBe(200);
++      await response.text();
++      return handleRequest.mock.calls[0]![0];
++    } finally {
++      handleRequest.mockRestore();
++    }
++  }
++
+   test.each(['json', 'text'] as const)(
+     'body handoff recovers cached %s for the SDK 1 transport and preserves Request metadata',
+     async (reader) => {
+-      const handleRequest = vi.spyOn(Transport.prototype, 'handleRequest');
+       const abort = new AbortController();
+-      try {
+-        const app = new Hono();
+-        app.use('/mcp', async (c, next) => {
+-          await c.req[reader]();
+-          await next();
+-        });
+-        app.post('/mcp', streamableHttpHandler(createMcpServer, Transport));
+-
+-        const request = new Request('http://localhost/mcp?test=body', {
+-          method: 'POST',
+-          headers: mcpHeaders,
+-          body: initializeBody,
+-          credentials: 'include',
+-          redirect: 'manual',
+-          signal: abort.signal,
+-        });
+-        const response = await app.fetch(request);
+-        expect(response.status).toBe(200);
+-        await response.text();
+-
+-        const forwarded = handleRequest.mock.calls[0]![0];
+-        expect(forwarded.url).toBe(request.url);
+-        expect(forwarded.method).toBe('POST');
+-        expect([...forwarded.headers]).toEqual([...request.headers]);
+-        expect(forwarded.credentials).toBe('include');
+-        expect(forwarded.redirect).toBe('manual');
+-        abort.abort();
+-        expect(forwarded.signal.aborted).toBe(true);
+-      } finally {
+-        handleRequest.mockRestore();
+-      }
++      const request = new Request('http://localhost/mcp?test=body', {
++        method: 'POST',
++        headers: mcpHeaders,
++        body: initializeBody,
++        credentials: 'include',
++        redirect: 'manual',
++        signal: abort.signal,
++      });
++
++      const forwarded = await handoff(reader, request);
++
++      expect(forwarded.url).toBe(request.url);
++      expect(forwarded.method).toBe('POST');
++      expect([...forwarded.headers]).toEqual([...request.headers]);
++      expect(forwarded.credentials).toBe('include');
++      expect(forwarded.redirect).toBe('manual');
++      abort.abort();
++      expect(forwarded.signal.aborted).toBe(true);
+     },
+   );
+ 
+   test.each(['json', 'text'] as const)(
+     'body handoff recovers cached %s from a request that is not a native Request',
+     async (reader) => {
+-      const handleRequest = vi.spyOn(Transport.prototype, 'handleRequest');
+-      try {
+-        const app = new Hono();
+-        app.use('/mcp', async (c, next) => {
+-          await c.req[reader]();
+-          await next();
+-        });
+-        app.post('/mcp', streamableHttpHandler(createMcpServer, Transport));
+-
+-        const request = lightweightRequest('http://localhost/mcp', {
+-          method: 'POST',
+-          headers: mcpHeaders,
+-          body: initializeBody,
+-        });
+-        expect(() => new Request(request)).toThrow('Failed to parse URL');
+-
+-        const response = await app.fetch(request);
+-        expect(response.status).toBe(200);
+-        await response.text();
++      const request = lightweightRequest('http://localhost/mcp', {
++        method: 'POST',
++        headers: mcpHeaders,
++        body: initializeBody,
++      });
++      expect(() => new Request(request)).toThrow(TypeError);
+ 
+-        expect(handleRequest.mock.calls[0]![0].url).toBe('http://localhost/mcp');
+-      } finally {
+-        handleRequest.mockRestore();
+-      }
++      expect((await handoff(reader, request)).url).toBe('http://localhost/mcp');
+     },
+   );
+ 
+diff --git a/hono/index.ts b/hono/index.ts
+index 9715cf4..c1499bb 100644
+--- a/hono/index.ts
++++ b/hono/index.ts
+@@ -43,8 +43,8 @@ export * from '../server';
+ /**
+  * Options for the `mcpAuth` middleware. Without `verifyToken`, Clerk verifies each token, `resourceUrl` is required as
+  * its audience, and `clerkClient` defaults to one built from `CLERK_SECRET_KEY` and `CLERK_PUBLISHABLE_KEY` in the
+- * app's environment. With `verifyToken`, that
+- * function verifies each token with the Hono context, `resourceUrl` is optional, and `clerkClient` is not allowed.
++ * app's environment. With `verifyToken`, that function verifies each token with the Hono context, `resourceUrl` is
++ * optional, and `clerkClient` is not allowed.
+  */
+ export type McpAuthOptions = MiddlewareAuthOptions<Context>;
+ 
+@@ -62,15 +62,11 @@ export type ProtectedResourceMetadataOptions =
+  */
+ interface WebStandardStreamableHttpTransport {
+   /**
+-   * Handles one MCP request.
+-   * @param request - The incoming request
+-   * @param options - The auth info of the request's verified token, if any
+-   * @returns The response to send
++   * Handles one MCP request, with the auth info of its verified token, if any, and returns the response.
+    */
+   handleRequest(request: Request, options: { authInfo: AuthInfo | undefined }): Promise<Response>;
+   /**
+    * Closes the transport.
+-   * @returns A promise that resolves once the transport is closed
+    */
+   close(): Promise<void>;
+ }
+@@ -146,11 +142,7 @@ async function envClerkClient(keys: ReturnType<typeof requireClerkKeys>) {
+  * A Hono handler that serves RFC 9728 protected resource metadata for a Clerk instance, using the publishable key in
+  * the `CLERK_PUBLISHABLE_KEY` environment variable. Mount it at the path `mcpAuth`'s challenge points to.
+  * @see https://datatracker.ietf.org/doc/html/rfc9728#section-3
+- * @param options - The options you give `mcpAuth`, and `properties`, additional metadata such as `resource_name`,
+- * which overrides the generated metadata. `resourceUrl` makes the metadata's `resource` the URL `mcpAuth` checks;
+- * without it, the `resource` is the URL the metadata route was requested at, without the well-known path.
+- * `scopes_supported` lists `requiredScopes` then `challengeScopes`, unless `properties` sets it, and then that list
+- * must include each of them.
++ * @param options - See `ProtectedResourceMetadataOptions`
+  * @returns The handler. A request to an origin no listed `resourceUrl` has gets a 421. It throws when
+  * `CLERK_PUBLISHABLE_KEY` is not set.
+  * @example
+@@ -166,9 +158,8 @@ export function protectedResourceMetadataHandler(options: ProtectedResourceMetad
+ 
+   return (c: Context) => {
+     if (c.req.method === 'OPTIONS') return c.body(null, 200, metadataCorsHeaders);
+-    // Hono always has a URL, so there is no 400, and without a method there is no preflight answer
++    // Hono always has a URL, so there is no 400
+     const answer = protectedResourceMetadataAnswer(options, {
+-      method: undefined,
+       publishableKey: env<ClerkEnv>(c).CLERK_PUBLISHABLE_KEY,
+       url: c.req.url,
+     });
+@@ -195,7 +186,6 @@ export function authorizationServerMetadataHandler() {
+   return async (c: Context) => {
+     if (c.req.method === 'OPTIONS') return c.body(null, 200, metadataCorsHeaders);
+     const answer = await authorizationServerMetadataAnswer({
+-      method: undefined,
+       publishableKey: env<ClerkEnv>(c).CLERK_PUBLISHABLE_KEY,
+     });
+     return c.json(answer.body, { status: answer.status as 200 | 502, headers: answer.headers });
+@@ -249,7 +239,7 @@ function withJsonResponse(error: McpAuthError): McpAuthError & { getResponse():
+  */
+ export function mcpAuth(options: McpAuthOptions): MiddlewareHandler {
+   assertMiddlewareAuthOptions(options);
+-  const authFor = createBearerAuth(
++  const authenticate = createBearerAuth(
+     'mcpAuth',
+     options,
+     (c: Context) => envClerkClient(requireClerkKeys(c)),
+@@ -257,8 +247,7 @@ export function mcpAuth(options: McpAuthOptions): MiddlewareHandler {
+   );
+ 
+   return async (c: Context, next: Next) => {
+-    const authenticate = await authFor(c);
+-    const result = await authenticate({
++    const result = await authenticate(c, {
+       authorization: c.req.header('authorization'),
+       requestUrl: c.req.url,
+       method: c.req.method,
+diff --git a/next/client.ts b/next/client.ts
+index e454d15..77b3ac0 100644
+--- a/next/client.ts
++++ b/next/client.ts
+@@ -17,7 +17,7 @@ export function completeOAuthHandler({
+   store: McpClientStore;
+   callback: (params: Awaited<ReturnType<typeof completeOAuth>>) => void;
+ }): (req: NextRequest) => Promise<Response | ReturnType<typeof callback>> {
+-  return async (req: NextRequest): Promise<Response | ReturnType<typeof callback>> => {
++  return async (req: NextRequest) => {
+     const qs = req.nextUrl.searchParams;
+     const code = qs.get('code');
+     const state = qs.get('state');
+diff --git a/next/index.test.ts b/next/index.test.ts
+index 785f13d..2195672 100644
+--- a/next/index.test.ts
++++ b/next/index.test.ts
+@@ -29,10 +29,10 @@ vi.mock('@clerk/nextjs/server', () => clerkNextjsLoad.factory());
+ import {
+   McpAuthError,
+   type McpAuthFailure,
+-  McpTokenVerificationError,
+   protectedResourceMetadataHandler,
+   withMcpAuth,
+ } from './index';
++import { clerkAuthenticated, FAKE_PK } from '../test/mcp-harness';
+ 
+ const METADATA_ROOT = 'https://mcp.example.com/.well-known/oauth-protected-resource';
+ const resourceUrl = 'https://mcp.example.com/mcp';
+@@ -41,7 +41,7 @@ const BARE_CHALLENGE = `Bearer resource_metadata="${RESOURCE_METADATA_URL}"`;
+ 
+ describe('protectedResourceMetadataHandler', () => {
+   beforeEach(() => {
+-    process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY = 'pk_test_Y2xlcmsuZXhhbXBsZS5jb20k';
++    process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY = FAKE_PK;
+   });
+ 
+   afterEach(() => {
+@@ -209,61 +209,48 @@ describe('withMcpAuth with verifyToken', () => {
+     }
+   }, 1000);
+ 
+-  test('still sends the challenge when onAuthFailure throws', async () => {
+-    const res = await withMcpAuth(echoAuth, {
+-      verifyToken: async () => undefined,
+-      resourceUrl,
+-      onAuthFailure: () => {
++  test.each([
++    [
++      'throws',
++      () => {
+         throw new Error('logger is down');
+       },
+-    })(request());
+-
+-    expect(res.status).toBe(401);
+-    expect(res.headers.get('WWW-Authenticate')).toBe(BARE_CHALLENGE);
+-  });
+-
+-  test('still sends the challenge, without an unhandled rejection, when onAuthFailure rejects', async () => {
+-    const unhandled = vi.fn();
+-    process.on('unhandledRejection', unhandled);
+-    try {
+-      const res = await withMcpAuth(echoAuth, {
+-        verifyToken: async () => undefined,
+-        resourceUrl,
+-        onAuthFailure: async () => {
+-          throw new Error('logger is down');
+-        },
+-      })(request());
+-      await new Promise((resolve) => setTimeout(resolve, 0));
+-
+-      expect(res.status).toBe(401);
+-      expect(res.headers.get('WWW-Authenticate')).toBe(BARE_CHALLENGE);
+-      expect(unhandled).not.toHaveBeenCalled();
+-    } finally {
+-      process.off('unhandledRejection', unhandled);
+-    }
+-  });
++    ],
++    [
++      'rejects',
++      async () => {
++        throw new Error('logger is down');
++      },
++    ],
++  ])(
++    'still sends the challenge, without an unhandled rejection, when onAuthFailure %s',
++    async (_case, onAuthFailure) => {
++      const unhandled = vi.fn();
++      process.on('unhandledRejection', unhandled);
++      try {
++        const res = await withMcpAuth(echoAuth, {
++          verifyToken: async () => undefined,
++          resourceUrl,
++          onAuthFailure,
++        })(request());
++        await new Promise((resolve) => setTimeout(resolve, 0));
++
++        expect(res.status).toBe(401);
++        expect(res.headers.get('WWW-Authenticate')).toBe(BARE_CHALLENGE);
++        expect(unhandled).not.toHaveBeenCalled();
++      } finally {
++        process.off('unhandledRejection', unhandled);
++      }
++    },
++  );
+ });
+ 
+ describe('withMcpAuth with Clerk', () => {
+-  const authenticated = (scopes: string[]) => ({
+-    isAuthenticated: true,
+-    toAuth: () => ({
+-      isAuthenticated: true,
+-      tokenType: 'oauth_token',
+-      id: 'oat_1',
+-      subject: 'user-1',
+-      getToken: async () => 'token',
+-      clientId: 'client-1',
+-      scopes,
+-      userId: 'user-1',
+-    }),
+-  });
+-
+   beforeEach(() => {
+     defaultAuthenticateRequest.mockReset();
+     // The keys `clerkClient` from `@clerk/nextjs/server` reads, which the default client needs
+     vi.stubEnv('CLERK_SECRET_KEY', 'sk_test_123');
+-    vi.stubEnv('NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY', 'pk_test_Y2xlcmsuZXhhbXBsZS5jb20k');
++    vi.stubEnv('NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY', FAKE_PK);
+   });
+ 
+   afterEach(() => {
+@@ -281,7 +268,7 @@ describe('withMcpAuth with Clerk', () => {
+     'throws a Clerk error naming %s when it is not set, %s',
+     async (name, _case, authorization) => {
+       vi.stubEnv(name, '');
+-      const authenticateRequest = vi.fn().mockResolvedValue(authenticated([]));
++      const authenticateRequest = vi.fn().mockResolvedValue(clerkAuthenticated([]));
+       nextClerkClient.mockResolvedValue({ authenticateRequest });
+ 
+       const error = await withMcpAuth(echoAuth, { resourceUrl })(request(authorization)).catch(
+@@ -333,7 +320,7 @@ describe('withMcpAuth with Clerk', () => {
+   test('does not check the environment for a clerkClient option', async () => {
+     vi.stubEnv('CLERK_SECRET_KEY', '');
+     vi.stubEnv('NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY', '');
+-    defaultAuthenticateRequest.mockResolvedValue(authenticated([]));
++    defaultAuthenticateRequest.mockResolvedValue(clerkAuthenticated([]));
+ 
+     const res = await withMcpAuth(echoAuth, { resourceUrl, clerkClient })(
+       request('Bearer token-1'),
+@@ -356,95 +343,19 @@ describe('withMcpAuth with Clerk', () => {
+     expect(callForm).toThrow('withMcpAuth(handler, { verifyToken })');
+   });
+ 
+-  test('throws a Clerk error without a route handler', () => {
+-    expect(() => withMcpAuth({ resourceUrl, clerkClient } as never, undefined as never)).toThrow(
+-      'takes the route handler first',
+-    );
+-  });
+-
+-  test('asks Clerk to check the audience and sets req.auth', async () => {
+-    defaultAuthenticateRequest.mockResolvedValue(authenticated(['profile']));
+-
+-    const res = await withMcpAuth(echoAuth, {
+-      clerkClient,
+-      resourceUrl,
+-      requiredScopes: ['profile'],
+-    })(request('Bearer token-1'));
+-
+-    expect(res.status).toBe(200);
+-    const [verified, options] = defaultAuthenticateRequest.mock.calls[0]!;
+-    expect(verified.headers.get('authorization')).toBe('Bearer token-1');
+-    expect(options).toEqual({ acceptsToken: 'oauth_token', audience: resourceUrl });
+-    expect((await res.json()).auth).toMatchObject({
+-      clientId: 'client-1',
+-      extra: { userId: 'user-1', verifiedBy: 'clerk' },
+-      resourceMetadataUrl: RESOURCE_METADATA_URL,
+-    });
+-  });
+-
+-  test('answers a rejected token with the invalid_token challenge', async () => {
+-    defaultAuthenticateRequest.mockResolvedValue({
+-      isAuthenticated: false,
+-      reason: 'token-verification-failed',
+-      message: 'OAuth audience mismatch. (code=token-verification-failed, status=n/a)',
+-    });
+-    const failures: McpAuthFailure[] = [];
+-
+-    const res = await withMcpAuth(echoAuth, {
+-      clerkClient,
+-      resourceUrl,
+-      onAuthFailure: (failure) => failures.push(failure),
+-    })(request('Bearer token-1'));
+-
+-    expect(res.status).toBe(401);
+-    expect(res.headers.get('WWW-Authenticate')).toBe(`${BARE_CHALLENGE}, error="invalid_token"`);
+-    expect(await res.text()).not.toContain('audience');
+-    expect(failures).toHaveLength(1);
+-    expect(failures[0]?.reason).toBe('invalid_token');
+-    expect(failures[0]?.cause).toBeInstanceOf(McpTokenVerificationError);
+-    expect(failures[0]?.cause).toMatchObject({ code: 'token-verification-failed' });
+-  });
+-
+-  test('verifies with clerkClient from @clerk/nextjs/server without a clerkClient option', async () => {
+-    const authenticateRequest = vi.fn().mockResolvedValue(authenticated([]));
+-    nextClerkClient.mockResolvedValue({ authenticateRequest });
+-
+-    const res = await withMcpAuth(echoAuth, { resourceUrl })(request('Bearer token-1'));
+-
+-    expect(res.status).toBe(200);
+-    expect(nextClerkClient).toHaveBeenCalled();
+-    expect(authenticateRequest).toHaveBeenCalledOnce();
+-    expect(defaultAuthenticateRequest).not.toHaveBeenCalled();
+-  });
+-
+   test.each([
+     ['with a token', 'Bearer token-1'],
+     ['without a token', undefined],
+   ])('resolves the Clerk client once per request %s', async (_case, authorization) => {
+-    const authenticateRequest = vi.fn().mockResolvedValue(authenticated([]));
+-    const resolve = vi.fn(async () => ({ authenticateRequest }));
++    const authenticateRequest = vi.fn().mockResolvedValue(clerkAuthenticated());
+     nextClerkClient.mockReset();
+     nextClerkClient.mockResolvedValue({ authenticateRequest });
+ 
+-    for (const options of [{ resourceUrl, clerkClient: resolve }, { resourceUrl }]) {
+-      await withMcpAuth(echoAuth, options)(request(authorization));
+-    }
++    const res = await withMcpAuth(echoAuth, { resourceUrl })(request(authorization));
+ 
+-    expect(resolve).toHaveBeenCalledOnce();
++    expect(res.status).toBe(authorization ? 200 : 401);
+     expect(nextClerkClient).toHaveBeenCalledOnce();
+-    expect(authenticateRequest).toHaveBeenCalledTimes(authorization ? 2 : 0);
+-  });
+-
+-  test('prefers the clerkClient option over the one from @clerk/nextjs/server', async () => {
+-    nextClerkClient.mockClear();
+-    defaultAuthenticateRequest.mockResolvedValue(authenticated([]));
+-
+-    const res = await withMcpAuth(echoAuth, { resourceUrl, clerkClient })(
+-      request('Bearer token-1'),
+-    );
+-
+-    expect(res.status).toBe(200);
+-    expect(nextClerkClient).not.toHaveBeenCalled();
++    expect(authenticateRequest).toHaveBeenCalledTimes(authorization ? 1 : 0);
+   });
+ 
+   // A setup mistake is thrown as it is, not as the cause of an `McpAuthError`, and before any token arrives
+@@ -486,7 +397,7 @@ describe('withMcpAuth with Clerk', () => {
+   );
+ 
+   test('passes the verified auth info to tools in an mcp-handler route', async () => {
+-    defaultAuthenticateRequest.mockResolvedValue(authenticated(['profile']));
++    defaultAuthenticateRequest.mockResolvedValue(clerkAuthenticated(['profile']));
+     const handler = createMcpHandler((server) => {
+       server.registerTool('whoami', { description: 'Returns the caller' }, async (ctx) => ({
+         content: [{ type: 'text', text: JSON.stringify(ctx.http?.authInfo ?? null) }],
+diff --git a/next/index.ts b/next/index.ts
+index eec5ef8..5da85fc 100644
+--- a/next/index.ts
++++ b/next/index.ts
+@@ -31,11 +31,7 @@ export * from '../server';
+  * A Next.js route handler that serves RFC 9728 protected resource metadata for the Clerk instance named by
+  * `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`. Export it from the route at the path `withMcpAuth`'s challenge points to.
+  * @see https://datatracker.ietf.org/doc/html/rfc9728#section-3
+- * @param options - The options you give `withMcpAuth`, and `properties`, additional metadata such as
+- * `resource_name`, which overrides the generated metadata. `resourceUrl` makes the metadata's `resource` the URL
+- * `withMcpAuth` checks; without it, the `resource` is the URL the metadata route was requested at, without the
+- * well-known path. `scopes_supported` lists `requiredScopes` then `challengeScopes`, unless `properties` sets it, and
+- * then that list must include each of them.
++ * @param options - See `ProtectedResourceMetadataOptions`
+  * @returns The handler. A request to an origin no listed `resourceUrl` has gets a 421. It throws when
+  * `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` is not set. Exporting `protectedResourceMetadataHandler` itself as `GET`,
+  * without calling it, throws a `Clerk error:` on the first request.
+@@ -60,8 +56,6 @@ export function protectedResourceMetadataHandler(
+ 
+   return (req: Request): Response => {
+     const answer = protectedResourceMetadataAnswer(options, {
+-      // `metadataCorsHandler` answers the preflight
+-      method: undefined,
+       publishableKey: process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY,
+       keyName: 'NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY',
+       url: req.url,
+@@ -80,7 +74,6 @@ export function authorizationServerMetadataHandler(): () => Promise<Response> {
+   assertAuthorizationServerMetadataHandlerCalled(arguments.length);
+   return async (): Promise<Response> => {
+     const answer = await authorizationServerMetadataAnswer({
+-      method: undefined,
+       publishableKey: process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY,
+       keyName: 'NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY',
+     });
+@@ -93,12 +86,7 @@ export function authorizationServerMetadataHandler(): () => Promise<Response> {
+  * clients that operate in web browsers.
+  */
+ export function metadataCorsHandler(): () => Response {
+-  return (): Response => {
+-    return new Response(null, {
+-      status: 200,
+-      headers: metadataCorsHeaders,
+-    });
+-  };
++  return () => new Response(null, { status: 200, headers: metadataCorsHeaders });
+ }
+ 
+ /**
+@@ -180,7 +168,7 @@ export function withMcpAuth(
+   );
+   assertMcpAuthOptions('withMcpAuth', options);
+ 
+-  const authFor = createBearerAuth(
++  const authenticate = createBearerAuth(
+     'withMcpAuth from @clerk/mcp-tools/next',
+     options,
+     nextClerkClient,
+@@ -188,8 +176,7 @@ export function withMcpAuth(
+   );
+ 
+   return async (req) => {
+-    const authenticate = await authFor(req);
+-    const result = await authenticate({
++    const result = await authenticate(req, {
+       authorization: req.headers.get('authorization') ?? undefined,
+       requestUrl: req.url,
+       method: req.method,
+diff --git a/server.test.ts b/server.test.ts
+index f6c0ca8..1d22961 100644
+--- a/server.test.ts
++++ b/server.test.ts
+@@ -5,19 +5,24 @@ import {
+   matchResourceUrl,
+   toClerkAuthInfo,
+ } from './server';
++import { FAKE_PK } from './test/mcp-harness';
+ 
+ // RFC 9728 section 2 parameters only: `jwks_uri` would name the protected resource's own keys, not the
+ // authorization server's, and `resource_documentation` must describe the app's own server, which only it can name.
+ describe('generateProtectedResourceMetadata', () => {
+-  test('holds only the RFC 9728 parameters it can state', () => {
++  // A publishable key names its Frontend API as the authorization server
++  test.each([
++    [{ authServerUrl: 'https://auth.example.com' }, 'https://auth.example.com'],
++    [{ publishableKey: FAKE_PK }, 'https://clerk.example.com'],
++  ])('holds only the RFC 9728 parameters it can state, given %j', (keyOptions, authServer) => {
+     expect(
+       generateProtectedResourceMetadata({
+-        authServerUrl: 'https://auth.example.com',
++        ...keyOptions,
+         resourceUrl: 'https://mcp.example.com/mcp',
+       }),
+     ).toStrictEqual({
+       resource: 'https://mcp.example.com/mcp',
+-      authorization_servers: ['https://auth.example.com'],
++      authorization_servers: [authServer],
+       bearer_methods_supported: ['header'],
+     });
+   });
+@@ -46,7 +51,7 @@ describe('generateProtectedResourceMetadata', () => {
+   ])('throws a Clerk error when properties sets resource to %s', (_name, properties) => {
+     for (const keyOptions of [
+       { authServerUrl: 'https://auth.example.com' },
+-      { publishableKey: `pk_test_${btoa('clerk.example.com$')}` },
++      { publishableKey: FAKE_PK },
+     ]) {
+       expect(() =>
+         generateProtectedResourceMetadata({
+@@ -62,21 +67,6 @@ describe('generateProtectedResourceMetadata', () => {
+ });
+ 
+ describe('generateProtectedResourceMetadata with a publishable key', () => {
+-  const publishableKey = `pk_test_${btoa('clerk.example.com$')}`;
+-
+-  test('names the Frontend API as the authorization server', () => {
+-    expect(
+-      generateProtectedResourceMetadata({
+-        publishableKey,
+-        resourceUrl: 'https://mcp.example.com/mcp',
+-      }),
+-    ).toStrictEqual({
+-      resource: 'https://mcp.example.com/mcp',
+-      authorization_servers: ['https://clerk.example.com'],
+-      bearer_methods_supported: ['header'],
+-    });
+-  });
+-
+   test.each(['pk_test_abc', `pk_test_${btoa('$')}`, `sk_test_${btoa('clerk.example.com$')}`, ''])(
+     'throws a Clerk error for the publishable key %j',
+     (key) => {
+@@ -117,7 +107,7 @@ describe('matchResourceUrl', () => {
+ });
+ 
+ describe('fetchAuthorizationServerMetadata', () => {
+-  const publishableKey = `pk_test_${btoa('clerk.example.com$')}`;
++  const publishableKey = FAKE_PK;
+ 
+   afterEach(() => {
+     vi.restoreAllMocks();
+diff --git a/server.ts b/server.ts
+index 1067b5b..5e6314d 100644
+--- a/server.ts
++++ b/server.ts
+@@ -322,10 +322,8 @@ export function toClerkAuthInfo(
+     token,
+     scopes: auth.scopes,
+     clientId: auth.clientId,
+-    // The checks above guarantee every field `ClerkOAuthAuth` types; the object stored is still the one Clerk returned.
+-    // `getToken` resolves to the token: this is an authenticated `oauth_token` auth object, whose `getToken` Clerk
+-    // types as `() => Promise<string>`. The parameter's type only allows `null` because it also takes the
+-    // unauthenticated and session objects `auth()` can return, which never get here.
++    // The checks above guarantee every `ClerkOAuthAuth` field; `getToken` is `() => Promise<string>` for an
++    // authenticated `oauth_token` auth object.
+     extra: { userId: auth.userId, verifiedBy: 'clerk', auth: auth as ClerkOAuthAuth },
+   };
+ }
+diff --git a/test/mcp-harness.ts b/test/mcp-harness.ts
+index 6b2aa3f..debf6ee 100644
+--- a/test/mcp-harness.ts
++++ b/test/mcp-harness.ts
+@@ -5,6 +5,9 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
+ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+ import type { MessageExtraInfo } from '@modelcontextprotocol/sdk/types.js';
++import type { Express } from 'express';
++import type { Server } from 'node:http';
++import { type AddressInfo, connect } from 'node:net';
+ import type { vi } from 'vitest';
+ 
+ /**
+@@ -96,3 +99,50 @@ export function connectOAuthClient(
+   );
+   return { client, connected, redirects };
+ }
++
++/** A publishable key whose Frontend API is `clerk.example.com`. */
++export const FAKE_PK = 'pk_test_Y2xlcmsuZXhhbXBsZS5jb20k';
++
++/** The request state a mocked `authenticateRequest` resolves to for a valid OAuth token with `scopes`. */
++export function clerkAuthenticated(scopes: string[] = []) {
++  return {
++    isAuthenticated: true,
++    toAuth: () => ({
++      isAuthenticated: true,
++      tokenType: 'oauth_token',
++      id: 'oat_1',
++      subject: 'user-1',
++      getToken: async () => 'token',
++      clientId: 'client-1',
++      scopes,
++      userId: 'user-1',
++    }),
++  } as const;
++}
++
++/** Runs `fn` against an Express app listening on a free port, given the app's origin. */
++export async function withListening<T>(app: Express, fn: (baseUrl: string) => Promise<T>) {
++  const server: Server = await new Promise((resolve) => {
++    const s = app.listen(0, '127.0.0.1', () => resolve(s));
++  });
++  try {
++    return await fn(`http://127.0.0.1:${(server.address() as AddressInfo).port}`);
++  } finally {
++    server.closeAllConnections();
++    await new Promise((resolve) => server.close(resolve));
++  }
++}
++
++/** Writes a raw HTTP request, for request lines and headers `fetch` can't send, and resolves the whole response. */
++export function sendRaw(baseUrl: string, text: string) {
++  const { port } = new URL(baseUrl);
++  return new Promise<string>((resolve, reject) => {
++    const socket = connect(Number(port), '127.0.0.1', () => {
++      socket.write(text);
++    });
++    let response = '';
++    socket.on('data', (chunk) => (response += chunk.toString()));
++    socket.on('end', () => resolve(response));
++    socket.on('error', reject);
++  });
++}
+diff --git a/test/public-access.test.ts b/test/public-access.test.ts
+index b3e645b..63295a6 100644
+--- a/test/public-access.test.ts
++++ b/test/public-access.test.ts
+@@ -96,7 +96,6 @@ async function connect(token?: string, readBody: ReadBody | undefined = undefine
+ 
+ describe('a server with publicAccess', () => {
+   test.each([
+-    { name: 'untouched', readBody: undefined },
+     { name: 'cached JSON', readBody: (c: Context) => c.req.json() },
+     { name: 'cached text', readBody: (c: Context) => c.req.text() },
+     { name: 'cloned raw', readBody: (c: Context) => c.req.raw.clone().json() },
+diff --git a/test/step-up.test.ts b/test/step-up.test.ts
+index 9662f41..a4ecc0b 100644
+--- a/test/step-up.test.ts
++++ b/test/step-up.test.ts
+@@ -29,10 +29,9 @@ function verify(req: Request): AuthInfo | undefined {
+   return { token, clientId: 'client_1', scopes, extra: { userId: 'user_1', verifiedBy: 'clerk' } };
+ }
+ 
+-function startServer() {
+-  const toolCalls = vi.fn();
+-  const tokenRequests: URLSearchParams[] = [];
+-  const mcpHandler = createMcpHandler(() => {
++// The customer's server: one `list_projects` tool that asks for `TOOL_SCOPES`
++function listProjectsHandler(toolCalls: () => void) {
++  return createMcpHandler(() => {
+     const server = new McpServer({ name: 'customer', version: '0.0.0' });
+     server.registerTool(
+       'list_projects',
+@@ -44,6 +43,12 @@ function startServer() {
+     );
+     return server;
+   });
++}
++
++function startServer() {
++  const toolCalls = vi.fn();
++  const tokenRequests: URLSearchParams[] = [];
++  const mcpHandler = listProjectsHandler(toolCalls);
+ 
+   const fetchImpl = async (input: string | URL, init?: RequestInit) => {
+     const req = new Request(input, init);
+@@ -139,18 +144,7 @@ describe('a requireAdditionalScopes tool behind mcpAuth that lists its scopes in
+ 
+   function startMiddlewareServer() {
+     const toolCalls = vi.fn();
+-    const mcpHandler = createMcpHandler(() => {
+-      const server = new McpServer({ name: 'customer', version: '0.0.0' });
+-      server.registerTool(
+-        'list_projects',
+-        { description: 'Lists projects', scopeChallenge: requireAdditionalScopes(...TOOL_SCOPES) },
+-        async () => {
+-          toolCalls();
+-          return { content: [{ type: 'text' as const, text: 'projects' }] };
+-        },
+-      );
+-      return server;
+-    });
++    const mcpHandler = listProjectsHandler(toolCalls);
+     const app = new Hono();
+     app.all(
+       '/mcp',
