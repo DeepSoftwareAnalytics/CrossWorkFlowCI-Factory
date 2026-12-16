@@ -1,0 +1,2660 @@
+diff --git a/beacon/src/App.tsx b/beacon/src/App.tsx
+index 926e13f..fb0b840 100644
+--- a/beacon/src/App.tsx
++++ b/beacon/src/App.tsx
+@@ -959,6 +959,7 @@ export function App() {
+           defaultDurationMinutes={settings.defaultEventDuration}
+           locale={settings.locale}
+           grocyEnabled={settings.grocyEnabled}
++          useHaAgent={settings.magicImportUseHaAgent}
+           getClient={client}
+           onCreateEvent={createEvent}
+           onClose={() => setShowImport(false)}
+diff --git a/beacon/src/api/homeassistant.ts b/beacon/src/api/homeassistant.ts
+index fe4498e..50d94d1 100644
+--- a/beacon/src/api/homeassistant.ts
++++ b/beacon/src/api/homeassistant.ts
+@@ -340,13 +340,51 @@ export class HomeAssistantClient {
+     return Array.isArray(result?.agents) ? result.agents : [];
+   }
+ 
++  /**
++   * Agents plus the one conversation.process runs when agent_id is omitted.
++   * Older cores omit default_agent; the preferred Assist pipeline names it then.
++   */
++  async describeConversationAgents(): Promise<{
++    agents: Array<{ id: string; name?: string }>;
++    defaultAgentId: string | null;
++  }> {
++    const result = await this.sendMessage({ type: 'conversation/agent/list' }) as {
++      agents?: Array<{ id: string; name?: string }>;
++      default_agent?: unknown;
++    };
++    const agents = Array.isArray(result?.agents) ? result.agents : [];
++    let defaultAgentId = typeof result.default_agent === 'string' && result.default_agent
++      ? result.default_agent
++      : null;
++    if (!defaultAgentId) {
++      try {
++        const pipelines = await this.sendMessage({ type: 'assist_pipeline/pipeline/list' }) as {
++          pipelines?: Array<{ id?: string; conversation_engine?: unknown }>;
++          preferred_pipeline?: unknown;
++        };
++        const list = Array.isArray(pipelines?.pipelines) ? pipelines.pipelines : [];
++        const preferredId = typeof pipelines?.preferred_pipeline === 'string'
++          ? pipelines.preferred_pipeline
++          : '';
++        const preferred = list.find((pipeline) => pipeline.id === preferredId) ?? list[0];
++        if (typeof preferred?.conversation_engine === 'string' && preferred.conversation_engine) {
++          defaultAgentId = preferred.conversation_engine;
++        }
++      } catch {
++        /* Assist pipeline is optional on older cores */
++      }
++    }
++    return { agents, defaultAgentId };
++  }
++
+   /** conversation/process over the websocket. The REST fallback lives in the voice UI. */
+-  async processConversation(text: string, language?: string): Promise<unknown> {
+-    const message: { type: string; text: string; language?: string } = {
++  async processConversation(text: string, language?: string, agentId?: string): Promise<unknown> {
++    const message: { type: string; text: string; language?: string; agent_id?: string } = {
+       type: 'conversation/process',
+       text,
+     };
+     if (language) message.language = language;
++    if (agentId) message.agent_id = agentId;
+     return this.sendMessage(message);
+   }
+ 
+diff --git a/beacon/src/components/MagicImportModal.test.tsx b/beacon/src/components/MagicImportModal.test.tsx
+index 900442a..0f7e9ee 100644
+--- a/beacon/src/components/MagicImportModal.test.tsx
++++ b/beacon/src/components/MagicImportModal.test.tsx
+@@ -5,6 +5,7 @@ import type { Extraction } from '../import/extract';
+ 
+ const extraction: Extraction = {
+   source: 'local',
++  agent: null,
+   events: [{
+     title: 'Practice',
+     date: '2026-11-21',
+@@ -41,6 +42,7 @@ function renderModal(members: { pin?: string }[]) {
+       defaultDurationMinutes={60}
+       locale="en-US"
+       grocyEnabled={false}
++      useHaAgent={false}
+       getClient={() => null}
+       now={new Date('2026-11-20T18:00:00-07:00')}
+       timeZone="America/Phoenix"
+@@ -97,4 +99,102 @@ describe('Magic Import review PIN gate', () => {
+     expect(screen.queryByLabelText('PIN')).not.toBeInTheDocument();
+     expect(onClose).toHaveBeenCalled();
+   });
++
++  it('names a cloud conversation agent before and after review', async () => {
++    render(
++      <MagicImportModal
++        calendars={[{ id: 'cal-1', name: 'Family' }]}
++        lists={[{ id: 'beacon-shopping', name: 'Shopping' }]}
++        members={[]}
++        defaultCalendarId="cal-1"
++        defaultGroceryListId="beacon-shopping"
++        defaultTodoListId="beacon-todo"
++        defaultDurationMinutes={60}
++        locale="en-US"
++        grocyEnabled={false}
++        useHaAgent
++        getClient={() => null}
++        onCreateEvent={vi.fn()}
++        onClose={vi.fn()}
++        planRoute={async () => ({
++          source: 'home-assistant',
++          agent: {
++            id: 'conversation.openai_conversation',
++            name: 'OpenAI Conversation',
++            locality: 'cloud',
++          },
++        })}
++        extract={async () => ({
++          ...extraction,
++          source: 'home-assistant',
++          agent: {
++            id: 'conversation.openai_conversation',
++            name: 'OpenAI Conversation',
++            locality: 'cloud',
++          },
++        })}
++      />,
++    );
++
++    expect(await screen.findByText(
++      'This will be processed by OpenAI Conversation (conversation.openai_conversation), a cloud Home Assistant conversation agent.',
++    )).toBeInTheDocument();
++    expect(screen.getByText(/Beacon itself sends the text nowhere/)).toBeInTheDocument();
++
++    fireEvent.change(screen.getByLabelText('Paste a message'), { target: { value: 'Picture day' } });
++    fireEvent.click(screen.getByRole('button', { name: 'Find items' }));
++    expect(await screen.findByText(
++      'Processed by OpenAI Conversation (conversation.openai_conversation), a cloud Home Assistant conversation agent.',
++    )).toBeInTheDocument();
++  });
++
++  it('says the local parser will read the text when Home Assistant is off', async () => {
++    renderModal([]);
++    expect(await screen.findByText('A local parser on this device will read this.')).toBeInTheDocument();
++    expect(screen.queryByText(/Beacon itself sends the text nowhere/)).not.toBeInTheDocument();
++
++    await openReview();
++    expect(screen.getByText('Read by a local parser on this device.')).toBeInTheDocument();
++  });
++
++  it('labels an unnamed Home Assistant agent as may be cloud', async () => {
++    render(
++      <MagicImportModal
++        calendars={[{ id: 'cal-1', name: 'Family' }]}
++        lists={[{ id: 'beacon-shopping', name: 'Shopping' }]}
++        members={[]}
++        defaultCalendarId="cal-1"
++        defaultGroceryListId="beacon-shopping"
++        defaultTodoListId="beacon-todo"
++        defaultDurationMinutes={60}
++        locale="en-US"
++        grocyEnabled={false}
++        useHaAgent
++        getClient={() => null}
++        onCreateEvent={vi.fn()}
++        onClose={vi.fn()}
++        planRoute={async () => ({
++          source: 'home-assistant',
++          agent: { id: '', name: '', locality: 'maybe-cloud' },
++        })}
++        extract={async () => ({
++          ...extraction,
++          source: 'home-assistant',
++          agent: {
++            id: 'conversation.my_helper',
++            name: 'My Helper',
++            locality: 'maybe-cloud',
++          },
++        })}
++      />,
++    );
++    expect(await screen.findByText(
++      'This will be processed by your Home Assistant conversation agent, which may be cloud.',
++    )).toBeInTheDocument();
++    fireEvent.change(screen.getByLabelText('Paste a message'), { target: { value: 'Picture day' } });
++    fireEvent.click(screen.getByRole('button', { name: 'Find items' }));
++    expect(await screen.findByText(
++      'Processed by My Helper (conversation.my_helper). This Home Assistant conversation agent may be cloud.',
++    )).toBeInTheDocument();
++  });
+ });
+diff --git a/beacon/src/components/MagicImportModal.tsx b/beacon/src/components/MagicImportModal.tsx
+index ef55f8a..2df2df2 100644
+--- a/beacon/src/components/MagicImportModal.tsx
++++ b/beacon/src/components/MagicImportModal.tsx
+@@ -4,12 +4,13 @@ import { GrocyClient } from '../api/grocy';
+ import { hasToken } from '../api/ha-rest';
+ import type { HomeAssistantClient } from '../api/homeassistant';
+ import { calendarWriteFromDraft, pickCalendarId, pickListId, type ListTarget } from '../import/commit';
+-import { extractMagicImport, type Extraction } from '../import/extract';
++import { extractMagicImport, planMagicImport, type Extraction } from '../import/extract';
++import type { NamedAgent } from '../import/agent';
+ import { conversationDeps } from '../import/ha';
+ import { householdTimeZone } from '../import/calendar';
+ import { importPinDecision } from '../import/pin-gate';
+ import { useLocalTasks } from '../hooks/useLocalTasks';
+-import { useTranslation } from '../i18n';
++import { useTranslation, type TranslationKey } from '../i18n';
+ 
+ interface CalendarTarget {
+   id: string;
+@@ -25,6 +26,8 @@ interface MagicImportModalProps {
+   defaultDurationMinutes: number;
+   locale: string;
+   grocyEnabled: boolean;
++  /** Off forces the local parser. Defaults to asking Home Assistant. */
++  useHaAgent?: boolean;
+   getClient: () => HomeAssistantClient | null;
+   onCreateEvent: (calendarId: string, event: {
+     summary: string;
+@@ -40,6 +43,8 @@ interface MagicImportModalProps {
+   /** Tests pass known lists and a fixed extraction. The screen discovers both otherwise. */
+   lists?: ListTarget[];
+   extract?: (text: string) => Promise<Extraction>;
++  /** Tests supply the reader the paste screen should name. */
++  planRoute?: () => Promise<Pick<Extraction, 'source' | 'agent'>>;
+   onAddListItem?: (listId: string, title: string) => Promise<void> | void;
+   now?: Date;
+   timeZone?: string;
+@@ -67,6 +72,20 @@ interface ListDraft {
+ 
+ type Draft = EventDraft | ListDraft;
+ 
++function readerKey(
++  route: Pick<Extraction, 'source' | 'agent'>,
++  done: boolean,
++): TranslationKey {
++  const agent = route.agent;
++  if (route.source !== 'home-assistant' || !agent) {
++    return done ? 'import.pathLocalDone' : 'import.pathLocal';
++  }
++  if (!agent.id) return done ? 'import.pathHaUnnamedDone' : 'import.pathHaUnnamed';
++  if (agent.locality === 'local') return done ? 'import.pathHaLocalDone' : 'import.pathHaLocal';
++  if (agent.locality === 'cloud') return done ? 'import.pathHaCloudDone' : 'import.pathHaCloud';
++  return done ? 'import.pathHaMaybeDone' : 'import.pathHaMaybe';
++}
++
+ function buildDrafts(
+   result: Extraction,
+   calendars: CalendarTarget[],
+@@ -109,12 +128,14 @@ export function MagicImportModal({
+   defaultDurationMinutes,
+   locale,
+   grocyEnabled,
++  useHaAgent = true,
+   getClient,
+   onCreateEvent,
+   onClose,
+   onCommitted,
+   lists: listsProp,
+   extract,
++  planRoute,
+   onAddListItem,
+   now,
+   timeZone,
+@@ -125,13 +146,30 @@ export function MagicImportModal({
+   const [text, setText] = useState('');
+   const [phase, setPhase] = useState<'paste' | 'review'>('paste');
+   const [drafts, setDrafts] = useState<Draft[]>([]);
++  const [planned, setPlanned] = useState<Pick<Extraction, 'source' | 'agent'> | null>(null);
+   const [source, setSource] = useState<Extraction['source']>('local');
++  const [agent, setAgent] = useState<NamedAgent | null>(null);
+   const [busy, setBusy] = useState(false);
+   const [error, setError] = useState('');
+   const [pinOpen, setPinOpen] = useState<'approve' | 'reject' | null>(null);
+   const [pin, setPin] = useState('');
+   const [pinError, setPinError] = useState(false);
+ 
++  useEffect(() => {
++    let cancelled = false;
++    (async () => {
++      try {
++        const route = planRoute
++          ? await planRoute()
++          : await planMagicImport(conversationDeps(getClient, useHaAgent));
++        if (!cancelled) setPlanned(route);
++      } catch {
++        if (!cancelled) setPlanned({ source: 'local', agent: null });
++      }
++    })();
++    return () => { cancelled = true; };
++  }, [getClient, planRoute, useHaAgent]);
++
+   useEffect(() => {
+     if (listsProp) return undefined;
+     let cancelled = false;
+@@ -176,8 +214,9 @@ export function MagicImportModal({
+       };
+       const result = extract
+         ? await extract(trimmed)
+-        : await extractMagicImport(trimmed, ctx, conversationDeps(getClient));
++        : await extractMagicImport(trimmed, ctx, conversationDeps(getClient, useHaAgent));
+       setSource(result.source);
++      setAgent(result.agent);
+       setDrafts(buildDrafts(result, calendars, lists, {
+         calendarId: defaultCalendarId,
+         groceryListId: defaultGroceryListId,
+@@ -287,6 +326,17 @@ export function MagicImportModal({
+             <>
+               <label className="magic-import-label" htmlFor="magic-import-text">{t('import.pasteLabel')}</label>
+               <p className="magic-import-hint">{t('import.pasteHint')}</p>
++              {planned && (
++                <p className="magic-import-hint">
++                  {t(readerKey(planned, false), {
++                    name: planned.agent?.name ?? '',
++                    id: planned.agent?.id ?? '',
++                  })}
++                </p>
++              )}
++              {planned?.source === 'home-assistant' && (
++                <p className="magic-import-privacy">{t('import.privacy')}</p>
++              )}
+               <textarea
+                 id="magic-import-text"
+                 className="settings-input magic-import-text"
+@@ -299,8 +349,14 @@ export function MagicImportModal({
+           ) : (
+             <>
+               <p className="magic-import-hint">
+-                {source === 'home-assistant' ? t('import.sourceHa') : t('import.sourceLocal')}
++                {t(readerKey({ source, agent }, true), {
++                  name: agent?.name ?? '',
++                  id: agent?.id ?? '',
++                })}
+               </p>
++              {source === 'home-assistant' && (
++                <p className="magic-import-privacy">{t('import.privacy')}</p>
++              )}
+               {drafts.length === 0 ? (
+                 <p>{t('import.empty')}</p>
+               ) : (
+diff --git a/beacon/src/components/SettingsView.tsx b/beacon/src/components/SettingsView.tsx
+index fe2991b..ddb2690 100644
+--- a/beacon/src/components/SettingsView.tsx
++++ b/beacon/src/components/SettingsView.tsx
+@@ -1599,6 +1599,16 @@ export function SettingsView({
+             onChange={(v) => onUpdateSettings({ magicImport: v })}
+           />
+         </div>
++        <div className="settings-row">
++          <div>
++            <div className="settings-row-label">{t('settings.display.magicImportHaAgentLabel')}</div>
++            <div className="settings-row-sublabel">{t('settings.display.magicImportHaAgentSublabel')}</div>
++          </div>
++          <Toggle
++            checked={settings.magicImportUseHaAgent}
++            onChange={(v) => onUpdateSettings({ magicImportUseHaAgent: v })}
++          />
++        </div>
+       </div>
+ 
+       <div className="settings-group">
+diff --git a/beacon/src/hooks/useSettings.magic-import.test.ts b/beacon/src/hooks/useSettings.magic-import.test.ts
+index e2c96a2..9c99f0d 100644
+--- a/beacon/src/hooks/useSettings.magic-import.test.ts
++++ b/beacon/src/hooks/useSettings.magic-import.test.ts
+@@ -24,6 +24,7 @@ describe('magic import setting', () => {
+     expect(result.current.settings.kioskMode).toBe(true);
+     expect(result.current.settings.choresResetTime).toBe('06:30');
+     expect(result.current.settings.magicImport).toBe(false);
++    expect(result.current.settings.magicImportUseHaAgent).toBe(true);
+ 
+     const stored = JSON.parse(localStorage.getItem('beacon-settings') ?? '{}') as Record<string, unknown>;
+     expect(stored.familyName).toBe('Sachs');
+@@ -31,6 +32,7 @@ describe('magic import setting', () => {
+     expect(stored.kioskMode).toBe(true);
+     expect(stored.choresResetTime).toBe('06:30');
+     expect(stored.magicImport).toBe(false);
++    expect(stored.magicImportUseHaAgent).toBe(true);
+   });
+ 
+   it('turns magic import on for an add-on that has never stored the key', async () => {
+@@ -42,8 +44,24 @@ describe('magic import setting', () => {
+     }));
+ 
+     const { result } = renderHook(() => useSettings());
+-    await waitFor(() => expect(result.current.settings.magicImport).toBe(true));
++    await waitFor(() => expect(result.current.loaded).toBe(true));
++    expect(result.current.settings.magicImport).toBe(true);
+     expect(result.current.settings.voiceButton).toBe(false);
+     expect(result.current.settings.familyName).toBe('Sachs');
++    expect(result.current.settings.magicImportUseHaAgent).toBe(true);
++  });
++
++  it('keeps a saved choice to force the local parser', async () => {
++    localStorage.setItem('beacon-settings', JSON.stringify({
++      familyName: 'Sachs',
++      voiceButton: false,
++      magicImportUseHaAgent: false,
++    }));
++
++    const { result } = renderHook(() => useSettings());
++    await waitFor(() => expect(result.current.loaded).toBe(true));
++    expect(result.current.settings.magicImportUseHaAgent).toBe(false);
++    expect(result.current.settings.familyName).toBe('Sachs');
++    expect(result.current.settings.voiceButton).toBe(false);
+   });
+ });
+diff --git a/beacon/src/hooks/useSettings.ts b/beacon/src/hooks/useSettings.ts
+index 78f29e5..bd5656d 100644
+--- a/beacon/src/hooks/useSettings.ts
++++ b/beacon/src/hooks/useSettings.ts
+@@ -82,6 +82,12 @@ export interface BeaconSettings {
+    * it; the Home Assistant add-on leaves it on. A saved true/false wins.
+    */
+   magicImport: boolean;
++  /**
++   * Ask Home Assistant's conversation agent to read pasted text. On by
++   * default, including when the key has never been stored. Off forces the
++   * local parser. A saved true/false wins and does not rewrite other keys.
++   */
++  magicImportUseHaAgent: boolean;
+ 
+   // Chores
+   choresEnabled: boolean;
+@@ -147,6 +153,7 @@ function buildDefaults(): BeaconSettings {
+     kioskRevealGesture: true,
+     voiceButton: true,
+     magicImport: true,
++    magicImportUseHaAgent: true,
+ 
+     choresEnabled: true,
+     choresResetTime: '00:00',
+diff --git a/beacon/src/i18n/translations/de.ts b/beacon/src/i18n/translations/de.ts
+index 94581f0..5634e65 100644
+--- a/beacon/src/i18n/translations/de.ts
++++ b/beacon/src/i18n/translations/de.ts
+@@ -52,12 +52,21 @@ export const de: Record<TranslationKey, string> = {
+   'import.open': 'Importieren',
+   'import.title': 'Magischer Import',
+   'import.pasteLabel': 'Nachricht einfügen',
+-  'import.pasteHint': 'Eine Schul-E-Mail, eine Nachricht oder eine Liste. Beacon behält den Text auf diesem Gerät oder sendet ihn nur an den Konversationsagenten von Home Assistant, wenn einer eingerichtet ist.',
++  'import.pasteHint': 'Eine Schul-E-Mail, eine Nachricht oder eine Liste. Eingefügter Text wird von deinem Home-Assistant-Konversationsagenten oder einem lokalen Parser verarbeitet.',
++  'import.privacy': 'Beacon selbst sendet den Text nirgendwohin. Er bleibt in deinem Zuhause, außer dein Home-Assistant-Konversationsagent ist ein Cloud-Dienst; dann sendet Home Assistant ihn an diesen Anbieter.',
+   'import.placeholder': 'Field trip Fri Dec 5 at 9am at the museum. Please bring: - lunch - water bottle',
+   'import.extract': 'Einträge finden',
+   'import.extracting': 'Lesen…',
+-  'import.sourceHa': 'Home Assistant hat das gelesen.',
+-  'import.sourceLocal': 'Auf diesem Gerät gelesen.',
++  'import.pathLocal': 'Ein lokaler Parser auf diesem Gerät liest das.',
++  'import.pathLocalDone': 'Von einem lokalen Parser auf diesem Gerät gelesen.',
++  'import.pathHaLocal': 'Das verarbeitet {name} ({id}), ein lokaler Home-Assistant-Konversationsagent.',
++  'import.pathHaLocalDone': 'Verarbeitet von {name} ({id}), einem lokalen Home-Assistant-Konversationsagenten.',
++  'import.pathHaCloud': 'Das verarbeitet {name} ({id}), ein Cloud-Home-Assistant-Konversationsagent.',
++  'import.pathHaCloudDone': 'Verarbeitet von {name} ({id}), einem Cloud-Home-Assistant-Konversationsagenten.',
++  'import.pathHaMaybe': 'Das verarbeitet {name} ({id}). Dieser Home-Assistant-Konversationsagent könnte ein Cloud-Dienst sein.',
++  'import.pathHaMaybeDone': 'Verarbeitet von {name} ({id}). Dieser Home-Assistant-Konversationsagent könnte ein Cloud-Dienst sein.',
++  'import.pathHaUnnamed': 'Das verarbeitet dein Home-Assistant-Konversationsagent, der ein Cloud-Dienst sein könnte.',
++  'import.pathHaUnnamedDone': 'Verarbeitet von deinem Home-Assistant-Konversationsagenten, der ein Cloud-Dienst sein könnte.',
+   'import.empty': 'Nichts zum Importieren. Nenne ein Datum wie „Fri Dec 5“ oder eine Aufzählung.',
+   'import.kindEvent': 'Termin',
+   'import.kindList': 'Listeneintrag',
+@@ -439,7 +448,9 @@ export const de: Record<TranslationKey, string> = {
+   'settings.display.voiceButtonLabel': 'Sprachbutton',
+   'settings.display.voiceButtonSublabel': 'Halte-zum-Sprechen auf der Wand anzeigen. Im Home-Assistant-Add-on standardmäßig an. Das Mikrofon braucht HTTPS oder localhost; Ingress über HTTPS funktioniert, ein reines HTTP-Kiosk behält das Textfeld.',
+   'settings.display.magicImportLabel': 'Magischer Import',
+-  'settings.display.magicImportSublabel': 'Import auf dem Dashboard und im Kalender anzeigen. Im Home-Assistant-Add-on standardmäßig an. Der Text bleibt auf diesem Gerät oder wird vom Konversationsagenten von Home Assistant gelesen, wenn einer eingerichtet ist.',
++  'settings.display.magicImportSublabel': 'Import auf dem Dashboard und im Kalender anzeigen. Im Home-Assistant-Add-on standardmäßig an. Eingefügter Text wird von deinem Home-Assistant-Konversationsagenten oder einem lokalen Parser verarbeitet.',
++  'settings.display.magicImportHaAgentLabel': 'Magischer Import: Home-Assistant-Konversationsagenten verwenden',
++  'settings.display.magicImportHaAgentSublabel': 'Standardmäßig an. Wenn an, verarbeitet dein Home-Assistant-Konversationsagent den Text, oder ein lokaler Parser, wenn der Agent nicht verfügbar ist. Wenn aus, verwendet Beacon immer den lokalen Parser. Beacon selbst sendet den Text nirgendwohin. Er bleibt in deinem Zuhause, außer dein Home-Assistant-Konversationsagent ist ein Cloud-Dienst; dann sendet Home Assistant ihn an diesen Anbieter.',
+   'settings.display.kidDisplayTitle': 'Kinderanzeige',
+   'settings.display.kidDisplayDesc': 'Sperrt einen Wandbildschirm auf ein Familienmitglied — zeigt nur dessen Routinen und Aufgaben.',
+   'settings.display.familyMemberLabel': 'Familienmitglied',
+diff --git a/beacon/src/i18n/translations/en.ts b/beacon/src/i18n/translations/en.ts
+index 2fa608f..4546a94 100644
+--- a/beacon/src/i18n/translations/en.ts
++++ b/beacon/src/i18n/translations/en.ts
+@@ -58,12 +58,21 @@ export const en = {
+   'import.open': 'Import',
+   'import.title': 'Magic Import',
+   'import.pasteLabel': 'Paste a message',
+-  'import.pasteHint': 'A school email, a text, or a list. Beacon keeps it on this device, or sends it only to your Home Assistant conversation agent when one is configured.',
++  'import.pasteHint': 'A school email, a text, or a list. Pasted text is processed by your Home Assistant conversation agent, or a local parser.',
++  'import.privacy': 'Beacon itself sends the text nowhere. It stays in your home unless your Home Assistant conversation agent is a cloud service; in that case HA sends it to that provider.',
+   'import.placeholder': 'Field trip Fri Dec 5 at 9am at the museum. Please bring: - lunch - water bottle',
+   'import.extract': 'Find items',
+   'import.extracting': 'Reading…',
+-  'import.sourceHa': 'Home Assistant read this.',
+-  'import.sourceLocal': 'Read on this device.',
++  'import.pathLocal': 'A local parser on this device will read this.',
++  'import.pathLocalDone': 'Read by a local parser on this device.',
++  'import.pathHaLocal': 'This will be processed by {name} ({id}), a local Home Assistant conversation agent.',
++  'import.pathHaLocalDone': 'Processed by {name} ({id}), a local Home Assistant conversation agent.',
++  'import.pathHaCloud': 'This will be processed by {name} ({id}), a cloud Home Assistant conversation agent.',
++  'import.pathHaCloudDone': 'Processed by {name} ({id}), a cloud Home Assistant conversation agent.',
++  'import.pathHaMaybe': 'This will be processed by {name} ({id}). This Home Assistant conversation agent may be cloud.',
++  'import.pathHaMaybeDone': 'Processed by {name} ({id}). This Home Assistant conversation agent may be cloud.',
++  'import.pathHaUnnamed': 'This will be processed by your Home Assistant conversation agent, which may be cloud.',
++  'import.pathHaUnnamedDone': 'Processed by your Home Assistant conversation agent, which may be cloud.',
+   'import.empty': 'Nothing to import. Include a date like “Fri Dec 5” or a bullet list.',
+   'import.kindEvent': 'Event',
+   'import.kindList': 'List item',
+@@ -445,7 +454,9 @@ export const en = {
+   'settings.display.voiceButtonLabel': 'Voice button',
+   'settings.display.voiceButtonSublabel': 'Show hold-to-talk on the wall. On by default in the Home Assistant add-on. The mic needs HTTPS or localhost; ingress over HTTPS works, and a plain HTTP kiosk keeps the text box.',
+   'settings.display.magicImportLabel': 'Magic Import',
+-  'settings.display.magicImportSublabel': 'Show Import on the dashboard and calendar. On by default in the Home Assistant add-on. Pasted text stays on this device, or is read by the Home Assistant conversation agent when one is configured.',
++  'settings.display.magicImportSublabel': 'Show Import on the dashboard and calendar. On by default in the Home Assistant add-on. Pasted text is processed by your Home Assistant conversation agent, or a local parser.',
++  'settings.display.magicImportHaAgentLabel': 'Magic Import: use Home Assistant conversation agent',
++  'settings.display.magicImportHaAgentSublabel': 'On by default. When on, pasted text is processed by your Home Assistant conversation agent, or a local parser if that agent is unavailable. When off, Beacon always uses the local parser. Beacon itself sends the text nowhere. It stays in your home unless your Home Assistant conversation agent is a cloud service; in that case HA sends it to that provider.',
+   'settings.display.kidDisplayTitle': 'Kid Display',
+   'settings.display.kidDisplayDesc': 'Lock a wall-mounted screen to one family member — shows only their routines and chores.',
+   'settings.display.familyMemberLabel': 'Family Member',
+diff --git a/beacon/src/i18n/translations/es.ts b/beacon/src/i18n/translations/es.ts
+index a1de7d6..f6fa9bf 100644
+--- a/beacon/src/i18n/translations/es.ts
++++ b/beacon/src/i18n/translations/es.ts
+@@ -52,12 +52,21 @@ export const es: Record<TranslationKey, string> = {
+   'import.open': 'Importar',
+   'import.title': 'Importación mágica',
+   'import.pasteLabel': 'Pega un mensaje',
+-  'import.pasteHint': 'Un correo de la escuela, un mensaje o una lista. Beacon lo guarda en este dispositivo o lo envía solo al agente de conversación de Home Assistant si hay uno configurado.',
++  'import.pasteHint': 'Un correo de la escuela, un mensaje o una lista. El texto se procesa con tu agente de conversación de Home Assistant o con un analizador local.',
++  'import.privacy': 'Beacon mismo no envía el texto a ningún sitio. Se queda en tu casa, salvo que tu agente de conversación de Home Assistant sea un servicio en la nube; en ese caso, Home Assistant lo envía a ese proveedor.',
+   'import.placeholder': 'Field trip Fri Dec 5 at 9am at the museum. Please bring: - lunch - water bottle',
+   'import.extract': 'Buscar elementos',
+   'import.extracting': 'Leyendo…',
+-  'import.sourceHa': 'Home Assistant leyó esto.',
+-  'import.sourceLocal': 'Leído en este dispositivo.',
++  'import.pathLocal': 'Un analizador local en este dispositivo lo leerá.',
++  'import.pathLocalDone': 'Leído por un analizador local en este dispositivo.',
++  'import.pathHaLocal': 'Lo procesará {name} ({id}), un agente de conversación local de Home Assistant.',
++  'import.pathHaLocalDone': 'Procesado por {name} ({id}), un agente de conversación local de Home Assistant.',
++  'import.pathHaCloud': 'Lo procesará {name} ({id}), un agente de conversación en la nube de Home Assistant.',
++  'import.pathHaCloudDone': 'Procesado por {name} ({id}), un agente de conversación en la nube de Home Assistant.',
++  'import.pathHaMaybe': 'Lo procesará {name} ({id}). Este agente de conversación de Home Assistant puede estar en la nube.',
++  'import.pathHaMaybeDone': 'Procesado por {name} ({id}). Este agente de conversación de Home Assistant puede estar en la nube.',
++  'import.pathHaUnnamed': 'Lo procesará tu agente de conversación de Home Assistant, que puede estar en la nube.',
++  'import.pathHaUnnamedDone': 'Procesado por tu agente de conversación de Home Assistant, que puede estar en la nube.',
+   'import.empty': 'No hay nada que importar. Incluye una fecha como “Fri Dec 5” o una lista con viñetas.',
+   'import.kindEvent': 'Evento',
+   'import.kindList': 'Elemento de lista',
+@@ -439,7 +448,9 @@ export const es: Record<TranslationKey, string> = {
+   'settings.display.voiceButtonLabel': 'Botón de voz',
+   'settings.display.voiceButtonSublabel': 'Muestra mantener-para-hablar en la pared. Activado por defecto en el complemento de Home Assistant. El micrófono necesita HTTPS o localhost; el ingress por HTTPS funciona, y un kiosco en HTTP simple deja solo el texto.',
+   'settings.display.magicImportLabel': 'Importación mágica',
+-  'settings.display.magicImportSublabel': 'Muestra Importar en el panel y el calendario. Activado por defecto en el complemento de Home Assistant. El texto se queda en este dispositivo o lo lee el agente de conversación de Home Assistant si hay uno configurado.',
++  'settings.display.magicImportSublabel': 'Muestra Importar en el panel y el calendario. Activado por defecto en el complemento de Home Assistant. El texto se procesa con tu agente de conversación de Home Assistant o con un analizador local.',
++  'settings.display.magicImportHaAgentLabel': 'Importación mágica: usar el agente de conversación de Home Assistant',
++  'settings.display.magicImportHaAgentSublabel': 'Activado por defecto. Si está activo, el texto lo procesa tu agente de conversación de Home Assistant, o un analizador local si ese agente no está disponible. Si está desactivado, Beacon usa siempre el analizador local. Beacon mismo no envía el texto a ningún sitio. Se queda en tu casa, salvo que tu agente de conversación de Home Assistant sea un servicio en la nube; en ese caso, Home Assistant lo envía a ese proveedor.',
+   'settings.display.kidDisplayTitle': 'Pantalla infantil',
+   'settings.display.kidDisplayDesc': 'Bloquea una pantalla de pared a un solo miembro de la familia — solo muestra sus rutinas y tareas.',
+   'settings.display.familyMemberLabel': 'Miembro de la familia',
+diff --git a/beacon/src/i18n/translations/fr.ts b/beacon/src/i18n/translations/fr.ts
+index d830d88..60c3da5 100644
+--- a/beacon/src/i18n/translations/fr.ts
++++ b/beacon/src/i18n/translations/fr.ts
+@@ -52,12 +52,21 @@ export const fr: Record<TranslationKey, string> = {
+   'import.open': 'Importer',
+   'import.title': 'Import magique',
+   'import.pasteLabel': 'Coller un message',
+-  'import.pasteHint': 'Un e-mail de l’école, un texto ou une liste. Beacon le garde sur cet appareil, ou l’envoie seulement à l’agent de conversation Home Assistant s’il est configuré.',
++  'import.pasteHint': 'Un e-mail de l’école, un texto ou une liste. Le texte est traité par votre agent de conversation Home Assistant, ou par un analyseur local.',
++  'import.privacy': 'Beacon lui-même n’envoie le texte nulle part. Il reste chez vous, sauf si votre agent de conversation Home Assistant est un service cloud ; dans ce cas, Home Assistant l’envoie à ce fournisseur.',
+   'import.placeholder': 'Field trip Fri Dec 5 at 9am at the museum. Please bring: - lunch - water bottle',
+   'import.extract': 'Trouver les éléments',
+   'import.extracting': 'Lecture…',
+-  'import.sourceHa': 'Home Assistant a lu ceci.',
+-  'import.sourceLocal': 'Lu sur cet appareil.',
++  'import.pathLocal': 'Un analyseur local sur cet appareil va lire ceci.',
++  'import.pathLocalDone': 'Lu par un analyseur local sur cet appareil.',
++  'import.pathHaLocal': 'Ceci sera traité par {name} ({id}), un agent de conversation Home Assistant local.',
++  'import.pathHaLocalDone': 'Traité par {name} ({id}), un agent de conversation Home Assistant local.',
++  'import.pathHaCloud': 'Ceci sera traité par {name} ({id}), un agent de conversation Home Assistant dans le cloud.',
++  'import.pathHaCloudDone': 'Traité par {name} ({id}), un agent de conversation Home Assistant dans le cloud.',
++  'import.pathHaMaybe': 'Ceci sera traité par {name} ({id}). Cet agent de conversation Home Assistant est peut-être dans le cloud.',
++  'import.pathHaMaybeDone': 'Traité par {name} ({id}). Cet agent de conversation Home Assistant est peut-être dans le cloud.',
++  'import.pathHaUnnamed': 'Ceci sera traité par votre agent de conversation Home Assistant, qui est peut-être dans le cloud.',
++  'import.pathHaUnnamedDone': 'Traité par votre agent de conversation Home Assistant, qui est peut-être dans le cloud.',
+   'import.empty': 'Rien à importer. Indiquez une date comme « Fri Dec 5 » ou une liste à puces.',
+   'import.kindEvent': 'Événement',
+   'import.kindList': 'Élément de liste',
+@@ -439,7 +448,9 @@ export const fr: Record<TranslationKey, string> = {
+   'settings.display.voiceButtonLabel': 'Bouton vocal',
+   'settings.display.voiceButtonSublabel': 'Affiche maintenir-pour-parler sur le mur. Activé par défaut dans le module Home Assistant. Le micro exige HTTPS ou localhost ; l’ingress en HTTPS fonctionne, un kiosque en HTTP simple garde seulement le texte.',
+   'settings.display.magicImportLabel': 'Import magique',
+-  'settings.display.magicImportSublabel': 'Affiche Importer sur le tableau de bord et le calendrier. Activé par défaut dans le module Home Assistant. Le texte reste sur cet appareil, ou est lu par l’agent de conversation Home Assistant s’il est configuré.',
++  'settings.display.magicImportSublabel': 'Affiche Importer sur le tableau de bord et le calendrier. Activé par défaut dans le module Home Assistant. Le texte est traité par votre agent de conversation Home Assistant, ou par un analyseur local.',
++  'settings.display.magicImportHaAgentLabel': 'Import magique : utiliser l’agent de conversation Home Assistant',
++  'settings.display.magicImportHaAgentSublabel': 'Activé par défaut. Lorsqu’il est actif, le texte est traité par votre agent de conversation Home Assistant, ou par un analyseur local si cet agent n’est pas disponible. Lorsqu’il est inactif, Beacon utilise toujours l’analyseur local. Beacon lui-même n’envoie le texte nulle part. Il reste chez vous, sauf si votre agent de conversation Home Assistant est un service cloud ; dans ce cas, Home Assistant l’envoie à ce fournisseur.',
+   'settings.display.kidDisplayTitle': 'Écran enfant',
+   'settings.display.kidDisplayDesc': "Verrouille un écran mural sur un seul membre de la famille — n'affiche que ses routines et corvées.",
+   'settings.display.familyMemberLabel': 'Membre de la famille',
+diff --git a/beacon/src/i18n/translations/it.ts b/beacon/src/i18n/translations/it.ts
+index a7bf69f..cf5a0d0 100644
+--- a/beacon/src/i18n/translations/it.ts
++++ b/beacon/src/i18n/translations/it.ts
+@@ -52,12 +52,21 @@ export const it: Record<TranslationKey, string> = {
+   'import.open': 'Importa',
+   'import.title': 'Import magico',
+   'import.pasteLabel': 'Incolla un messaggio',
+-  'import.pasteHint': 'Un’email della scuola, un messaggio o una lista. Beacon lo tiene su questo dispositivo, oppure lo invia solo all’agente di conversazione di Home Assistant se è configurato.',
++  'import.pasteHint': 'Un’email della scuola, un messaggio o una lista. Il testo è elaborato dal tuo agente di conversazione di Home Assistant, oppure da un analizzatore locale.',
++  'import.privacy': 'Beacon stesso non invia il testo da nessuna parte. Resta a casa tua, a meno che il tuo agente di conversazione di Home Assistant sia un servizio cloud; in quel caso Home Assistant lo invia a quel fornitore.',
+   'import.placeholder': 'Field trip Fri Dec 5 at 9am at the museum. Please bring: - lunch - water bottle',
+   'import.extract': 'Trova elementi',
+   'import.extracting': 'Lettura…',
+-  'import.sourceHa': 'Home Assistant ha letto questo.',
+-  'import.sourceLocal': 'Letto su questo dispositivo.',
++  'import.pathLocal': 'Un analizzatore locale su questo dispositivo lo leggerà.',
++  'import.pathLocalDone': 'Letto da un analizzatore locale su questo dispositivo.',
++  'import.pathHaLocal': 'Sarà elaborato da {name} ({id}), un agente di conversazione locale di Home Assistant.',
++  'import.pathHaLocalDone': 'Elaborato da {name} ({id}), un agente di conversazione locale di Home Assistant.',
++  'import.pathHaCloud': 'Sarà elaborato da {name} ({id}), un agente di conversazione cloud di Home Assistant.',
++  'import.pathHaCloudDone': 'Elaborato da {name} ({id}), un agente di conversazione cloud di Home Assistant.',
++  'import.pathHaMaybe': 'Sarà elaborato da {name} ({id}). Questo agente di conversazione di Home Assistant potrebbe essere nel cloud.',
++  'import.pathHaMaybeDone': 'Elaborato da {name} ({id}). Questo agente di conversazione di Home Assistant potrebbe essere nel cloud.',
++  'import.pathHaUnnamed': 'Sarà elaborato dal tuo agente di conversazione di Home Assistant, che potrebbe essere nel cloud.',
++  'import.pathHaUnnamedDone': 'Elaborato dal tuo agente di conversazione di Home Assistant, che potrebbe essere nel cloud.',
+   'import.empty': 'Niente da importare. Includi una data come “Fri Dec 5” o un elenco puntato.',
+   'import.kindEvent': 'Evento',
+   'import.kindList': 'Voce di lista',
+@@ -439,7 +448,9 @@ export const it: Record<TranslationKey, string> = {
+   'settings.display.voiceButtonLabel': 'Pulsante vocale',
+   'settings.display.voiceButtonSublabel': 'Mostra tieni-premuto-per-parlare sul muro. Attivo per impostazione predefinita nel componente aggiuntivo di Home Assistant. Il microfono richiede HTTPS o localhost; l’ingress su HTTPS funziona, un chiosco in solo HTTP tiene la casella di testo.',
+   'settings.display.magicImportLabel': 'Import magico',
+-  'settings.display.magicImportSublabel': 'Mostra Importa nel pannello e nel calendario. Attivo per impostazione predefinita nel componente aggiuntivo di Home Assistant. Il testo resta su questo dispositivo, oppure lo legge l’agente di conversazione di Home Assistant se è configurato.',
++  'settings.display.magicImportSublabel': 'Mostra Importa nel pannello e nel calendario. Attivo per impostazione predefinita nel componente aggiuntivo di Home Assistant. Il testo è elaborato dal tuo agente di conversazione di Home Assistant, oppure da un analizzatore locale.',
++  'settings.display.magicImportHaAgentLabel': 'Import magico: usa l’agente di conversazione di Home Assistant',
++  'settings.display.magicImportHaAgentSublabel': 'Attivo per impostazione predefinita. Se attivo, il testo è elaborato dal tuo agente di conversazione di Home Assistant, oppure da un analizzatore locale se quell’agente non è disponibile. Se disattivo, Beacon usa sempre l’analizzatore locale. Beacon stesso non invia il testo da nessuna parte. Resta a casa tua, a meno che il tuo agente di conversazione di Home Assistant sia un servizio cloud; in quel caso Home Assistant lo invia a quel fornitore.',
+   'settings.display.kidDisplayTitle': 'Display bambini',
+   'settings.display.kidDisplayDesc': 'Blocca uno schermo a parete su un solo membro della famiglia — mostra solo le sue routine e faccende.',
+   'settings.display.familyMemberLabel': 'Membro della famiglia',
+diff --git a/beacon/src/i18n/translations/ja.ts b/beacon/src/i18n/translations/ja.ts
+index ce12313..e853f09 100644
+--- a/beacon/src/i18n/translations/ja.ts
++++ b/beacon/src/i18n/translations/ja.ts
+@@ -52,12 +52,21 @@ export const ja: Record<TranslationKey, string> = {
+   'import.open': '取り込む',
+   'import.title': 'マジック取り込み',
+   'import.pasteLabel': 'メッセージを貼り付け',
+-  'import.pasteHint': '学校のメール、テキスト、またはリスト。Beacon はこの端末に残すか、会話エージェントが設定されているときだけ Home Assistant に渡します。',
++  'import.pasteHint': '学校のメール、テキスト、またはリスト。貼り付けた文章は Home Assistant の会話エージェントか、端末内の解析で処理されます。',
++  'import.privacy': 'Beacon 自身は文章をどこにも送りません。Home Assistant の会話エージェントがクラウドサービスでない限り、文章は自宅の中に留まります。クラウドサービスの場合は、Home Assistant がその提供者へ送ります。',
+   'import.placeholder': 'Field trip Fri Dec 5 at 9am at the museum. Please bring: - lunch - water bottle',
+   'import.extract': '項目を見つける',
+   'import.extracting': '読み取り中…',
+-  'import.sourceHa': 'Home Assistant が読み取りました。',
+-  'import.sourceLocal': 'この端末で読み取りました。',
++  'import.pathLocal': 'この端末のローカル解析が読み取ります。',
++  'import.pathLocalDone': 'この端末のローカル解析が読み取りました。',
++  'import.pathHaLocal': '{name}（{id}）が処理します。これはローカルの Home Assistant 会話エージェントです。',
++  'import.pathHaLocalDone': '{name}（{id}）が処理しました。これはローカルの Home Assistant 会話エージェントです。',
++  'import.pathHaCloud': '{name}（{id}）が処理します。これはクラウドの Home Assistant 会話エージェントです。',
++  'import.pathHaCloudDone': '{name}（{id}）が処理しました。これはクラウドの Home Assistant 会話エージェントです。',
++  'import.pathHaMaybe': '{name}（{id}）が処理します。この Home Assistant 会話エージェントはクラウドの可能性があります。',
++  'import.pathHaMaybeDone': '{name}（{id}）が処理しました。この Home Assistant 会話エージェントはクラウドの可能性があります。',
++  'import.pathHaUnnamed': 'Home Assistant の会話エージェントが処理します。クラウドの可能性があります。',
++  'import.pathHaUnnamedDone': 'Home Assistant の会話エージェントが処理しました。クラウドの可能性があります。',
+   'import.empty': '取り込めるものがありません。「Fri Dec 5」のような日付か箇条書きを含めてください。',
+   'import.kindEvent': '予定',
+   'import.kindList': 'リスト項目',
+@@ -439,7 +448,9 @@ export const ja: Record<TranslationKey, string> = {
+   'settings.display.voiceButtonLabel': '音声ボタン',
+   'settings.display.voiceButtonSublabel': '壁の画面に押しながら話すボタンを表示します。Home Assistant アドオンでは初期状態でオンです。マイクには HTTPS か localhost が必要です。HTTPS の ingress では使え、HTTP だけのキオスクはテキストのみになります。',
+   'settings.display.magicImportLabel': 'マジック取り込み',
+-  'settings.display.magicImportSublabel': 'ダッシュボードとカレンダーに取り込みを表示します。Home Assistant アドオンでは初期状態でオンです。貼り付けた文章はこの端末に残り、会話エージェントが設定されているときだけ Home Assistant が読みます。',
++  'settings.display.magicImportSublabel': 'ダッシュボードとカレンダーに取り込みを表示します。Home Assistant アドオンでは初期状態でオンです。貼り付けた文章は Home Assistant の会話エージェントか、端末内の解析で処理されます。',
++  'settings.display.magicImportHaAgentLabel': 'マジック取り込み: Home Assistant の会話エージェントを使う',
++  'settings.display.magicImportHaAgentSublabel': '初期状態でオンです。オンのとき、文章は Home Assistant の会話エージェントが処理します。エージェントが使えないときは端末内の解析を使います。オフのときは常に端末内の解析です。Beacon 自身は文章をどこにも送りません。会話エージェントがクラウドサービスでない限り、文章は自宅の中に留まります。クラウドサービスの場合は、Home Assistant がその提供者へ送ります。',
+   'settings.display.kidDisplayTitle': '子供用ディスプレイ',
+   'settings.display.kidDisplayDesc': '壁掛けディスプレイを1人の家族メンバーに固定し、その人のルーティンと家事のみを表示します。',
+   'settings.display.familyMemberLabel': '家族メンバー',
+diff --git a/beacon/src/i18n/translations/ko.ts b/beacon/src/i18n/translations/ko.ts
+index ce15424..881bceb 100644
+--- a/beacon/src/i18n/translations/ko.ts
++++ b/beacon/src/i18n/translations/ko.ts
+@@ -52,12 +52,21 @@ export const ko: Record<TranslationKey, string> = {
+   'import.open': '가져오기',
+   'import.title': '매직 가져오기',
+   'import.pasteLabel': '메시지 붙여넣기',
+-  'import.pasteHint': '학교 이메일, 문자 또는 목록입니다. Beacon은 이 기기에 보관하거나, 대화 에이전트가 설정된 경우에만 Home Assistant로 보냅니다.',
++  'import.pasteHint': '학교 이메일, 문자 또는 목록입니다. 붙여넣은 글은 Home Assistant 대화 에이전트 또는 로컬 파서가 처리합니다.',
++  'import.privacy': 'Beacon 자체는 글을 어디에도 보내지 않습니다. Home Assistant 대화 에이전트가 클라우드 서비스가 아니면 글은 집에 남습니다. 클라우드 서비스이면 Home Assistant가 그 제공자에게 보냅니다.',
+   'import.placeholder': 'Field trip Fri Dec 5 at 9am at the museum. Please bring: - lunch - water bottle',
+   'import.extract': '항목 찾기',
+   'import.extracting': '읽는 중…',
+-  'import.sourceHa': 'Home Assistant가 읽었습니다.',
+-  'import.sourceLocal': '이 기기에서 읽었습니다.',
++  'import.pathLocal': '이 기기의 로컬 파서가 읽습니다.',
++  'import.pathLocalDone': '이 기기의 로컬 파서가 읽었습니다.',
++  'import.pathHaLocal': '{name}({id})가 처리합니다. 로컬 Home Assistant 대화 에이전트입니다.',
++  'import.pathHaLocalDone': '{name}({id})가 처리했습니다. 로컬 Home Assistant 대화 에이전트입니다.',
++  'import.pathHaCloud': '{name}({id})가 처리합니다. 클라우드 Home Assistant 대화 에이전트입니다.',
++  'import.pathHaCloudDone': '{name}({id})가 처리했습니다. 클라우드 Home Assistant 대화 에이전트입니다.',
++  'import.pathHaMaybe': '{name}({id})가 처리합니다. 이 Home Assistant 대화 에이전트는 클라우드일 수 있습니다.',
++  'import.pathHaMaybeDone': '{name}({id})가 처리했습니다. 이 Home Assistant 대화 에이전트는 클라우드일 수 있습니다.',
++  'import.pathHaUnnamed': 'Home Assistant 대화 에이전트가 처리합니다. 클라우드일 수 있습니다.',
++  'import.pathHaUnnamedDone': 'Home Assistant 대화 에이전트가 처리했습니다. 클라우드일 수 있습니다.',
+   'import.empty': '가져올 항목이 없습니다. “Fri Dec 5” 같은 날짜나 글머리 기호 목록을 넣으세요.',
+   'import.kindEvent': '일정',
+   'import.kindList': '목록 항목',
+@@ -439,7 +448,9 @@ export const ko: Record<TranslationKey, string> = {
+   'settings.display.voiceButtonLabel': '음성 버튼',
+   'settings.display.voiceButtonSublabel': '벽에 누르고 말하기 버튼을 표시합니다. Home Assistant 애드온에서는 기본으로 켜져 있습니다. 마이크는 HTTPS 또는 localhost가 필요합니다. HTTPS 인그레스에서는 동작하고, HTTP만 쓰는 키오스크는 텍스트만 남습니다.',
+   'settings.display.magicImportLabel': '매직 가져오기',
+-  'settings.display.magicImportSublabel': '대시보드와 캘린더에 가져오기를 표시합니다. Home Assistant 애드온에서는 기본으로 켜져 있습니다. 붙여넣은 텍스트는 이 기기에 남거나, 대화 에이전트가 설정된 경우에만 Home Assistant가 읽습니다.',
++  'settings.display.magicImportSublabel': '대시보드와 캘린더에 가져오기를 표시합니다. Home Assistant 애드온에서는 기본으로 켜져 있습니다. 붙여넣은 글은 Home Assistant 대화 에이전트 또는 로컬 파서가 처리합니다.',
++  'settings.display.magicImportHaAgentLabel': '매직 가져오기: Home Assistant 대화 에이전트 사용',
++  'settings.display.magicImportHaAgentSublabel': '기본으로 켜져 있습니다. 켜면 Home Assistant 대화 에이전트가 글을 처리하고, 그 에이전트를 쓸 수 없으면 로컬 파서를 씁니다. 끄면 Beacon은 항상 로컬 파서를 씁니다. Beacon 자체는 글을 어디에도 보내지 않습니다. 대화 에이전트가 클라우드 서비스가 아니면 글은 집에 남습니다. 클라우드 서비스이면 Home Assistant가 그 제공자에게 보냅니다.',
+   'settings.display.kidDisplayTitle': '어린이 화면',
+   'settings.display.kidDisplayDesc': '벽걸이 화면을 한 명의 가족 구성원에게 고정하고, 그 사람의 루틴과 집안일만 표시합니다.',
+   'settings.display.familyMemberLabel': '가족 구성원',
+diff --git a/beacon/src/i18n/translations/nl.ts b/beacon/src/i18n/translations/nl.ts
+index 53d950e..5c8825e 100644
+--- a/beacon/src/i18n/translations/nl.ts
++++ b/beacon/src/i18n/translations/nl.ts
+@@ -52,12 +52,21 @@ export const nl: Record<TranslationKey, string> = {
+   'import.open': 'Importeren',
+   'import.title': 'Magische import',
+   'import.pasteLabel': 'Plak een bericht',
+-  'import.pasteHint': 'Een schoolmail, een bericht of een lijst. Beacon houdt de tekst op dit apparaat, of stuurt hem alleen naar de Home Assistant-gespreksagent als die is ingesteld.',
++  'import.pasteHint': 'Een schoolmail, een bericht of een lijst. De tekst wordt verwerkt door je Home Assistant-gespreksagent of door een lokale parser.',
++  'import.privacy': 'Beacon zelf stuurt de tekst nergens heen. Hij blijft in huis, tenzij je Home Assistant-gespreksagent een clouddienst is; dan stuurt Home Assistant hem naar die aanbieder.',
+   'import.placeholder': 'Field trip Fri Dec 5 at 9am at the museum. Please bring: - lunch - water bottle',
+   'import.extract': 'Items zoeken',
+   'import.extracting': 'Lezen…',
+-  'import.sourceHa': 'Home Assistant heeft dit gelezen.',
+-  'import.sourceLocal': 'Op dit apparaat gelezen.',
++  'import.pathLocal': 'Een lokale parser op dit apparaat leest dit.',
++  'import.pathLocalDone': 'Gelezen door een lokale parser op dit apparaat.',
++  'import.pathHaLocal': 'Dit wordt verwerkt door {name} ({id}), een lokale Home Assistant-gespreksagent.',
++  'import.pathHaLocalDone': 'Verwerkt door {name} ({id}), een lokale Home Assistant-gespreksagent.',
++  'import.pathHaCloud': 'Dit wordt verwerkt door {name} ({id}), een cloud-Home Assistant-gespreksagent.',
++  'import.pathHaCloudDone': 'Verwerkt door {name} ({id}), een cloud-Home Assistant-gespreksagent.',
++  'import.pathHaMaybe': 'Dit wordt verwerkt door {name} ({id}). Deze Home Assistant-gespreksagent kan een clouddienst zijn.',
++  'import.pathHaMaybeDone': 'Verwerkt door {name} ({id}). Deze Home Assistant-gespreksagent kan een clouddienst zijn.',
++  'import.pathHaUnnamed': 'Dit wordt verwerkt door je Home Assistant-gespreksagent, die een clouddienst kan zijn.',
++  'import.pathHaUnnamedDone': 'Verwerkt door je Home Assistant-gespreksagent, die een clouddienst kan zijn.',
+   'import.empty': 'Niets om te importeren. Gebruik een datum zoals “Fri Dec 5” of een lijst met opsommingstekens.',
+   'import.kindEvent': 'Afspraak',
+   'import.kindList': 'Lijstitem',
+@@ -439,7 +448,9 @@ export const nl: Record<TranslationKey, string> = {
+   'settings.display.voiceButtonLabel': 'Spraakknop',
+   'settings.display.voiceButtonSublabel': 'Toon ingedrukt-houden-om-te-praten op de muur. Standaard aan in de Home Assistant-add-on. De microfoon heeft HTTPS of localhost nodig; ingress via HTTPS werkt, een gewone HTTP-kiosk houdt alleen het tekstvak.',
+   'settings.display.magicImportLabel': 'Magische import',
+-  'settings.display.magicImportSublabel': 'Toon Importeren op het dashboard en de agenda. Standaard aan in de Home Assistant-add-on. Geplakte tekst blijft op dit apparaat, of wordt gelezen door de Home Assistant-gespreksagent als die is ingesteld.',
++  'settings.display.magicImportSublabel': 'Toon Importeren op het dashboard en de agenda. Standaard aan in de Home Assistant-add-on. Geplakte tekst wordt verwerkt door je Home Assistant-gespreksagent of door een lokale parser.',
++  'settings.display.magicImportHaAgentLabel': 'Magische import: Home Assistant-gespreksagent gebruiken',
++  'settings.display.magicImportHaAgentSublabel': 'Standaard aan. Als dit aan staat, verwerkt je Home Assistant-gespreksagent de tekst, of een lokale parser als die agent niet beschikbaar is. Als dit uit staat, gebruikt Beacon altijd de lokale parser. Beacon zelf stuurt de tekst nergens heen. Hij blijft in huis, tenzij je Home Assistant-gespreksagent een clouddienst is; dan stuurt Home Assistant hem naar die aanbieder.',
+   'settings.display.kidDisplayTitle': 'Kinderscherm',
+   'settings.display.kidDisplayDesc': 'Vergrendel een wandscherm voor één gezinslid — toont alleen diens routines en klusjes.',
+   'settings.display.familyMemberLabel': 'Gezinslid',
+diff --git a/beacon/src/i18n/translations/pt.ts b/beacon/src/i18n/translations/pt.ts
+index f8a42f7..fca967f 100644
+--- a/beacon/src/i18n/translations/pt.ts
++++ b/beacon/src/i18n/translations/pt.ts
+@@ -52,12 +52,21 @@ export const pt: Record<TranslationKey, string> = {
+   'import.open': 'Importar',
+   'import.title': 'Importação mágica',
+   'import.pasteLabel': 'Cole uma mensagem',
+-  'import.pasteHint': 'Um e-mail da escola, uma mensagem ou uma lista. O Beacon guarda o texto neste dispositivo ou envia só ao agente de conversa do Home Assistant quando um está configurado.',
++  'import.pasteHint': 'Um e-mail da escola, uma mensagem ou uma lista. O texto é processado pelo agente de conversa do Home Assistant ou por um analisador local.',
++  'import.privacy': 'O Beacon em si não envia o texto a lugar nenhum. Ele fica na sua casa, a menos que o agente de conversa do Home Assistant seja um serviço na nuvem; nesse caso, o Home Assistant o envia a esse provedor.',
+   'import.placeholder': 'Field trip Fri Dec 5 at 9am at the museum. Please bring: - lunch - water bottle',
+   'import.extract': 'Encontrar itens',
+   'import.extracting': 'Lendo…',
+-  'import.sourceHa': 'O Home Assistant leu isto.',
+-  'import.sourceLocal': 'Lido neste dispositivo.',
++  'import.pathLocal': 'Um analisador local neste dispositivo vai ler isto.',
++  'import.pathLocalDone': 'Lido por um analisador local neste dispositivo.',
++  'import.pathHaLocal': 'Isto será processado por {name} ({id}), um agente de conversa local do Home Assistant.',
++  'import.pathHaLocalDone': 'Processado por {name} ({id}), um agente de conversa local do Home Assistant.',
++  'import.pathHaCloud': 'Isto será processado por {name} ({id}), um agente de conversa na nuvem do Home Assistant.',
++  'import.pathHaCloudDone': 'Processado por {name} ({id}), um agente de conversa na nuvem do Home Assistant.',
++  'import.pathHaMaybe': 'Isto será processado por {name} ({id}). Este agente de conversa do Home Assistant pode estar na nuvem.',
++  'import.pathHaMaybeDone': 'Processado por {name} ({id}). Este agente de conversa do Home Assistant pode estar na nuvem.',
++  'import.pathHaUnnamed': 'Isto será processado pelo seu agente de conversa do Home Assistant, que pode estar na nuvem.',
++  'import.pathHaUnnamedDone': 'Processado pelo seu agente de conversa do Home Assistant, que pode estar na nuvem.',
+   'import.empty': 'Nada para importar. Inclua uma data como “Fri Dec 5” ou uma lista com marcadores.',
+   'import.kindEvent': 'Evento',
+   'import.kindList': 'Item da lista',
+@@ -439,7 +448,9 @@ export const pt: Record<TranslationKey, string> = {
+   'settings.display.voiceButtonLabel': 'Botão de voz',
+   'settings.display.voiceButtonSublabel': 'Mostra segure-para-falar na parede. Ligado por padrão no add-on do Home Assistant. O microfone precisa de HTTPS ou localhost; o ingress em HTTPS funciona, e um quiosque em HTTP simples fica só com o texto.',
+   'settings.display.magicImportLabel': 'Importação mágica',
+-  'settings.display.magicImportSublabel': 'Mostra Importar no painel e no calendário. Ligado por padrão no add-on do Home Assistant. O texto colado fica neste dispositivo ou é lido pelo agente de conversa do Home Assistant quando um está configurado.',
++  'settings.display.magicImportSublabel': 'Mostra Importar no painel e no calendário. Ligado por padrão no add-on do Home Assistant. O texto é processado pelo agente de conversa do Home Assistant ou por um analisador local.',
++  'settings.display.magicImportHaAgentLabel': 'Importação mágica: usar o agente de conversa do Home Assistant',
++  'settings.display.magicImportHaAgentSublabel': 'Ligado por padrão. Quando ligado, o texto é processado pelo agente de conversa do Home Assistant, ou por um analisador local se esse agente não estiver disponível. Quando desligado, o Beacon usa sempre o analisador local. O Beacon em si não envia o texto a lugar nenhum. Ele fica na sua casa, a menos que o agente de conversa do Home Assistant seja um serviço na nuvem; nesse caso, o Home Assistant o envia a esse provedor.',
+   'settings.display.kidDisplayTitle': 'Ecrã infantil',
+   'settings.display.kidDisplayDesc': 'Bloqueia um ecrã de parede a um único membro da família — mostra apenas as suas rotinas e tarefas.',
+   'settings.display.familyMemberLabel': 'Membro da família',
+diff --git a/beacon/src/import/agent.test.ts b/beacon/src/import/agent.test.ts
+new file mode 100644
+index 0000000..f159dfa
+--- /dev/null
++++ b/beacon/src/import/agent.test.ts
+@@ -0,0 +1,79 @@
++import { describe, expect, it } from 'vitest';
++import {
++  classifyConversationAgent,
++  nameConversationAgent,
++  selectConversationAgent,
++} from './agent';
++
++describe('conversation agent locality', () => {
++  it('labels the built-in agent and known local integrations as local', () => {
++    expect(classifyConversationAgent({
++      id: 'conversation.home_assistant',
++      name: 'Home Assistant',
++    })).toBe('local');
++    expect(classifyConversationAgent({
++      id: 'conversation.ollama_conversation',
++      name: 'Ollama',
++    })).toBe('local');
++    expect(classifyConversationAgent({
++      id: 'conversation.local_llm',
++      name: 'Local LLM',
++    })).toBe('local');
++  });
++
++  it('labels hosted integrations as cloud', () => {
++    expect(classifyConversationAgent({
++      id: 'conversation.openai_conversation',
++      name: 'OpenAI Conversation',
++    })).toBe('cloud');
++    expect(classifyConversationAgent({
++      id: 'conversation.google_generative_ai_conversation',
++      name: 'Google AI',
++    })).toBe('cloud');
++    expect(classifyConversationAgent({
++      id: 'conversation.anthropic',
++      name: 'Anthropic',
++    })).toBe('cloud');
++    expect(classifyConversationAgent({
++      id: 'conversation.cloud',
++      name: 'Home Assistant Cloud',
++    })).toBe('cloud');
++  });
++
++  it('labels an unrecognized agent as may be cloud', () => {
++    expect(classifyConversationAgent({
++      id: 'conversation.my_helper',
++      name: 'My Helper',
++    })).toBe('maybe-cloud');
++  });
++
++  it('prefers a local integration id over a cloud-like model name', () => {
++    expect(classifyConversationAgent({
++      id: 'conversation.ollama_conversation',
++      name: 'Mistral',
++    })).toBe('local');
++  });
++});
++
++describe('select conversation agent', () => {
++  const agents = [
++    { id: 'conversation.home_assistant', name: 'Home Assistant' },
++    { id: 'conversation.openai_conversation', name: 'OpenAI Conversation' },
++  ];
++
++  it('uses the default agent Home Assistant will run', () => {
++    const selected = selectConversationAgent(agents, 'conversation.openai_conversation');
++    expect(nameConversationAgent(selected!).name).toBe('OpenAI Conversation');
++    expect(nameConversationAgent(selected!).locality).toBe('cloud');
++  });
++
++  it('falls back to the built-in agent when no default is published', () => {
++    expect(selectConversationAgent(agents, null)?.id).toBe('conversation.home_assistant');
++  });
++
++  it('names a default id even when it is missing from the list', () => {
++    const selected = selectConversationAgent(agents, 'conversation.custom_agent');
++    expect(selected).toEqual({ id: 'conversation.custom_agent' });
++    expect(nameConversationAgent(selected!).locality).toBe('maybe-cloud');
++  });
++});
+diff --git a/beacon/src/import/agent.ts b/beacon/src/import/agent.ts
+new file mode 100644
+index 0000000..f773477
+--- /dev/null
++++ b/beacon/src/import/agent.ts
+@@ -0,0 +1,104 @@
++/**
++ * Which Home Assistant conversation agent Magic Import will name.
++ *
++ * Beacon does not send the pasted text anywhere itself. Home Assistant
++ * sends it on when the agent it runs is a cloud integration.
++ */
++
++export type AgentLocality = 'local' | 'cloud' | 'maybe-cloud';
++
++export interface ConversationAgentRef {
++  id: string;
++  name?: string;
++}
++
++export interface AgentListing {
++  agents: ConversationAgentRef[];
++  defaultAgentId: string | null;
++  /**
++   * Home Assistant has a conversation component, but this client cannot
++   * see the agent id. The UI must say the agent may be cloud.
++   */
++  unnamed?: boolean;
++}
++
++export interface NamedAgent {
++  id: string;
++  name: string;
++  locality: AgentLocality;
++}
++
++const LOCAL_HINTS = [
++  'ollama',
++  'localai',
++  'local_llm',
++  'local-llm',
++  'local llm',
++  'llama.cpp',
++  'llamacpp',
++  'llama_cpp',
++];
++
++const CLOUD_HINTS = [
++  'openai',
++  'chatgpt',
++  'google',
++  'gemini',
++  'generative_ai',
++  'generative ai',
++  'anthropic',
++  'claude',
++  'groq',
++  'openrouter',
++  'open_router',
++  'mistral',
++  'perplexity',
++  'bedrock',
++  'azure',
++  'nabu',
++  'home assistant cloud',
++  'home_assistant_cloud',
++];
++
++function includesAny(haystack: string, hints: readonly string[]): boolean {
++  return hints.some((hint) => haystack.includes(hint));
++}
++
++/**
++ * Built-in Assist and known on-device integrations are local.
++ * OpenAI, Google, Anthropic, and other hosted integrations are cloud.
++ * Anything else may be cloud.
++ */
++export function classifyConversationAgent(agent: ConversationAgentRef): AgentLocality {
++  const id = agent.id.toLowerCase();
++  const name = (agent.name ?? '').toLowerCase();
++
++  if (id === 'conversation.home_assistant' || name === 'home assistant') return 'local';
++  if (includesAny(id, CLOUD_HINTS)) return 'cloud';
++  if (includesAny(id, LOCAL_HINTS) || includesAny(name, LOCAL_HINTS)) return 'local';
++  if (includesAny(name, CLOUD_HINTS)) return 'cloud';
++  return 'maybe-cloud';
++}
++
++/** The agent conversation.process will run when no agent_id is passed. */
++export function selectConversationAgent(
++  agents: readonly ConversationAgentRef[],
++  defaultAgentId: string | null,
++): ConversationAgentRef | null {
++  const named = agents.filter((agent) => agent.id);
++  if (defaultAgentId) {
++    return named.find((agent) => agent.id === defaultAgentId) ?? { id: defaultAgentId };
++  }
++  const builtin = named.find((agent) => agent.id === 'conversation.home_assistant');
++  if (builtin) return builtin;
++  if (named.length === 1) return named[0];
++  return null;
++}
++
++export function nameConversationAgent(agent: ConversationAgentRef): NamedAgent {
++  return {
++    id: agent.id,
++    name: agent.name?.trim() || agent.id,
++    locality: classifyConversationAgent(agent),
++  };
++}
+diff --git a/beacon/src/import/extract.test.ts b/beacon/src/import/extract.test.ts
+index 2a58845..04086f8 100644
+--- a/beacon/src/import/extract.test.ts
++++ b/beacon/src/import/extract.test.ts
+@@ -1,5 +1,5 @@
+ import { describe, expect, it, vi } from 'vitest';
+-import { extractMagicImport } from './extract';
++import { extractMagicImport, planMagicImport } from './extract';
+ 
+ const ctx = {
+   now: new Date('2026-11-20T18:00:00-07:00'),
+@@ -7,8 +7,16 @@ const ctx = {
+   locale: 'en-US',
+ };
+ 
++const openai = {
++  agents: [
++    { id: 'conversation.home_assistant', name: 'Home Assistant' },
++    { id: 'conversation.openai_conversation', name: 'OpenAI Conversation' },
++  ],
++  defaultAgentId: 'conversation.openai_conversation',
++};
++
+ describe('magic import extraction', () => {
+-  it('uses the conversation agent when one is available and the JSON is valid', async () => {
++  it('names the conversation agent when its JSON is valid', async () => {
+     const processConversation = vi.fn(async () => ({
+       response: {
+         response_type: 'action_done',
+@@ -20,20 +28,53 @@ describe('magic import extraction', () => {
+       },
+     }));
+     const result = await extractMagicImport('Picture day sometime', ctx, {
+-      listAgents: async () => [{ id: 'conversation.home_assistant' }],
++      listAgents: async () => openai,
+       processConversation,
+     });
+     expect(result.source).toBe('home-assistant');
++    expect(result.agent).toEqual({
++      id: 'conversation.openai_conversation',
++      name: 'OpenAI Conversation',
++      locality: 'cloud',
++    });
+     expect(result.events[0]).toMatchObject({ title: 'Picture day', date: '2026-12-01', allDay: true });
+     expect(processConversation).toHaveBeenCalledOnce();
++    expect(processConversation.mock.calls[0][1]).toBe('conversation.openai_conversation');
+     const prompt = String(processConversation.mock.calls[0][0]);
+     expect(prompt).toContain('Today is 2026-11-20');
+     expect(prompt).toContain('Picture day sometime');
+   });
+ 
++  it('labels the built-in agent as local', async () => {
++    const planned = await planMagicImport({
++      listAgents: async () => ({
++        agents: [{ id: 'conversation.home_assistant', name: 'Home Assistant' }],
++        defaultAgentId: 'conversation.home_assistant',
++      }),
++      processConversation: vi.fn(),
++    });
++    expect(planned.agent).toEqual({
++      id: 'conversation.home_assistant',
++      name: 'Home Assistant',
++      locality: 'local',
++    });
++  });
++
++  it('labels an unknown agent as may be cloud', async () => {
++    const planned = await planMagicImport({
++      listAgents: async () => ({ agents: [], defaultAgentId: null, unnamed: true }),
++      processConversation: vi.fn(),
++    });
++    expect(planned.source).toBe('home-assistant');
++    expect(planned.agent).toEqual({ id: '', name: '', locality: 'maybe-cloud' });
++  });
++
+   it('falls back to the local parser when the agent reply is invalid', async () => {
+     const result = await extractMagicImport('Practice tomorrow at 3pm', ctx, {
+-      listAgents: async () => [{ id: 'conversation.home_assistant' }],
++      listAgents: async () => ({
++        agents: [{ id: 'conversation.home_assistant', name: 'Home Assistant' }],
++        defaultAgentId: null,
++      }),
+       processConversation: async () => ({
+         response: {
+           response_type: 'action_done',
+@@ -42,26 +83,49 @@ describe('magic import extraction', () => {
+       }),
+     });
+     expect(result.source).toBe('local');
++    expect(result.agent).toBeNull();
+     expect(result.events[0]).toMatchObject({ title: 'Practice', date: '2026-11-21', startTime: '15:00' });
+   });
+ 
+   it('falls back when the agent errors or there is no agent', async () => {
+     const processConversation = vi.fn();
+     const noAgent = await extractMagicImport('Practice tomorrow at 3pm', ctx, {
+-      listAgents: async () => [],
++      listAgents: async () => ({ agents: [], defaultAgentId: null }),
+       processConversation,
+     });
+     expect(noAgent.source).toBe('local');
++    expect(noAgent.agent).toBeNull();
+     expect(noAgent.events[0].date).toBe('2026-11-21');
+     expect(processConversation).not.toHaveBeenCalled();
+ 
+     const errored = await extractMagicImport('milk\neggs', ctx, {
+-      listAgents: async () => [{ id: 'conversation.home_assistant' }],
++      listAgents: async () => openai,
+       processConversation: async () => ({
+         response: { response_type: 'error', speech: { plain: { speech: 'Sorry, I could not do that.' } } },
+       }),
+     });
+     expect(errored.source).toBe('local');
++    expect(errored.agent).toBeNull();
+     expect(errored.items.map((item) => item.title)).toEqual(['milk', 'eggs']);
+   });
++
++  it('forces the local parser when Home Assistant is turned off', async () => {
++    const processConversation = vi.fn();
++    const result = await extractMagicImport('Practice tomorrow at 3pm', ctx, {
++      useHomeAssistant: false,
++      listAgents: async () => openai,
++      processConversation,
++    });
++    expect(result.source).toBe('local');
++    expect(result.agent).toBeNull();
++    expect(result.events[0]).toMatchObject({ title: 'Practice', date: '2026-11-21' });
++    expect(processConversation).not.toHaveBeenCalled();
++
++    const planned = await planMagicImport({
++      useHomeAssistant: false,
++      listAgents: async () => openai,
++      processConversation,
++    });
++    expect(planned).toEqual({ source: 'local', agent: null });
++  });
+ });
+diff --git a/beacon/src/import/extract.ts b/beacon/src/import/extract.ts
+index 53d8912..b37083d 100644
+--- a/beacon/src/import/extract.ts
++++ b/beacon/src/import/extract.ts
+@@ -1,23 +1,33 @@
+ /**
+  * Magic Import extraction.
+  *
+- * When Home Assistant has a conversation agent, ask it for strict JSON.
+- * Anything else — no agent, an error, or a reply that fails the schema —
+- * stays on the device and uses the local parser. Beacon never calls a
+- * third-party model itself.
++ * When the household allows it and Home Assistant has a conversation agent,
++ * ask that agent for strict JSON. Beacon does not call a model itself.
++ * Home Assistant sends the text on only if that agent is a cloud service.
++ * No agent, a refused setting, an error, or a reply that fails the schema
++ * uses the local parser.
+  */
++import {
++  nameConversationAgent,
++  selectConversationAgent,
++  type AgentListing,
++  type NamedAgent,
++} from './agent';
+ import { zonedDayKey } from './calendar';
+ import { parseMagicImportText, type ParseContext, type ParsedImport } from './parse';
+ import { jsonFromAgentText, validateMagicImport } from './schema';
+ import { extractConversationSpeech } from '../voice/assist';
+ 
+ export interface ExtractDeps {
+-  listAgents: () => Promise<Array<{ id: string }>>;
+-  processConversation: (text: string) => Promise<unknown>;
++  /** When false, never call Home Assistant. Defaults to asking it. */
++  useHomeAssistant?: boolean;
++  listAgents: () => Promise<AgentListing>;
++  processConversation: (text: string, agentId?: string) => Promise<unknown>;
+ }
+ 
+ export interface Extraction extends ParsedImport {
+   source: 'home-assistant' | 'local';
++  agent: NamedAgent | null;
+ }
+ 
+ export function magicImportPrompt(text: string, ctx: ParseContext): string {
+@@ -58,27 +68,52 @@ function fromAgent(payload: unknown): ParsedImport | null {
+   return validateMagicImport(jsonFromAgentText(speech));
+ }
+ 
++const LOCAL: Pick<Extraction, 'source' | 'agent'> = { source: 'local', agent: null };
++
++/** The reader the paste screen should name before anyone submits text. */
++export async function planMagicImport(deps: ExtractDeps): Promise<Pick<Extraction, 'source' | 'agent'>> {
++  if (deps.useHomeAssistant === false) return LOCAL;
++
++  let listing: AgentListing;
++  try {
++    listing = await deps.listAgents();
++  } catch {
++    return LOCAL;
++  }
++
++  if (listing.unnamed) {
++    return { source: 'home-assistant', agent: { id: '', name: '', locality: 'maybe-cloud' } };
++  }
++
++  const selected = selectConversationAgent(listing.agents, listing.defaultAgentId);
++  if (!selected) {
++    if (listing.agents.length > 0) {
++      return { source: 'home-assistant', agent: { id: '', name: '', locality: 'maybe-cloud' } };
++    }
++    return LOCAL;
++  }
++  return { source: 'home-assistant', agent: nameConversationAgent(selected) };
++}
++
+ export async function extractMagicImport(
+   text: string,
+   ctx: ParseContext,
+   deps: ExtractDeps,
+ ): Promise<Extraction> {
+-  const local = (): Extraction => ({ source: 'local', ...parseMagicImportText(text, ctx) });
+-  if (!text.trim()) return { source: 'local', events: [], items: [] };
++  const local = (): Extraction => ({ ...LOCAL, ...parseMagicImportText(text, ctx) });
++  if (!text.trim()) return { ...LOCAL, events: [], items: [] };
+ 
+-  let agents: Array<{ id: string }> = [];
+-  try {
+-    agents = await deps.listAgents();
+-  } catch {
+-    agents = [];
+-  }
+-  if (agents.length === 0) return local();
++  const planned = await planMagicImport(deps);
++  if (planned.source === 'local') return local();
+ 
+   try {
+-    const payload = await deps.processConversation(magicImportPrompt(text, ctx));
++    const payload = await deps.processConversation(
++      magicImportPrompt(text, ctx),
++      planned.agent?.id || undefined,
++    );
+     const parsed = fromAgent(payload);
+     if (!parsed) return local();
+-    return { source: 'home-assistant', ...parsed };
++    return { ...planned, ...parsed };
+   } catch {
+     return local();
+   }
+diff --git a/beacon/src/import/ha.ts b/beacon/src/import/ha.ts
+index 28e18f8..05db6fe 100644
+--- a/beacon/src/import/ha.ts
++++ b/beacon/src/import/ha.ts
+@@ -1,20 +1,26 @@
+ /**
+  * Home Assistant conversation access for Magic Import.
+  * Same websocket-then-REST path press-to-talk already uses.
++ *
++ * Beacon hands the text to Home Assistant. It does not send the text to
++ * a provider itself. A cloud conversation agent is Home Assistant's call.
+  */
+ import { callHaService, haFetch } from '../api/ha-rest';
+ import type { HomeAssistantClient } from '../api/homeassistant';
++import type { AgentListing } from './agent';
+ import type { ExtractDeps } from './extract';
+ 
+ export function conversationDeps(
+   getClient: () => HomeAssistantClient | null,
++  useHomeAssistant = true,
+ ): ExtractDeps {
+   return {
+-    listAgents: async () => {
++    useHomeAssistant,
++    listAgents: async (): Promise<AgentListing> => {
+       const client = getClient();
+       if (client?.isConnected) {
+         try {
+-          return await client.listConversationAgents();
++          return await client.describeConversationAgents();
+         } catch {
+           /* REST fallback below */
+         }
+@@ -22,23 +28,25 @@ export function conversationDeps(
+       try {
+         const config = await haFetch('/api/config') as { components?: string[] };
+         if (Array.isArray(config?.components) && config.components.includes('conversation')) {
+-          return [{ id: 'conversation.home_assistant' }];
++          return { agents: [], defaultAgentId: null, unnamed: true };
+         }
+       } catch {
+         /* no agent */
+       }
+-      return [];
++      return { agents: [], defaultAgentId: null };
+     },
+-    processConversation: async (text) => {
++    processConversation: async (text, agentId) => {
+       const client = getClient();
++      const data: { text: string; agent_id?: string } = { text };
++      if (agentId) data.agent_id = agentId;
+       if (client?.isConnected) {
+         try {
+-          return await client.processConversation(text);
++          return await client.processConversation(text, undefined, agentId);
+         } catch {
+           /* REST fallback below */
+         }
+       }
+-      return callHaService('conversation', 'process', { text }, true);
++      return callHaService('conversation', 'process', data, true);
+     },
+   };
+ }
+diff --git a/beacon/src/styles/magic-import.css b/beacon/src/styles/magic-import.css
+index b3e7ffb..0a9b694 100644
+--- a/beacon/src/styles/magic-import.css
++++ b/beacon/src/styles/magic-import.css
+@@ -51,6 +51,13 @@
+   font-size: 0.9rem;
+ }
+ 
++.magic-import-privacy {
++  margin: -4px 0 12px;
++  color: var(--text-muted);
++  font-size: 0.8rem;
++  line-height: 1.4;
++}
++
+ .magic-import-text {
+   width: 100%;
+   min-height: 160px;
+diff --git a/docs-site/src/content/docs/reference/settings.md b/docs-site/src/content/docs/reference/settings.md
+index 5cd9390..174c73e 100644
+--- a/docs-site/src/content/docs/reference/settings.md
++++ b/docs-site/src/content/docs/reference/settings.md
+@@ -81,7 +81,8 @@ Generated from `src/hooks/useSettings.ts`, the English UI strings, and the Home
+ | `kioskMode` | Kiosk Mode | `boolean` | false | Hide the sidebar for a cleaner display |
+ | `kioskRevealGesture` | Reveal navigation gesture | `boolean` | true | On by default. In kiosk mode, long-press the top corner for 2 seconds or tap it 3 times quickly to show the sidebar. Hold Escape on a keyboard. It hides again after 15 seconds of inactivity. A family PIN is required when one is set. |
+ | `voiceButton` | Voice button | `boolean` | true | Show hold-to-talk on the wall. On by default in the Home Assistant add-on. The mic needs HTTPS or localhost; ingress over HTTPS works, and a plain HTTP kiosk keeps the text box. |
+-| `magicImport` | Magic Import | `boolean` | true | Show Import on the dashboard and calendar. On by default in the Home Assistant add-on. Pasted text stays on this device, or is read by the Home Assistant conversation agent when one is configured. |
++| `magicImport` | Magic Import | `boolean` | true | Show Import on the dashboard and calendar. On by default in the Home Assistant add-on. Pasted text is processed by your Home Assistant conversation agent, or a local parser. |
++| `magicImportUseHaAgent` | Magic Import: use Home Assistant conversation agent | `boolean` | true | On by default. When on, pasted text is processed by your Home Assistant conversation agent, or a local parser if that agent is unavailable. When off, Beacon always uses the local parser. Beacon itself sends the text nowhere. It stays in your home unless your Home Assistant conversation agent is a cloud service; in that case HA sends it to that provider. |
+ 
+ ### Chores
+ 
+diff --git a/scripts/settings-reference.mjs b/scripts/settings-reference.mjs
+index e3d73bd..7b9276e 100644
+--- a/scripts/settings-reference.mjs
++++ b/scripts/settings-reference.mjs
+@@ -57,6 +57,7 @@ const COPY = {
+   kioskRevealGesture: { labelKey: 'settings.display.kioskRevealLabel', descriptionKey: 'settings.display.kioskRevealSublabel' },
+   voiceButton: { labelKey: 'settings.display.voiceButtonLabel', descriptionKey: 'settings.display.voiceButtonSublabel' },
+   magicImport: { labelKey: 'settings.display.magicImportLabel', descriptionKey: 'settings.display.magicImportSublabel' },
++  magicImportUseHaAgent: { labelKey: 'settings.display.magicImportHaAgentLabel', descriptionKey: 'settings.display.magicImportHaAgentSublabel' },
+   choresEnabled: { labelKey: 'settings.chores.enableLabel', descriptionKey: 'settings.chores.enableSublabel' },
+   choresResetTime: { labelKey: 'settings.chores.dailyResetTimeLabel', description: 'When the chore day starts (HH:mm). Privilege switches, chore-event local_date, and "what chores are left" use this same day. Unset, empty, or invalid values are treated as 00:00 (local midnight).' },
+   streakDays: { labelKey: 'settings.chores.streakDurationLabel', descriptionKey: 'settings.chores.streakDurationSublabel', unit: 'days' },
+diff --git a/src/App.tsx b/src/App.tsx
+index 926e13f..fb0b840 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -959,6 +959,7 @@ export function App() {
+           defaultDurationMinutes={settings.defaultEventDuration}
+           locale={settings.locale}
+           grocyEnabled={settings.grocyEnabled}
++          useHaAgent={settings.magicImportUseHaAgent}
+           getClient={client}
+           onCreateEvent={createEvent}
+           onClose={() => setShowImport(false)}
+diff --git a/src/api/homeassistant.ts b/src/api/homeassistant.ts
+index fe4498e..50d94d1 100644
+--- a/src/api/homeassistant.ts
++++ b/src/api/homeassistant.ts
+@@ -340,13 +340,51 @@ export class HomeAssistantClient {
+     return Array.isArray(result?.agents) ? result.agents : [];
+   }
+ 
++  /**
++   * Agents plus the one conversation.process runs when agent_id is omitted.
++   * Older cores omit default_agent; the preferred Assist pipeline names it then.
++   */
++  async describeConversationAgents(): Promise<{
++    agents: Array<{ id: string; name?: string }>;
++    defaultAgentId: string | null;
++  }> {
++    const result = await this.sendMessage({ type: 'conversation/agent/list' }) as {
++      agents?: Array<{ id: string; name?: string }>;
++      default_agent?: unknown;
++    };
++    const agents = Array.isArray(result?.agents) ? result.agents : [];
++    let defaultAgentId = typeof result.default_agent === 'string' && result.default_agent
++      ? result.default_agent
++      : null;
++    if (!defaultAgentId) {
++      try {
++        const pipelines = await this.sendMessage({ type: 'assist_pipeline/pipeline/list' }) as {
++          pipelines?: Array<{ id?: string; conversation_engine?: unknown }>;
++          preferred_pipeline?: unknown;
++        };
++        const list = Array.isArray(pipelines?.pipelines) ? pipelines.pipelines : [];
++        const preferredId = typeof pipelines?.preferred_pipeline === 'string'
++          ? pipelines.preferred_pipeline
++          : '';
++        const preferred = list.find((pipeline) => pipeline.id === preferredId) ?? list[0];
++        if (typeof preferred?.conversation_engine === 'string' && preferred.conversation_engine) {
++          defaultAgentId = preferred.conversation_engine;
++        }
++      } catch {
++        /* Assist pipeline is optional on older cores */
++      }
++    }
++    return { agents, defaultAgentId };
++  }
++
+   /** conversation/process over the websocket. The REST fallback lives in the voice UI. */
+-  async processConversation(text: string, language?: string): Promise<unknown> {
+-    const message: { type: string; text: string; language?: string } = {
++  async processConversation(text: string, language?: string, agentId?: string): Promise<unknown> {
++    const message: { type: string; text: string; language?: string; agent_id?: string } = {
+       type: 'conversation/process',
+       text,
+     };
+     if (language) message.language = language;
++    if (agentId) message.agent_id = agentId;
+     return this.sendMessage(message);
+   }
+ 
+diff --git a/src/components/MagicImportModal.test.tsx b/src/components/MagicImportModal.test.tsx
+index 900442a..0f7e9ee 100644
+--- a/src/components/MagicImportModal.test.tsx
++++ b/src/components/MagicImportModal.test.tsx
+@@ -5,6 +5,7 @@ import type { Extraction } from '../import/extract';
+ 
+ const extraction: Extraction = {
+   source: 'local',
++  agent: null,
+   events: [{
+     title: 'Practice',
+     date: '2026-11-21',
+@@ -41,6 +42,7 @@ function renderModal(members: { pin?: string }[]) {
+       defaultDurationMinutes={60}
+       locale="en-US"
+       grocyEnabled={false}
++      useHaAgent={false}
+       getClient={() => null}
+       now={new Date('2026-11-20T18:00:00-07:00')}
+       timeZone="America/Phoenix"
+@@ -97,4 +99,102 @@ describe('Magic Import review PIN gate', () => {
+     expect(screen.queryByLabelText('PIN')).not.toBeInTheDocument();
+     expect(onClose).toHaveBeenCalled();
+   });
++
++  it('names a cloud conversation agent before and after review', async () => {
++    render(
++      <MagicImportModal
++        calendars={[{ id: 'cal-1', name: 'Family' }]}
++        lists={[{ id: 'beacon-shopping', name: 'Shopping' }]}
++        members={[]}
++        defaultCalendarId="cal-1"
++        defaultGroceryListId="beacon-shopping"
++        defaultTodoListId="beacon-todo"
++        defaultDurationMinutes={60}
++        locale="en-US"
++        grocyEnabled={false}
++        useHaAgent
++        getClient={() => null}
++        onCreateEvent={vi.fn()}
++        onClose={vi.fn()}
++        planRoute={async () => ({
++          source: 'home-assistant',
++          agent: {
++            id: 'conversation.openai_conversation',
++            name: 'OpenAI Conversation',
++            locality: 'cloud',
++          },
++        })}
++        extract={async () => ({
++          ...extraction,
++          source: 'home-assistant',
++          agent: {
++            id: 'conversation.openai_conversation',
++            name: 'OpenAI Conversation',
++            locality: 'cloud',
++          },
++        })}
++      />,
++    );
++
++    expect(await screen.findByText(
++      'This will be processed by OpenAI Conversation (conversation.openai_conversation), a cloud Home Assistant conversation agent.',
++    )).toBeInTheDocument();
++    expect(screen.getByText(/Beacon itself sends the text nowhere/)).toBeInTheDocument();
++
++    fireEvent.change(screen.getByLabelText('Paste a message'), { target: { value: 'Picture day' } });
++    fireEvent.click(screen.getByRole('button', { name: 'Find items' }));
++    expect(await screen.findByText(
++      'Processed by OpenAI Conversation (conversation.openai_conversation), a cloud Home Assistant conversation agent.',
++    )).toBeInTheDocument();
++  });
++
++  it('says the local parser will read the text when Home Assistant is off', async () => {
++    renderModal([]);
++    expect(await screen.findByText('A local parser on this device will read this.')).toBeInTheDocument();
++    expect(screen.queryByText(/Beacon itself sends the text nowhere/)).not.toBeInTheDocument();
++
++    await openReview();
++    expect(screen.getByText('Read by a local parser on this device.')).toBeInTheDocument();
++  });
++
++  it('labels an unnamed Home Assistant agent as may be cloud', async () => {
++    render(
++      <MagicImportModal
++        calendars={[{ id: 'cal-1', name: 'Family' }]}
++        lists={[{ id: 'beacon-shopping', name: 'Shopping' }]}
++        members={[]}
++        defaultCalendarId="cal-1"
++        defaultGroceryListId="beacon-shopping"
++        defaultTodoListId="beacon-todo"
++        defaultDurationMinutes={60}
++        locale="en-US"
++        grocyEnabled={false}
++        useHaAgent
++        getClient={() => null}
++        onCreateEvent={vi.fn()}
++        onClose={vi.fn()}
++        planRoute={async () => ({
++          source: 'home-assistant',
++          agent: { id: '', name: '', locality: 'maybe-cloud' },
++        })}
++        extract={async () => ({
++          ...extraction,
++          source: 'home-assistant',
++          agent: {
++            id: 'conversation.my_helper',
++            name: 'My Helper',
++            locality: 'maybe-cloud',
++          },
++        })}
++      />,
++    );
++    expect(await screen.findByText(
++      'This will be processed by your Home Assistant conversation agent, which may be cloud.',
++    )).toBeInTheDocument();
++    fireEvent.change(screen.getByLabelText('Paste a message'), { target: { value: 'Picture day' } });
++    fireEvent.click(screen.getByRole('button', { name: 'Find items' }));
++    expect(await screen.findByText(
++      'Processed by My Helper (conversation.my_helper). This Home Assistant conversation agent may be cloud.',
++    )).toBeInTheDocument();
++  });
+ });
+diff --git a/src/components/MagicImportModal.tsx b/src/components/MagicImportModal.tsx
+index ef55f8a..2df2df2 100644
+--- a/src/components/MagicImportModal.tsx
++++ b/src/components/MagicImportModal.tsx
+@@ -4,12 +4,13 @@ import { GrocyClient } from '../api/grocy';
+ import { hasToken } from '../api/ha-rest';
+ import type { HomeAssistantClient } from '../api/homeassistant';
+ import { calendarWriteFromDraft, pickCalendarId, pickListId, type ListTarget } from '../import/commit';
+-import { extractMagicImport, type Extraction } from '../import/extract';
++import { extractMagicImport, planMagicImport, type Extraction } from '../import/extract';
++import type { NamedAgent } from '../import/agent';
+ import { conversationDeps } from '../import/ha';
+ import { householdTimeZone } from '../import/calendar';
+ import { importPinDecision } from '../import/pin-gate';
+ import { useLocalTasks } from '../hooks/useLocalTasks';
+-import { useTranslation } from '../i18n';
++import { useTranslation, type TranslationKey } from '../i18n';
+ 
+ interface CalendarTarget {
+   id: string;
+@@ -25,6 +26,8 @@ interface MagicImportModalProps {
+   defaultDurationMinutes: number;
+   locale: string;
+   grocyEnabled: boolean;
++  /** Off forces the local parser. Defaults to asking Home Assistant. */
++  useHaAgent?: boolean;
+   getClient: () => HomeAssistantClient | null;
+   onCreateEvent: (calendarId: string, event: {
+     summary: string;
+@@ -40,6 +43,8 @@ interface MagicImportModalProps {
+   /** Tests pass known lists and a fixed extraction. The screen discovers both otherwise. */
+   lists?: ListTarget[];
+   extract?: (text: string) => Promise<Extraction>;
++  /** Tests supply the reader the paste screen should name. */
++  planRoute?: () => Promise<Pick<Extraction, 'source' | 'agent'>>;
+   onAddListItem?: (listId: string, title: string) => Promise<void> | void;
+   now?: Date;
+   timeZone?: string;
+@@ -67,6 +72,20 @@ interface ListDraft {
+ 
+ type Draft = EventDraft | ListDraft;
+ 
++function readerKey(
++  route: Pick<Extraction, 'source' | 'agent'>,
++  done: boolean,
++): TranslationKey {
++  const agent = route.agent;
++  if (route.source !== 'home-assistant' || !agent) {
++    return done ? 'import.pathLocalDone' : 'import.pathLocal';
++  }
++  if (!agent.id) return done ? 'import.pathHaUnnamedDone' : 'import.pathHaUnnamed';
++  if (agent.locality === 'local') return done ? 'import.pathHaLocalDone' : 'import.pathHaLocal';
++  if (agent.locality === 'cloud') return done ? 'import.pathHaCloudDone' : 'import.pathHaCloud';
++  return done ? 'import.pathHaMaybeDone' : 'import.pathHaMaybe';
++}
++
+ function buildDrafts(
+   result: Extraction,
+   calendars: CalendarTarget[],
+@@ -109,12 +128,14 @@ export function MagicImportModal({
+   defaultDurationMinutes,
+   locale,
+   grocyEnabled,
++  useHaAgent = true,
+   getClient,
+   onCreateEvent,
+   onClose,
+   onCommitted,
+   lists: listsProp,
+   extract,
++  planRoute,
+   onAddListItem,
+   now,
+   timeZone,
+@@ -125,13 +146,30 @@ export function MagicImportModal({
+   const [text, setText] = useState('');
+   const [phase, setPhase] = useState<'paste' | 'review'>('paste');
+   const [drafts, setDrafts] = useState<Draft[]>([]);
++  const [planned, setPlanned] = useState<Pick<Extraction, 'source' | 'agent'> | null>(null);
+   const [source, setSource] = useState<Extraction['source']>('local');
++  const [agent, setAgent] = useState<NamedAgent | null>(null);
+   const [busy, setBusy] = useState(false);
+   const [error, setError] = useState('');
+   const [pinOpen, setPinOpen] = useState<'approve' | 'reject' | null>(null);
+   const [pin, setPin] = useState('');
+   const [pinError, setPinError] = useState(false);
+ 
++  useEffect(() => {
++    let cancelled = false;
++    (async () => {
++      try {
++        const route = planRoute
++          ? await planRoute()
++          : await planMagicImport(conversationDeps(getClient, useHaAgent));
++        if (!cancelled) setPlanned(route);
++      } catch {
++        if (!cancelled) setPlanned({ source: 'local', agent: null });
++      }
++    })();
++    return () => { cancelled = true; };
++  }, [getClient, planRoute, useHaAgent]);
++
+   useEffect(() => {
+     if (listsProp) return undefined;
+     let cancelled = false;
+@@ -176,8 +214,9 @@ export function MagicImportModal({
+       };
+       const result = extract
+         ? await extract(trimmed)
+-        : await extractMagicImport(trimmed, ctx, conversationDeps(getClient));
++        : await extractMagicImport(trimmed, ctx, conversationDeps(getClient, useHaAgent));
+       setSource(result.source);
++      setAgent(result.agent);
+       setDrafts(buildDrafts(result, calendars, lists, {
+         calendarId: defaultCalendarId,
+         groceryListId: defaultGroceryListId,
+@@ -287,6 +326,17 @@ export function MagicImportModal({
+             <>
+               <label className="magic-import-label" htmlFor="magic-import-text">{t('import.pasteLabel')}</label>
+               <p className="magic-import-hint">{t('import.pasteHint')}</p>
++              {planned && (
++                <p className="magic-import-hint">
++                  {t(readerKey(planned, false), {
++                    name: planned.agent?.name ?? '',
++                    id: planned.agent?.id ?? '',
++                  })}
++                </p>
++              )}
++              {planned?.source === 'home-assistant' && (
++                <p className="magic-import-privacy">{t('import.privacy')}</p>
++              )}
+               <textarea
+                 id="magic-import-text"
+                 className="settings-input magic-import-text"
+@@ -299,8 +349,14 @@ export function MagicImportModal({
+           ) : (
+             <>
+               <p className="magic-import-hint">
+-                {source === 'home-assistant' ? t('import.sourceHa') : t('import.sourceLocal')}
++                {t(readerKey({ source, agent }, true), {
++                  name: agent?.name ?? '',
++                  id: agent?.id ?? '',
++                })}
+               </p>
++              {source === 'home-assistant' && (
++                <p className="magic-import-privacy">{t('import.privacy')}</p>
++              )}
+               {drafts.length === 0 ? (
+                 <p>{t('import.empty')}</p>
+               ) : (
+diff --git a/src/components/SettingsView.tsx b/src/components/SettingsView.tsx
+index fe2991b..ddb2690 100644
+--- a/src/components/SettingsView.tsx
++++ b/src/components/SettingsView.tsx
+@@ -1599,6 +1599,16 @@ export function SettingsView({
+             onChange={(v) => onUpdateSettings({ magicImport: v })}
+           />
+         </div>
++        <div className="settings-row">
++          <div>
++            <div className="settings-row-label">{t('settings.display.magicImportHaAgentLabel')}</div>
++            <div className="settings-row-sublabel">{t('settings.display.magicImportHaAgentSublabel')}</div>
++          </div>
++          <Toggle
++            checked={settings.magicImportUseHaAgent}
++            onChange={(v) => onUpdateSettings({ magicImportUseHaAgent: v })}
++          />
++        </div>
+       </div>
+ 
+       <div className="settings-group">
+diff --git a/src/hooks/useSettings.magic-import.test.ts b/src/hooks/useSettings.magic-import.test.ts
+index e2c96a2..9c99f0d 100644
+--- a/src/hooks/useSettings.magic-import.test.ts
++++ b/src/hooks/useSettings.magic-import.test.ts
+@@ -24,6 +24,7 @@ describe('magic import setting', () => {
+     expect(result.current.settings.kioskMode).toBe(true);
+     expect(result.current.settings.choresResetTime).toBe('06:30');
+     expect(result.current.settings.magicImport).toBe(false);
++    expect(result.current.settings.magicImportUseHaAgent).toBe(true);
+ 
+     const stored = JSON.parse(localStorage.getItem('beacon-settings') ?? '{}') as Record<string, unknown>;
+     expect(stored.familyName).toBe('Sachs');
+@@ -31,6 +32,7 @@ describe('magic import setting', () => {
+     expect(stored.kioskMode).toBe(true);
+     expect(stored.choresResetTime).toBe('06:30');
+     expect(stored.magicImport).toBe(false);
++    expect(stored.magicImportUseHaAgent).toBe(true);
+   });
+ 
+   it('turns magic import on for an add-on that has never stored the key', async () => {
+@@ -42,8 +44,24 @@ describe('magic import setting', () => {
+     }));
+ 
+     const { result } = renderHook(() => useSettings());
+-    await waitFor(() => expect(result.current.settings.magicImport).toBe(true));
++    await waitFor(() => expect(result.current.loaded).toBe(true));
++    expect(result.current.settings.magicImport).toBe(true);
+     expect(result.current.settings.voiceButton).toBe(false);
+     expect(result.current.settings.familyName).toBe('Sachs');
++    expect(result.current.settings.magicImportUseHaAgent).toBe(true);
++  });
++
++  it('keeps a saved choice to force the local parser', async () => {
++    localStorage.setItem('beacon-settings', JSON.stringify({
++      familyName: 'Sachs',
++      voiceButton: false,
++      magicImportUseHaAgent: false,
++    }));
++
++    const { result } = renderHook(() => useSettings());
++    await waitFor(() => expect(result.current.loaded).toBe(true));
++    expect(result.current.settings.magicImportUseHaAgent).toBe(false);
++    expect(result.current.settings.familyName).toBe('Sachs');
++    expect(result.current.settings.voiceButton).toBe(false);
+   });
+ });
+diff --git a/src/hooks/useSettings.ts b/src/hooks/useSettings.ts
+index 78f29e5..bd5656d 100644
+--- a/src/hooks/useSettings.ts
++++ b/src/hooks/useSettings.ts
+@@ -82,6 +82,12 @@ export interface BeaconSettings {
+    * it; the Home Assistant add-on leaves it on. A saved true/false wins.
+    */
+   magicImport: boolean;
++  /**
++   * Ask Home Assistant's conversation agent to read pasted text. On by
++   * default, including when the key has never been stored. Off forces the
++   * local parser. A saved true/false wins and does not rewrite other keys.
++   */
++  magicImportUseHaAgent: boolean;
+ 
+   // Chores
+   choresEnabled: boolean;
+@@ -147,6 +153,7 @@ function buildDefaults(): BeaconSettings {
+     kioskRevealGesture: true,
+     voiceButton: true,
+     magicImport: true,
++    magicImportUseHaAgent: true,
+ 
+     choresEnabled: true,
+     choresResetTime: '00:00',
+diff --git a/src/i18n/translations/de.ts b/src/i18n/translations/de.ts
+index 94581f0..5634e65 100644
+--- a/src/i18n/translations/de.ts
++++ b/src/i18n/translations/de.ts
+@@ -52,12 +52,21 @@ export const de: Record<TranslationKey, string> = {
+   'import.open': 'Importieren',
+   'import.title': 'Magischer Import',
+   'import.pasteLabel': 'Nachricht einfügen',
+-  'import.pasteHint': 'Eine Schul-E-Mail, eine Nachricht oder eine Liste. Beacon behält den Text auf diesem Gerät oder sendet ihn nur an den Konversationsagenten von Home Assistant, wenn einer eingerichtet ist.',
++  'import.pasteHint': 'Eine Schul-E-Mail, eine Nachricht oder eine Liste. Eingefügter Text wird von deinem Home-Assistant-Konversationsagenten oder einem lokalen Parser verarbeitet.',
++  'import.privacy': 'Beacon selbst sendet den Text nirgendwohin. Er bleibt in deinem Zuhause, außer dein Home-Assistant-Konversationsagent ist ein Cloud-Dienst; dann sendet Home Assistant ihn an diesen Anbieter.',
+   'import.placeholder': 'Field trip Fri Dec 5 at 9am at the museum. Please bring: - lunch - water bottle',
+   'import.extract': 'Einträge finden',
+   'import.extracting': 'Lesen…',
+-  'import.sourceHa': 'Home Assistant hat das gelesen.',
+-  'import.sourceLocal': 'Auf diesem Gerät gelesen.',
++  'import.pathLocal': 'Ein lokaler Parser auf diesem Gerät liest das.',
++  'import.pathLocalDone': 'Von einem lokalen Parser auf diesem Gerät gelesen.',
++  'import.pathHaLocal': 'Das verarbeitet {name} ({id}), ein lokaler Home-Assistant-Konversationsagent.',
++  'import.pathHaLocalDone': 'Verarbeitet von {name} ({id}), einem lokalen Home-Assistant-Konversationsagenten.',
++  'import.pathHaCloud': 'Das verarbeitet {name} ({id}), ein Cloud-Home-Assistant-Konversationsagent.',
++  'import.pathHaCloudDone': 'Verarbeitet von {name} ({id}), einem Cloud-Home-Assistant-Konversationsagenten.',
++  'import.pathHaMaybe': 'Das verarbeitet {name} ({id}). Dieser Home-Assistant-Konversationsagent könnte ein Cloud-Dienst sein.',
++  'import.pathHaMaybeDone': 'Verarbeitet von {name} ({id}). Dieser Home-Assistant-Konversationsagent könnte ein Cloud-Dienst sein.',
++  'import.pathHaUnnamed': 'Das verarbeitet dein Home-Assistant-Konversationsagent, der ein Cloud-Dienst sein könnte.',
++  'import.pathHaUnnamedDone': 'Verarbeitet von deinem Home-Assistant-Konversationsagenten, der ein Cloud-Dienst sein könnte.',
+   'import.empty': 'Nichts zum Importieren. Nenne ein Datum wie „Fri Dec 5“ oder eine Aufzählung.',
+   'import.kindEvent': 'Termin',
+   'import.kindList': 'Listeneintrag',
+@@ -439,7 +448,9 @@ export const de: Record<TranslationKey, string> = {
+   'settings.display.voiceButtonLabel': 'Sprachbutton',
+   'settings.display.voiceButtonSublabel': 'Halte-zum-Sprechen auf der Wand anzeigen. Im Home-Assistant-Add-on standardmäßig an. Das Mikrofon braucht HTTPS oder localhost; Ingress über HTTPS funktioniert, ein reines HTTP-Kiosk behält das Textfeld.',
+   'settings.display.magicImportLabel': 'Magischer Import',
+-  'settings.display.magicImportSublabel': 'Import auf dem Dashboard und im Kalender anzeigen. Im Home-Assistant-Add-on standardmäßig an. Der Text bleibt auf diesem Gerät oder wird vom Konversationsagenten von Home Assistant gelesen, wenn einer eingerichtet ist.',
++  'settings.display.magicImportSublabel': 'Import auf dem Dashboard und im Kalender anzeigen. Im Home-Assistant-Add-on standardmäßig an. Eingefügter Text wird von deinem Home-Assistant-Konversationsagenten oder einem lokalen Parser verarbeitet.',
++  'settings.display.magicImportHaAgentLabel': 'Magischer Import: Home-Assistant-Konversationsagenten verwenden',
++  'settings.display.magicImportHaAgentSublabel': 'Standardmäßig an. Wenn an, verarbeitet dein Home-Assistant-Konversationsagent den Text, oder ein lokaler Parser, wenn der Agent nicht verfügbar ist. Wenn aus, verwendet Beacon immer den lokalen Parser. Beacon selbst sendet den Text nirgendwohin. Er bleibt in deinem Zuhause, außer dein Home-Assistant-Konversationsagent ist ein Cloud-Dienst; dann sendet Home Assistant ihn an diesen Anbieter.',
+   'settings.display.kidDisplayTitle': 'Kinderanzeige',
+   'settings.display.kidDisplayDesc': 'Sperrt einen Wandbildschirm auf ein Familienmitglied — zeigt nur dessen Routinen und Aufgaben.',
+   'settings.display.familyMemberLabel': 'Familienmitglied',
+diff --git a/src/i18n/translations/en.ts b/src/i18n/translations/en.ts
+index 2fa608f..4546a94 100644
+--- a/src/i18n/translations/en.ts
++++ b/src/i18n/translations/en.ts
+@@ -58,12 +58,21 @@ export const en = {
+   'import.open': 'Import',
+   'import.title': 'Magic Import',
+   'import.pasteLabel': 'Paste a message',
+-  'import.pasteHint': 'A school email, a text, or a list. Beacon keeps it on this device, or sends it only to your Home Assistant conversation agent when one is configured.',
++  'import.pasteHint': 'A school email, a text, or a list. Pasted text is processed by your Home Assistant conversation agent, or a local parser.',
++  'import.privacy': 'Beacon itself sends the text nowhere. It stays in your home unless your Home Assistant conversation agent is a cloud service; in that case HA sends it to that provider.',
+   'import.placeholder': 'Field trip Fri Dec 5 at 9am at the museum. Please bring: - lunch - water bottle',
+   'import.extract': 'Find items',
+   'import.extracting': 'Reading…',
+-  'import.sourceHa': 'Home Assistant read this.',
+-  'import.sourceLocal': 'Read on this device.',
++  'import.pathLocal': 'A local parser on this device will read this.',
++  'import.pathLocalDone': 'Read by a local parser on this device.',
++  'import.pathHaLocal': 'This will be processed by {name} ({id}), a local Home Assistant conversation agent.',
++  'import.pathHaLocalDone': 'Processed by {name} ({id}), a local Home Assistant conversation agent.',
++  'import.pathHaCloud': 'This will be processed by {name} ({id}), a cloud Home Assistant conversation agent.',
++  'import.pathHaCloudDone': 'Processed by {name} ({id}), a cloud Home Assistant conversation agent.',
++  'import.pathHaMaybe': 'This will be processed by {name} ({id}). This Home Assistant conversation agent may be cloud.',
++  'import.pathHaMaybeDone': 'Processed by {name} ({id}). This Home Assistant conversation agent may be cloud.',
++  'import.pathHaUnnamed': 'This will be processed by your Home Assistant conversation agent, which may be cloud.',
++  'import.pathHaUnnamedDone': 'Processed by your Home Assistant conversation agent, which may be cloud.',
+   'import.empty': 'Nothing to import. Include a date like “Fri Dec 5” or a bullet list.',
+   'import.kindEvent': 'Event',
+   'import.kindList': 'List item',
+@@ -445,7 +454,9 @@ export const en = {
+   'settings.display.voiceButtonLabel': 'Voice button',
+   'settings.display.voiceButtonSublabel': 'Show hold-to-talk on the wall. On by default in the Home Assistant add-on. The mic needs HTTPS or localhost; ingress over HTTPS works, and a plain HTTP kiosk keeps the text box.',
+   'settings.display.magicImportLabel': 'Magic Import',
+-  'settings.display.magicImportSublabel': 'Show Import on the dashboard and calendar. On by default in the Home Assistant add-on. Pasted text stays on this device, or is read by the Home Assistant conversation agent when one is configured.',
++  'settings.display.magicImportSublabel': 'Show Import on the dashboard and calendar. On by default in the Home Assistant add-on. Pasted text is processed by your Home Assistant conversation agent, or a local parser.',
++  'settings.display.magicImportHaAgentLabel': 'Magic Import: use Home Assistant conversation agent',
++  'settings.display.magicImportHaAgentSublabel': 'On by default. When on, pasted text is processed by your Home Assistant conversation agent, or a local parser if that agent is unavailable. When off, Beacon always uses the local parser. Beacon itself sends the text nowhere. It stays in your home unless your Home Assistant conversation agent is a cloud service; in that case HA sends it to that provider.',
+   'settings.display.kidDisplayTitle': 'Kid Display',
+   'settings.display.kidDisplayDesc': 'Lock a wall-mounted screen to one family member — shows only their routines and chores.',
+   'settings.display.familyMemberLabel': 'Family Member',
+diff --git a/src/i18n/translations/es.ts b/src/i18n/translations/es.ts
+index a1de7d6..f6fa9bf 100644
+--- a/src/i18n/translations/es.ts
++++ b/src/i18n/translations/es.ts
+@@ -52,12 +52,21 @@ export const es: Record<TranslationKey, string> = {
+   'import.open': 'Importar',
+   'import.title': 'Importación mágica',
+   'import.pasteLabel': 'Pega un mensaje',
+-  'import.pasteHint': 'Un correo de la escuela, un mensaje o una lista. Beacon lo guarda en este dispositivo o lo envía solo al agente de conversación de Home Assistant si hay uno configurado.',
++  'import.pasteHint': 'Un correo de la escuela, un mensaje o una lista. El texto se procesa con tu agente de conversación de Home Assistant o con un analizador local.',
++  'import.privacy': 'Beacon mismo no envía el texto a ningún sitio. Se queda en tu casa, salvo que tu agente de conversación de Home Assistant sea un servicio en la nube; en ese caso, Home Assistant lo envía a ese proveedor.',
+   'import.placeholder': 'Field trip Fri Dec 5 at 9am at the museum. Please bring: - lunch - water bottle',
+   'import.extract': 'Buscar elementos',
+   'import.extracting': 'Leyendo…',
+-  'import.sourceHa': 'Home Assistant leyó esto.',
+-  'import.sourceLocal': 'Leído en este dispositivo.',
++  'import.pathLocal': 'Un analizador local en este dispositivo lo leerá.',
++  'import.pathLocalDone': 'Leído por un analizador local en este dispositivo.',
++  'import.pathHaLocal': 'Lo procesará {name} ({id}), un agente de conversación local de Home Assistant.',
++  'import.pathHaLocalDone': 'Procesado por {name} ({id}), un agente de conversación local de Home Assistant.',
++  'import.pathHaCloud': 'Lo procesará {name} ({id}), un agente de conversación en la nube de Home Assistant.',
++  'import.pathHaCloudDone': 'Procesado por {name} ({id}), un agente de conversación en la nube de Home Assistant.',
++  'import.pathHaMaybe': 'Lo procesará {name} ({id}). Este agente de conversación de Home Assistant puede estar en la nube.',
++  'import.pathHaMaybeDone': 'Procesado por {name} ({id}). Este agente de conversación de Home Assistant puede estar en la nube.',
++  'import.pathHaUnnamed': 'Lo procesará tu agente de conversación de Home Assistant, que puede estar en la nube.',
++  'import.pathHaUnnamedDone': 'Procesado por tu agente de conversación de Home Assistant, que puede estar en la nube.',
+   'import.empty': 'No hay nada que importar. Incluye una fecha como “Fri Dec 5” o una lista con viñetas.',
+   'import.kindEvent': 'Evento',
+   'import.kindList': 'Elemento de lista',
+@@ -439,7 +448,9 @@ export const es: Record<TranslationKey, string> = {
+   'settings.display.voiceButtonLabel': 'Botón de voz',
+   'settings.display.voiceButtonSublabel': 'Muestra mantener-para-hablar en la pared. Activado por defecto en el complemento de Home Assistant. El micrófono necesita HTTPS o localhost; el ingress por HTTPS funciona, y un kiosco en HTTP simple deja solo el texto.',
+   'settings.display.magicImportLabel': 'Importación mágica',
+-  'settings.display.magicImportSublabel': 'Muestra Importar en el panel y el calendario. Activado por defecto en el complemento de Home Assistant. El texto se queda en este dispositivo o lo lee el agente de conversación de Home Assistant si hay uno configurado.',
++  'settings.display.magicImportSublabel': 'Muestra Importar en el panel y el calendario. Activado por defecto en el complemento de Home Assistant. El texto se procesa con tu agente de conversación de Home Assistant o con un analizador local.',
++  'settings.display.magicImportHaAgentLabel': 'Importación mágica: usar el agente de conversación de Home Assistant',
++  'settings.display.magicImportHaAgentSublabel': 'Activado por defecto. Si está activo, el texto lo procesa tu agente de conversación de Home Assistant, o un analizador local si ese agente no está disponible. Si está desactivado, Beacon usa siempre el analizador local. Beacon mismo no envía el texto a ningún sitio. Se queda en tu casa, salvo que tu agente de conversación de Home Assistant sea un servicio en la nube; en ese caso, Home Assistant lo envía a ese proveedor.',
+   'settings.display.kidDisplayTitle': 'Pantalla infantil',
+   'settings.display.kidDisplayDesc': 'Bloquea una pantalla de pared a un solo miembro de la familia — solo muestra sus rutinas y tareas.',
+   'settings.display.familyMemberLabel': 'Miembro de la familia',
+diff --git a/src/i18n/translations/fr.ts b/src/i18n/translations/fr.ts
+index d830d88..60c3da5 100644
+--- a/src/i18n/translations/fr.ts
++++ b/src/i18n/translations/fr.ts
+@@ -52,12 +52,21 @@ export const fr: Record<TranslationKey, string> = {
+   'import.open': 'Importer',
+   'import.title': 'Import magique',
+   'import.pasteLabel': 'Coller un message',
+-  'import.pasteHint': 'Un e-mail de l’école, un texto ou une liste. Beacon le garde sur cet appareil, ou l’envoie seulement à l’agent de conversation Home Assistant s’il est configuré.',
++  'import.pasteHint': 'Un e-mail de l’école, un texto ou une liste. Le texte est traité par votre agent de conversation Home Assistant, ou par un analyseur local.',
++  'import.privacy': 'Beacon lui-même n’envoie le texte nulle part. Il reste chez vous, sauf si votre agent de conversation Home Assistant est un service cloud ; dans ce cas, Home Assistant l’envoie à ce fournisseur.',
+   'import.placeholder': 'Field trip Fri Dec 5 at 9am at the museum. Please bring: - lunch - water bottle',
+   'import.extract': 'Trouver les éléments',
+   'import.extracting': 'Lecture…',
+-  'import.sourceHa': 'Home Assistant a lu ceci.',
+-  'import.sourceLocal': 'Lu sur cet appareil.',
++  'import.pathLocal': 'Un analyseur local sur cet appareil va lire ceci.',
++  'import.pathLocalDone': 'Lu par un analyseur local sur cet appareil.',
++  'import.pathHaLocal': 'Ceci sera traité par {name} ({id}), un agent de conversation Home Assistant local.',
++  'import.pathHaLocalDone': 'Traité par {name} ({id}), un agent de conversation Home Assistant local.',
++  'import.pathHaCloud': 'Ceci sera traité par {name} ({id}), un agent de conversation Home Assistant dans le cloud.',
++  'import.pathHaCloudDone': 'Traité par {name} ({id}), un agent de conversation Home Assistant dans le cloud.',
++  'import.pathHaMaybe': 'Ceci sera traité par {name} ({id}). Cet agent de conversation Home Assistant est peut-être dans le cloud.',
++  'import.pathHaMaybeDone': 'Traité par {name} ({id}). Cet agent de conversation Home Assistant est peut-être dans le cloud.',
++  'import.pathHaUnnamed': 'Ceci sera traité par votre agent de conversation Home Assistant, qui est peut-être dans le cloud.',
++  'import.pathHaUnnamedDone': 'Traité par votre agent de conversation Home Assistant, qui est peut-être dans le cloud.',
+   'import.empty': 'Rien à importer. Indiquez une date comme « Fri Dec 5 » ou une liste à puces.',
+   'import.kindEvent': 'Événement',
+   'import.kindList': 'Élément de liste',
+@@ -439,7 +448,9 @@ export const fr: Record<TranslationKey, string> = {
+   'settings.display.voiceButtonLabel': 'Bouton vocal',
+   'settings.display.voiceButtonSublabel': 'Affiche maintenir-pour-parler sur le mur. Activé par défaut dans le module Home Assistant. Le micro exige HTTPS ou localhost ; l’ingress en HTTPS fonctionne, un kiosque en HTTP simple garde seulement le texte.',
+   'settings.display.magicImportLabel': 'Import magique',
+-  'settings.display.magicImportSublabel': 'Affiche Importer sur le tableau de bord et le calendrier. Activé par défaut dans le module Home Assistant. Le texte reste sur cet appareil, ou est lu par l’agent de conversation Home Assistant s’il est configuré.',
++  'settings.display.magicImportSublabel': 'Affiche Importer sur le tableau de bord et le calendrier. Activé par défaut dans le module Home Assistant. Le texte est traité par votre agent de conversation Home Assistant, ou par un analyseur local.',
++  'settings.display.magicImportHaAgentLabel': 'Import magique : utiliser l’agent de conversation Home Assistant',
++  'settings.display.magicImportHaAgentSublabel': 'Activé par défaut. Lorsqu’il est actif, le texte est traité par votre agent de conversation Home Assistant, ou par un analyseur local si cet agent n’est pas disponible. Lorsqu’il est inactif, Beacon utilise toujours l’analyseur local. Beacon lui-même n’envoie le texte nulle part. Il reste chez vous, sauf si votre agent de conversation Home Assistant est un service cloud ; dans ce cas, Home Assistant l’envoie à ce fournisseur.',
+   'settings.display.kidDisplayTitle': 'Écran enfant',
+   'settings.display.kidDisplayDesc': "Verrouille un écran mural sur un seul membre de la famille — n'affiche que ses routines et corvées.",
+   'settings.display.familyMemberLabel': 'Membre de la famille',
+diff --git a/src/i18n/translations/it.ts b/src/i18n/translations/it.ts
+index a7bf69f..cf5a0d0 100644
+--- a/src/i18n/translations/it.ts
++++ b/src/i18n/translations/it.ts
+@@ -52,12 +52,21 @@ export const it: Record<TranslationKey, string> = {
+   'import.open': 'Importa',
+   'import.title': 'Import magico',
+   'import.pasteLabel': 'Incolla un messaggio',
+-  'import.pasteHint': 'Un’email della scuola, un messaggio o una lista. Beacon lo tiene su questo dispositivo, oppure lo invia solo all’agente di conversazione di Home Assistant se è configurato.',
++  'import.pasteHint': 'Un’email della scuola, un messaggio o una lista. Il testo è elaborato dal tuo agente di conversazione di Home Assistant, oppure da un analizzatore locale.',
++  'import.privacy': 'Beacon stesso non invia il testo da nessuna parte. Resta a casa tua, a meno che il tuo agente di conversazione di Home Assistant sia un servizio cloud; in quel caso Home Assistant lo invia a quel fornitore.',
+   'import.placeholder': 'Field trip Fri Dec 5 at 9am at the museum. Please bring: - lunch - water bottle',
+   'import.extract': 'Trova elementi',
+   'import.extracting': 'Lettura…',
+-  'import.sourceHa': 'Home Assistant ha letto questo.',
+-  'import.sourceLocal': 'Letto su questo dispositivo.',
++  'import.pathLocal': 'Un analizzatore locale su questo dispositivo lo leggerà.',
++  'import.pathLocalDone': 'Letto da un analizzatore locale su questo dispositivo.',
++  'import.pathHaLocal': 'Sarà elaborato da {name} ({id}), un agente di conversazione locale di Home Assistant.',
++  'import.pathHaLocalDone': 'Elaborato da {name} ({id}), un agente di conversazione locale di Home Assistant.',
++  'import.pathHaCloud': 'Sarà elaborato da {name} ({id}), un agente di conversazione cloud di Home Assistant.',
++  'import.pathHaCloudDone': 'Elaborato da {name} ({id}), un agente di conversazione cloud di Home Assistant.',
++  'import.pathHaMaybe': 'Sarà elaborato da {name} ({id}). Questo agente di conversazione di Home Assistant potrebbe essere nel cloud.',
++  'import.pathHaMaybeDone': 'Elaborato da {name} ({id}). Questo agente di conversazione di Home Assistant potrebbe essere nel cloud.',
++  'import.pathHaUnnamed': 'Sarà elaborato dal tuo agente di conversazione di Home Assistant, che potrebbe essere nel cloud.',
++  'import.pathHaUnnamedDone': 'Elaborato dal tuo agente di conversazione di Home Assistant, che potrebbe essere nel cloud.',
+   'import.empty': 'Niente da importare. Includi una data come “Fri Dec 5” o un elenco puntato.',
+   'import.kindEvent': 'Evento',
+   'import.kindList': 'Voce di lista',
+@@ -439,7 +448,9 @@ export const it: Record<TranslationKey, string> = {
+   'settings.display.voiceButtonLabel': 'Pulsante vocale',
+   'settings.display.voiceButtonSublabel': 'Mostra tieni-premuto-per-parlare sul muro. Attivo per impostazione predefinita nel componente aggiuntivo di Home Assistant. Il microfono richiede HTTPS o localhost; l’ingress su HTTPS funziona, un chiosco in solo HTTP tiene la casella di testo.',
+   'settings.display.magicImportLabel': 'Import magico',
+-  'settings.display.magicImportSublabel': 'Mostra Importa nel pannello e nel calendario. Attivo per impostazione predefinita nel componente aggiuntivo di Home Assistant. Il testo resta su questo dispositivo, oppure lo legge l’agente di conversazione di Home Assistant se è configurato.',
++  'settings.display.magicImportSublabel': 'Mostra Importa nel pannello e nel calendario. Attivo per impostazione predefinita nel componente aggiuntivo di Home Assistant. Il testo è elaborato dal tuo agente di conversazione di Home Assistant, oppure da un analizzatore locale.',
++  'settings.display.magicImportHaAgentLabel': 'Import magico: usa l’agente di conversazione di Home Assistant',
++  'settings.display.magicImportHaAgentSublabel': 'Attivo per impostazione predefinita. Se attivo, il testo è elaborato dal tuo agente di conversazione di Home Assistant, oppure da un analizzatore locale se quell’agente non è disponibile. Se disattivo, Beacon usa sempre l’analizzatore locale. Beacon stesso non invia il testo da nessuna parte. Resta a casa tua, a meno che il tuo agente di conversazione di Home Assistant sia un servizio cloud; in quel caso Home Assistant lo invia a quel fornitore.',
+   'settings.display.kidDisplayTitle': 'Display bambini',
+   'settings.display.kidDisplayDesc': 'Blocca uno schermo a parete su un solo membro della famiglia — mostra solo le sue routine e faccende.',
+   'settings.display.familyMemberLabel': 'Membro della famiglia',
+diff --git a/src/i18n/translations/ja.ts b/src/i18n/translations/ja.ts
+index ce12313..e853f09 100644
+--- a/src/i18n/translations/ja.ts
++++ b/src/i18n/translations/ja.ts
+@@ -52,12 +52,21 @@ export const ja: Record<TranslationKey, string> = {
+   'import.open': '取り込む',
+   'import.title': 'マジック取り込み',
+   'import.pasteLabel': 'メッセージを貼り付け',
+-  'import.pasteHint': '学校のメール、テキスト、またはリスト。Beacon はこの端末に残すか、会話エージェントが設定されているときだけ Home Assistant に渡します。',
++  'import.pasteHint': '学校のメール、テキスト、またはリスト。貼り付けた文章は Home Assistant の会話エージェントか、端末内の解析で処理されます。',
++  'import.privacy': 'Beacon 自身は文章をどこにも送りません。Home Assistant の会話エージェントがクラウドサービスでない限り、文章は自宅の中に留まります。クラウドサービスの場合は、Home Assistant がその提供者へ送ります。',
+   'import.placeholder': 'Field trip Fri Dec 5 at 9am at the museum. Please bring: - lunch - water bottle',
+   'import.extract': '項目を見つける',
+   'import.extracting': '読み取り中…',
+-  'import.sourceHa': 'Home Assistant が読み取りました。',
+-  'import.sourceLocal': 'この端末で読み取りました。',
++  'import.pathLocal': 'この端末のローカル解析が読み取ります。',
++  'import.pathLocalDone': 'この端末のローカル解析が読み取りました。',
++  'import.pathHaLocal': '{name}（{id}）が処理します。これはローカルの Home Assistant 会話エージェントです。',
++  'import.pathHaLocalDone': '{name}（{id}）が処理しました。これはローカルの Home Assistant 会話エージェントです。',
++  'import.pathHaCloud': '{name}（{id}）が処理します。これはクラウドの Home Assistant 会話エージェントです。',
++  'import.pathHaCloudDone': '{name}（{id}）が処理しました。これはクラウドの Home Assistant 会話エージェントです。',
++  'import.pathHaMaybe': '{name}（{id}）が処理します。この Home Assistant 会話エージェントはクラウドの可能性があります。',
++  'import.pathHaMaybeDone': '{name}（{id}）が処理しました。この Home Assistant 会話エージェントはクラウドの可能性があります。',
++  'import.pathHaUnnamed': 'Home Assistant の会話エージェントが処理します。クラウドの可能性があります。',
++  'import.pathHaUnnamedDone': 'Home Assistant の会話エージェントが処理しました。クラウドの可能性があります。',
+   'import.empty': '取り込めるものがありません。「Fri Dec 5」のような日付か箇条書きを含めてください。',
+   'import.kindEvent': '予定',
+   'import.kindList': 'リスト項目',
+@@ -439,7 +448,9 @@ export const ja: Record<TranslationKey, string> = {
+   'settings.display.voiceButtonLabel': '音声ボタン',
+   'settings.display.voiceButtonSublabel': '壁の画面に押しながら話すボタンを表示します。Home Assistant アドオンでは初期状態でオンです。マイクには HTTPS か localhost が必要です。HTTPS の ingress では使え、HTTP だけのキオスクはテキストのみになります。',
+   'settings.display.magicImportLabel': 'マジック取り込み',
+-  'settings.display.magicImportSublabel': 'ダッシュボードとカレンダーに取り込みを表示します。Home Assistant アドオンでは初期状態でオンです。貼り付けた文章はこの端末に残り、会話エージェントが設定されているときだけ Home Assistant が読みます。',
++  'settings.display.magicImportSublabel': 'ダッシュボードとカレンダーに取り込みを表示します。Home Assistant アドオンでは初期状態でオンです。貼り付けた文章は Home Assistant の会話エージェントか、端末内の解析で処理されます。',
++  'settings.display.magicImportHaAgentLabel': 'マジック取り込み: Home Assistant の会話エージェントを使う',
++  'settings.display.magicImportHaAgentSublabel': '初期状態でオンです。オンのとき、文章は Home Assistant の会話エージェントが処理します。エージェントが使えないときは端末内の解析を使います。オフのときは常に端末内の解析です。Beacon 自身は文章をどこにも送りません。会話エージェントがクラウドサービスでない限り、文章は自宅の中に留まります。クラウドサービスの場合は、Home Assistant がその提供者へ送ります。',
+   'settings.display.kidDisplayTitle': '子供用ディスプレイ',
+   'settings.display.kidDisplayDesc': '壁掛けディスプレイを1人の家族メンバーに固定し、その人のルーティンと家事のみを表示します。',
+   'settings.display.familyMemberLabel': '家族メンバー',
+diff --git a/src/i18n/translations/ko.ts b/src/i18n/translations/ko.ts
+index ce15424..881bceb 100644
+--- a/src/i18n/translations/ko.ts
++++ b/src/i18n/translations/ko.ts
+@@ -52,12 +52,21 @@ export const ko: Record<TranslationKey, string> = {
+   'import.open': '가져오기',
+   'import.title': '매직 가져오기',
+   'import.pasteLabel': '메시지 붙여넣기',
+-  'import.pasteHint': '학교 이메일, 문자 또는 목록입니다. Beacon은 이 기기에 보관하거나, 대화 에이전트가 설정된 경우에만 Home Assistant로 보냅니다.',
++  'import.pasteHint': '학교 이메일, 문자 또는 목록입니다. 붙여넣은 글은 Home Assistant 대화 에이전트 또는 로컬 파서가 처리합니다.',
++  'import.privacy': 'Beacon 자체는 글을 어디에도 보내지 않습니다. Home Assistant 대화 에이전트가 클라우드 서비스가 아니면 글은 집에 남습니다. 클라우드 서비스이면 Home Assistant가 그 제공자에게 보냅니다.',
+   'import.placeholder': 'Field trip Fri Dec 5 at 9am at the museum. Please bring: - lunch - water bottle',
+   'import.extract': '항목 찾기',
+   'import.extracting': '읽는 중…',
+-  'import.sourceHa': 'Home Assistant가 읽었습니다.',
+-  'import.sourceLocal': '이 기기에서 읽었습니다.',
++  'import.pathLocal': '이 기기의 로컬 파서가 읽습니다.',
++  'import.pathLocalDone': '이 기기의 로컬 파서가 읽었습니다.',
++  'import.pathHaLocal': '{name}({id})가 처리합니다. 로컬 Home Assistant 대화 에이전트입니다.',
++  'import.pathHaLocalDone': '{name}({id})가 처리했습니다. 로컬 Home Assistant 대화 에이전트입니다.',
++  'import.pathHaCloud': '{name}({id})가 처리합니다. 클라우드 Home Assistant 대화 에이전트입니다.',
++  'import.pathHaCloudDone': '{name}({id})가 처리했습니다. 클라우드 Home Assistant 대화 에이전트입니다.',
++  'import.pathHaMaybe': '{name}({id})가 처리합니다. 이 Home Assistant 대화 에이전트는 클라우드일 수 있습니다.',
++  'import.pathHaMaybeDone': '{name}({id})가 처리했습니다. 이 Home Assistant 대화 에이전트는 클라우드일 수 있습니다.',
++  'import.pathHaUnnamed': 'Home Assistant 대화 에이전트가 처리합니다. 클라우드일 수 있습니다.',
++  'import.pathHaUnnamedDone': 'Home Assistant 대화 에이전트가 처리했습니다. 클라우드일 수 있습니다.',
+   'import.empty': '가져올 항목이 없습니다. “Fri Dec 5” 같은 날짜나 글머리 기호 목록을 넣으세요.',
+   'import.kindEvent': '일정',
+   'import.kindList': '목록 항목',
+@@ -439,7 +448,9 @@ export const ko: Record<TranslationKey, string> = {
+   'settings.display.voiceButtonLabel': '음성 버튼',
+   'settings.display.voiceButtonSublabel': '벽에 누르고 말하기 버튼을 표시합니다. Home Assistant 애드온에서는 기본으로 켜져 있습니다. 마이크는 HTTPS 또는 localhost가 필요합니다. HTTPS 인그레스에서는 동작하고, HTTP만 쓰는 키오스크는 텍스트만 남습니다.',
+   'settings.display.magicImportLabel': '매직 가져오기',
+-  'settings.display.magicImportSublabel': '대시보드와 캘린더에 가져오기를 표시합니다. Home Assistant 애드온에서는 기본으로 켜져 있습니다. 붙여넣은 텍스트는 이 기기에 남거나, 대화 에이전트가 설정된 경우에만 Home Assistant가 읽습니다.',
++  'settings.display.magicImportSublabel': '대시보드와 캘린더에 가져오기를 표시합니다. Home Assistant 애드온에서는 기본으로 켜져 있습니다. 붙여넣은 글은 Home Assistant 대화 에이전트 또는 로컬 파서가 처리합니다.',
++  'settings.display.magicImportHaAgentLabel': '매직 가져오기: Home Assistant 대화 에이전트 사용',
++  'settings.display.magicImportHaAgentSublabel': '기본으로 켜져 있습니다. 켜면 Home Assistant 대화 에이전트가 글을 처리하고, 그 에이전트를 쓸 수 없으면 로컬 파서를 씁니다. 끄면 Beacon은 항상 로컬 파서를 씁니다. Beacon 자체는 글을 어디에도 보내지 않습니다. 대화 에이전트가 클라우드 서비스가 아니면 글은 집에 남습니다. 클라우드 서비스이면 Home Assistant가 그 제공자에게 보냅니다.',
+   'settings.display.kidDisplayTitle': '어린이 화면',
+   'settings.display.kidDisplayDesc': '벽걸이 화면을 한 명의 가족 구성원에게 고정하고, 그 사람의 루틴과 집안일만 표시합니다.',
+   'settings.display.familyMemberLabel': '가족 구성원',
+diff --git a/src/i18n/translations/nl.ts b/src/i18n/translations/nl.ts
+index 53d950e..5c8825e 100644
+--- a/src/i18n/translations/nl.ts
++++ b/src/i18n/translations/nl.ts
+@@ -52,12 +52,21 @@ export const nl: Record<TranslationKey, string> = {
+   'import.open': 'Importeren',
+   'import.title': 'Magische import',
+   'import.pasteLabel': 'Plak een bericht',
+-  'import.pasteHint': 'Een schoolmail, een bericht of een lijst. Beacon houdt de tekst op dit apparaat, of stuurt hem alleen naar de Home Assistant-gespreksagent als die is ingesteld.',
++  'import.pasteHint': 'Een schoolmail, een bericht of een lijst. De tekst wordt verwerkt door je Home Assistant-gespreksagent of door een lokale parser.',
++  'import.privacy': 'Beacon zelf stuurt de tekst nergens heen. Hij blijft in huis, tenzij je Home Assistant-gespreksagent een clouddienst is; dan stuurt Home Assistant hem naar die aanbieder.',
+   'import.placeholder': 'Field trip Fri Dec 5 at 9am at the museum. Please bring: - lunch - water bottle',
+   'import.extract': 'Items zoeken',
+   'import.extracting': 'Lezen…',
+-  'import.sourceHa': 'Home Assistant heeft dit gelezen.',
+-  'import.sourceLocal': 'Op dit apparaat gelezen.',
++  'import.pathLocal': 'Een lokale parser op dit apparaat leest dit.',
++  'import.pathLocalDone': 'Gelezen door een lokale parser op dit apparaat.',
++  'import.pathHaLocal': 'Dit wordt verwerkt door {name} ({id}), een lokale Home Assistant-gespreksagent.',
++  'import.pathHaLocalDone': 'Verwerkt door {name} ({id}), een lokale Home Assistant-gespreksagent.',
++  'import.pathHaCloud': 'Dit wordt verwerkt door {name} ({id}), een cloud-Home Assistant-gespreksagent.',
++  'import.pathHaCloudDone': 'Verwerkt door {name} ({id}), een cloud-Home Assistant-gespreksagent.',
++  'import.pathHaMaybe': 'Dit wordt verwerkt door {name} ({id}). Deze Home Assistant-gespreksagent kan een clouddienst zijn.',
++  'import.pathHaMaybeDone': 'Verwerkt door {name} ({id}). Deze Home Assistant-gespreksagent kan een clouddienst zijn.',
++  'import.pathHaUnnamed': 'Dit wordt verwerkt door je Home Assistant-gespreksagent, die een clouddienst kan zijn.',
++  'import.pathHaUnnamedDone': 'Verwerkt door je Home Assistant-gespreksagent, die een clouddienst kan zijn.',
+   'import.empty': 'Niets om te importeren. Gebruik een datum zoals “Fri Dec 5” of een lijst met opsommingstekens.',
+   'import.kindEvent': 'Afspraak',
+   'import.kindList': 'Lijstitem',
+@@ -439,7 +448,9 @@ export const nl: Record<TranslationKey, string> = {
+   'settings.display.voiceButtonLabel': 'Spraakknop',
+   'settings.display.voiceButtonSublabel': 'Toon ingedrukt-houden-om-te-praten op de muur. Standaard aan in de Home Assistant-add-on. De microfoon heeft HTTPS of localhost nodig; ingress via HTTPS werkt, een gewone HTTP-kiosk houdt alleen het tekstvak.',
+   'settings.display.magicImportLabel': 'Magische import',
+-  'settings.display.magicImportSublabel': 'Toon Importeren op het dashboard en de agenda. Standaard aan in de Home Assistant-add-on. Geplakte tekst blijft op dit apparaat, of wordt gelezen door de Home Assistant-gespreksagent als die is ingesteld.',
++  'settings.display.magicImportSublabel': 'Toon Importeren op het dashboard en de agenda. Standaard aan in de Home Assistant-add-on. Geplakte tekst wordt verwerkt door je Home Assistant-gespreksagent of door een lokale parser.',
++  'settings.display.magicImportHaAgentLabel': 'Magische import: Home Assistant-gespreksagent gebruiken',
++  'settings.display.magicImportHaAgentSublabel': 'Standaard aan. Als dit aan staat, verwerkt je Home Assistant-gespreksagent de tekst, of een lokale parser als die agent niet beschikbaar is. Als dit uit staat, gebruikt Beacon altijd de lokale parser. Beacon zelf stuurt de tekst nergens heen. Hij blijft in huis, tenzij je Home Assistant-gespreksagent een clouddienst is; dan stuurt Home Assistant hem naar die aanbieder.',
+   'settings.display.kidDisplayTitle': 'Kinderscherm',
+   'settings.display.kidDisplayDesc': 'Vergrendel een wandscherm voor één gezinslid — toont alleen diens routines en klusjes.',
+   'settings.display.familyMemberLabel': 'Gezinslid',
+diff --git a/src/i18n/translations/pt.ts b/src/i18n/translations/pt.ts
+index f8a42f7..fca967f 100644
+--- a/src/i18n/translations/pt.ts
++++ b/src/i18n/translations/pt.ts
+@@ -52,12 +52,21 @@ export const pt: Record<TranslationKey, string> = {
+   'import.open': 'Importar',
+   'import.title': 'Importação mágica',
+   'import.pasteLabel': 'Cole uma mensagem',
+-  'import.pasteHint': 'Um e-mail da escola, uma mensagem ou uma lista. O Beacon guarda o texto neste dispositivo ou envia só ao agente de conversa do Home Assistant quando um está configurado.',
++  'import.pasteHint': 'Um e-mail da escola, uma mensagem ou uma lista. O texto é processado pelo agente de conversa do Home Assistant ou por um analisador local.',
++  'import.privacy': 'O Beacon em si não envia o texto a lugar nenhum. Ele fica na sua casa, a menos que o agente de conversa do Home Assistant seja um serviço na nuvem; nesse caso, o Home Assistant o envia a esse provedor.',
+   'import.placeholder': 'Field trip Fri Dec 5 at 9am at the museum. Please bring: - lunch - water bottle',
+   'import.extract': 'Encontrar itens',
+   'import.extracting': 'Lendo…',
+-  'import.sourceHa': 'O Home Assistant leu isto.',
+-  'import.sourceLocal': 'Lido neste dispositivo.',
++  'import.pathLocal': 'Um analisador local neste dispositivo vai ler isto.',
++  'import.pathLocalDone': 'Lido por um analisador local neste dispositivo.',
++  'import.pathHaLocal': 'Isto será processado por {name} ({id}), um agente de conversa local do Home Assistant.',
++  'import.pathHaLocalDone': 'Processado por {name} ({id}), um agente de conversa local do Home Assistant.',
++  'import.pathHaCloud': 'Isto será processado por {name} ({id}), um agente de conversa na nuvem do Home Assistant.',
++  'import.pathHaCloudDone': 'Processado por {name} ({id}), um agente de conversa na nuvem do Home Assistant.',
++  'import.pathHaMaybe': 'Isto será processado por {name} ({id}). Este agente de conversa do Home Assistant pode estar na nuvem.',
++  'import.pathHaMaybeDone': 'Processado por {name} ({id}). Este agente de conversa do Home Assistant pode estar na nuvem.',
++  'import.pathHaUnnamed': 'Isto será processado pelo seu agente de conversa do Home Assistant, que pode estar na nuvem.',
++  'import.pathHaUnnamedDone': 'Processado pelo seu agente de conversa do Home Assistant, que pode estar na nuvem.',
+   'import.empty': 'Nada para importar. Inclua uma data como “Fri Dec 5” ou uma lista com marcadores.',
+   'import.kindEvent': 'Evento',
+   'import.kindList': 'Item da lista',
+@@ -439,7 +448,9 @@ export const pt: Record<TranslationKey, string> = {
+   'settings.display.voiceButtonLabel': 'Botão de voz',
+   'settings.display.voiceButtonSublabel': 'Mostra segure-para-falar na parede. Ligado por padrão no add-on do Home Assistant. O microfone precisa de HTTPS ou localhost; o ingress em HTTPS funciona, e um quiosque em HTTP simples fica só com o texto.',
+   'settings.display.magicImportLabel': 'Importação mágica',
+-  'settings.display.magicImportSublabel': 'Mostra Importar no painel e no calendário. Ligado por padrão no add-on do Home Assistant. O texto colado fica neste dispositivo ou é lido pelo agente de conversa do Home Assistant quando um está configurado.',
++  'settings.display.magicImportSublabel': 'Mostra Importar no painel e no calendário. Ligado por padrão no add-on do Home Assistant. O texto é processado pelo agente de conversa do Home Assistant ou por um analisador local.',
++  'settings.display.magicImportHaAgentLabel': 'Importação mágica: usar o agente de conversa do Home Assistant',
++  'settings.display.magicImportHaAgentSublabel': 'Ligado por padrão. Quando ligado, o texto é processado pelo agente de conversa do Home Assistant, ou por um analisador local se esse agente não estiver disponível. Quando desligado, o Beacon usa sempre o analisador local. O Beacon em si não envia o texto a lugar nenhum. Ele fica na sua casa, a menos que o agente de conversa do Home Assistant seja um serviço na nuvem; nesse caso, o Home Assistant o envia a esse provedor.',
+   'settings.display.kidDisplayTitle': 'Ecrã infantil',
+   'settings.display.kidDisplayDesc': 'Bloqueia um ecrã de parede a um único membro da família — mostra apenas as suas rotinas e tarefas.',
+   'settings.display.familyMemberLabel': 'Membro da família',
+diff --git a/src/import/agent.test.ts b/src/import/agent.test.ts
+new file mode 100644
+index 0000000..f159dfa
+--- /dev/null
++++ b/src/import/agent.test.ts
+@@ -0,0 +1,79 @@
++import { describe, expect, it } from 'vitest';
++import {
++  classifyConversationAgent,
++  nameConversationAgent,
++  selectConversationAgent,
++} from './agent';
++
++describe('conversation agent locality', () => {
++  it('labels the built-in agent and known local integrations as local', () => {
++    expect(classifyConversationAgent({
++      id: 'conversation.home_assistant',
++      name: 'Home Assistant',
++    })).toBe('local');
++    expect(classifyConversationAgent({
++      id: 'conversation.ollama_conversation',
++      name: 'Ollama',
++    })).toBe('local');
++    expect(classifyConversationAgent({
++      id: 'conversation.local_llm',
++      name: 'Local LLM',
++    })).toBe('local');
++  });
++
++  it('labels hosted integrations as cloud', () => {
++    expect(classifyConversationAgent({
++      id: 'conversation.openai_conversation',
++      name: 'OpenAI Conversation',
++    })).toBe('cloud');
++    expect(classifyConversationAgent({
++      id: 'conversation.google_generative_ai_conversation',
++      name: 'Google AI',
++    })).toBe('cloud');
++    expect(classifyConversationAgent({
++      id: 'conversation.anthropic',
++      name: 'Anthropic',
++    })).toBe('cloud');
++    expect(classifyConversationAgent({
++      id: 'conversation.cloud',
++      name: 'Home Assistant Cloud',
++    })).toBe('cloud');
++  });
++
++  it('labels an unrecognized agent as may be cloud', () => {
++    expect(classifyConversationAgent({
++      id: 'conversation.my_helper',
++      name: 'My Helper',
++    })).toBe('maybe-cloud');
++  });
++
++  it('prefers a local integration id over a cloud-like model name', () => {
++    expect(classifyConversationAgent({
++      id: 'conversation.ollama_conversation',
++      name: 'Mistral',
++    })).toBe('local');
++  });
++});
++
++describe('select conversation agent', () => {
++  const agents = [
++    { id: 'conversation.home_assistant', name: 'Home Assistant' },
++    { id: 'conversation.openai_conversation', name: 'OpenAI Conversation' },
++  ];
++
++  it('uses the default agent Home Assistant will run', () => {
++    const selected = selectConversationAgent(agents, 'conversation.openai_conversation');
++    expect(nameConversationAgent(selected!).name).toBe('OpenAI Conversation');
++    expect(nameConversationAgent(selected!).locality).toBe('cloud');
++  });
++
++  it('falls back to the built-in agent when no default is published', () => {
++    expect(selectConversationAgent(agents, null)?.id).toBe('conversation.home_assistant');
++  });
++
++  it('names a default id even when it is missing from the list', () => {
++    const selected = selectConversationAgent(agents, 'conversation.custom_agent');
++    expect(selected).toEqual({ id: 'conversation.custom_agent' });
++    expect(nameConversationAgent(selected!).locality).toBe('maybe-cloud');
++  });
++});
+diff --git a/src/import/agent.ts b/src/import/agent.ts
+new file mode 100644
+index 0000000..f773477
+--- /dev/null
++++ b/src/import/agent.ts
+@@ -0,0 +1,104 @@
++/**
++ * Which Home Assistant conversation agent Magic Import will name.
++ *
++ * Beacon does not send the pasted text anywhere itself. Home Assistant
++ * sends it on when the agent it runs is a cloud integration.
++ */
++
++export type AgentLocality = 'local' | 'cloud' | 'maybe-cloud';
++
++export interface ConversationAgentRef {
++  id: string;
++  name?: string;
++}
++
++export interface AgentListing {
++  agents: ConversationAgentRef[];
++  defaultAgentId: string | null;
++  /**
++   * Home Assistant has a conversation component, but this client cannot
++   * see the agent id. The UI must say the agent may be cloud.
++   */
++  unnamed?: boolean;
++}
++
++export interface NamedAgent {
++  id: string;
++  name: string;
++  locality: AgentLocality;
++}
++
++const LOCAL_HINTS = [
++  'ollama',
++  'localai',
++  'local_llm',
++  'local-llm',
++  'local llm',
++  'llama.cpp',
++  'llamacpp',
++  'llama_cpp',
++];
++
++const CLOUD_HINTS = [
++  'openai',
++  'chatgpt',
++  'google',
++  'gemini',
++  'generative_ai',
++  'generative ai',
++  'anthropic',
++  'claude',
++  'groq',
++  'openrouter',
++  'open_router',
++  'mistral',
++  'perplexity',
++  'bedrock',
++  'azure',
++  'nabu',
++  'home assistant cloud',
++  'home_assistant_cloud',
++];
++
++function includesAny(haystack: string, hints: readonly string[]): boolean {
++  return hints.some((hint) => haystack.includes(hint));
++}
++
++/**
++ * Built-in Assist and known on-device integrations are local.
++ * OpenAI, Google, Anthropic, and other hosted integrations are cloud.
++ * Anything else may be cloud.
++ */
++export function classifyConversationAgent(agent: ConversationAgentRef): AgentLocality {
++  const id = agent.id.toLowerCase();
++  const name = (agent.name ?? '').toLowerCase();
++
++  if (id === 'conversation.home_assistant' || name === 'home assistant') return 'local';
++  if (includesAny(id, CLOUD_HINTS)) return 'cloud';
++  if (includesAny(id, LOCAL_HINTS) || includesAny(name, LOCAL_HINTS)) return 'local';
++  if (includesAny(name, CLOUD_HINTS)) return 'cloud';
++  return 'maybe-cloud';
++}
++
++/** The agent conversation.process will run when no agent_id is passed. */
++export function selectConversationAgent(
++  agents: readonly ConversationAgentRef[],
++  defaultAgentId: string | null,
++): ConversationAgentRef | null {
++  const named = agents.filter((agent) => agent.id);
++  if (defaultAgentId) {
++    return named.find((agent) => agent.id === defaultAgentId) ?? { id: defaultAgentId };
++  }
++  const builtin = named.find((agent) => agent.id === 'conversation.home_assistant');
++  if (builtin) return builtin;
++  if (named.length === 1) return named[0];
++  return null;
++}
++
++export function nameConversationAgent(agent: ConversationAgentRef): NamedAgent {
++  return {
++    id: agent.id,
++    name: agent.name?.trim() || agent.id,
++    locality: classifyConversationAgent(agent),
++  };
++}
+diff --git a/src/import/extract.test.ts b/src/import/extract.test.ts
+index 2a58845..04086f8 100644
+--- a/src/import/extract.test.ts
++++ b/src/import/extract.test.ts
+@@ -1,5 +1,5 @@
+ import { describe, expect, it, vi } from 'vitest';
+-import { extractMagicImport } from './extract';
++import { extractMagicImport, planMagicImport } from './extract';
+ 
+ const ctx = {
+   now: new Date('2026-11-20T18:00:00-07:00'),
+@@ -7,8 +7,16 @@ const ctx = {
+   locale: 'en-US',
+ };
+ 
++const openai = {
++  agents: [
++    { id: 'conversation.home_assistant', name: 'Home Assistant' },
++    { id: 'conversation.openai_conversation', name: 'OpenAI Conversation' },
++  ],
++  defaultAgentId: 'conversation.openai_conversation',
++};
++
+ describe('magic import extraction', () => {
+-  it('uses the conversation agent when one is available and the JSON is valid', async () => {
++  it('names the conversation agent when its JSON is valid', async () => {
+     const processConversation = vi.fn(async () => ({
+       response: {
+         response_type: 'action_done',
+@@ -20,20 +28,53 @@ describe('magic import extraction', () => {
+       },
+     }));
+     const result = await extractMagicImport('Picture day sometime', ctx, {
+-      listAgents: async () => [{ id: 'conversation.home_assistant' }],
++      listAgents: async () => openai,
+       processConversation,
+     });
+     expect(result.source).toBe('home-assistant');
++    expect(result.agent).toEqual({
++      id: 'conversation.openai_conversation',
++      name: 'OpenAI Conversation',
++      locality: 'cloud',
++    });
+     expect(result.events[0]).toMatchObject({ title: 'Picture day', date: '2026-12-01', allDay: true });
+     expect(processConversation).toHaveBeenCalledOnce();
++    expect(processConversation.mock.calls[0][1]).toBe('conversation.openai_conversation');
+     const prompt = String(processConversation.mock.calls[0][0]);
+     expect(prompt).toContain('Today is 2026-11-20');
+     expect(prompt).toContain('Picture day sometime');
+   });
+ 
++  it('labels the built-in agent as local', async () => {
++    const planned = await planMagicImport({
++      listAgents: async () => ({
++        agents: [{ id: 'conversation.home_assistant', name: 'Home Assistant' }],
++        defaultAgentId: 'conversation.home_assistant',
++      }),
++      processConversation: vi.fn(),
++    });
++    expect(planned.agent).toEqual({
++      id: 'conversation.home_assistant',
++      name: 'Home Assistant',
++      locality: 'local',
++    });
++  });
++
++  it('labels an unknown agent as may be cloud', async () => {
++    const planned = await planMagicImport({
++      listAgents: async () => ({ agents: [], defaultAgentId: null, unnamed: true }),
++      processConversation: vi.fn(),
++    });
++    expect(planned.source).toBe('home-assistant');
++    expect(planned.agent).toEqual({ id: '', name: '', locality: 'maybe-cloud' });
++  });
++
+   it('falls back to the local parser when the agent reply is invalid', async () => {
+     const result = await extractMagicImport('Practice tomorrow at 3pm', ctx, {
+-      listAgents: async () => [{ id: 'conversation.home_assistant' }],
++      listAgents: async () => ({
++        agents: [{ id: 'conversation.home_assistant', name: 'Home Assistant' }],
++        defaultAgentId: null,
++      }),
+       processConversation: async () => ({
+         response: {
+           response_type: 'action_done',
+@@ -42,26 +83,49 @@ describe('magic import extraction', () => {
+       }),
+     });
+     expect(result.source).toBe('local');
++    expect(result.agent).toBeNull();
+     expect(result.events[0]).toMatchObject({ title: 'Practice', date: '2026-11-21', startTime: '15:00' });
+   });
+ 
+   it('falls back when the agent errors or there is no agent', async () => {
+     const processConversation = vi.fn();
+     const noAgent = await extractMagicImport('Practice tomorrow at 3pm', ctx, {
+-      listAgents: async () => [],
++      listAgents: async () => ({ agents: [], defaultAgentId: null }),
+       processConversation,
+     });
+     expect(noAgent.source).toBe('local');
++    expect(noAgent.agent).toBeNull();
+     expect(noAgent.events[0].date).toBe('2026-11-21');
+     expect(processConversation).not.toHaveBeenCalled();
+ 
+     const errored = await extractMagicImport('milk\neggs', ctx, {
+-      listAgents: async () => [{ id: 'conversation.home_assistant' }],
++      listAgents: async () => openai,
+       processConversation: async () => ({
+         response: { response_type: 'error', speech: { plain: { speech: 'Sorry, I could not do that.' } } },
+       }),
+     });
+     expect(errored.source).toBe('local');
++    expect(errored.agent).toBeNull();
+     expect(errored.items.map((item) => item.title)).toEqual(['milk', 'eggs']);
+   });
++
++  it('forces the local parser when Home Assistant is turned off', async () => {
++    const processConversation = vi.fn();
++    const result = await extractMagicImport('Practice tomorrow at 3pm', ctx, {
++      useHomeAssistant: false,
++      listAgents: async () => openai,
++      processConversation,
++    });
++    expect(result.source).toBe('local');
++    expect(result.agent).toBeNull();
++    expect(result.events[0]).toMatchObject({ title: 'Practice', date: '2026-11-21' });
++    expect(processConversation).not.toHaveBeenCalled();
++
++    const planned = await planMagicImport({
++      useHomeAssistant: false,
++      listAgents: async () => openai,
++      processConversation,
++    });
++    expect(planned).toEqual({ source: 'local', agent: null });
++  });
+ });
+diff --git a/src/import/extract.ts b/src/import/extract.ts
+index 53d8912..b37083d 100644
+--- a/src/import/extract.ts
++++ b/src/import/extract.ts
+@@ -1,23 +1,33 @@
+ /**
+  * Magic Import extraction.
+  *
+- * When Home Assistant has a conversation agent, ask it for strict JSON.
+- * Anything else — no agent, an error, or a reply that fails the schema —
+- * stays on the device and uses the local parser. Beacon never calls a
+- * third-party model itself.
++ * When the household allows it and Home Assistant has a conversation agent,
++ * ask that agent for strict JSON. Beacon does not call a model itself.
++ * Home Assistant sends the text on only if that agent is a cloud service.
++ * No agent, a refused setting, an error, or a reply that fails the schema
++ * uses the local parser.
+  */
++import {
++  nameConversationAgent,
++  selectConversationAgent,
++  type AgentListing,
++  type NamedAgent,
++} from './agent';
+ import { zonedDayKey } from './calendar';
+ import { parseMagicImportText, type ParseContext, type ParsedImport } from './parse';
+ import { jsonFromAgentText, validateMagicImport } from './schema';
+ import { extractConversationSpeech } from '../voice/assist';
+ 
+ export interface ExtractDeps {
+-  listAgents: () => Promise<Array<{ id: string }>>;
+-  processConversation: (text: string) => Promise<unknown>;
++  /** When false, never call Home Assistant. Defaults to asking it. */
++  useHomeAssistant?: boolean;
++  listAgents: () => Promise<AgentListing>;
++  processConversation: (text: string, agentId?: string) => Promise<unknown>;
+ }
+ 
+ export interface Extraction extends ParsedImport {
+   source: 'home-assistant' | 'local';
++  agent: NamedAgent | null;
+ }
+ 
+ export function magicImportPrompt(text: string, ctx: ParseContext): string {
+@@ -58,27 +68,52 @@ function fromAgent(payload: unknown): ParsedImport | null {
+   return validateMagicImport(jsonFromAgentText(speech));
+ }
+ 
++const LOCAL: Pick<Extraction, 'source' | 'agent'> = { source: 'local', agent: null };
++
++/** The reader the paste screen should name before anyone submits text. */
++export async function planMagicImport(deps: ExtractDeps): Promise<Pick<Extraction, 'source' | 'agent'>> {
++  if (deps.useHomeAssistant === false) return LOCAL;
++
++  let listing: AgentListing;
++  try {
++    listing = await deps.listAgents();
++  } catch {
++    return LOCAL;
++  }
++
++  if (listing.unnamed) {
++    return { source: 'home-assistant', agent: { id: '', name: '', locality: 'maybe-cloud' } };
++  }
++
++  const selected = selectConversationAgent(listing.agents, listing.defaultAgentId);
++  if (!selected) {
++    if (listing.agents.length > 0) {
++      return { source: 'home-assistant', agent: { id: '', name: '', locality: 'maybe-cloud' } };
++    }
++    return LOCAL;
++  }
++  return { source: 'home-assistant', agent: nameConversationAgent(selected) };
++}
++
+ export async function extractMagicImport(
+   text: string,
+   ctx: ParseContext,
+   deps: ExtractDeps,
+ ): Promise<Extraction> {
+-  const local = (): Extraction => ({ source: 'local', ...parseMagicImportText(text, ctx) });
+-  if (!text.trim()) return { source: 'local', events: [], items: [] };
++  const local = (): Extraction => ({ ...LOCAL, ...parseMagicImportText(text, ctx) });
++  if (!text.trim()) return { ...LOCAL, events: [], items: [] };
+ 
+-  let agents: Array<{ id: string }> = [];
+-  try {
+-    agents = await deps.listAgents();
+-  } catch {
+-    agents = [];
+-  }
+-  if (agents.length === 0) return local();
++  const planned = await planMagicImport(deps);
++  if (planned.source === 'local') return local();
+ 
+   try {
+-    const payload = await deps.processConversation(magicImportPrompt(text, ctx));
++    const payload = await deps.processConversation(
++      magicImportPrompt(text, ctx),
++      planned.agent?.id || undefined,
++    );
+     const parsed = fromAgent(payload);
+     if (!parsed) return local();
+-    return { source: 'home-assistant', ...parsed };
++    return { ...planned, ...parsed };
+   } catch {
+     return local();
+   }
+diff --git a/src/import/ha.ts b/src/import/ha.ts
+index 28e18f8..05db6fe 100644
+--- a/src/import/ha.ts
++++ b/src/import/ha.ts
+@@ -1,20 +1,26 @@
+ /**
+  * Home Assistant conversation access for Magic Import.
+  * Same websocket-then-REST path press-to-talk already uses.
++ *
++ * Beacon hands the text to Home Assistant. It does not send the text to
++ * a provider itself. A cloud conversation agent is Home Assistant's call.
+  */
+ import { callHaService, haFetch } from '../api/ha-rest';
+ import type { HomeAssistantClient } from '../api/homeassistant';
++import type { AgentListing } from './agent';
+ import type { ExtractDeps } from './extract';
+ 
+ export function conversationDeps(
+   getClient: () => HomeAssistantClient | null,
++  useHomeAssistant = true,
+ ): ExtractDeps {
+   return {
+-    listAgents: async () => {
++    useHomeAssistant,
++    listAgents: async (): Promise<AgentListing> => {
+       const client = getClient();
+       if (client?.isConnected) {
+         try {
+-          return await client.listConversationAgents();
++          return await client.describeConversationAgents();
+         } catch {
+           /* REST fallback below */
+         }
+@@ -22,23 +28,25 @@ export function conversationDeps(
+       try {
+         const config = await haFetch('/api/config') as { components?: string[] };
+         if (Array.isArray(config?.components) && config.components.includes('conversation')) {
+-          return [{ id: 'conversation.home_assistant' }];
++          return { agents: [], defaultAgentId: null, unnamed: true };
+         }
+       } catch {
+         /* no agent */
+       }
+-      return [];
++      return { agents: [], defaultAgentId: null };
+     },
+-    processConversation: async (text) => {
++    processConversation: async (text, agentId) => {
+       const client = getClient();
++      const data: { text: string; agent_id?: string } = { text };
++      if (agentId) data.agent_id = agentId;
+       if (client?.isConnected) {
+         try {
+-          return await client.processConversation(text);
++          return await client.processConversation(text, undefined, agentId);
+         } catch {
+           /* REST fallback below */
+         }
+       }
+-      return callHaService('conversation', 'process', { text }, true);
++      return callHaService('conversation', 'process', data, true);
+     },
+   };
+ }
+diff --git a/src/styles/magic-import.css b/src/styles/magic-import.css
+index b3e7ffb..0a9b694 100644
+--- a/src/styles/magic-import.css
++++ b/src/styles/magic-import.css
+@@ -51,6 +51,13 @@
+   font-size: 0.9rem;
+ }
+ 
++.magic-import-privacy {
++  margin: -4px 0 12px;
++  color: var(--text-muted);
++  font-size: 0.8rem;
++  line-height: 1.4;
++}
++
+ .magic-import-text {
+   width: 100%;
+   min-height: 160px;
