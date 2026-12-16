@@ -4,7 +4,7 @@
 
 This repository includes:
 1. **End-to-End Hard-Only Real-CI Collection & Compilation Pipeline** (`cwci/`, `configs/`, `scripts/`, `tests/`): Declarative multi-path GitHub Actions mining (`Path A` PR/feature-branch single & cascading first-fail streaks, `Path B` `fix(ci)/build/docker/workflow` PRs, `Path C` cross-workflow seesaws) targeting **high-star industrial repositories (`>= 1000★`; curated systems/compiler kernels `>= 500★`)**, extensible 13+ category registry & two-axis quota-aware priority scoring, citation-verified Codex causal review with Hard-Only `RUBRIC` & `no_piggyback_feature` filtering, multi-workflow offline Docker compilation (Warm-Snapshot offline caches for Node/Corepack/Yarn Berry/pnpm, Go, Rust, Python/`uv`, PHP, Java, Make, plus 10 digest-pinned service backends incl. MinIO & Kafka), two-phase `official_tests.tar` + 3-layer anti-cheat + runtime `.db`/`.sqlite*` sandbox cleanup + static `cwci lint-tasks` hygiene gate, 3-control Harbor admission (`nop=0, oracle=1, developer=1`), and TTL-bounded `/dind-ram` resource GC.
-2. **246 QA-Verified Real GitHub Actions CI Tasks** ([`harbor_tasks/`](harbor_tasks)): Pure real upstream CI failures (`new_upstream_actions`, zero synthetic/constructed backports) across **191** public repositories, each verified under `network_mode = "no-network"` and passing `cwci lint-tasks` with 0 errors.
+2. **247 QA-Verified Real GitHub Actions CI Tasks** ([`harbor_tasks/`](harbor_tasks)): Pure real upstream CI failures (`new_upstream_actions`, zero synthetic/constructed backports) across **191** public repositories, each verified under `network_mode = "no-network"` and passing `cwci lint-tasks` with 0 errors.
 3. **Archived Legacy Collector** ([`old/`](old)): Previous repository snapshot preserved untouched for reference.
 
 ---
@@ -67,7 +67,7 @@ CrossWorkFlowCI-Factory/
 │   └── eval_agent_allowlist.sh      # Live agent evaluation wrapper (allowlist + verifier no-network)
 ├── templates/harbor/                # Jinja2 zero-spoiler Harbor instruction templates
 ├── tests/                           # 7 domain test suites (151 unit tests)
-├── harbor_tasks/                    # 246 QA-verified pure real-CI offline Harbor 1.4 tasks
+├── harbor_tasks/                    # 247 QA-verified pure real-CI offline Harbor 1.4 tasks
 ├── docs/
 │   ├── MINING_CRITERIA.md           # Acquisition rules, hard categories & anti-flake gates
 │   ├── HARBOR_PACKAGING_AND_EVAL.md # Multi-workflow compiler, anti-cheat, egress & 3-control spec
@@ -122,9 +122,9 @@ bash scripts/verify_harbor_tasks.sh <task-slug>
 
 ---
 
-## Benchmark Tasks Overview (246 Real CI Tasks Across 191 Repositories)
+## Benchmark Tasks Overview (247 Real CI Tasks Across 191 Repositories)
 
-- **Real Upstream GitHub Actions CI Failures (`new_upstream_actions`)**: `246` tasks (all synthetic/constructed Tier-2 backport tasks removed; collection continues strictly on real CI episodes)
+- **Real Upstream GitHub Actions CI Failures (`new_upstream_actions`)**: `247` tasks (all synthetic/constructed Tier-2 backport tasks removed; collection continues strictly on real CI episodes)
 
 See [`docs/BENCHMARK_CATALOG.md`](docs/BENCHMARK_CATALOG.md) for the full catalog:
 
@@ -371,8 +371,9 @@ See [`docs/BENCHMARK_CATALOG.md`](docs/BENCHMARK_CATALOG.md) for the full catalo
 | 239 | `yuriplanet-vera20k-d9f72ebb-04bed0f8-2ab9607332-gha` | `YuriPlanet/vera20k`<br>Runner.Client (Separate-Verifier) + 2 Jobs | **10 files / 76L**（`streak=2`） | [Fail Run](https://github.com/YuriPlanet/vera20k/actions/runs/48530341729) · [Compare](https://github.com/YuriPlanet/vera20k/compare/d9f72ebba30a...04bed0f81db6) | `0.0` / `1.0` / `1.0` |
 | 240 | `yyjeqhc-webcodex-77a44e6d-1a3141b6-885bffa3a7-gha` | `yyjeqhc/webcodex`<br>Runner.Client (Separate-Verifier) | **15 files / 274L** | [Fail Run](https://github.com/yyjeqhc/webcodex/actions/runs/35194958654) · [Compare](https://github.com/yyjeqhc/webcodex/compare/77a44e6ddc1e...1a3141b68208) | `0.0` / `1.0` / `1.0` |
 | 241 | `yyjeqhc-webcodex-aa697a46-fbb83ca9-3803c49b58-gha` | `yyjeqhc/webcodex`<br>Runner.Client (Separate-Verifier) | **2 commits / 16 files / 257L**（`streak=2`） | [Fail Run](https://github.com/yyjeqhc/webcodex/actions/runs/35615995721) · [Compare](https://github.com/yyjeqhc/webcodex/compare/aa697a46f876...fbb83ca9610b) | `0.0` / `1.0` / `1.0` |
-| 242 | `yyjeqhc-webcodex-fceae3ef-e33fdc5d-725e86d429-gha` | `yyjeqhc/webcodex`<br>Runner.Client (Separate-Verifier) + 3 Jobs | **5 commits / 41 files / 1421L**（`streak=3`） | [Fail Run](https://github.com/yyjeqhc/webcodex/actions/runs/35751304417) · [Compare](https://github.com/yyjeqhc/webcodex/compare/fceae3efdd35...e33fdc5df58a) | `0.0` / `1.0` / `1.0` |
-| 243 | `zellij-org-zellij-033e6bc7-cb27407e-53e88cf680-gha` | `zellij-org/zellij`<br>Runner.Client (Separate-Verifier) + 2 Jobs | **9 files / 63L** | [Fail Run](https://github.com/zellij-org/zellij/actions/runs/38236121662) · [Compare](https://github.com/zellij-org/zellij/compare/033e6bc783c3...cb27407e44a3) | `0.0` / `1.0` / `1.0` |
-| 244 | `zilliztech-woodpecker-8994d786-7859b6cd-a94f46398d-gha` | `zilliztech/woodpecker`<br>Runner.Client (Separate-Verifier) | **13 files / 214L** | [Fail Run](https://github.com/zilliztech/woodpecker/actions/runs/44474831451) · [Compare](https://github.com/zilliztech/woodpecker/compare/8994d786a98f...7859b6cd89f5) | `0.0` / `1.0` / `1.0` |
-| 245 | `zoo-code-org-zoo-code-201f139f-30e533be-508970a2c2-gha` | `Zoo-Code-Org/Zoo-Code`<br>Runner.Client (Separate-Verifier) + 2 Jobs | **7 commits / 15 files / 208L**（`streak=3`） | [Fail Run](https://github.com/Zoo-Code-Org/Zoo-Code/actions/runs/36836355735) · [Compare](https://github.com/Zoo-Code-Org/Zoo-Code/compare/201f139ff3e9...30e533be38f4) | `0.0` / `1.0` / `1.0` |
-| 246 | `zxcalc-pyzx-db4d2723-890cf320-5ad49d1910-gha` | `zxcalc/pyzx`<br>Runner.Client (Separate-Verifier) | **7 files / 67L** | [Fail Run](https://github.com/zxcalc/pyzx/actions/runs/36720543282) · [Compare](https://github.com/zxcalc/pyzx/compare/db4d2723655e...890cf320dc78) | `0.0` / `1.0` / `1.0` |
+| 242 | `yyjeqhc-webcodex-b1ee5827-75e34f09-d49c71bb59-gha` | `yyjeqhc/webcodex`<br>Runner.Client (Separate-Verifier) | **4 commits / 21 files / 662L**（`streak=2`） | [Fail Run](https://github.com/yyjeqhc/webcodex/actions/runs/35703759193) · [Compare](https://github.com/yyjeqhc/webcodex/compare/b1ee5827db06...75e34f09ff37) | `0.0` / `1.0` / `1.0` |
+| 243 | `yyjeqhc-webcodex-fceae3ef-e33fdc5d-725e86d429-gha` | `yyjeqhc/webcodex`<br>Runner.Client (Separate-Verifier) + 3 Jobs | **5 commits / 41 files / 1421L**（`streak=3`） | [Fail Run](https://github.com/yyjeqhc/webcodex/actions/runs/35751304417) · [Compare](https://github.com/yyjeqhc/webcodex/compare/fceae3efdd35...e33fdc5df58a) | `0.0` / `1.0` / `1.0` |
+| 244 | `zellij-org-zellij-033e6bc7-cb27407e-53e88cf680-gha` | `zellij-org/zellij`<br>Runner.Client (Separate-Verifier) + 2 Jobs | **9 files / 63L** | [Fail Run](https://github.com/zellij-org/zellij/actions/runs/38236121662) · [Compare](https://github.com/zellij-org/zellij/compare/033e6bc783c3...cb27407e44a3) | `0.0` / `1.0` / `1.0` |
+| 245 | `zilliztech-woodpecker-8994d786-7859b6cd-a94f46398d-gha` | `zilliztech/woodpecker`<br>Runner.Client (Separate-Verifier) | **13 files / 214L** | [Fail Run](https://github.com/zilliztech/woodpecker/actions/runs/44474831451) · [Compare](https://github.com/zilliztech/woodpecker/compare/8994d786a98f...7859b6cd89f5) | `0.0` / `1.0` / `1.0` |
+| 246 | `zoo-code-org-zoo-code-201f139f-30e533be-508970a2c2-gha` | `Zoo-Code-Org/Zoo-Code`<br>Runner.Client (Separate-Verifier) + 2 Jobs | **7 commits / 15 files / 208L**（`streak=3`） | [Fail Run](https://github.com/Zoo-Code-Org/Zoo-Code/actions/runs/36836355735) · [Compare](https://github.com/Zoo-Code-Org/Zoo-Code/compare/201f139ff3e9...30e533be38f4) | `0.0` / `1.0` / `1.0` |
+| 247 | `zxcalc-pyzx-db4d2723-890cf320-5ad49d1910-gha` | `zxcalc/pyzx`<br>Runner.Client (Separate-Verifier) | **7 files / 67L** | [Fail Run](https://github.com/zxcalc/pyzx/actions/runs/36720543282) · [Compare](https://github.com/zxcalc/pyzx/compare/db4d2723655e...890cf320dc78) | `0.0` / `1.0` / `1.0` |

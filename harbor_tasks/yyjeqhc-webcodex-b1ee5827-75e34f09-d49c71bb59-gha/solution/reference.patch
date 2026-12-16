@@ -1,0 +1,1751 @@
+diff --git a/crates/webcodex-core/src/job_observation.rs b/crates/webcodex-core/src/job_observation.rs
+index 6084d56..5775a7a 100644
+--- a/crates/webcodex-core/src/job_observation.rs
++++ b/crates/webcodex-core/src/job_observation.rs
+@@ -1,9 +1,122 @@
+ use sha2::{Digest, Sha256};
++use std::collections::VecDeque;
+ use std::fmt;
++use std::sync::Mutex;
+ 
+ const TOKEN_PREFIX: &str = "wj3_";
+ pub const MAX_JOB_OBSERVATION_TOKEN_LEN: usize = 62;
+ 
++/// Prefix that distinguishes a compact observation ref from a `job_id` or bare
++/// observation token. Short enough to be unambiguous; not a valid `job_id` or
++/// `wj3_` token prefix.
++const OBSERVATION_REF_PREFIX: &str = "~j";
++
++/// Maximum number of (principal, ref) entries retained across all callers.
++/// Refs are ephemeral convenience handles; eviction is LRU on capacity.
++const OBSERVATION_REF_REGISTRY_CAPACITY: usize = 512;
++
++/// Maximum observation-ref string length (prefix + up to 20-digit decimal
++/// counter). Strict length check keeps deserialization predictable.
++pub const MAX_OBSERVATION_REF_LEN: usize = 22;
++
++/// Compact server-issued continuation selector that pins one exact Job
++/// observation state (job_id + observation token) for a specific principal.
++///
++/// A ref is **observation authority only**: it never starts, retries, stops,
++/// or redispatches a Job. Dereference re-authorizes visibility through the
++/// same canonical path as supplying job_id + after_observation_token directly.
++/// Stale or mismatched state fails closed — the underlying job_log call
++/// returns the same canonical reset/recovery semantics as today.
++///
++/// Refs survive only while the process is running; a server restart
++/// invalidates all refs fail-closed (the model falls back to job_id + token).
++#[derive(Debug)]
++pub struct ObservationRefRegistry {
++    entries: Mutex<VecDeque<ObservationRefEntry>>,
++    counter: Mutex<u64>,
++}
++
++#[derive(Debug, Clone)]
++struct ObservationRefEntry {
++    /// Opaque ref string, e.g. `~j42`.
++    ref_str: String,
++    /// Stable non-secret principal identifier scoped by the registry owner.
++    /// Cross-principal substitution is rejected at dereference time.
++    principal_id: String,
++    /// Exact job_id bound at mint time.
++    job_id: String,
++    /// Observation token string bound at mint time (the `observation_token`
++    /// field from the successful observe_jobs item output).
++    observation_token: String,
++}
++
++impl Default for ObservationRefRegistry {
++    fn default() -> Self {
++        Self {
++            entries: Mutex::new(VecDeque::new()),
++            counter: Mutex::new(0),
++        }
++    }
++}
++
++impl ObservationRefRegistry {
++    /// Mint a new compact ref for `(principal_id, job_id, observation_token)`.
++    /// Returns the opaque ref string (e.g. `~j42`).
++    pub fn mint(
++        &self,
++        principal_id: impl Into<String>,
++        job_id: impl Into<String>,
++        observation_token: impl Into<String>,
++    ) -> String {
++        let mut counter = self.counter.lock().expect("observation ref counter lock");
++        let index = *counter;
++        *counter = counter.wrapping_add(1);
++        drop(counter);
++
++        let ref_str = format!("{OBSERVATION_REF_PREFIX}{index}");
++        let entry = ObservationRefEntry {
++            ref_str: ref_str.clone(),
++            principal_id: principal_id.into(),
++            job_id: job_id.into(),
++            observation_token: observation_token.into(),
++        };
++
++        let mut entries = self.entries.lock().expect("observation ref registry lock");
++        if entries.len() >= OBSERVATION_REF_REGISTRY_CAPACITY {
++            entries.pop_front();
++        }
++        entries.push_back(entry);
++        ref_str
++    }
++
++    /// Resolve a ref back to `(job_id, observation_token)` for the given
++    /// principal.  Returns `None` when the ref is unknown, expired (evicted),
++    /// or belongs to a different principal.
++    pub fn resolve(&self, principal_id: &str, ref_str: &str) -> Option<(String, String)> {
++        let mut entries = self.entries.lock().expect("observation ref registry lock");
++        let index = entries
++            .iter()
++            .position(|entry| entry.ref_str == ref_str && entry.principal_id == principal_id)?;
++        let entry = entries.remove(index)?;
++        let resolved = (entry.job_id.clone(), entry.observation_token.clone());
++        entries.push_back(entry);
++        Some(resolved)
++    }
++
++    /// Return true iff the string looks like a well-formed observation ref
++    /// (prefix + non-empty decimal suffix, within the length bound).
++    /// This is a syntactic check only; it does not prove the ref is known.
++    pub fn is_ref_syntax(value: &str) -> bool {
++        if value.len() > MAX_OBSERVATION_REF_LEN {
++            return false;
++        }
++        let Some(suffix) = value.strip_prefix(OBSERVATION_REF_PREFIX) else {
++            return false;
++        };
++        !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
++    }
++}
++
+ /// Observation state, never execution identity or authority. A 96-bit digest
+ /// binds the exact Job and registry generation without repeating either ID.
+ /// Paired zero cursors mean no log receipt (lifecycle/explicit-page views).
+@@ -288,6 +401,55 @@ impl fmt::Display for JobObservationTokenError {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn observation_ref_registry_is_principal_scoped_and_lru_bounded() {
++        let registry = ObservationRefRegistry::default();
++        let keep = registry.mint("principal:a", "job-keep", "token-keep");
++        assert_eq!(
++            registry.resolve("principal:a", &keep),
++            Some(("job-keep".to_string(), "token-keep".to_string()))
++        );
++        assert_eq!(registry.resolve("principal:b", &keep), None);
++
++        let mut first_other = None;
++        for index in 0..(OBSERVATION_REF_REGISTRY_CAPACITY - 1) {
++            let reference = registry.mint(
++                "principal:a",
++                format!("job-{index}"),
++                format!("token-{index}"),
++            );
++            first_other.get_or_insert(reference);
++        }
++
++        // Refreshing the oldest live ref must move it to the MRU end.
++        assert!(registry.resolve("principal:a", &keep).is_some());
++        registry.mint("principal:a", "job-extra", "token-extra");
++
++        assert!(
++            registry.resolve("principal:a", &keep).is_some(),
++            "recently resolved ref must survive LRU eviction"
++        );
++        assert_eq!(
++            registry.resolve("principal:a", first_other.as_deref().unwrap()),
++            None,
++            "least-recently-used ref must be evicted at capacity"
++        );
++    }
++
++    #[test]
++    fn observation_ref_syntax_is_small_and_unambiguous() {
++        for valid in ["~j0", "~j4", "~j18446744073709551615"] {
++            assert!(ObservationRefRegistry::is_ref_syntax(valid), "{valid}");
++        }
++        for invalid in ["", "~j", "j4", "~j-1", "~j1x", "wj3_abc"] {
++            assert!(!ObservationRefRegistry::is_ref_syntax(invalid), "{invalid}");
++        }
++        assert!(!ObservationRefRegistry::is_ref_syntax(&format!(
++            "~j{}",
++            "1".repeat(MAX_OBSERVATION_REF_LEN)
++        )));
++    }
++
+     #[test]
+     fn compact_cursor_binding_and_length() {
+         let token =
+diff --git a/crates/webcodex-tool-contracts/src/registry/output_schemas/jobs.rs b/crates/webcodex-tool-contracts/src/registry/output_schemas/jobs.rs
+index 69a5bb8..5e1517f 100644
+--- a/crates/webcodex-tool-contracts/src/registry/output_schemas/jobs.rs
++++ b/crates/webcodex-tool-contracts/src/registry/output_schemas/jobs.rs
+@@ -587,6 +587,13 @@ fn observe_jobs_output_schema() -> Value {
+                 "maxLength": webcodex_core::job_observation::MAX_JOB_OBSERVATION_TOKEN_LEN,
+                 "description": "Opaque authoritative token copied unchanged from the canonical Job observation for the next after_observation_token."
+             },
++            "observation_ref": {
++                "type": "string",
++                "pattern": "^~j[0-9]+$",
++                "minLength": 3,
++                "maxLength": webcodex_core::job_observation::MAX_OBSERVATION_REF_LEN,
++                "description": "Compact server-issued selector retained on the model-facing sparse item for the next ordinary observe_jobs follow-up."
++            },
+             "exit_code": schema_type("integer", "Terminal process exit code when available and meaningful."),
+             "command_execution_state": job_command_execution_state_schema(),
+             "activity": job_activity_schema(),
+@@ -637,12 +644,28 @@ fn observe_jobs_output_schema() -> Value {
+                 "items": {
+                     "type": "array", "minItems": 1, "maxItems": 1,
+                     "items": {
+-                        "type": "object", "additionalProperties": false,
+-                        "properties": {
+-                            "job_id": {"type": "string", "minLength": 1},
+-                            "after_observation_token": {"type": "string", "maxLength": webcodex_core::job_observation::MAX_JOB_OBSERVATION_TOKEN_LEN}
+-                        },
+-                        "required": ["job_id"]
++                        "oneOf": [
++                            {
++                                "type": "object", "additionalProperties": false,
++                                "properties": {
++                                    "job_id": {"type": "string", "minLength": 1},
++                                    "after_observation_token": {"type": "string", "maxLength": webcodex_core::job_observation::MAX_JOB_OBSERVATION_TOKEN_LEN}
++                                },
++                                "required": ["job_id"]
++                            },
++                            {
++                                "type": "object", "additionalProperties": false,
++                                "properties": {
++                                    "observation_ref": {
++                                        "type": "string",
++                                        "pattern": "^~j[0-9]+$",
++                                        "minLength": 3,
++                                        "maxLength": webcodex_core::job_observation::MAX_OBSERVATION_REF_LEN
++                                    }
++                                },
++                                "required": ["observation_ref"]
++                            }
++                        ]
+                     }
+                 },
+                 "tail_lines": {"type": "integer", "minimum": 1, "maximum": 200},
+@@ -665,19 +688,27 @@ fn observe_jobs_output_schema() -> Value {
+         "additionalProperties": false,
+         "properties": {
+             "index": {"type": "integer", "minimum": 0, "maximum": 7},
+-            "job_id": {"type": "string", "minLength": 1},
++            "job_id": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}]},
+             "success": {"type": "boolean"},
+             "output": {"anyOf": [job_observation.clone(), {"type": "null"}]},
+             "error_kind": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+             "recovery_kind": recovery_kind_schema(),
+             "suggested_call": list_jobs_recovery_call_schema(false),
+-            "error": {"anyOf": [{"type": "string"}, {"type": "null"}]}
++            "error": {"anyOf": [{"type": "string"}, {"type": "null"}]},
++            "observation_ref": {
++                "type": "string",
++                "pattern": "^~j[0-9]+$",
++                "minLength": 3,
++                "maxLength": webcodex_core::job_observation::MAX_OBSERVATION_REF_LEN,
++                "description": "Compact server-issued continuation selector for this item. Echo it verbatim in the next ordinary observe_jobs call instead of copying job_id + after_observation_token."
++            }
+         },
+         "required": ["index", "job_id", "success", "output", "error_kind", "error"],
+         "allOf": [{
+             "if": {"properties": {"success": {"const": true}}, "required": ["success"]},
+             "then": {
+                 "properties": {
++                    "job_id": {"type": "string", "minLength": 1},
+                     "output": job_observation,
+                     "error_kind": {"type": "null"},
+                     "recovery_kind": {"type": "null", "const": "__forbidden_on_success__"},
+@@ -704,6 +735,17 @@ fn observe_jobs_output_schema() -> Value {
+             "not": {"required": ["recovery_kind"]}
+         }
+     }));
++    item["allOf"].as_array_mut().unwrap().push(json!({
++        "if": {
++            "properties": {"error_kind": {"const": "unknown_observation_ref"}},
++            "required": ["error_kind"]
++        },
++        "then": {
++            "required": ["observation_ref", "recovery_kind"],
++            "properties": {"job_id": {"type": "null"}},
++            "not": {"required": ["suggested_call"]}
++        }
++    }));
+     item["allOf"].as_array_mut().unwrap().push(json!({
+         "if": {
+             "properties": {"success": {"const": false}},
+diff --git a/crates/webcodex-tool-contracts/src/registry/tool_specs.rs b/crates/webcodex-tool-contracts/src/registry/tool_specs.rs
+index e2ce3bf..d802c70 100644
+--- a/crates/webcodex-tool-contracts/src/registry/tool_specs.rs
++++ b/crates/webcodex-tool-contracts/src/registry/tool_specs.rs
+@@ -408,10 +408,10 @@ mod tests {
+         assert!(lower.contains("never"), "observe_jobs: {description}");
+         assert!(lower.contains("retr"), "observe_jobs: {description}");
+ 
+-        let token = observe_jobs.input_schema["properties"]["items"]["items"]["properties"]
+-            ["after_observation_token"]["description"]
++        let token = observe_jobs.input_schema["properties"]["items"]["items"]["oneOf"][0]
++            ["properties"]["after_observation_token"]["description"]
+             .as_str()
+-            .expect("observe_jobs observation token description");
++            .expect("observe_jobs raw-selector observation token description");
+         assert!(token.contains("not execution identity"), "{token}");
+         assert!(token.contains("Server epoch"), "{token}");
+         assert!(token.contains("without interpreting"), "{token}");
+diff --git a/crates/webcodex-tool-contracts/src/tests/tool_call_contracts.rs b/crates/webcodex-tool-contracts/src/tests/tool_call_contracts.rs
+index 3c2abbe..8135b1e 100644
+--- a/crates/webcodex-tool-contracts/src/tests/tool_call_contracts.rs
++++ b/crates/webcodex-tool-contracts/src/tests/tool_call_contracts.rs
+@@ -1742,6 +1742,64 @@ fn observe_jobs_wake_policy_defaults_and_validates() {
+     }
+ }
+ 
++#[test]
++fn observe_jobs_compact_ref_selector_is_additive_and_unambiguous() {
++    let raw = ToolCall::from_tool_name(
++        "observe_jobs",
++        json!({
++            "items": [{
++                "job_id": "wc_job_example",
++                "after_observation_token": "wj3_example"
++            }],
++            "summary_only": true
++        }),
++    )
++    .expect("classic observe_jobs path must remain supported");
++    assert!(matches!(
++        raw,
++        ToolCall::ObserveJobs {
++            summary_only: true,
++            ..
++        }
++    ));
++
++    let compact = ToolCall::from_tool_name(
++        "observe_jobs",
++        json!({"items": [{"observation_ref": "~j12"}]}),
++    )
++    .expect("compact observation_ref path must parse");
++    let ToolCall::ObserveJobs { items, .. } = compact else {
++        panic!("expected observe_jobs");
++    };
++    assert_eq!(items.len(), 1);
++    assert!(items[0].job_id.is_empty());
++    assert_eq!(items[0].observation_ref.as_deref(), Some("~j12"));
++    assert!(items[0].after_observation_token.is_none());
++
++    for invalid in [
++        json!({"items": [{}]}),
++        json!({"items": [{"job_id": "job", "observation_ref": "~j1"}]}),
++        json!({"items": [{"observation_ref": "~j1", "after_observation_token": "wj3_x"}]}),
++        json!({"items": [{"observation_ref": "j1"}]}),
++        json!({"items": [{"observation_ref": "~j2"}, {"observation_ref": "~j2"}]}),
++    ] {
++        assert!(
++            ToolCall::from_tool_name("observe_jobs", invalid).is_err(),
++            "ambiguous/invalid compact selector must fail closed"
++        );
++    }
++
++    let schema = crate::input_schema_for_tool("observe_jobs");
++    let branches = schema["properties"]["items"]["items"]["oneOf"]
++        .as_array()
++        .expect("observe_jobs item schema must expose selector oneOf");
++    assert_eq!(branches.len(), 2);
++    assert_eq!(branches[0]["required"], json!(["job_id"]));
++    assert_eq!(branches[1]["required"], json!(["observation_ref"]));
++    assert_eq!(branches[0]["additionalProperties"], false);
++    assert_eq!(branches[1]["additionalProperties"], false);
++}
++
+ #[cfg(feature = "experimental-code-mode")]
+ #[test]
+ fn code_mode_exec_parses_outer_authority() {
+diff --git a/crates/webcodex-tool-contracts/src/tool_call.rs b/crates/webcodex-tool-contracts/src/tool_call.rs
+index b4543ea..75aec59 100644
+--- a/crates/webcodex-tool-contracts/src/tool_call.rs
++++ b/crates/webcodex-tool-contracts/src/tool_call.rs
+@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
+ use serde_json::Value;
+ use std::collections::{BTreeMap, HashSet};
+ use webcodex_core::apply_patch_shared::ApplyPatchMatchingMode;
+-use webcodex_core::job_observation::MAX_JOB_OBSERVATION_TOKEN_LEN;
++use webcodex_core::job_observation::{
++    ObservationRefRegistry, MAX_JOB_OBSERVATION_TOKEN_LEN, MAX_OBSERVATION_REF_LEN,
++};
+ use webcodex_core::lsp_bridge::{
+     CallHierarchyDirection, DEFAULT_CALL_HIERARCHY_DEPTH, DEFAULT_CALL_HIERARCHY_LIMIT,
+ };
+@@ -339,9 +341,15 @@ pub struct SearchProjectTextsQuery {
+ #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+ #[serde(deny_unknown_fields)]
+ pub struct ObserveJobsItem {
+-    /// Existing opaque runtime Job id.
++    /// Existing opaque runtime Job id. Required unless `observation_ref` is supplied.
++    /// The empty string is used only as the serde default for an unresolved ref selector and
++    /// never reaches canonical Job observation.
+     #[schemars(length(min = 1))]
+-    #[serde(deserialize_with = "deserialize_non_empty_job_id")]
++    #[serde(
++        default,
++        deserialize_with = "deserialize_non_empty_job_id",
++        skip_serializing_if = "String::is_empty"
++    )]
+     pub job_id: String,
+     /// Optional opaque Job-bound lifecycle/log-delta token from the latest observation. Return it
+     /// unchanged without interpreting its cursor state. It is not execution identity or retry
+@@ -350,6 +358,26 @@ pub struct ObserveJobsItem {
+     #[schemars(length(max = 62))]
+     #[serde(default, deserialize_with = "deserialize_optional_observation_token")]
+     pub after_observation_token: Option<String>,
++    /// Compact server-issued continuation selector for one exact prior Job observation state.
++    /// Mutually exclusive with a non-empty `job_id`; when supplied, callers must not also supply
++    /// `after_observation_token`. Unknown or expired refs fail closed at observation time.
++    #[schemars(length(min = 3, max = 22))]
++    #[serde(
++        default,
++        deserialize_with = "deserialize_optional_observation_ref",
++        skip_serializing_if = "Option::is_none"
++    )]
++    pub observation_ref: Option<String>,
++}
++
++impl ObserveJobsItem {
++    pub fn resolved(job_id: String, after_observation_token: Option<String>) -> Self {
++        Self {
++            job_id,
++            after_observation_token,
++            observation_ref: None,
++        }
++    }
+ }
+ 
+ /// Which observable changes may end a bounded batch Job wait early.
+@@ -397,6 +425,21 @@ where
+     Ok(job_id)
+ }
+ 
++fn deserialize_optional_observation_ref<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
++where
++    D: serde::Deserializer<'de>,
++{
++    let value = Option::<String>::deserialize(deserializer)?;
++    if let Some(value) = value.as_deref() {
++        if !ObservationRefRegistry::is_ref_syntax(value) {
++            return Err(serde::de::Error::custom(
++                "observation_ref must use compact ~j<decimal> syntax",
++            ));
++        }
++    }
++    Ok(value)
++}
++
+ fn deserialize_optional_observation_token<'de, D>(
+     deserializer: D,
+ ) -> Result<Option<String>, D::Error>
+@@ -456,19 +499,87 @@ where
+             "items must contain between 1 and 8 entries",
+         ));
+     }
+-    let mut job_ids = HashSet::with_capacity(items.len());
+-    if let Some(duplicate) = items
+-        .iter()
+-        .map(|item| item.job_id.as_str())
+-        .find(|job_id| !job_ids.insert(*job_id))
+-    {
+-        return Err(serde::de::Error::custom(format!(
+-            "duplicate job_id in items: {duplicate}"
+-        )));
++    let mut selectors = HashSet::with_capacity(items.len());
++    for item in &items {
++        let has_job_id = !item.job_id.is_empty();
++        match (has_job_id, item.observation_ref.as_deref()) {
++            (false, None) => {
++                return Err(serde::de::Error::custom(
++                    "each observe_jobs item must supply either job_id or observation_ref",
++                ));
++            }
++            (true, Some(_)) => {
++                return Err(serde::de::Error::custom(
++                    "observation_ref and job_id are mutually exclusive in the same item",
++                ));
++            }
++            (false, Some(_)) if item.after_observation_token.is_some() => {
++                return Err(serde::de::Error::custom(
++                    "after_observation_token must be absent when observation_ref is supplied",
++                ));
++            }
++            _ => {}
++        }
++        let selector = item
++            .observation_ref
++            .as_deref()
++            .unwrap_or(item.job_id.as_str());
++        if !selectors.insert(selector) {
++            return Err(serde::de::Error::custom(format!(
++                "duplicate selector in observe_jobs items: {selector}"
++            )));
++        }
+     }
+     Ok(items)
+ }
+ 
++fn observe_jobs_items_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
++    schemars::json_schema!({
++        "type": "array",
++        "minItems": 1,
++        "maxItems": 8,
++        "items": {
++            "oneOf": [
++                {
++                    "type": "object",
++                    "additionalProperties": false,
++                    "properties": {
++                        "job_id": {
++                            "type": "string",
++                            "minLength": 1,
++                            "description": "Existing opaque runtime Job id."
++                        },
++                        "after_observation_token": {
++                            "anyOf": [
++                                {"type": "string", "maxLength": MAX_JOB_OBSERVATION_TOKEN_LEN},
++                                {"type": "null"}
++                            ],
++                            "description": "Optional opaque Job-bound lifecycle/log-delta token from the latest observation. Return it unchanged without interpreting its cursor state. It is not execution identity or retry authority; a stale Server epoch resets the bounded log projection."
++                        },
++                        "observation_ref": {"type": "null"}
++                    },
++                    "required": ["job_id"]
++                },
++                {
++                    "type": "object",
++                    "additionalProperties": false,
++                    "properties": {
++                        "after_observation_token": {"type": "null"},
++                        "observation_ref": {
++                            "type": "string",
++                            "pattern": "^~j[0-9]+$",
++                            "minLength": 3,
++                            "maxLength": MAX_OBSERVATION_REF_LEN,
++                            "description": "Compact server-issued continuation selector for one exact prior Job observation state. Unknown or expired refs fail closed."
++                        }
++                    },
++                    "required": ["observation_ref"]
++                }
++            ]
++        }
++    })
++}
++
+ fn deserialize_observe_jobs_tail_lines<'de, D>(deserializer: D) -> Result<usize, D::Error>
+ where
+     D: serde::Deserializer<'de>,
+@@ -3796,8 +3907,10 @@ pub enum ToolCall {
+     /// item reuses the canonical single-Job observation-token and projection
+     /// path; item failures are isolated and no Job is launched or modified.
+     ObserveJobs {
+-        /// Existing Jobs to observe in input order. Duplicate job_id values are rejected.
+-        #[schemars(length(min = 1, max = 8))]
++        /// Existing Jobs to observe in input order. Each item supplies either a raw job_id
++        /// (optionally with after_observation_token) or one compact observation_ref from a prior
++        /// successful response. Selectors are mutually exclusive and duplicate resolved Jobs are rejected.
++        #[schemars(schema_with = "observe_jobs_items_schema")]
+         #[serde(deserialize_with = "deserialize_observe_jobs_items")]
+         items: Vec<ObserveJobsItem>,
+         #[serde(
+diff --git a/crates/webcodex-tool-contracts/src/tool_definition/jobs.rs b/crates/webcodex-tool-contracts/src/tool_definition/jobs.rs
+index 7dab6fa..163f9b8 100644
+--- a/crates/webcodex-tool-contracts/src/tool_definition/jobs.rs
++++ b/crates/webcodex-tool-contracts/src/tool_definition/jobs.rs
+@@ -369,7 +369,7 @@ pub(super) const EXECUTION_DEFINITIONS: &[ToolDefinition] = &[
+                 super::ToolActivityPresentation::Transport,
+                 super::ToolActivityInteraction::Meaningful,
+             ),
+-            "Continue known Jobs by job_id; do not call list_jobs first. Pass observation_token unchanged as after_observation_token. No token gives an immediate baseline; no wait_secs gives an immediate observation. With tokens, bounded wait_secs (runtime max 100) uses wake_on=change by default. Prefer the returned continuation; otherwise use wait_secs=55,wake_on=terminal when useful progress is blocked on terminal outcome because longer waits may exceed the Host deadline. If independent work remains, observe later—do not poll for visibility. terminal wakes on any terminal Job; all_terminal waits for all. Updates do not extend the deadline; item errors return immediately. Timeout may include changed=true. summary_only=true optionally omits routine lines from proven successful structured validations; all warnings, counts and log-loss evidence remain. Use the item's suggested_call to expand retained logs from its original cursor. Default false preserves full output. Never launches, retries, stops, or subscribes.",
++            "Continue known Jobs by job_id; do not call list_jobs first. Prefer observation_ref from a successful item for the next ordinary follow-up, or pass observation_token unchanged as after_observation_token; raw job_id/token remain the recovery fallback. No token gives an immediate baseline; no wait_secs gives an immediate observation. With tokens, bounded wait_secs (runtime max 100) uses wake_on=change by default. Use wait_secs=55,wake_on=terminal when useful progress is blocked on terminal outcome; if independent work remains, observe later—do not poll for visibility. terminal wakes on any terminal Job; all_terminal waits for all; updates never extend the deadline. Item errors return immediately; timeout may include changed=true; unknown/expired refs fail only that item. summary_only=true may omit routine successful validation lines while preserving warnings, counts, and log-loss evidence; suggested_call expands retained logs. Never launches, retries, stops, or subscribes.",
+         ).with_gpt_action_description("Continue known Jobs. Prefer the returned continuation; otherwise use wait_secs=55,wake_on=terminal only when blocked on terminal outcome. Runtime allows up to 100s, but longer waits may exceed the Host deadline. Tokens are cursors, never retry authority."),
+         80,
+     ),
+diff --git a/crates/webcodex-tool-runtime-contracts/src/tool_audit.rs b/crates/webcodex-tool-runtime-contracts/src/tool_audit.rs
+index 8732f6c..ae213c2 100644
+--- a/crates/webcodex-tool-runtime-contracts/src/tool_audit.rs
++++ b/crates/webcodex-tool-runtime-contracts/src/tool_audit.rs
+@@ -4081,9 +4081,13 @@ impl ToolCallAuditProjection for ToolCall {
+                     .iter()
+                     .filter(|item| item.after_observation_token.is_some())
+                     .count(),
++                "observation_ref_count": items
++                    .iter()
++                    .filter(|item| item.observation_ref.is_some())
++                    .count(),
+                 "job_ids": items
+                     .iter()
+-                    .map(|item| item.job_id.as_str())
++                    .filter_map(|item| (!item.job_id.is_empty()).then_some(item.job_id.as_str()))
+                     .collect::<Vec<_>>(),
+                 "tail_lines": tail_lines,
+                 "wait_secs": wait_secs,
+diff --git a/crates/webcodex-workflow-session/src/session_store_tests.rs b/crates/webcodex-workflow-session/src/session_store_tests.rs
+index b8a2a1e..2112731 100644
+--- a/crates/webcodex-workflow-session/src/session_store_tests.rs
++++ b/crates/webcodex-workflow-session/src/session_store_tests.rs
+@@ -160,6 +160,86 @@ fn default_session_retention_exceeds_model_summary_window_and_persists() {
+     assert_eq!(restored.status().max_events_per_session, 2000);
+ }
+ 
++#[test]
++fn retained_task_instruction_identity_survives_summary_tail_and_fences_later_attempt() {
++    let store = SessionStore::new(10, DEFAULT_MAX_EVENTS_PER_SESSION);
++    let request = |resume_session_id: Option<String>, instruction: &str| CodingSessionRequest {
++        project: "agent:test:attempt-fence".to_string(),
++        authority_fingerprint: TEST_ONLY_PROJECT_SESSION_AUTHORITY_FINGERPRINT.to_string(),
++        resume_session_id,
++        instruction: Some(instruction.to_string()),
++        mode: SessionMode::Normal,
++        guards: SessionGuards::default(),
++        execution_context: None,
++        project_instructions: None,
++        transport: SessionTransport::Api,
++        context_refreshed: true,
++        write_scope_verified: true,
++    };
++    let created = store
++        .ensure_coding_session_with_git_baseline(
++            request(None, "first attempt"),
++            Some("a".repeat(40)),
++        )
++        .unwrap();
++    let session_id = created.summary.session_id.clone();
++    let first_instruction_id = created
++        .summary
++        .events
++        .iter()
++        .find(|event| event.kind == "task_instruction")
++        .unwrap()
++        .event_id
++        .clone();
++
++    for index in 0..110 {
++        let start = store.record_tool_call_started(
++            Some(&session_id),
++            SessionTransport::Api,
++            "runtime_status",
++            &json!({"probe": index}),
++            session_tool_contract("runtime_status"),
++        );
++        store.record_tool_call_finished(start, true, &json!({"ok": true}), None, None);
++    }
++    let truncated = store.summary(&session_id, Some(usize::MAX)).unwrap();
++    assert!(truncated.events_truncated);
++    assert!(truncated
++        .events
++        .iter()
++        .all(|event| event.kind != "task_instruction"));
++    let first_attempt_events_total = truncated.events_total;
++    assert_eq!(
++        store.retained_task_instruction_event_id_at(&session_id, first_attempt_events_total),
++        Some(first_instruction_id.clone())
++    );
++
++    let resumed = store
++        .ensure_coding_session_with_git_baseline(
++            request(Some(session_id.clone()), "second attempt"),
++            Some("b".repeat(40)),
++        )
++        .unwrap();
++    let second_instruction_id = resumed
++        .summary
++        .events
++        .iter()
++        .rev()
++        .find(|event| event.kind == "task_instruction")
++        .unwrap()
++        .event_id
++        .clone();
++    assert_ne!(second_instruction_id, first_instruction_id);
++    assert_eq!(
++        store.retained_task_instruction_event_id_at(&session_id, first_attempt_events_total),
++        Some(first_instruction_id)
++    );
++    assert_eq!(
++        store.retained_task_instruction_event_id_at(&session_id, resumed.summary.events_total),
++        Some(second_instruction_id)
++    );
++}
++
+ #[test]
+ fn input_summary_redacts_sensitive_keys() {
+     let store = SessionStore::default();
+diff --git a/crates/webcodex-workflow-session/src/store.rs b/crates/webcodex-workflow-session/src/store.rs
+index 5c78ee1..c4b4bb0 100644
+--- a/crates/webcodex-workflow-session/src/store.rs
++++ b/crates/webcodex-workflow-session/src/store.rs
+@@ -869,6 +869,41 @@ impl SessionStore {
+         })
+     }
+ 
++    /// Latest retained task-instruction identity at an exact Session event-count
++    /// snapshot. Unlike `summary`, this scans the full bounded durable ledger so
++    /// the model-facing 200-event tail cannot erase the current attempt identity.
++    /// `through_events_total` fences the lookup against a later instruction racing
++    /// the caller's already-observed Session snapshot. Durable eviction remains
++    /// fail-closed and therefore returns `None`.
++    pub fn retained_task_instruction_event_id_at(
++        &self,
++        session_id: &str,
++        through_events_total: usize,
++    ) -> Option<String> {
++        self.with_record_for_query(session_id, |record, _cold| {
++            let observed_total = usize::try_from(record.events_observed).unwrap_or(usize::MAX);
++            if through_events_total > observed_total {
++                return None;
++            }
++            let retained_len = record.events.len();
++            let first_retained_sequence = observed_total.saturating_sub(retained_len);
++            if through_events_total <= first_retained_sequence {
++                return None;
++            }
++            let retained_end = through_events_total
++                .saturating_sub(first_retained_sequence)
++                .min(retained_len);
++            record
++                .events
++                .iter()
++                .take(retained_end)
++                .rev()
++                .find(|event| event.kind == "task_instruction")
++                .map(|event| event.event_id.clone())
++        })
++        .flatten()
++    }
++
+     /// Bounded, read-only Workflow Session rows for one exact runtime project.
+     /// The project is authoritative caller context, never request-controlled UI state.
+     pub fn console_list_for_project(
+diff --git a/src/mcp_tests/result_app.rs b/src/mcp_tests/result_app.rs
+index e760fdc..218bbf5 100644
+--- a/src/mcp_tests/result_app.rs
++++ b/src/mcp_tests/result_app.rs
+@@ -2352,6 +2352,7 @@ fn observe_jobs_item_limit_matches_presentation_bound() {
+             .map(|index| ObserveJobsItem {
+                 job_id: format!("job-{index}"),
+                 after_observation_token: None,
++                observation_ref: None,
+             })
+             .collect(),
+         tail_lines: 40,
+diff --git a/src/tool_runtime/changes.rs b/src/tool_runtime/changes.rs
+index 6344c6d..9566c58 100644
+--- a/src/tool_runtime/changes.rs
++++ b/src/tool_runtime/changes.rs
+@@ -241,15 +241,6 @@ changes_git() {
+ }
+ "#;
+ 
+-fn current_work_result_attempt_key(summary: &super::sessions::SessionSummary) -> Option<String> {
+-    summary
+-        .events
+-        .iter()
+-        .rev()
+-        .find(|event| event.kind == "task_instruction")
+-        .map(|event| event.event_id.clone())
+-}
+-
+ impl ToolRuntime {
+     /// Cheap closeout eligibility probe. It intentionally does not freeze a
+     /// snapshot or generate diff bodies: only the explicit presentation call
+@@ -313,7 +304,10 @@ exit 0
+         summary: &super::sessions::SessionSummary,
+         auth: Option<&AuthContext>,
+     ) -> Result<Option<Value>, ToolResult> {
+-        let Some(attempt_key) = current_work_result_attempt_key(summary) else {
++        let Some(attempt_key) = self
++            .sessions
++            .retained_task_instruction_event_id_at(&summary.session_id, summary.events_total)
++        else {
+             return Ok(None);
+         };
+         self.freeze_work_result_changes(project, summary, &attempt_key, auth)
+@@ -326,7 +320,10 @@ exit 0
+         summary: &super::sessions::SessionSummary,
+         auth: Option<&AuthContext>,
+     ) -> Result<Option<Value>, ToolResult> {
+-        let Some(attempt_key) = current_work_result_attempt_key(summary) else {
++        let Some(attempt_key) = self
++            .sessions
++            .retained_task_instruction_event_id_at(&summary.session_id, summary.events_total)
++        else {
+             return Ok(None);
+         };
+         let caller_fingerprint = workflow_session_authority_fingerprint(auth)
+diff --git a/src/tool_runtime/observe_jobs.rs b/src/tool_runtime/observe_jobs.rs
+index 393bbd6..69b9430 100644
+--- a/src/tool_runtime/observe_jobs.rs
++++ b/src/tool_runtime/observe_jobs.rs
+@@ -26,9 +26,16 @@ const MAX_OBSERVE_JOBS_ERROR_CHARS: usize = 512;
+ struct ObservedJob {
+     index: usize,
+     job_id: String,
++    observation_ref: Option<String>,
+     result: ToolResult,
+ }
+ 
++#[derive(Debug, Clone)]
++struct ResolvedObserveJobsItem {
++    index: usize,
++    item: ObserveJobsItem,
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ enum WakeReason {
+     Immediate,
+@@ -110,7 +117,9 @@ fn bounded_error(error: Option<&str>) -> String {
+ 
+ fn observation_error_kind(result: &ToolResult) -> &'static str {
+     let error = result.error.as_deref().unwrap_or_default();
+-    if error.contains("after_observation_token") {
++    if error.starts_with("unknown observation_ref:") {
++        "unknown_observation_ref"
++    } else if error.contains("after_observation_token") {
+         "invalid_observation_token"
+     } else if error.starts_with("unknown job:") {
+         "unknown_job"
+@@ -123,7 +132,9 @@ fn observation_error_kind(result: &ToolResult) -> &'static str {
+ 
+ fn observation_recovery(error_kind: &str) -> RecoveryKind {
+     match error_kind {
+-        "invalid_observation_token" | "output_budget_exceeded" => RecoveryKind::FixInput,
++        "invalid_observation_token" | "unknown_observation_ref" | "output_budget_exceeded" => {
++            RecoveryKind::FixInput
++        }
+         "unknown_job" => RecoveryKind::Reobserve,
+         _ => RecoveryKind::NoAction,
+     }
+@@ -227,7 +238,8 @@ pub(crate) fn summarize_observe_jobs_result(
+         else {
+             continue;
+         };
+-        if item["job_id"].as_str() != Some(original.job_id.as_str()) {
++        if !original.job_id.is_empty() && item["job_id"].as_str() != Some(original.job_id.as_str())
++        {
+             continue;
+         }
+         let output = &item["output"];
+@@ -285,25 +297,36 @@ fn batch_item(observed: ObservedJob) -> Value {
+             output.remove("waited_ms");
+             output.remove("continuation_semantics");
+         }
+-        json!({
++        let mut item = json!({
+             "index": observed.index,
+             "job_id": observed.job_id,
+             "success": true,
+             "output": output,
+             "error_kind": null,
+             "error": null,
+-        })
++        });
++        if let Some(observation_ref) = observed.observation_ref {
++            item["observation_ref"] = json!(observation_ref);
++        }
++        item
+     } else {
+         let error_kind = observation_error_kind(&observed.result);
+         let recovery_kind = observation_recovery(error_kind);
+         let mut item = json!({
+             "index": observed.index,
+-            "job_id": observed.job_id,
+             "success": false,
+             "output": null,
+             "error_kind": error_kind,
+             "error": bounded_error(observed.result.error.as_deref()),
+         });
++        item["job_id"] = if observed.job_id.is_empty() {
++            Value::Null
++        } else {
++            json!(observed.job_id)
++        };
++        if let Some(observation_ref) = observed.observation_ref {
++            item["observation_ref"] = json!(observation_ref);
++        }
+         if error_kind == "unknown_job" {
+             item["suggested_call"] = SuggestedToolCall::new("list_jobs", json!({})).to_value();
+         } else {
+@@ -373,6 +396,9 @@ fn batch_output(
+ }
+ 
+ fn observe_jobs_item_argument_value(item: &ObserveJobsItem) -> Value {
++    if let Some(observation_ref) = item.observation_ref.as_deref() {
++        return json!({"observation_ref": observation_ref});
++    }
+     let mut value = json!({"job_id": item.job_id});
+     if let Some(token) = item.after_observation_token.as_deref() {
+         value["after_observation_token"] = json!(token);
+@@ -565,6 +591,9 @@ fn sparse_success_item(item: &Value) -> Option<Value> {
+     sparse.insert("changed".to_string(), json!(changed));
+     sparse.insert("log_delta_status".to_string(), json!(log_delta_status));
+     sparse.insert("observation_token".to_string(), json!(observation_token));
++    if let Some(observation_ref) = item.get("observation_ref").and_then(Value::as_str) {
++        sparse.insert("observation_ref".to_string(), json!(observation_ref));
++    }
+ 
+     for key in [
+         "exit_code",
+@@ -766,11 +795,16 @@ impl ToolRuntime {
+         tail_lines: usize,
+         wait_secs: Option<u64>,
+     ) -> Result<(), String> {
+-        if !(1..=MAX_OBSERVE_JOBS_ITEMS).contains(&items.len()) {
+-            return Err("observe_jobs requires between 1 and 8 items".into());
++        if items.len() > MAX_OBSERVE_JOBS_ITEMS {
++            return Err("observe_jobs accepts at most 8 resolved items".into());
+         }
+-        if items.iter().any(|item| item.job_id.trim().is_empty()) {
+-            return Err("observe_jobs requires every item to have a non-empty job_id".into());
++        if items
++            .iter()
++            .any(|item| item.job_id.trim().is_empty() || item.observation_ref.is_some())
++        {
++            return Err(
++                "observe_jobs requires every resolved item to have only a non-empty job_id".into(),
++            );
+         }
+         if let Some(item) = items.iter().find(|item| {
+             item.after_observation_token.as_ref().is_some_and(|token| {
+@@ -803,12 +837,13 @@ impl ToolRuntime {
+ 
+     async fn observe_jobs_pass(
+         &self,
+-        items: &[ObserveJobsItem],
++        items: &[ResolvedObserveJobsItem],
+         tail_lines: usize,
+         auth: Option<&AuthContext>,
+     ) -> Vec<ObservedJob> {
+-        let mut observed: Vec<ObservedJob> = stream::iter(items.iter().cloned().enumerate().map(
+-            |(index, item)| async move {
++        let mut observed: Vec<ObservedJob> =
++            stream::iter(items.iter().cloned().map(|resolved| async move {
++                let item = resolved.item;
+                 let result = self
+                     .job_log_for_auth(
+                         item.job_id.clone(),
+@@ -820,22 +855,22 @@ impl ToolRuntime {
+                     )
+                     .await;
+                 ObservedJob {
+-                    index,
++                    index: resolved.index,
+                     job_id: item.job_id,
++                    observation_ref: None,
+                     result,
+                 }
+-            },
+-        ))
+-        .buffer_unordered(MAX_OBSERVE_JOBS_ITEMS)
+-        .collect()
+-        .await;
++            }))
++            .buffer_unordered(MAX_OBSERVE_JOBS_ITEMS)
++            .collect()
++            .await;
+         observed.sort_by_key(|item| item.index);
+         observed
+     }
+ 
+     async fn wait_for_observed_jobs(
+         &self,
+-        items: &[ObserveJobsItem],
++        items: &[ResolvedObserveJobsItem],
+         auth: Option<&AuthContext>,
+         wait_secs: u64,
+         wake_on: ObserveJobsWakeOn,
+@@ -844,7 +879,8 @@ impl ToolRuntime {
+         // Each Job keeps its own waiter across other Jobs' updates. The
+         // canonical Notify + revision recheck covers updates both before and
+         // during wait registration; no polling heartbeat is needed here.
+-        let mut waits = stream::iter(items.iter().cloned().map(|mut item| async move {
++        let mut waits = stream::iter(items.iter().cloned().map(|resolved| async move {
++            let mut item = resolved.item;
+             loop {
+                 if Instant::now() >= deadline {
+                     return Ok::<WakeReason, String>(WakeReason::Timeout);
+@@ -917,15 +953,89 @@ impl ToolRuntime {
+         auth: Option<&AuthContext>,
+     ) -> ToolResult {
+         let (tail_lines, wait_secs) = normalize_observe_jobs_preferences(tail_lines, wait_secs);
+-        if let Err(error) = Self::validate_observe_jobs_input(&items, tail_lines, wait_secs) {
+-            return ToolResult::err(error);
++        if !(1..=MAX_OBSERVE_JOBS_ITEMS).contains(&items.len()) {
++            return ToolResult::err("observe_jobs requires between 1 and 8 items");
++        }
++        if tail_lines == 0 {
++            return ToolResult::err("observe_jobs tail_lines must be at least 1");
++        }
++        if wait_secs == Some(0) {
++            return ToolResult::err("observe_jobs wait_secs must be at least 1");
+         }
+ 
+         let requested_count = items.len();
+-        let initial = self.observe_jobs_pass(&items, tail_lines, auth).await;
+-        let missing_baseline = items
++        let original_items = items.clone();
++        let has_ref_selector = items.iter().any(|item| item.observation_ref.is_some());
++        let principal_key =
++            match crate::tool_runtime::session_context::runtime_observation_principal(auth) {
++                Ok((kind, id)) => Some(format!("{kind}:{id}")),
++                Err(error) if has_ref_selector => return ToolResult::err(error),
++                Err(_) => None,
++            };
++
++        let mut resolved = Vec::with_capacity(items.len());
++        let mut unresolved_refs = Vec::new();
++        for (index, item) in items.into_iter().enumerate() {
++            if let Some(observation_ref) = item.observation_ref.as_deref() {
++                let Some(principal_key) = principal_key.as_deref() else {
++                    return ToolResult::err(
++                        "runtime_observation_unavailable: observation_ref requires a stable principal",
++                    );
++                };
++                match self
++                    .observation_ref_registry
++                    .resolve(principal_key, observation_ref)
++                {
++                    Some((job_id, token)) => resolved.push(ResolvedObserveJobsItem {
++                        index,
++                        item: ObserveJobsItem::resolved(
++                            job_id,
++                            Some(token).filter(|token| !token.is_empty()),
++                        ),
++                    }),
++                    None => unresolved_refs.push((index, observation_ref.to_string())),
++                }
++            } else {
++                if item.job_id.trim().is_empty() {
++                    return ToolResult::err(
++                        "observe_jobs requires each item to supply job_id or observation_ref",
++                    );
++                }
++                resolved.push(ResolvedObserveJobsItem { index, item });
++            }
++        }
++
++        let canonical_items = resolved
++            .iter()
++            .map(|resolved| resolved.item.clone())
++            .collect::<Vec<_>>();
++        if let Err(error) =
++            Self::validate_observe_jobs_input(&canonical_items, tail_lines, wait_secs)
++        {
++            return ToolResult::err(error);
++        }
++
++        let unresolved_observations = || {
++            unresolved_refs
++                .iter()
++                .map(|(index, observation_ref)| ObservedJob {
++                    index: *index,
++                    job_id: String::new(),
++                    observation_ref: Some(observation_ref.clone()),
++                    result: ToolResult::err(format!(
++                        "unknown observation_ref: {observation_ref}; use the retained raw job_id + observation_token pair"
++                    )),
++                })
++                .collect::<Vec<_>>()
++        };
++
++        let mut initial = self.observe_jobs_pass(&resolved, tail_lines, auth).await;
++        initial.extend(unresolved_observations());
++        initial.sort_by_key(|item| item.index);
++
++        let missing_baseline = resolved
+             .iter()
+-            .any(|item| item.after_observation_token.is_none());
++            .any(|resolved| resolved.item.after_observation_token.is_none());
+         let immediate_reason =
+             if wake_on == ObserveJobsWakeOn::AllTerminal && observed_has_error(&initial) {
+                 Some(WakeReason::ItemError)
+@@ -946,14 +1056,18 @@ impl ToolRuntime {
+         } else {
+             let wait_secs = wait_secs.expect("shared wait requires validated wait_secs");
+             let wait_started = Instant::now();
+-            let pending: Vec<_> = items
++            let pending: Vec<_> = resolved
+                 .iter()
+-                .zip(&initial)
+-                .filter(|(_, observed)| {
++                .filter(|resolved| {
+                     wake_on != ObserveJobsWakeOn::AllTerminal
+-                        || observed.result.output["terminal"].as_bool() != Some(true)
++                        || initial
++                            .iter()
++                            .find(|observed| observed.index == resolved.index)
++                            .is_none_or(|observed| {
++                                observed.result.output["terminal"].as_bool() != Some(true)
++                            })
+                 })
+-                .map(|(item, _)| item.clone())
++                .cloned()
+                 .collect();
+             let wait_reason = match self
+                 .wait_for_observed_jobs(
+@@ -969,15 +1083,40 @@ impl ToolRuntime {
+                 Err(error) => return ToolResult::err(error),
+             };
+             let waited_ms = wait_started.elapsed().as_millis() as u64;
+-            let refreshed = self.observe_jobs_pass(&items, tail_lines, auth).await;
++            let mut refreshed = self.observe_jobs_pass(&resolved, tail_lines, auth).await;
++            refreshed.extend(unresolved_observations());
++            refreshed.sort_by_key(|item| item.index);
+             let final_reason = final_wake_reason(&refreshed, wake_on, wait_reason);
+             (refreshed, final_reason, waited_ms)
+         };
+ 
+-        let completed = observed.into_iter().map(batch_item).collect();
++        let mut completed = observed.into_iter().map(batch_item).collect::<Vec<_>>();
++        if let Some(principal_key) = principal_key.as_deref() {
++            for item in &mut completed {
++                if item["success"] != true {
++                    continue;
++                }
++                let Some(job_id) = item.get("job_id").and_then(Value::as_str) else {
++                    continue;
++                };
++                let Some(token) = item
++                    .get("output")
++                    .and_then(|output| output.get("observation_token"))
++                    .and_then(Value::as_str)
++                    .filter(|token| !token.is_empty())
++                else {
++                    continue;
++                };
++                let observation_ref =
++                    self.observation_ref_registry
++                        .mint(principal_key, job_id, token);
++                item["observation_ref"] = json!(observation_ref);
++            }
++        }
++
+         match apply_output_budget(requested_count, completed, wake_reason, waited_ms) {
+             Ok(mut output) => {
+-                add_actionable_batch_continuation(&mut output, &items, tail_lines);
++                add_actionable_batch_continuation(&mut output, &original_items, tail_lines);
+                 ToolResult::ok(output)
+             }
+             Err(error) => ToolResult::err(error),
+@@ -994,6 +1133,7 @@ mod tests {
+         let completed = vec![ObservedJob {
+             index: 0,
+             job_id: "job".into(),
++            observation_ref: None,
+             result: ToolResult::ok(json!({"terminal":true,"changed":true})),
+         }];
+         assert_eq!(
+@@ -1050,6 +1190,7 @@ mod tests {
+         let missing = batch_item(ObservedJob {
+             index: 0,
+             job_id: "job-missing".to_string(),
++            observation_ref: None,
+             result: ToolResult::err("unknown job: job-missing"),
+         });
+         assert_eq!(missing["error_kind"], "unknown_job");
+@@ -1082,6 +1223,7 @@ mod tests {
+         let invalid_token = batch_item(ObservedJob {
+             index: 1,
+             job_id: "job-token".to_string(),
++            observation_ref: None,
+             result: ToolResult::err("invalid after_observation_token"),
+         });
+         assert_eq!(invalid_token["recovery_kind"], "fix_input");
+@@ -1091,6 +1233,7 @@ mod tests {
+         let success = batch_item(ObservedJob {
+             index: 2,
+             job_id: "job-ok".to_string(),
++            observation_ref: None,
+             result: ToolResult::ok(json!({"changed": false})),
+         });
+         assert!(success.get("recovery_kind").is_none());
+@@ -1104,14 +1247,17 @@ mod tests {
+             ObserveJobsItem {
+                 job_id: "job-0".to_string(),
+                 after_observation_token: Some("token-0".to_string()),
++                observation_ref: None,
+             },
+             ObserveJobsItem {
+                 job_id: "job-1".to_string(),
+                 after_observation_token: None,
++                observation_ref: None,
+             },
+             ObserveJobsItem {
+                 job_id: "job-2".to_string(),
+                 after_observation_token: Some("token-2".to_string()),
++                observation_ref: None,
+             },
+         ];
+         let mut output = json!({
+diff --git a/src/tool_runtime/runtime.rs b/src/tool_runtime/runtime.rs
+index c1eddd9..0efb031 100644
+--- a/src/tool_runtime/runtime.rs
++++ b/src/tool_runtime/runtime.rs
+@@ -196,6 +196,12 @@ pub struct ToolRuntime {
+     /// created only when the durable communication database is injected and is
+     /// intentionally empty again after process restart.
+     pub(crate) agent_continuations: Option<crate::agent_wake::AgentContinuationController>,
++    /// Process-local LRU registry of compact observation refs (e.g. `~j4`).
++    /// Each ref pins one exact (job_id, observation_token) pair for a specific
++    /// principal. Intentionally empty after server restart — the model falls back
++    /// to raw job_id + after_observation_token on unknown refs.
++    pub(crate) observation_ref_registry:
++        Arc<webcodex_core::job_observation::ObservationRefRegistry>,
+ }
+ 
+ impl ToolRuntime {
+@@ -255,6 +261,9 @@ impl ToolRuntime {
+             #[cfg(test)]
+             job_terminal_registration_test_hook: None,
+             agent_continuations: None,
++            observation_ref_registry: Arc::new(
++                webcodex_core::job_observation::ObservationRefRegistry::default(),
++            ),
+         }
+     }
+ 
+diff --git a/src/tool_runtime/tests/builtin_coding_workflow.rs b/src/tool_runtime/tests/builtin_coding_workflow.rs
+index 1bc2c3c..524cd0e 100644
+--- a/src/tool_runtime/tests/builtin_coding_workflow.rs
++++ b/src/tool_runtime/tests/builtin_coding_workflow.rs
+@@ -49,7 +49,7 @@ fn builtin_coding_workflow_defaults_are_required_and_bounded() {
+ #[test]
+ fn builtin_coding_workflow_defaults_cover_unnamed_tasks_without_granting_authority() {
+     let workflow = builtin_coding_workflow_projection(Default::default());
+-    assert_eq!(workflow["version"], 15);
++    assert_eq!(workflow["version"], 16);
+     assert_eq!(workflow["authority"], "model_guidance_only");
+     let role_selection = workflow["role_selection"].as_str().unwrap();
+     assert!(role_selection.contains("Ordinary implementation uses default guidance"));
+diff --git a/src/tool_runtime/tests/code_mode.rs b/src/tool_runtime/tests/code_mode.rs
+index cb837f6..061c680 100644
+--- a/src/tool_runtime/tests/code_mode.rs
++++ b/src/tool_runtime/tests/code_mode.rs
+@@ -252,6 +252,7 @@ async fn e2a_cargo_check_handoff_preserves_same_canonical_job_and_sparse_receipt
+             vec![ObserveJobsItem {
+                 job_id: job_id.clone(),
+                 after_observation_token: None,
++                observation_ref: None,
+             }],
+             20,
+             None,
+@@ -289,6 +290,7 @@ async fn e2a_cargo_check_handoff_preserves_same_canonical_job_and_sparse_receipt
+             vec![ObserveJobsItem {
+                 job_id: job_id.clone(),
+                 after_observation_token: None,
++                observation_ref: None,
+             }],
+             20,
+             None,
+@@ -561,10 +563,12 @@ async fn e2a_promise_all_validators_handoff_sequentially_then_jobs_remain_indepe
+                 ObserveJobsItem {
+                     job_id: first_job.clone(),
+                     after_observation_token: None,
++                    observation_ref: None,
+                 },
+                 ObserveJobsItem {
+                     job_id: second_job.clone(),
+                     after_observation_token: None,
++                    observation_ref: None,
+                 },
+             ],
+             20,
+@@ -600,10 +604,12 @@ async fn e2a_promise_all_validators_handoff_sequentially_then_jobs_remain_indepe
+                 ObserveJobsItem {
+                     job_id: first_job.clone(),
+                     after_observation_token: None,
++                    observation_ref: None,
+                 },
+                 ObserveJobsItem {
+                     job_id: second_job.clone(),
+                     after_observation_token: None,
++                    observation_ref: None,
+                 },
+             ],
+             20,
+diff --git a/src/tool_runtime/tests/jobs.rs b/src/tool_runtime/tests/jobs.rs
+index 2bb8f0d..7d23bbc 100644
+--- a/src/tool_runtime/tests/jobs.rs
++++ b/src/tool_runtime/tests/jobs.rs
+@@ -636,6 +636,7 @@ async fn long_run_shell_hands_off_same_job_once_and_status_log_stop_observe_it()
+             vec![ObserveJobsItem {
+                 job_id: job_id.clone(),
+                 after_observation_token: None,
++                observation_ref: None,
+             }],
+             40,
+             None,
+diff --git a/src/tool_runtime/tests/observe_jobs.rs b/src/tool_runtime/tests/observe_jobs.rs
+index 5e897ee..8b5eb39 100644
+--- a/src/tool_runtime/tests/observe_jobs.rs
++++ b/src/tool_runtime/tests/observe_jobs.rs
+@@ -18,6 +18,15 @@ fn item(job_id: &str, token: Option<String>) -> ObserveJobsItem {
+     ObserveJobsItem {
+         job_id: job_id.to_string(),
+         after_observation_token: token,
++        observation_ref: None,
++    }
++}
++
++fn item_ref(observation_ref: &str) -> ObserveJobsItem {
++    ObserveJobsItem {
++        job_id: String::new(),
++        after_observation_token: None,
++        observation_ref: Some(observation_ref.to_string()),
+     }
+ }
+ 
+@@ -392,10 +401,14 @@ fn observe_jobs_schema_catalog_permission_and_audit_are_public_and_token_safe()
+     assert!(spec.input_schema["properties"]["wait_secs"]
+         .get("maximum")
+         .is_none());
+-    assert_eq!(
+-        spec.input_schema["properties"]["items"]["items"]["additionalProperties"],
+-        false
+-    );
++    let selector_branches = spec.input_schema["properties"]["items"]["items"]["oneOf"]
++        .as_array()
++        .expect("observe_jobs selectors must be a closed oneOf");
++    assert_eq!(selector_branches.len(), 2);
++    assert_eq!(selector_branches[0]["required"], json!(["job_id"]));
++    assert_eq!(selector_branches[1]["required"], json!(["observation_ref"]));
++    assert_eq!(selector_branches[0]["additionalProperties"], false);
++    assert_eq!(selector_branches[1]["additionalProperties"], false);
+     let output = &spec.output_schema["properties"]["output"]["anyOf"][0];
+     let sparse_output = &spec.output_schema["properties"]["output"]["anyOf"][1];
+     assert_eq!(
+@@ -415,6 +428,14 @@ fn observe_jobs_schema_catalog_permission_and_audit_are_public_and_token_safe()
+         observation["properties"]["observation_token"]["maxLength"],
+         crate::job_observation::MAX_JOB_OBSERVATION_TOKEN_LEN
+     );
++    assert!(
++        observation["properties"].get("observation_ref").is_none(),
++        "observation_ref belongs to the batch item, not the canonical Job observation body"
++    );
++    assert_eq!(
++        output["properties"]["items"]["items"]["properties"]["observation_ref"]["maxLength"],
++        crate::job_observation::MAX_OBSERVATION_REF_LEN
++    );
+     for required in [
+         "activity",
+         "log_delta_status",
+@@ -436,6 +457,10 @@ fn observe_jobs_schema_catalog_permission_and_audit_are_public_and_token_safe()
+         .iter()
+         .any(|schema| schema["type"] == "null"));
+     let sparse_observation = &sparse_output["properties"]["items"]["items"];
++    assert_eq!(
++        sparse_observation["properties"]["observation_ref"]["maxLength"],
++        crate::job_observation::MAX_OBSERVATION_REF_LEN
++    );
+     for required in [
+         "job_id",
+         "status",
+@@ -491,6 +516,7 @@ fn observe_jobs_schema_catalog_permission_and_audit_are_public_and_token_safe()
+     let summary = call.session_log_arguments();
+     assert_eq!(summary["item_count"], 1);
+     assert_eq!(summary["token_count"], 1);
++    assert_eq!(summary["observation_ref_count"], 0);
+     assert_eq!(summary["job_ids"], json!(["job"]));
+     assert_eq!(summary["tail_lines"], 40);
+     assert_eq!(summary["wait_secs"], 5);
+@@ -505,6 +531,7 @@ fn observe_jobs_schema_catalog_permission_and_audit_are_public_and_token_safe()
+         }),
+     );
+     assert_eq!(raw_summary["token_count"], 1);
++    assert_eq!(raw_summary["observation_ref_count"], 0);
+     assert!(!serde_json::to_string(&raw_summary)
+         .unwrap()
+         .contains(opaque));
+@@ -1036,6 +1063,184 @@ async fn observe_jobs_inaccessible_and_unknown_items_are_indistinguishable() {
+     }
+ }
+ 
++#[tokio::test]
++async fn observe_jobs_compact_ref_roundtrips_and_survives_model_projection() {
++    let runtime = test_runtime();
++    let (job_id, request, auth) =
++        register_and_start_agent_job(&runtime, "observe-ref-roundtrip").await;
++    update_observed_job(
++        &runtime,
++        "observe-ref-roundtrip",
++        &request,
++        "running",
++        Some("first line\n"),
++        Some(process_activity()),
++        false,
++    )
++    .await;
++
++    let first = runtime
++        .observe_jobs_for_auth(
++            vec![item(&job_id, None)],
++            40,
++            None,
++            ObserveJobsWakeOn::Change,
++            Some(&auth),
++        )
++        .await;
++    assert!(first.success, "{first:?}");
++    let first_ref = first.output["items"][0]["observation_ref"]
++        .as_str()
++        .expect("successful observation must mint compact ref")
++        .to_string();
++    assert!(first_ref.starts_with("~j"));
++    assert_eq!(first.output["items"][0]["job_id"], job_id);
++    assert!(first.output["items"][0]["output"]["observation_token"]
++        .as_str()
++        .is_some());
++
++    let projected = compact_projection(&first);
++    assert_eq!(projected.output["items"][0]["observation_ref"], first_ref);
++
++    let second = runtime
++        .observe_jobs_for_auth(
++            vec![item_ref(&first_ref)],
++            40,
++            None,
++            ObserveJobsWakeOn::Change,
++            Some(&auth),
++        )
++        .await;
++    assert!(second.success, "{second:?}");
++    assert_eq!(second.output["items"][0]["success"], true);
++    assert_eq!(second.output["items"][0]["job_id"], job_id);
++    let second_ref = second.output["items"][0]["observation_ref"]
++        .as_str()
++        .expect("follow-up observation must mint a fresh ref");
++    assert_ne!(second_ref, first_ref);
++}
++
++#[tokio::test]
++async fn observe_jobs_rejects_raw_and_ref_alias_of_same_job_after_resolution() {
++    let runtime = test_runtime();
++    let (job_id, request, auth) =
++        register_and_start_agent_job(&runtime, "observe-ref-duplicate").await;
++    update_observed_job(
++        &runtime,
++        "observe-ref-duplicate",
++        &request,
++        "running",
++        None,
++        Some(process_activity()),
++        false,
++    )
++    .await;
++
++    let baseline = runtime
++        .observe_jobs_for_auth(
++            vec![item(&job_id, None)],
++            40,
++            None,
++            ObserveJobsWakeOn::Change,
++            Some(&auth),
++        )
++        .await;
++    assert!(baseline.success, "{baseline:?}");
++    let observation_ref = baseline.output["items"][0]["observation_ref"]
++        .as_str()
++        .expect("baseline compact ref");
++
++    let duplicate = runtime
++        .observe_jobs_for_auth(
++            vec![item(&job_id, None), item_ref(observation_ref)],
++            40,
++            None,
++            ObserveJobsWakeOn::Change,
++            Some(&auth),
++        )
++        .await;
++    assert!(
++        !duplicate.success,
++        "resolved duplicate Job must fail closed"
++    );
++    assert!(duplicate
++        .error
++        .as_deref()
++        .unwrap_or_default()
++        .contains("duplicate"));
++}
++
++#[tokio::test]
++async fn observe_jobs_unknown_ref_is_item_isolated_from_valid_ref() {
++    let runtime = test_runtime();
++    let (job_id, request, auth) =
++        register_and_start_agent_job(&runtime, "observe-ref-isolation").await;
++    update_observed_job(
++        &runtime,
++        "observe-ref-isolation",
++        &request,
++        "running",
++        None,
++        Some(process_activity()),
++        false,
++    )
++    .await;
++
++    let baseline = runtime
++        .observe_jobs_for_auth(
++            vec![item(&job_id, None)],
++            40,
++            None,
++            ObserveJobsWakeOn::Change,
++            Some(&auth),
++        )
++        .await;
++    assert!(baseline.success, "{baseline:?}");
++    let valid_ref = baseline.output["items"][0]["observation_ref"]
++        .as_str()
++        .expect("baseline compact ref")
++        .to_string();
++
++    let result = runtime
++        .observe_jobs_for_auth(
++            vec![item_ref("~j999999999"), item_ref(&valid_ref)],
++            40,
++            Some(55),
++            ObserveJobsWakeOn::AllTerminal,
++            Some(&auth),
++        )
++        .await;
++    assert!(
++        result.success,
++        "one expired ref must not fail the whole batch: {result:?}"
++    );
++    assert_eq!(result.output["requested_count"], 2);
++    assert_eq!(result.output["succeeded_count"], 1);
++    assert_eq!(result.output["failed_count"], 1);
++    assert_eq!(result.output["wait"]["outcome"], "item_error");
++    assert_eq!(result.output["wait"]["waited_ms"], 0);
++
++    let failed = &result.output["items"][0];
++    assert_eq!(failed["success"], false);
++    assert!(failed["job_id"].is_null());
++    assert_eq!(failed["observation_ref"], "~j999999999");
++    assert_eq!(failed["error_kind"], "unknown_observation_ref");
++    assert_eq!(failed["recovery_kind"], "fix_input");
++    assert!(failed.get("suggested_call").is_none());
++
++    let succeeded = &result.output["items"][1];
++    assert_eq!(succeeded["success"], true);
++    assert_eq!(succeeded["job_id"], job_id);
++    assert!(succeeded["observation_ref"].as_str().is_some());
++
++    let schema = super::super::registry::output_schema_for_tool("observe_jobs");
++    let value = serde_json::to_value(&result).unwrap();
++    assert!(
++        super::super::startup_brief::validate_schema_instance_for_test(&value, &schema).is_ok(),
++        "mixed compact-ref result did not satisfy output schema: {value}"
++    );
++}
++
+ #[tokio::test]
+ async fn observe_jobs_mixed_success_result_matches_declared_output_schema_and_enqueues_nothing() {
+     let runtime = test_runtime();
+diff --git a/src/tool_runtime/tests/observe_jobs/summary.rs b/src/tool_runtime/tests/observe_jobs/summary.rs
+index 8841b4e..3ffc166 100644
+--- a/src/tool_runtime/tests/observe_jobs/summary.rs
++++ b/src/tool_runtime/tests/observe_jobs/summary.rs
+@@ -47,6 +47,19 @@ fn validate_result(result: &ToolResult) {
+     .unwrap();
+ }
+ 
++fn without_observation_refs(output: &Value) -> Value {
++    let mut normalized = output.clone();
++    let Some(items) = normalized.get_mut("items").and_then(Value::as_array_mut) else {
++        return normalized;
++    };
++    for item in items {
++        if let Some(item) = item.as_object_mut() {
++            item.remove("observation_ref");
++        }
++    }
++    normalized
++}
++
+ #[test]
+ fn summary_only_is_opt_in_closed_and_audited_without_tokens() {
+     for value in [None, Some(json!(false)), Some(json!(true))] {
+@@ -216,6 +229,27 @@ fn summary_keeps_failure_unknown_zero_tests_and_unproven_evidence_unchanged() {
+     );
+ }
+ 
++#[test]
++fn summary_ref_selector_preserves_original_ref_for_detail_expansion() {
++    let observation = successful_validation("summary-ref-job");
++    let mut result = canonical_batch(vec![canonical_success_item(0, observation)], "immediate", 0);
++    summarize_observe_jobs_result(&mut result, &[item_ref("~j77")], 200);
++
++    let output = &result.output["items"][0]["output"];
++    assert!(output.get("logs_omitted").is_some(), "{output}");
++    let detail = &output["suggested_call"];
++    assert_eq!(detail["tool"], "observe_jobs");
++    assert_eq!(
++        detail["arguments"]["items"][0],
++        json!({"observation_ref": "~j77"})
++    );
++    assert_eq!(detail["arguments"]["summary_only"], false);
++    assert!(detail["arguments"]["items"][0].get("job_id").is_none());
++    ToolCall::from_tool_name("observe_jobs", detail["arguments"].clone()).unwrap();
++    validate_result(&result);
++    validate_result(&compact_projection(&result));
++}
++
+ #[test]
+ fn summary_retains_reset_truncation_and_nonroutine_lines() {
+     let mut observation = successful_validation("reset-summary");
+@@ -384,8 +418,9 @@ async fn summary_runtime_roundtrip_expands_original_logs_without_reexecution() {
+         )
+         .await;
+     assert_eq!(
+-        baseline.output, explicit.output,
+-        "omission must preserve the false path exactly"
++        without_observation_refs(&baseline.output),
++        without_observation_refs(&explicit.output),
++        "omission must preserve the false path exactly apart from refreshed compact refs"
+     );
+     explicit_args["summary_only"] = json!(true);
+     let compact = runtime
+@@ -411,8 +446,9 @@ async fn summary_runtime_roundtrip_expands_original_logs_without_reexecution() {
+         )
+         .await;
+     assert_eq!(
+-        expanded.output, baseline.output,
+-        "expansion must reread the same retained log selection"
++        without_observation_refs(&expanded.output),
++        without_observation_refs(&baseline.output),
++        "expansion must reread the same retained log selection apart from refreshed compact refs"
+     );
+     assert!(
+         probe_patch_agent_request(&runtime, client).await.is_none(),
+diff --git a/src/tool_runtime/tests/script.rs b/src/tool_runtime/tests/script.rs
+index 810de2a..cdd3c99 100644
+--- a/src/tool_runtime/tests/script.rs
++++ b/src/tool_runtime/tests/script.rs
+@@ -627,6 +627,7 @@ async fn run_script_slow_handoff_keeps_typed_payload_ephemeral_and_safe_metadata
+                 items: vec![ObserveJobsItem {
+                     job_id: job_id.to_string(),
+                     after_observation_token: None,
++                    observation_ref: None,
+                 }],
+                 tail_lines: 40,
+                 wait_secs: None,
+diff --git a/src/tool_runtime/tests/validation_handoff.rs b/src/tool_runtime/tests/validation_handoff.rs
+index b2bcc72..0d76bae 100644
+--- a/src/tool_runtime/tests/validation_handoff.rs
++++ b/src/tool_runtime/tests/validation_handoff.rs
+@@ -680,6 +680,7 @@ async fn long_go_test_hands_off_same_job_and_terminal_evidence_is_queryable() {
+             vec![ObserveJobsItem {
+                 job_id: job_id.clone(),
+                 after_observation_token: Some(observation_token.clone()),
++                observation_ref: None,
+             }],
+             40,
+             None,
+@@ -920,6 +921,7 @@ async fn default_cargo_check_handoff_preserves_same_execution_through_terminal()
+             vec![ObserveJobsItem {
+                 job_id: job_id.clone(),
+                 after_observation_token: Some(observation_token.clone()),
++                observation_ref: None,
+             }],
+             40,
+             None,
+@@ -1204,6 +1206,7 @@ async fn long_cargo_test_hands_off_to_queryable_job() {
+             vec![ObserveJobsItem {
+                 job_id: job_id.clone(),
+                 after_observation_token: Some(observation_token.clone()),
++                observation_ref: None,
+             }],
+             40,
+             None,
+@@ -1251,6 +1254,7 @@ async fn long_cargo_test_hands_off_to_queryable_job() {
+             vec![ObserveJobsItem {
+                 job_id,
+                 after_observation_token: Some(observation_token),
++                observation_ref: None,
+             }],
+             200,
+             None,
+@@ -1642,6 +1646,7 @@ async fn e3_cargo_test_lib_handoff_arms_terminal_attention_without_polling() {
+                 items: vec![ObserveJobsItem {
+                     job_id: job_id.clone(),
+                     after_observation_token: None,
++                    observation_ref: None,
+                 }],
+                 tail_lines: 40,
+                 wait_secs: None,
+diff --git a/src/tool_runtime/tests/work_result/frozen_changes.rs b/src/tool_runtime/tests/work_result/frozen_changes.rs
+index e5da7d0..57006b4 100644
+--- a/src/tool_runtime/tests/work_result/frozen_changes.rs
++++ b/src/tool_runtime/tests/work_result/frozen_changes.rs
+@@ -718,6 +718,58 @@ async fn committed_final_tree_is_presentable_even_when_worktree_is_clean() {
+     );
+ }
+ 
++#[tokio::test]
++async fn final_changes_seal_survives_model_summary_tail_truncation() {
++    let tmp = tempfile::tempdir().unwrap();
++    init_git_repo(tmp.path());
++    commit_file(tmp.path(), "README.md", "base\n", "base");
++    let baseline = git(tmp.path(), &["rev-parse", "HEAD^{tree}"]);
++    let runtime = test_runtime();
++    let auth = auth_context(None, true);
++    let client_id = "changes-long-attempt";
++    let project =
++        register_runner_project_at_path_with_auth(&runtime, client_id, "demo", tmp.path(), &auth)
++            .await;
++    let session = start_changes_session(&runtime, &auth, &project, baseline);
++    record_first_class_edit(&runtime, &session.session_id, &project, "README.md");
++    fs::write(tmp.path().join("README.md"), "long task final state\n").unwrap();
++
++    for index in 0..110 {
++        let start = runtime.sessions.record_tool_call_started(
++            Some(&session.session_id),
++            SessionTransport::Mcp,
++            "read_files",
++            &json!({"project": project, "items": [{"path": format!("src/{index}.rs")}]}),
++            crate::tool_runtime::sessions::session_tool_contract("read_files"),
++        );
++        runtime
++            .sessions
++            .record_tool_call_finished(start, true, &json!({"items": []}), None, None);
++    }
++    let truncated = runtime
++        .sessions
++        .summary(&session.session_id, Some(usize::MAX))
++        .unwrap();
++    assert!(truncated.events_truncated);
++    assert!(truncated
++        .events
++        .iter()
++        .all(|event| event.kind != "task_instruction"));
++    assert!(presentation_needed(&runtime, client_id, &project, truncated).await);
++
++    let sealed =
++        seal_successful_closeout(&runtime, client_id, &project, &session.session_id, &auth).await;
++    assert!(
++        sealed.is_some(),
++        "long attempts must retain closeout identity beyond the model event tail"
++    );
++    let work = present(&runtime, client_id, &project, &session.session_id, &auth).await;
++    assert!(work.success, "{:?}", work.error);
++    assert!(work.output["work_result"]["final_changes"]["snapshot_id"]
++        .as_str()
++        .is_some());
++}
++
+ #[tokio::test]
+ async fn shell_only_is_ineligible_and_reverted_first_class_edit_has_no_presentation() {
+     let tmp = tempfile::tempdir().unwrap();
