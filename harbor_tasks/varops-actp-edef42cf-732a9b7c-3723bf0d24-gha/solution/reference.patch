@@ -1,0 +1,469 @@
+diff --git a/docs/relay.md b/docs/relay.md
+index 69aea2c..0a4baf2 100644
+--- a/docs/relay.md
++++ b/docs/relay.md
+@@ -197,13 +197,15 @@ server:
+ 
+ There are no `tokens` in org mode (a config with both is refused), and no tunnel. A program that runs the server with an `org` section and no verifier fails to start; a reload that would turn org mode on without one is refused and the old config kept.
+ 
+-A verifier has 10 s. If it times out, or says the issuer cannot be asked just now, the caller gets `503 auth_unavailable` with `Retry-After`, not a refusal, so a bridge keeps trying and its session survives a short outage of the identity service.
++A verifier has 10 s. If it times out, or says the issuer cannot be asked just now, the caller gets `503 auth_unavailable` with `Retry-After` on any route, not a refusal. A bridge reconnecting to an open session keeps trying, so the session survives a short outage of the identity service; a bridge that is just starting reports the error. The server logs these at `warn`, once a minute. A verifier must not block (the time limit covers its future only), and one that asks its issuer online should cache or limit, since anyone who can reach the machine can present papers.
++
++In relay mode the machine also compares `org.machine` with the address the relay knows it by. While they differ, every caller is refused (`org_machine_mismatch`, logged at `warn`): a config copied from another machine must not accept papers meant for that machine.
+ 
+ A caller id must be 1 to 256 characters of letters, digits and `.`, `_`, `-`, `@`, `+`, `:`, `=`; papers naming anything else are refused.
+ 
+ A caller sends its papers as the bearer token (`Authorization: Bearer <papers>`), in whatever encoding the verifier reads; papers over 32 KB are refused. The caller then gets `access`, under the name `papers:<caller id>`. Only the same person can resume a link, and link limits count per person. Papers are checked on every request, so a dropped connection is resumed with fresh papers: the bridge library takes a `token_source` that fetches them before each connection. As with revoked tokens, a connection already open runs until it closes. Revoking someone stops their new connections and resumes as soon as the verifier sees it: at once if it asks the issuer each time, when the papers expire if it only checks signatures.
+ 
+-Links belong to a person, but the agent's sessions do not: everyone who gets in with the same `access` can list, load, continue or delete the sessions on that machine, as with a shared token. Give each group of callers that must not see each other's work its own machine or workspace.
++Links belong to a person, but the agent's sessions do not: everyone who gets in with the same `access` can list, load, continue or delete the sessions on that machine, as with a shared token. Callers who must not see each other's work need separate machines.
+ 
+ The machine's audit log records `auth_refused` with the reason and the caller for papers that are genuine but do not let the caller in: `papers_other_machine`, `papers_no_grant`, or a verifier's own code when it names the caller (the test verifier's `papers_expired`). Papers nobody vouches for (`papers_malformed`, a bad signature, an issuer that cannot be asked, `no_papers_verifier`) are refused without an audit line, as unknown tokens are, so they cannot fill the log. The same person refused for the same reason is written once a minute, with `repeats` counting the ones left out. `link_opened` names the caller as `papers:<caller id>`. Token names starting with `papers:` are reserved, and an empty `org:` section is an error, not a quiet return to tokens.
+ 
+diff --git a/rust/crates/actp-relay/tests/common/mod.rs b/rust/crates/actp-relay/tests/common/mod.rs
+index 193123d..ca7a739 100644
+--- a/rust/crates/actp-relay/tests/common/mod.rs
++++ b/rust/crates/actp-relay/tests/common/mod.rs
+@@ -351,7 +351,7 @@ pub async fn start_laptop_full(
+     let root = scratch(name);
+     std::fs::create_dir_all(root.join("site")).unwrap();
+     let yaml = format!(
+-        "server:\n  name: {name}\n  idle_close: 1s\n  log_dir: {}\n  state_dir: {}\n  tokens_file: {}\n  relay:\n    url: wss://localhost:{relay_port}\n    cert: {}\n    key: {}\n    ca: {}\n  workspaces:\n    - name: site\n      path: {}\n  agents:\n    - id: test\n      command: {}\n      env:\n        ACTP_TESTAGENT_STORE: {}\n{auth}",
++        "server:\n  name: {name}\n  idle_close: 5s\n  log_dir: {}\n  state_dir: {}\n  tokens_file: {}\n  relay:\n    url: wss://localhost:{relay_port}\n    cert: {}\n    key: {}\n    ca: {}\n  workspaces:\n    - name: site\n      path: {}\n  agents:\n    - id: test\n      command: {}\n      env:\n        ACTP_TESTAGENT_STORE: {}\n{auth}",
+         yaml_path(&root.join("logs")),
+         yaml_path(&root.join("state")),
+         yaml_path(&root.join("tokens.yaml")),
+diff --git a/rust/crates/actp-relay/tests/org.rs b/rust/crates/actp-relay/tests/org.rs
+index 4b0c87a..2a8f1a1 100644
+--- a/rust/crates/actp-relay/tests/org.rs
++++ b/rust/crates/actp-relay/tests/org.rs
+@@ -241,6 +241,22 @@ async fn wrong_expired_and_ungranted_papers_are_refused() {
+             assert_eq!((last.0.as_str(), last.1.as_str()), (*want, *who), "{what}");
+         }
+     }
++    // The same person refused for the same reason again: written once a minute.
++    let other = papers(&v, "dave", "laptop-b");
++    let before = refusals(&a).len();
++    for _ in 0..3 {
++        let (status, _) = request(
++            &pki,
++            env.port,
++            "GET",
++            "/m/laptop-a/api/v1/info",
++            &other,
++            None,
++        )
++        .await;
++        assert_eq!(status, 401);
++    }
++    assert_eq!(refusals(&a).len(), before);
+     // Nothing unverified is recorded as a person.
+     assert!(refusals(&a).iter().all(|(_, p)| p != "mallory"));
+ 
+@@ -273,6 +289,37 @@ async fn wrong_expired_and_ungranted_papers_are_refused() {
+     assert_eq!(refusals(&a).len(), before);
+ }
+ 
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn a_machine_configured_for_another_name_takes_no_papers() {
++    let dir = scratch("org-mismatch");
++    let pki = Pki::new(&dir);
++    let env = start_relay(&pki, &dir).await;
++    let v = Arc::new(SharedSecret::new(b"org secret"));
++    // laptop-a's certificate, but a config copied from laptop-x.
++    let mut a = start_laptop_verified(
++        &pki,
++        "laptop-a",
++        env.port,
++        pki.device("laptop-a", None),
++        &org_block("laptop-x"),
++        Some(v.clone()),
++    )
++    .await;
++    a.wait_connected().await;
++    for machine in ["laptop-x", "laptop-a"] {
++        let (status, _) = request(
++            &pki,
++            env.port,
++            "GET",
++            "/m/laptop-a/api/v1/info",
++            &papers(&v, "dave", machine),
++            None,
++        )
++        .await;
++        assert_eq!(status, 401, "papers for {machine}");
++    }
++}
++
+ #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+ async fn a_session_resumes_with_fresh_papers_after_a_drop() {
+     let dir = scratch("org-resume");
+@@ -282,17 +329,20 @@ async fn a_session_resumes_with_fresh_papers_after_a_drop() {
+     let a = org_laptop(&pki, "laptop-a", env.port, &v).await;
+     let proxy = Proxy::start(env.port).await;
+     let issued = Arc::new(Mutex::new(0u32));
++    let started = std::time::Instant::now();
+     let (v2, i2) = (v.clone(), issued.clone());
+     let mut caller = Caller::start_with(&pki, proxy.port, "laptop-a", move |o| {
+         o.give_up_after = Duration::from_secs(10);
+         o.token_source = Some(Arc::new(move || {
+-            *i2.lock().unwrap() += 1;
+-            // Papers that expire in two seconds.
++            let mut n = i2.lock().unwrap();
++            *n += 1;
++            // The first papers expire in five seconds; later ones last.
++            let ttl = if *n == 1 { 5 } else { 60 };
+             let p = v2.issue(
+                 "dave",
+                 "laptop-a",
+                 json!({ GRANT: true }),
+-                Duration::from_secs(2),
++                Duration::from_secs(ttl),
+             );
+             Box::pin(async move { Ok(p) })
+         }));
+@@ -308,7 +358,7 @@ async fn a_session_resumes_with_fresh_papers_after_a_drop() {
+ 
+     // The first papers expire, then the connection drops while the issuer
+     // cannot be asked: the bridge keeps trying instead of giving up.
+-    tokio::time::sleep(Duration::from_millis(3100)).await;
++    tokio::time::sleep(Duration::from_secs(7).saturating_sub(started.elapsed())).await;
+     v.unavailable.store(true, Ordering::SeqCst);
+     proxy.drop_all();
+     tokio::time::sleep(Duration::from_millis(1500)).await;
+diff --git a/rust/crates/actp-server/src/config.rs b/rust/crates/actp-server/src/config.rs
+index 363a707..3004fb5 100644
+--- a/rust/crates/actp-server/src/config.rs
++++ b/rust/crates/actp-server/src/config.rs
+@@ -1426,7 +1426,12 @@ remotes:
+ 
+     #[test]
+     fn org_mode() {
+-        let base = "server:\n  workspaces:\n    - name: it\n      path: /it\n  agents:\n    - id: a\n      command: x\n  org:\n    machine: C02XK1\n    require_grant: machines.operate\n    access:\n      agents: [a]\n      workspaces: [it]\n      default_workspace: it\n";
++        let base = &"server:\n  workspaces:\n    - name: it\n      path: WORKSPACE\n  agents:\n    - id: a\n      command: x\n  org:\n    machine: C02XK1\n    require_grant: machines.operate\n    access:\n      agents: [a]\n      workspaces: [it]\n      default_workspace: it\n"
++            .replace(
++                "WORKSPACE",
++                &format!("{:?}", std::env::temp_dir().to_string_lossy()),
++            );
++        let base = base.as_str();
+         let c = Config::parse(base).unwrap();
+         c.validate().unwrap();
+         let o = c.server.unwrap().org.unwrap();
+diff --git a/rust/crates/actp-server/src/org.rs b/rust/crates/actp-server/src/org.rs
+index 108320a..088dead 100644
+--- a/rust/crates/actp-server/src/org.rs
++++ b/rust/crates/actp-server/src/org.rs
+@@ -41,6 +41,11 @@ pub type VerifyFuture<'a> = Pin<Box<dyn Future<Output = Result<Caller, Refused>>
+ /// Checks papers against their issuer. `machine` is this machine's address;
+ /// a verifier for an issuer that binds papers to a machine checks it too.
+ ///
++/// `verify` must return its future at once and do the work inside it, without
++/// blocking: the time limit covers the future only. A verifier that asks its
++/// issuer online should cache answers or limit its requests, since anyone who
++/// can reach the machine can present papers.
++///
+ /// Refuse on anything doubtful: a bad signature, expired papers, an issuer
+ /// that cannot be asked whether the papers still hold. Refusal codes are
+ /// written to the audit log, so they must not carry the papers themselves.
+@@ -75,6 +80,7 @@ pub async fn authenticate(
+     verifier: Option<&dyn PapersVerifier>,
+     org: &Org,
+     papers: &str,
++    timeout: std::time::Duration,
+ ) -> Result<Token, Refused> {
+     let Some(verifier) = verifier else {
+         return Err(Refused::new("no_papers_verifier"));
+@@ -87,18 +93,17 @@ pub async fn authenticate(
+     if papers.is_empty() || papers.len() > MAX_PAPERS {
+         return Err(Refused::new("papers_malformed"));
+     }
+-    let caller =
+-        match tokio::time::timeout(VERIFY_TIMEOUT, verifier.verify(papers, &org.machine)).await {
+-            Err(_) => return Err(Refused::temporary("verifier_timeout")),
+-            Ok(Err(mut r)) => {
+-                // The verifier's word about who it was, only if fit to log.
+-                if r.principal.as_deref().is_some_and(|p| !valid_caller_id(p)) {
+-                    r.principal = None;
+-                }
+-                return Err(r);
++    let caller = match tokio::time::timeout(timeout, verifier.verify(papers, &org.machine)).await {
++        Err(_) => return Err(Refused::temporary("verifier_timeout")),
++        Ok(Err(mut r)) => {
++            // The verifier's word about who it was, only if fit to log.
++            if r.principal.as_deref().is_some_and(|p| !valid_caller_id(p)) {
++                r.principal = None;
+             }
+-            Ok(Ok(c)) => c,
+-        };
++            return Err(r);
++        }
++        Ok(Ok(c)) => c,
++    };
+     if !valid_caller_id(&caller.id) {
+         return Err(Refused::new("papers_malformed"));
+     }
+@@ -255,6 +260,8 @@ mod tests {
+ 
+     use serde_json::json;
+ 
++    use std::sync::Arc;
++
+     use super::testing::SharedSecret;
+     use super::*;
+ 
+@@ -271,7 +278,83 @@ mod tests {
+     }
+ 
+     async fn check(v: &SharedSecret, papers: &str) -> Result<Token, Refused> {
+-        authenticate(Some(v), &org(), papers).await
++        authenticate(Some(v), &org(), papers, VERIFY_TIMEOUT).await
++    }
++
++    fn org_config(dir: &std::path::Path) -> crate::config::Server {
++        let yaml = format!(
++            "server:\n  log_dir: '{d}/logs'\n  state_dir: '{d}/state'\n  tokens_file: '{d}/tokens.yaml'\n  workspaces:\n    - name: it\n      path: '{d}'\n  agents:\n    - id: a\n      command: x\n  org:\n    machine: laptop-a\n    require_grant: machines.operate\n    access:\n      agents: [a]\n",
++            d = dir.display()
++        );
++        let c = crate::config::Config::parse(&yaml).unwrap();
++        c.validate().unwrap();
++        c.server.unwrap()
++    }
++
++    #[tokio::test]
++    async fn org_mode_needs_a_verifier_at_start_and_on_reload() {
++        let dir = std::env::temp_dir().join(format!("actp-org-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let opts = || crate::Options {
++            base_env: Some(Vec::new()),
++            read_only: true,
++            ..Default::default()
++        };
++        let sc = org_config(&dir);
++        assert!(crate::Server::new(sc.clone(), opts()).await.is_err());
++
++        // A server in token mode, reloaded into org mode without a verifier,
++        // keeps its old config.
++        let mut tokens = sc.clone();
++        tokens.org = None;
++        let srv = crate::Server::new(tokens, opts()).await.unwrap();
++        srv.reload(sc.clone());
++        assert!(srv.config().org.is_none());
++
++        // With a verifier it starts, and refuses papers while the relay
++        // knows it by another name.
++        let v = Arc::new(SharedSecret::new(b"k"));
++        let srv = crate::Server::new(
++            sc,
++            crate::Options {
++                papers_verifier: Some(v.clone()),
++                ..opts()
++            },
++        )
++        .await
++        .unwrap();
++        let p = v.issue(
++            "dave",
++            "laptop-a",
++            json!({"machines.operate": true}),
++            Duration::from_secs(60),
++        );
++        assert!(srv.authenticate(&p).await.is_ok());
++        srv.set_relay_machine("laptop-b");
++        assert_eq!(
++            srv.authenticate(&p).await.unwrap_err().code,
++            "org_machine_mismatch"
++        );
++        srv.set_relay_machine("laptop-a");
++        assert!(srv.authenticate(&p).await.is_ok());
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    /// A verifier that never answers.
++    struct Hangs;
++
++    impl PapersVerifier for Hangs {
++        fn verify<'a>(&'a self, _: &'a str, _: &'a str) -> VerifyFuture<'a> {
++            Box::pin(std::future::pending())
++        }
++    }
++
++    #[tokio::test]
++    async fn a_verifier_that_hangs_is_a_temporary_refusal() {
++        let r = authenticate(Some(&Hangs), &org(), "papers", Duration::from_millis(50))
++            .await
++            .unwrap_err();
++        assert_eq!((r.code, r.temporary), ("verifier_timeout", true));
+     }
+ 
+     #[tokio::test]
+@@ -377,7 +460,10 @@ mod tests {
+         let r = check(&v, &ok).await.unwrap_err();
+         assert_eq!((r.code, r.temporary), ("issuer_unavailable", true));
+         assert_eq!(
+-            authenticate(None, &org(), &ok).await.unwrap_err().code,
++            authenticate(None, &org(), &ok, VERIFY_TIMEOUT)
++                .await
++                .unwrap_err()
++                .code,
+             "no_papers_verifier"
+         );
+     }
+diff --git a/rust/crates/actp-server/src/relay.rs b/rust/crates/actp-server/src/relay.rs
+index f8bf78d..cb3a51f 100644
+--- a/rust/crates/actp-server/src/relay.rs
++++ b/rust/crates/actp-server/src/relay.rs
+@@ -314,9 +314,10 @@ async fn run_control(
+                 }
+                 hello = true;
+                 tracing::info!(machine = %machine, stopped, "the relay knows this machine");
++                server.set_relay_machine(&machine);
+                 if let Some(org) = &server.config().org {
+                     if org.machine != machine {
+-                        tracing::error!(relay_says = %machine, configured = %org.machine, "the relay knows this machine by another address than org machine: papers for it will be refused");
++                        tracing::error!(relay_says = %machine, configured = %org.machine, "the relay knows this machine by another address than org machine: all papers are refused until they agree");
+                     }
+                 }
+                 server.set_org_stopped(stopped).await;
+diff --git a/rust/crates/actp-server/src/server.rs b/rust/crates/actp-server/src/server.rs
+index d326bea..6c0d1d3 100644
+--- a/rust/crates/actp-server/src/server.rs
++++ b/rust/crates/actp-server/src/server.rs
+@@ -47,6 +47,8 @@ pub struct Options {
+     /// Checks callers' papers against their issuer in org mode
+     /// (`server.org`). Org mode needs one; nobody gets in without it.
+     pub papers_verifier: Option<Arc<dyn crate::org::PapersVerifier>>,
++    /// How long the papers verifier may take (10 s).
++    pub verify_timeout: Duration,
+ }
+ 
+ impl Default for Options {
+@@ -64,6 +66,7 @@ impl Default for Options {
+             max_held_bytes: 8 << 20,
+             authenticator: Arc::new(ConfigTokens),
+             papers_verifier: None,
++            verify_timeout: crate::org::VERIFY_TIMEOUT,
+         }
+     }
+ }
+@@ -104,6 +107,8 @@ pub(crate) struct Inner {
+     org_stopped: AtomicBool,
+     /// Org mode: when each (person, refusal) was last written, and repeats since.
+     refusals: Mutex<RefusalLog>,
++    /// Relay mode: the address the relay knows this machine by.
++    relay_machine: Mutex<Option<String>>,
+ }
+ 
+ /// A running server. Cheap to clone.
+@@ -251,6 +256,7 @@ impl Server {
+                 pids_closed: Mutex::new(false),
+                 org_stopped: AtomicBool::new(false),
+                 refusals: Mutex::new(HashMap::new()),
++                relay_machine: Mutex::new(None),
+                 opts,
+             }),
+         };
+@@ -335,9 +341,24 @@ impl Server {
+     pub async fn authenticate(&self, presented: &str) -> Result<Token, crate::auth::Refused> {
+         let cfg = self.config();
+         let res = match &cfg.org {
++            // The relay knows this machine by another name than the papers
++            // must carry: a misconfigured machine (a copied config, say)
++            // would otherwise take papers meant for another one.
++            Some(org)
++                if lock(&self.inner.relay_machine)
++                    .as_deref()
++                    .is_some_and(|m| m != org.machine) =>
++            {
++                Err(crate::auth::Refused::new("org_machine_mismatch"))
++            }
+             Some(org) => {
+-                crate::org::authenticate(self.inner.opts.papers_verifier.as_deref(), org, presented)
+-                    .await
++                crate::org::authenticate(
++                    self.inner.opts.papers_verifier.as_deref(),
++                    org,
++                    presented,
++                    self.inner.opts.verify_timeout,
++                )
++                .await
+             }
+             None => {
+                 self.inner
+@@ -352,7 +373,13 @@ impl Server {
+             // audited: they name a person. Junk costs a caller nothing, so
+             // it is not written, like an unknown token. A person's refusals
+             // are written once a minute per reason, with a count of repeats.
+-            if let Some(principal) = &r.principal {
++            // A principal unfit for the log (from a custom authenticator) is
++            // treated as no principal.
++            let principal = r
++                .principal
++                .as_ref()
++                .filter(|p| crate::org::valid_caller_id(p));
++            if let Some(principal) = principal {
+                 if let Some(repeats) = self.refusal_due(principal, r.code) {
+                     tracing::info!(reason = r.code, principal = %principal, "papers refused");
+                     self.inner.audit.event(
+@@ -367,6 +394,13 @@ impl Server {
+                         ],
+                     );
+                 }
++            } else if r.temporary || r.code == "org_machine_mismatch" {
++                // An identity service that cannot be asked, or a machine
++                // that is misconfigured, refuses everyone: say so, once a
++                // minute.
++                if let Some(repeats) = self.refusal_due("", r.code) {
++                    tracing::warn!(reason = r.code, repeats, "callers cannot be checked");
++                }
+             } else if r.code != crate::auth::INVALID_TOKEN {
+                 tracing::debug!(reason = r.code, "credentials refused");
+             }
+@@ -460,6 +494,12 @@ impl Server {
+         true
+     }
+ 
++    /// Relay mode: records the address the relay knows this machine by. In
++    /// org mode, papers are refused while it differs from `org.machine`.
++    pub fn set_relay_machine(&self, machine: &str) {
++        *lock(&self.inner.relay_machine) = Some(machine.to_string());
++    }
++
+     /// Whether the org-wide stop is on.
+     pub fn org_stopped(&self) -> bool {
+         self.inner.org_stopped.load(Ordering::SeqCst)
+diff --git a/rust/crates/actp/tests/org_serve.rs b/rust/crates/actp/tests/org_serve.rs
+new file mode 100644
+index 0000000..e144a45
+--- /dev/null
++++ b/rust/crates/actp/tests/org_serve.rs
+@@ -0,0 +1,30 @@
++//! `actp serve` has no papers verifier, so it refuses org mode.
++
++use std::process::Command;
++
++#[test]
++fn actp_serve_refuses_org_mode() {
++    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
++        .join(format!("org-serve-{}", std::process::id()));
++    std::fs::create_dir_all(&dir).unwrap();
++    let cfg = dir.join("actp.yaml");
++    let d = dir.to_string_lossy().replace('\\', "/");
++    std::fs::write(
++        &cfg,
++        format!(
++            "server:\n  log_dir: '{d}/logs'\n  state_dir: '{d}/state'\n  tokens_file: '{d}/tokens.yaml'\n  workspaces:\n    - name: it\n      path: '{d}'\n  agents:\n    - id: a\n      command: x\n  org:\n    machine: laptop-a\n    require_grant: machines.operate\n    access:\n      agents: [a]\n"
++        ),
++    )
++    .unwrap();
++    let out = Command::new(env!("CARGO_BIN_EXE_actp"))
++        .args(["serve", "--config"])
++        .arg(&cfg)
++        .env("HOME", &dir)
++        .env("USERPROFILE", &dir)
++        .output()
++        .unwrap();
++    assert_eq!(out.status.code(), Some(1));
++    let err = String::from_utf8_lossy(&out.stderr);
++    assert!(err.contains("org mode needs a papers verifier"), "{err}");
++    let _ = std::fs::remove_dir_all(&dir);
++}
