@@ -2965,6 +2965,8 @@ def _rank_discovered_repos(repos_list):
                     if pushed and pushed < cutoff_120d:
                         continue
                     stars = int(md.get("stargazers_count") or 0)
+                    if stars < effective_min_stars(repo):
+                        continue
                     has_000_gene = bool(_CLEAN_000_LOOKALIKE_META_RE.search(meta_blob))
                     if fast_only:
                         if lang in fast_core_langs and has_000_gene:

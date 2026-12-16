@@ -63,7 +63,7 @@ def is_miner_scannable_fast_repo(full_name: str, md: dict) -> bool:
         return False
     stars = int(md.get("stargazers_count") or 0)
     sz = int(md.get("size") or 0)
-    if stars < 5 or sz < 100 or sz > 200000:
+    if stars < 200 or sz < 100 or sz > 350000:
         return False
     lang_raw = str(md.get("language") or "").strip()
     if lang_raw not in ALLOWED_FAST_CI_LANGS:
@@ -129,128 +129,54 @@ def _fine_ge500_star_buckets() -> list[str]:
     return buckets
 
 
-def _gold_80_499_lang_queries(pushed_cutoff: str) -> list[tuple[str, str, str, int]]:
-    """Phase 0-DEEP: Untapped 1-star per-language deep pages + secondary fast ecosystems + created-date sort (~120,000+ unseen fast repos!)."""
-    queries: list[tuple[str, str, str, int]] = []
-    # A) Secondary scannable fast languages NEVER queried by language before (Vue, Svelte, Astro, Elixir, Shell, Clojure, Lua, Julia) across 15..5000*!
-    extra_langs = ["Vue", "Elixir", "Shell", "Svelte", "Astro", "Clojure", "Lua", "Julia"]
-    extra_buckets = ["200..5000", "80..199", "40..79", "20..39", "10..19"]
-    for pg in (1, 2, 3, 4, 5):
-        for st in extra_buckets:
-            for lg in extra_langs:
-                q = f'language:"{lg}" stars:{st} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
-                queries.append((q, "updated", "desc", pg))
-    # B) Dense 5-star deep pages 4..10 across 124..25* for Python/TypeScript/JavaScript + 10-star pg 3..8 for Go/PHP/Ruby
-    for pg in (4, 5, 6, 7, 8, 9, 10):
-        cur = 124
-        while cur >= 25:
-            lo = max(25, cur - 4)
-            for lg in ("Python", "TypeScript", "JavaScript"):
-                q = f'language:"{lg}" stars:{lo}..{cur} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
-                queries.append((q, "updated", "desc", pg))
-            cur = lo - 1
-    for pg in (3, 4, 5, 6, 7):
-        cur = 129
-        while cur >= 25:
-            lo = max(25, cur - 9)
-            for lg in ("Go", "PHP", "Ruby"):
-                q = f'language:"{lg}" stars:{lo}..{cur} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
-                queries.append((q, "updated", "desc", pg))
-            cur = lo - 1
-    # B2) Untapped 24 down to 10* per fast language (2-star slices, pages 1..6 -> ~65,000+ fresh repos!)
-    for pg in (1, 2, 3, 4, 5, 6):
-        cur = 24
-        while cur >= 10:
-            lo = max(10, cur - 1)
-            for lg in FAST_LANGS:
-                q = f'language:"{lg}" stars:{lo}..{cur} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
-                queries.append((q, "updated", "desc", pg))
-            cur = lo - 1
-    # C) Deep pages 6..10 of 80..499* per fast language + sort="updated" asc
-    for pg in (6, 7, 8, 9, 10):
-        cur = 499
-        while cur >= 80:
-            lo = max(80, cur - 14)
-            for lg in FAST_LANGS:
-                q = f'language:"{lg}" stars:{lo}..{cur} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
-                queries.append((q, "updated", "desc", pg))
-            cur = lo - 1
-    return queries
-
-
-def _orthogonal_infinite_fast_queries(pushed_cutoff: str) -> list[tuple[str, str, str, int]]:
-    """Orthogonal (language x stars x created_band x size_band) partition: zero 1000-item GitHub Search truncation (~250,000+ unseen active 90d fast repos!)."""
-    queries: list[tuple[str, str, str, int]] = []
-    created_bands = [
-        "created:>=2026-04-01",
-        "created:2025-09-01..2026-03-31",
-        "created:2025-01-01..2025-08-31",
-        "created:2024-01-01..2024-12-31",
-        "created:2022-01-01..2023-12-31",
-        "created:<2022-01-01",
-    ]
-    size_bands = ["size:250..2500", "size:2501..18000", "size:100..249", "size:18001..180000"]
-    star_bands = [
-        "10..14", "15..21", "22..34", "35..59", "60..119", "120..499", "500..3000", "7..9", "5..6",
-    ]
-    for pg in (1, 2, 3, 4, 5):
-        for st in star_bands:
-            for cb in created_bands:
-                for sb_sz in size_bands:
-                    for lg in FAST_LANGS:
-                        q = f'language:"{lg}" stars:{st} {cb} {sb_sz} fork:false archived:false is:public pushed:>={pushed_cutoff}'
-                        queries.append((q, "updated", "desc", pg))
-    return queries
-
-
-def _pushed_subwindow_gold_queries() -> list[tuple[str, str, str, int]]:
-    """Phase 0-PUSHED-WEEKS: 6-day pushed:start..end subwindows across 8..90 days ago (80-99% unseen high-CI 10..5000* fast repos!)."""
+def _ge200_pushed_subwindow_queries() -> list[tuple[str, str, str, int]]:
+    """Phase 0-GE200-PUSHED-WEEKS: 6-day pushed:start..end subwindows across 0..90d strictly for >=200* fast repos (~70-90% unseen!)."""
     queries: list[tuple[str, str, str, int]] = []
     today = datetime.now(timezone.utc).date()
     pushed_windows: list[str] = []
-    end_d = today - timedelta(days=7)
+    end_d = today
     floor_d = today - timedelta(days=89)
     while end_d >= floor_d:
         start_d = max(floor_d, end_d - timedelta(days=5))
         pushed_windows.append(f"pushed:{start_d.isoformat()}..{end_d.isoformat()}")
         end_d = start_d - timedelta(days=1)
-    star_bands = ["60..499", "30..59", "18..29", "10..17", "500..5000"]
+    star_bands = ["200..349", "350..699", "700..2499", "2500..350000"]
+    extra_langs = ["Vue", "Elixir", "Shell", "Svelte", "Astro", "Clojure", "Lua", "Julia"]
     for pg in (1, 2, 3, 4, 5, 6):
-        for st in star_bands:
-            for pw in pushed_windows:
+        for pw in pushed_windows:
+            for st in star_bands:
                 for lg in FAST_LANGS:
-                    q = f'language:"{lg}" stars:{st} size:120..180000 fork:false archived:false is:public {pw}'
+                    q = f'language:"{lg}" stars:{st} size:100..350000 fork:false archived:false is:public {pw}'
+                    queries.append((q, "updated", "desc", pg))
+        if pg <= 3:
+            for pw in pushed_windows:
+                for lg in extra_langs:
+                    q = f'language:"{lg}" stars:200..350000 size:100..350000 fork:false archived:false is:public {pw}'
                     queries.append((q, "updated", "desc", pg))
     return queries
 
 
-def _recent_7d_and_5to9_gold_queries() -> list[tuple[str, str, str, int]]:
-    """Phase 0-ULTRA-FRESH: Active 90d 5..9* fast repos FIRST (100% unseen ~115,000+ repos!), then >=10* deep orthogonal slices."""
+def _ge200_orthogonal_queries(pushed_cutoff: str) -> list[tuple[str, str, str, int]]:
+    """Phase 1-GE200-ORTHOGONAL: Fine >=200* star bands x created x size x fast language (zero 1000-item truncation!)."""
     queries: list[tuple[str, str, str, int]] = []
-    today = datetime.now(timezone.utc).date()
-    cut_30d = (today - timedelta(days=30)).isoformat()
-    cut_90d = (today - timedelta(days=90)).isoformat()
     created_bands = [
-        "created:>=2026-04-01",
-        "created:2025-07-01..2026-03-31",
+        "created:>=2025-07-01",
         "created:2024-01-01..2025-06-30",
-        "created:<2024-01-01",
+        "created:2022-01-01..2023-12-31",
+        "created:2019-01-01..2021-12-31",
+        "created:<2019-01-01",
     ]
-    size_bands = ["size:250..3500", "size:3501..25000", "size:150..249", "size:25001..180000"]
-    # 1) Recently-pushed (30d, then 31..90d) 5..9* active fast repos FIRST (100% unseen!)
+    size_bands = ["size:180001..350000", "size:250..3500", "size:3501..25000", "size:25001..180000", "size:100..249"]
+    star_bands = [
+        "200..229", "230..269", "270..319", "320..399", "400..499",
+        "500..699", "700..999", "1000..1799", "1800..3999", "4000..350000",
+    ]
     for pg in (1, 2, 3, 4, 5, 6):
-        for st in ("9..9", "8..8", "7..7", "6..6", "5..5"):
-            for cb in created_bands:
-                for sb in size_bands:
+        for st in star_bands:
+            for sb_sz in size_bands:
+                for cb in created_bands:
                     for lg in FAST_LANGS:
-                        q = f'language:"{lg}" stars:{st} {cb} {sb} fork:false archived:false is:public pushed:>={cut_30d}'
-                        queries.append((q, "updated", "desc", pg))
-    for pg in (1, 2, 3, 4, 5):
-        for st in ("8..9", "6..7", "5..5"):
-            for cb in created_bands:
-                for sb in size_bands:
-                    for lg in FAST_LANGS:
-                        q = f'language:"{lg}" stars:{st} {cb} {sb} fork:false archived:false is:public pushed:{cut_90d}..{cut_30d}'
+                        q = f'language:"{lg}" stars:{st} {cb} {sb_sz} fork:false archived:false is:public pushed:>={pushed_cutoff}'
                         queries.append((q, "updated", "desc", pg))
     return queries
 
@@ -258,63 +184,25 @@ def _recent_7d_and_5to9_gold_queries() -> list[tuple[str, str, str, int]]:
 def build_all_queries() -> list[tuple[str, str, str, int]]:
     pushed_cutoff = (datetime.now(timezone.utc).date() - timedelta(days=90)).isoformat()
     out: list[tuple[str, str, str, int]] = []
-    # Phase 0-ULTRA-FRESH: Last-7-day >=10* + recent-30d 5..9* orthogonal slices!
-    out.extend(_recent_7d_and_5to9_gold_queries())
-    # Phase 0-PUSHED-WEEKS: 6-day pushed windows across 8..90d ago -> 80-99% unseen 30..499* & 10..29* fast-CI repos!
-    out.extend(_pushed_subwindow_gold_queries())
-    # Phase 0-INFINITE: Orthogonal created_band x size_band x star_band x language partition (~250,000+ unseen fast repos!)
-    out.extend(_orthogonal_infinite_fast_queries(pushed_cutoff))
-    # Phase 0-GOLD: 80..499* & >=500* per-language fine star slices first (highest CI conversion & build speed!)
-    out.extend(_gold_80_499_lang_queries(pushed_cutoff))
-    # Phase 00A: Untapped pages 4..10 of 25..79* + per-language pages 1..8 across 10..79* (~100,000+ fresh repos!)
-    b_25_79 = _fine_25_79_star_buckets()
-    for pg in (4, 5, 6, 7, 8, 9, 10):
-        for st in b_25_79:
-            q = f"stars:{st} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}"
-            out.append((q, "updated", "desc", pg))
-    b_10_24 = _fine_10_24_star_buckets()
-    for pg in range(1, 11):
-        for st in b_10_24:
-            q = f"stars:{st} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}"
-            out.append((q, "updated", "desc", pg))
-    for pg, od in ((1, "desc"), (2, "desc"), (3, "desc"), (4, "desc"), (5, "desc"), (1, "asc"), (2, "asc")):
-        for s in range(24, 9, -1):
-            for lg in FAST_LANGS:
-                q = f'language:"{lg}" stars:{s}..{s} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
-                out.append((q, "updated", od, pg))
-    for pg in (1, 2, 3):
-        for st in b_25_79:
-            q = f"stars:{st} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}"
-            out.append((q, "updated", "desc", pg))
-    for pg, od in ((1, "desc"), (2, "desc"), (3, "desc"), (1, "asc")):
-        for lo in range(75, 24, -5):
-            hi = lo + 4
-            for lg in FAST_LANGS:
-                q = f'language:"{lg}" stars:{lo}..{hi} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
-                out.append((q, "updated", od, pg))
-    # Phase 0A: Untapped 80..199* active fast-CI sweep (199 down to 80 in 1-2 star slices -> ~30,000+ fresh repos!)
-    b_80_199 = _fine_80_199_star_buckets()
-    for pg in (1, 2):
-        for st in b_80_199:
-            q = f"stars:{st} size:<=180000 fork:false archived:false is:public pushed:>={pushed_cutoff}"
-            out.append((q, "updated", "desc", pg))
-    # Phase 0B: 200..499* active fast-CI sweep
+    # Strictly >=200* ONLY across every single phase (matching policy.json minimum_stars=200)!
+    out.extend(_ge200_pushed_subwindow_queries())
+    out.extend(_ge200_orthogonal_queries(pushed_cutoff))
+    # Phase 2: 200..499* & >=500* fine star-slice sweep across all pages 1..6 (desc & asc)
     b_200_499 = _fine_200_499_star_buckets()
-    for pg in (1, 2):
+    for pg, od in ((1, "desc"), (2, "desc"), (3, "desc"), (4, "desc"), (5, "desc"), (1, "asc"), (2, "asc")):
         for st in b_200_499:
-            q = f"stars:{st} size:<=180000 fork:false archived:false is:public pushed:>={pushed_cutoff}"
-            out.append((q, "updated", "desc", pg))
-    # Phase 1: Core 6 high-volume fast languages across 200..250000* (pages 1..3, updated & pushed)
-    for pg, sb, od in ((1, "updated", "desc"), (2, "updated", "desc"), (3, "updated", "desc"), (1, "stars", "desc")):
+            q = f"stars:{st} size:100..350000 fork:false archived:false is:public pushed:>={pushed_cutoff}"
+            out.append((q, "updated", od, pg))
+    b_ge500 = _fine_ge500_star_buckets()
+    for pg, od in ((1, "desc"), (2, "desc"), (3, "desc"), (4, "desc"), (1, "asc")):
+        for st in b_ge500:
+            q = f"stars:{st} size:100..350000 fork:false archived:false is:public pushed:>={pushed_cutoff}"
+            out.append((q, "updated", od, pg))
+    for pg, sb, od in ((1, "updated", "desc"), (2, "updated", "desc"), (3, "updated", "desc"), (4, "updated", "desc"), (1, "stars", "desc")):
         for st in STAR_BUCKETS:
             for lg in FAST_LANGS:
-                q = f'language:"{lg}" stars:{st} size:<=180000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
+                q = f'language:"{lg}" stars:{st} size:100..350000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
                 out.append((q, sb, od, pg))
-    # Phase 2: All-language >=500* deep page 2..3 sweep
-    for pg in (2, 3):
-        for st in _fine_ge500_star_buckets():
-            q = f"stars:{st} size:<=180000 fork:false archived:false is:public pushed:>={pushed_cutoff}"
-            out.append((q, "updated", "desc", pg))
     return out
 
 
@@ -392,7 +280,7 @@ def count_cached_ge1000_zero_cov() -> tuple[int, int, int, int, set[str]]:
                 md = json.loads(mp.read_text(encoding="utf-8"))
                 if is_miner_scannable_fast_repo(rn, md):
                     rem205 += 1
-                    if int(md.get("stargazers_count") or 0) >= 30:
+                    if int(md.get("stargazers_count") or 0) >= 200:
                         rem205_ge80 += 1
             except Exception:
                 pass
@@ -409,12 +297,13 @@ def count_cached_ge1000_zero_cov() -> tuple[int, int, int, int, set[str]]:
             "c={f[:-5].replace(\"__\",\"/\").casefold() for f in os.listdir(b+\"/coverage\") if f.endswith(\".json\")}; "
             "c|={f[:-14].replace(\"__\",\"/\").casefold() for f in os.listdir(b+\"/windows\") if f.endswith(\"-fast15-5.json\")}; "
             "rs=[r.strip() for r in json.load(open(b+\"/repositories.json\")).get(\"repos\",[]) if isinstance(r,str) and r.strip().casefold() not in c]; "
-            "rem=len(rs); ge80=0;\n"
-            "for r in rs[:8000]:\n"
+            "rem=0; ge80=0;\n"
+            "for r in rs:\n"
             "  mp=up+\"/\"+hashlib.sha256(r.encode()).hexdigest()+\".json\"\n"
             "  if os.path.isfile(mp):\n"
             "    try:\n"
-            "      if int(json.load(open(mp)).get(\"stargazers_count\") or 0)>=30: ge80+=1\n"
+            "      if int(json.load(open(mp)).get(\"stargazers_count\") or 0)>=200:\n"
+            "        rem+=1; ge80+=1\n"
             "    except Exception: pass\n"
             "print(json.dumps({\"rem\":rem, \"ge80\":ge80, \"cov\":list(c)}))'"
         ],
@@ -597,6 +486,11 @@ def run_cycle(*, force: bool = False) -> None:
             "  if cp.is_file():\n"
             "    try: return json.loads(cp.read_text()).get(\"workflows\",1)==0\n"
             "    except Exception: return False\n"
+            "  mp=up/(hashlib.sha256(rn.strip().encode()).hexdigest()+\".json\")\n"
+            "  if mp.is_file():\n"
+            "    try:\n"
+            "      if int(json.loads(mp.read_text()).get(\"stargazers_count\") or 0)<200: return True\n"
+            "    except Exception: pass\n"
             "  return False\n"
             "old=d.get(\"repos\",[]); aset={fn.casefold() for fn in add_names}; "
             "cand_old=[r.strip() for r in old if isinstance(r,str) and r.strip().casefold() not in aset and not d90(r)]; "
