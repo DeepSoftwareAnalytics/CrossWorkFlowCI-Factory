@@ -2254,7 +2254,7 @@ REPAIR_NPM_LOCK
                                     (env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --locked --all-packages --all-groups --no-install-project ||
                                      env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --locked --all-groups --no-install-project ||
                                      env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --no-install-project) || true
-                                    timeout 90 env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --locked --all-packages --all-extras --all-groups --no-install-project || true
+                                    timeout 270 env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --locked --all-packages --all-extras --all-groups --no-install-project || true
                                     rm -rf "$_uv_tmp"
                                 fi
                             else
