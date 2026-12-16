@@ -1,0 +1,303 @@
+diff --git a/src/cpu/tier2_jit.rs b/src/cpu/tier2_jit.rs
+index eb489cd..2cea68b 100644
+--- a/src/cpu/tier2_jit.rs
++++ b/src/cpu/tier2_jit.rs
+@@ -100,6 +100,7 @@ impl Tier2Block {
+                 }
+                 Instruction::BranchCond { .. }
+                 | Instruction::CompareBranch { .. }
++                | Instruction::TestBranch { .. }
+                 | Instruction::BranchReg { .. }
+                 | Instruction::BranchRegAuth { .. }
+                 | Instruction::Svc { .. }
+@@ -144,6 +145,14 @@ impl Tier2Block {
+             executed += 1;
+ 
+             match inst {
++                // ADD/SUB immediate treats register 31 as SP (except the flags destination),
++                // unlike read_x/write_x, which model XZR. Keep those forms on the reference path.
++                Instruction::AddSubImm { rn: 31, .. } | Instruction::AddSubImm { rd: 31, .. } => {
++                    if cpu.step(mmu).is_err() {
++                        return (executed, BlockExit::Fault { pc });
++                    }
++                }
++
+                 Instruction::AddSubImm { is_64, is_sub, set_flags, rd, rn, imm } => {
+                     if is_64 {
+                         let op1 = cpu.regs.read_x(rn);
+@@ -318,6 +327,21 @@ impl Tier2Block {
+                     }
+                 }
+ 
++                Instruction::TestBranch { .. } => {
++                    // The reference step owns TBZ/TBNZ register-width and bit semantics.
++                    // Yield immediately: the branch target must not be overwritten by
++                    // the next instruction tuple in this compiled block.
++                    if cpu.step(mmu).is_err() {
++                        return (executed, BlockExit::Fault { pc });
++                    }
++                    let target = cpu.regs.pc;
++                    return (executed, if target == pc.wrapping_add(4) {
++                        BlockExit::BranchFallthrough { next_pc: target }
++                    } else {
++                        BlockExit::BranchCondTaken { target }
++                    });
++                }
++
+                 Instruction::BranchReg { op, .. } | Instruction::BranchRegAuth { op, .. } => {
+                     // The interpreter sets X30 for BLR, authenticates, and sets PSTATE.BTYPE.
+                     if cpu.step(mmu).is_err() {
+@@ -508,6 +532,80 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn add_sub_immediate_stack_operands_match_interpreter() {
++        let base = 0x8000_0000;
++        let stack = 0x2000u64;
++        let mut mmu = Memory::new();
++        load(&mut mmu, base, &[
++            (0x00, 0xD10083FF), // sub sp, sp, #32
++            (0x04, 0x910023E1), // add x1, sp, #8
++            (0x08, 0xD2800542), // mov x2, #42
++            (0x0C, 0xF9000422), // str x2, [x1, #8]
++            (0x10, 0xF9400420), // ldr x0, [x1, #8]
++            (0x14, 0x910083FF), // add sp, sp, #32
++            (0x18, 0xD40000E1), // svc #7
++        ]);
++        mmu.map_range(stack - 4096, 4096, Permission::READ_WRITE);
++        let mut reference_mmu = Memory::new();
++        reference_mmu.map_range(base, 4096, Permission::READ_WRITE_EXECUTE);
++        reference_mmu.map_range(stack - 4096, 4096, Permission::READ_WRITE);
++        for offset in (0..0x1Cu64).step_by(4) {
++            reference_mmu.write_u32(base + offset, mmu.read_u32(base + offset).unwrap()).unwrap();
++        }
++        let mut reference = Cpu::new();
++        reference.regs.pc = base;
++        reference.regs.sp = stack;
++        loop {
++            if matches!(reference.step(&mut reference_mmu).unwrap(), super::super::interpreter::StepResult::Svc(7)) { break; }
++        }
++        let mut cpu = Cpu::new();
++        cpu.regs.pc = base;
++        cpu.regs.sp = stack;
++        let block = Tier2Block::compile(base, &mmu).unwrap();
++        let (_, exit) = block.execute(&mut cpu, &mut mmu);
++        assert!(matches!(exit, BlockExit::Svc { svc_id: 7 }));
++        assert_eq!(cpu.regs.sp, reference.regs.sp);
++        assert_eq!(cpu.regs.read_x(0), reference.regs.read_x(0));
++        assert_eq!(cpu.regs.read_x(0), 42);
++        assert_eq!(cpu.regs.read_x(1), reference.regs.read_x(1));
++        assert_eq!(mmu.read_u64(stack - 16).unwrap(), 42);
++    }
++
++    #[test]
++    fn test_bit_branches_end_compiled_blocks_and_preserve_taken_targets() {
++        let base = 0x8000_0000;
++        for (word, value, taken) in [
++            (0x36000040, 0, true), (0x36000040, 1, false), // TBZ bit 0
++            (0x37000040, 1, true), (0x37000040, 0, false), // TBNZ bit 0
++            (0xB6F80040, 0, true), (0xB6F80040, 1u64 << 63, false), // TBZ bit 63
++            (0xB7F80040, 1u64 << 63, true), (0xB7F80040, 0, false),
++        ] {
++            let mut mmu = Memory::new();
++            load(&mut mmu, base, &[(0, word), (4, 0xD2800021), (8, 0xD40000E1)]);
++            let block = Tier2Block::compile(base, &mmu).unwrap();
++            assert_eq!(block.insns.len(), 1);
++            let mut cpu = Cpu::new();
++            cpu.regs.pc = base;
++            cpu.regs.write_x(0, value);
++            cpu.regs.write_x(1, 42);
++            let (_, exit) = block.execute(&mut cpu, &mut mmu);
++            if taken {
++                assert!(matches!(exit, BlockExit::BranchCondTaken { target } if target == base + 8));
++                assert_eq!(cpu.regs.read_x(1), 42);
++            } else {
++                assert!(matches!(exit, BlockExit::BranchFallthrough { next_pc } if next_pc == base + 4));
++            }
++            let mut engine = super::super::tier3_jit::Tier3JitEngine::new();
++            engine.hot_pc_counters.insert(base, super::super::tier3_jit::Tier3JitEngine::HOT_THRESHOLD);
++            cpu.regs.pc = base;
++            let (_, exit) = engine.run_slice(&mut cpu, &mut mmu, 100);
++            assert!(matches!(exit, BlockExit::Svc { svc_id: 7 }));
++            assert_eq!(cpu.regs.read_x(1), if taken { 42 } else { 1 });
++            assert!(engine.total_super_block_executions > 0, "must exercise a hot compiled path");
++        }
++    }
++
+     /// Runs Tier-2 slices until the guest exits with `SVC`, stepping over `RET` yields.
+     fn run_to_svc(jit: &mut Tier2JitEngine, cpu: &mut Cpu, mmu: &mut Memory) -> BlockExit {
+         for _ in 0..16 {
+diff --git a/src/loader/corpus_runner.rs b/src/loader/corpus_runner.rs
+index 77014d3..7564603 100644
+--- a/src/loader/corpus_runner.rs
++++ b/src/loader/corpus_runner.rs
+@@ -54,6 +54,7 @@ struct Report {
+     instructions: usize,
+     pc: u64,
+     x0: u64,
++    registers: [u64; 31],
+     frames: usize,
+     preemptions: usize,
+     svcs: Vec<(u64, u16)>,
+@@ -65,7 +66,7 @@ struct Report {
+ 
+ fn report(engine: Engine, stop: Stop, cpu: &Cpu) -> Report {
+     Report { requested_engine: engine, actual_engine: engine, stop,
+-        instructions: 0, pc: cpu.regs.pc, x0: cpu.regs.read_x(0), frames: 0,
++        instructions: 0, pc: cpu.regs.pc, x0: cpu.regs.read_x(0), registers: std::array::from_fn(|i| cpu.regs.read_x(i as u8)), frames: 0,
+         preemptions: 0, svcs: Vec::new(), debug_output: String::new(),
+         input_applied_at: Vec::new(), compatibility: "not-assessed" }
+ }
+@@ -85,6 +86,7 @@ fn execute(mut cpu: Cpu, mut mmu: Memory, mut kernel: HorizonKernel, engine: Eng
+         if result.instructions >= limits.instructions { break; }
+         while next_input < inputs.len() && inputs[next_input].at_instructions <= result.instructions {
+             kernel.ipc.hid.input = inputs[next_input].input;
++            kernel.ipc.hid.sync(&mut mmu);
+             result.input_applied_at.push(result.instructions);
+             next_input += 1;
+         }
+@@ -167,11 +169,12 @@ fn execute(mut cpu: Cpu, mut mmu: Memory, mut kernel: HorizonKernel, engine: Eng
+     }
+     result.pc = cpu.regs.pc;
+     result.x0 = cpu.regs.read_x(0);
++    result.registers = std::array::from_fn(|i| cpu.regs.read_x(i as u8));
+     (result, kernel)
+ }
+ 
+-fn run_nro(nro: &[u8], path: &str, args: &[&str], engine: Engine,
+-    limits: &Limits, inputs: &[InputCheckpoint]) -> Report {
++fn run_nro_state(nro: &[u8], path: &str, args: &[&str], engine: Engine,
++    limits: &Limits, inputs: &[InputCheckpoint]) -> (Report, HorizonKernel) {
+     let (mut cpu, mut mmu, mut kernel) = crate::setup_vm();
+     let loaded = super::super::BootLoader::load_any_package(nro, crate::DEFAULT_BASE_ADDR, &[0; 16], &mut mmu);
+     let error = match loaded {
+@@ -179,12 +182,17 @@ fn run_nro(nro: &[u8], path: &str, args: &[&str], engine: Engine,
+         Ok(_) => Some("external runner accepts NRO0 only".into()),
+         Err(error) => Some(error.to_string()),
+     };
+-    if let Some(error) = error { return report(engine, Stop::LoadError(error), &cpu); }
++    if let Some(error) = error { return (report(engine, Stop::LoadError(error), &cpu), kernel); }
+     if let Err(error) = crate::setup_homebrew_nro(&mut cpu, &mut mmu, &mut kernel, path, nro, args) {
+-        return report(engine, Stop::LoadError(error.to_string()), &cpu);
++        return (report(engine, Stop::LoadError(error.to_string()), &cpu), kernel);
+     }
+     cpu.regs.pc = crate::DEFAULT_BASE_ADDR;
+-    execute(cpu, mmu, kernel, engine, limits, inputs).0
++    execute(cpu, mmu, kernel, engine, limits, inputs)
++}
++
++fn run_nro(nro: &[u8], path: &str, args: &[&str], engine: Engine,
++    limits: &Limits, inputs: &[InputCheckpoint]) -> Report {
++    run_nro_state(nro, path, args, engine, limits, inputs).0
+ }
+ 
+ fn run_path(path: &Path, engine: Engine, limits: &Limits) -> Report {
+@@ -212,7 +220,7 @@ fn corpus_runner_returns_from_functions_but_exits_only_on_svc() {
+         assert_eq!(result.x0, 42);
+         assert_eq!(result.actual_engine, engine);
+         assert_eq!(result.instructions, 4);
+-        assert_eq!(result.svcs.last().map(|s| s.1), Some(7));
++        assert_eq!(result.svcs.last(), Some(&(crate::DEFAULT_BASE_ADDR + 4, 7)));
+     }
+ }
+ 
+@@ -260,6 +268,98 @@ fn corpus_runner_existing_libnx_fixtures_match_both_engines() {
+     }
+ }
+ 
++
++#[test]
++fn corpus_runner_preempts_spinning_threads_and_preserves_kernel_switches() {
++    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nro/threads/threads.nro");
++    let nro = std::fs::read(path).unwrap();
++    for engine in [Engine::Interpreter, Engine::Tier3] {
++        let limits = Limits { host_time: Duration::from_secs(20), trace_entries: 8192, ..Limits::default() };
++        let (result, kernel) = run_nro_state(&nro, "fixture.nro", &[], engine, &limits, &[]);
++        assert_eq!(result.stop, Stop::ExitProcess, "{result:?}");
++        assert!(result.debug_output.contains("ounce-threads total=0x00000384"), "{result:?}");
++        assert!(result.debug_output.ends_with("ounce-threads result=0x00000EEE\n"), "{result:?}");
++        assert!(result.preemptions > 0, "spinner requires time-slice preemption: {result:?}");
++        assert!(kernel.scheduler.switches > 10);
++        assert_eq!(kernel.scheduler.total_threads_completed, 3);
++        assert!(result.svcs.iter().any(|s| s.1 == 0x1A), "workers contend on mutex");
++        assert!(result.svcs.iter().any(|s| s.1 == 0x1C), "condvar wait");
++        assert!(result.svcs.iter().any(|s| s.1 == 0x1D), "condvar signal");
++    }
++}
++
++#[test]
++fn corpus_runner_scripted_input_reaches_libnx_shared_memory() {
++    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nro/input/input.nro");
++    let nro = std::fs::read(path).unwrap();
++    let checkpoints = [
++        InputCheckpoint { at_instructions: 0, input: NpadInput::default() },
++        InputCheckpoint { at_instructions: 8, input: NpadInput {
++            buttons: 1 | 1 << 14, stick_l: (0x1234, -0x100), stick_r: (0, 0) } },
++    ];
++    for engine in [Engine::Interpreter, Engine::Tier3] {
++        let result = run_nro(&nro, "fixture.nro", &[], engine, &Limits::default(), &checkpoints);
++        assert_eq!(result.stop, Stop::ExitProcess, "{result:?}");
++        assert_eq!(result.input_applied_at.len(), 2);
++        assert_eq!(result.input_applied_at[0], 0);
++        assert!(result.input_applied_at[1] >= 8, "Tier-3 may cross a slice target");
++        assert!(result.debug_output.contains("ounce-input buttons=0x00004001\n"), "{result:?}");
++        assert!(result.debug_output.contains("ounce-input stick_l=0x1234FF00\n"), "{result:?}");
++        assert!(result.debug_output.ends_with("ounce-input result=0x00000EEE\n"), "{result:?}");
++    }
++}
++
++
++#[test]
++fn corpus_runner_hello_differential_slices() {
++    let nro = super::fixture();
++    let initialize = || {
++        let (mut cpu, mut mmu, mut kernel) = crate::setup_vm();
++        crate::loader::BootLoader::load_any_package(&nro, crate::DEFAULT_BASE_ADDR, &[0; 16], &mut mmu).unwrap();
++        crate::setup_homebrew_nro(&mut cpu, &mut mmu, &mut kernel, "fixture.nro", &nro, &["fixture"]).unwrap();
++        cpu.regs.pc = crate::DEFAULT_BASE_ADDR;
++        (cpu, mmu, kernel)
++    };
++    let (mut cpu, mut mmu, mut kernel) = initialize();
++    let (mut reference, mut reference_mmu, mut reference_kernel) = initialize();
++    let mut engine = Tier3JitEngine::new();
++    for _ in 0..crate::NRO_INSTRUCTION_BUDGET {
++        let entry_pc = cpu.regs.pc;
++        let (count, exit) = engine.run_slice(&mut cpu, &mut mmu, 1);
++        let mut trail = Vec::new();
++        let mut reference_svc = None;
++        for _ in 0..count {
++            let pc = reference.regs.pc;
++            trail.push((pc, reference_mmu.read_u32(pc).ok()));
++            match reference.step(&mut reference_mmu).unwrap() {
++                StepResult::Continue => {}
++                StepResult::Svc(id) => reference_svc = Some(id),
++                other => panic!("reference stopped {other:?} at {pc:X}"),
++            }
++        }
++        for reg in 0..31 {
++            assert_eq!(cpu.regs.read_x(reg), reference.regs.read_x(reg),
++                "X{reg} diverged entering {entry_pc:X}, count={count}, exit={exit:?}, trail={trail:X?}");
++        }
++        assert_eq!(cpu.regs.sp, reference.regs.sp, "SP entry={entry_pc:X}, trail={trail:X?}");
++        assert_eq!(cpu.regs.pc, reference.regs.pc, "PC entry={entry_pc:X}, trail={trail:X?}");
++        assert_eq!(format!("{:?}", cpu.regs.pstate), format!("{:?}", reference.regs.pstate), "flags entry={entry_pc:X}");
++        if let BlockExit::Svc { svc_id } = exit {
++            assert_eq!(reference_svc, Some(svc_id));
++            let ref_out = reference_kernel.dispatch_svc(svc_id, &mut reference, &mut reference_mmu);
++            let out = kernel.dispatch_svc(svc_id, &mut cpu, &mut mmu);
++            assert_eq!(std::mem::discriminant(&out), std::mem::discriminant(&ref_out));
++            // GetInfo entropy and clock results may differ between kernels. Use identical
++            // syscall outputs so this test isolates CPU execution, not host timing.
++            cpu.regs = reference.regs.clone();
++            if out == SvcResult::ExitProcess { return; }
++        } else {
++            assert!(reference_svc.is_none());
++        }
++    }
++    panic!("differential run did not terminate");
++}
++
+ /// Explicit opt-in diagnostic. It does not assert compatibility. Run the enclosing test process
+ /// under an outer timeout as a cooperative deadline cannot interrupt a blocking kernel SVC.
+ #[test]
