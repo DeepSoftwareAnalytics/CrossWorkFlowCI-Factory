@@ -1,0 +1,748 @@
+diff --git a/extensions/site_hosts/README.md b/extensions/site_hosts/README.md
+new file mode 100644
+index 0000000..cf289ac
+--- /dev/null
++++ b/extensions/site_hosts/README.md
+@@ -0,0 +1,73 @@
++# Site hosts
++
++Creates and updates a Zabbix host for every NetBox site. It runs at the end of
++each sync (`SYNC_END` hook).
++
++A site host is defined entirely by `SITE_MAPPING`: its name, host groups,
++templates, tags, usermacros and inventory. Site hosts have **no interfaces**,
++so use templates whose items need none, such as trapper, calculated or
++dependent items.
++
++## Configuration
++
++```py
++extensions = {
++    "extensions.site_hosts": {
++        "SITE_FILTER": {"status": "active"},
++        "SITE_MAPPING": {
++            "groups": ["Sites", "Sites/{{ site.region.name }}"],
++            "templates": ["Site Template"],
++            "tags": {"site": "{{ site.name }}", "role": ["dummy", "site"]},
++            "macros": {
++                "{$SITE.ID}": "{{ site.id }}",
++                "{$SITE.FACILITY}": {"value": "{{ site.facility }}", "description": "Facility"},
++            },
++            "inventory": {
++                "location_lat": "{{ site.latitude }}",
++                "location_lon": "{{ site.longitude }}",
++            },
++        },
++    }
++}
++```
++
++| Setting             | Default | Description |
++| ------------------- | ------- | ----------- |
++| `SYNC_SITES`        | `True`  | Turns the site hosts on or off. |
++| `SITE_FILTER`       | `{}`    | Filter for the NetBox sites, like `nb_device_filter`. |
++| `SITE_MAPPING`      | see below | How a site becomes a Zabbix host. Merged on top of the default mapping, key by key. |
++| `CREATE_HOSTGROUPS` | `True`  | Create host groups that do not exist in Zabbix yet. |
++
++### Site mapping
++
++Every string in the mapping, dictionary keys included, is a Jinja2 template. It
++is rendered with `site` (the NetBox site) and `nb` (the NetBox API, e.g.
++`{{ nb.dcim.devices.count(site_id=site.id) }}`), and has the same filters as
++config context rendering.
++
++| Key         | Default           | Description |
++| ----------- | ----------------- | ----------- |
++| `host`      | `{{ site.slug }}` | Technical host name. Must be unique in Zabbix. |
++| `name`      | `{{ site.name }}` | Visible name. Falls back to `host` when empty. |
++| `groups`    | `["Sites"]`       | Host group or list of host groups. Empty parts of a nested group are dropped, so a site without a region gets `Sites` rather than `Sites/`. |
++| `templates` |                   | Template name or list of template names. |
++| `tags`      |                   | `{tag: value}`. A list of values creates the tag once per value. |
++| `macros`    |                   | `{macro: value}`, or `{macro: {"value": ..., "type": "text\|secret\|vault", "description": ...}}`. |
++| `inventory` |                   | `{inventory field: value}`. Sets the inventory mode to manual if it was disabled. |
++
++A site whose mapping fails to render, or names a template or host group that
++does not exist (and is not created), is skipped with a log message.
++
++## How hosts are synced
++
++A site is linked to its Zabbix host by the technical host name. Every run, the
++host of each site is created when it does not exist, and otherwise updated with
++only the fields that differ: visible name, host groups, templates, tags,
++usermacros and inventory. Templates that are no longer in the mapping are
++unlinked and cleared.
++
++Only the hosts of the synced sites are touched: removing a site, or filtering
++it out, leaves its Zabbix host alone.
++
++Zabbix never returns the value of a secret macro, so a changed secret value is
++only sent along when something else about the macros changes too.
+diff --git a/extensions/site_hosts/__init__.py b/extensions/site_hosts/__init__.py
+new file mode 100644
+index 0000000..7ab72c7
+--- /dev/null
++++ b/extensions/site_hosts/__init__.py
+@@ -0,0 +1,9 @@
++from netbox_zabbix_sync.modules.extensions.base_extension import ExtensionConfig
++
++from .extension import SiteHostExtension
++
++extension_config = ExtensionConfig(
++    name="site_host", enabled=True, extension=SiteHostExtension
++)
++
++__all__ = ["SiteHostExtension", "extension_config"]
+diff --git a/extensions/site_hosts/extension.py b/extensions/site_hosts/extension.py
+new file mode 100644
+index 0000000..3959942
+--- /dev/null
++++ b/extensions/site_hosts/extension.py
+@@ -0,0 +1,362 @@
++"""
++Creates and updates a Zabbix host for every NetBox site.
++
++A deliberately small counterpart of the device sync. A site host is defined
++entirely by SITE_MAPPING, rendered with Jinja2 for each site, and has no
++interfaces. A site is linked to its Zabbix host by the technical host name.
++"""
++
++from dataclasses import dataclass, field, fields
++from functools import cached_property
++from logging import Logger
++from typing import Any
++
++from jinja2 import Environment, TemplateError
++from pynetbox.core.response import Record
++from zabbix_utils import APIRequestError
++
++from netbox_zabbix_sync.modules.extensions.base_extension import (
++    BaseExtension,
++    Hooks,
++    SyncEndPayload,
++)
++
++# SITE_MAPPING is applied on top of this, key by key.
++DEFAULT_SITE_MAPPING: dict[str, Any] = {
++    "host": "{{ site.slug }}",
++    "name": "{{ site.name }}",
++    "groups": ["Sites"],
++}
++
++MACRO_TYPES = {"text": "0", "secret": "1", "vault": "2"}
++INVENTORY_DISABLED = "-1"
++INVENTORY_MANUAL = 0
++
++
++@dataclass(frozen=True)
++class SiteHostSettings:
++    SYNC_SITES: bool = True
++    SITE_FILTER: dict[str, Any] = field(default_factory=dict)
++    SITE_MAPPING: dict[str, Any] = field(default_factory=dict)
++    CREATE_HOSTGROUPS: bool = True
++
++    @classmethod
++    def from_dict(cls, settings: dict[str, Any], logger: Logger) -> "SiteHostSettings":
++        names = {f.name for f in fields(cls)}
++        if unknown := sorted(set(settings) - names):
++            logger.warning("Site hosts: ignoring unknown setting(s) %s.", unknown)
++        return cls(
++            **{k: v for k, v in settings.items() if k in names and v is not None}
++        )
++
++    @property
++    def mapping(self) -> dict[str, Any]:
++        return {**DEFAULT_SITE_MAPPING, **self.SITE_MAPPING}
++
++
++def jinja_environment() -> Environment:
++    """A Jinja2 environment with the filters config context rendering has."""
++    environment = Environment(autoescape=False)  # noqa: S701 - renders Zabbix values, not HTML
++    return environment
++
++
++def render(value: Any, environment: Environment, context: dict[str, Any]) -> Any:
++    """Render every string in the mapping, dictionary keys included."""
++    if isinstance(value, str):
++        return environment.from_string(value).render(context)
++    if isinstance(value, dict):
++        return {
++            render(k, environment, context): render(v, environment, context)
++            for k, v in value.items()
++        }
++    if isinstance(value, list | tuple):
++        return [render(v, environment, context) for v in value]
++    return value
++
++
++def _as_list(value: Any) -> list:
++    if value is None:
++        return []
++    return value if isinstance(value, list) else [value]
++
++
++def _names(value: Any, nested: bool = False) -> list[str]:
++    """Unique, non-empty names. Nested names lose the empty parts that fields
++    without a value leave behind, so "Sites//AMS" becomes "Sites/AMS"."""
++    names = (str(name).strip() for name in _as_list(value))
++    if nested:
++        names = ("/".join(p.strip() for p in n.split("/") if p.strip()) for n in names)
++    return list(dict.fromkeys(name for name in names if name))
++
++
++def _tags(value: Any) -> list[dict[str, str]]:
++    """Tags from {tag: value}, where a list of values gives a tag per value."""
++    if not isinstance(value, dict):
++        raise ValueError("'tags' must be a dictionary of tag names and values")
++    tags = {
++        (str(tag).strip(), str(tag_value))
++        for tag, tag_values in value.items()
++        for tag_value in _as_list(tag_values)
++        if str(tag).strip()
++    }
++    return [{"tag": tag, "value": tag_value} for tag, tag_value in sorted(tags)]
++
++
++def _macros(value: Any) -> list[dict[str, str]]:
++    """Usermacros from {macro: value} or {macro: {value, type, description}}."""
++    if not isinstance(value, dict):
++        raise ValueError("'macros' must be a dictionary of macro names and values")
++    macros = []
++    for macro, macro_value in value.items():
++        properties = (
++            macro_value if isinstance(macro_value, dict) else {"value": macro_value}
++        )
++        macro_type = str(properties.get("type", "text")).lower()
++        if macro_type not in MACRO_TYPES:
++            raise ValueError(f"macro {macro} has unknown type '{macro_type}'")
++        macros.append(
++            {
++                "macro": str(macro),
++                "value": str(properties.get("value") or ""),
++                "type": MACRO_TYPES[macro_type],
++                "description": str(properties.get("description") or ""),
++            }
++        )
++    return macros
++
++
++def _comparable_macros(macros: list[dict]) -> dict[str, tuple]:
++    """Macros as Zabbix returns them, which is without the value of secrets."""
++    return {
++        m["macro"]: (
++            str(m.get("type", "0")),
++            m.get("description", ""),
++            None if str(m.get("type")) == MACRO_TYPES["secret"] else m.get("value"),
++        )
++        for m in macros
++    }
++
++
++@dataclass
++class SiteHost:
++    """The Zabbix host a site should have, rendered from the mapping."""
++
++    site: Record
++    host: str
++    name: str
++    groups: list[str]
++    templates: list[str]
++    tags: list[dict[str, str]]
++    macros: list[dict[str, str]]
++    inventory: dict[str, str]
++
++    @classmethod
++    def from_mapping(cls, site: Record, mapping: dict[str, Any]) -> "SiteHost":
++        host = str(mapping.get("host") or "").strip()
++        inventory = mapping.get("inventory") or {}
++        if not isinstance(inventory, dict):
++            raise ValueError("'inventory' must be a dictionary of inventory fields")
++        return cls(
++            site=site,
++            host=host,
++            name=str(mapping.get("name") or "").strip() or host,
++            groups=_names(mapping.get("groups"), nested=True),
++            templates=_names(mapping.get("templates")),
++            tags=_tags(mapping.get("tags") or {}),
++            macros=_macros(mapping.get("macros") or {}),
++            inventory={
++                str(k): "" if v is None else str(v) for k, v in inventory.items()
++            },
++        )
++
++    def create_params(self, groupids: list[str], templateids: list[str]) -> dict:
++        params: dict[str, Any] = {
++            "host": self.host,
++            "name": self.name,
++            "groups": [{"groupid": groupid} for groupid in groupids],
++            "templates": [{"templateid": templateid} for templateid in templateids],
++            "tags": self.tags,
++            "macros": self.macros,
++        }
++        if self.inventory:
++            params["inventory_mode"] = INVENTORY_MANUAL
++            params["inventory"] = self.inventory
++        return params
++
++    def update_params(
++        self, current: dict, groupids: list[str], templateids: list[str]
++    ) -> dict:
++        """The host.update parameters for what differs from the Zabbix host."""
++        changes: dict[str, Any] = {}
++        if current["name"] != self.name:
++            changes["name"] = self.name
++
++        current_groups = current.get("hostgroups") or current.get("groups") or []
++        if {g["groupid"] for g in current_groups} != set(groupids):
++            changes["groups"] = [{"groupid": groupid} for groupid in groupids]
++
++        current_templates = {t["templateid"] for t in current["parentTemplates"]}
++        if current_templates != set(templateids):
++            changes["templates"] = [{"templateid": t} for t in templateids]
++            if stale := current_templates - set(templateids):
++                changes["templates_clear"] = [{"templateid": t} for t in sorted(stale)]
++
++        current_tags = {(t["tag"], t["value"]) for t in current["tags"]}
++        if current_tags != {(t["tag"], t["value"]) for t in self.tags}:
++            changes["tags"] = self.tags
++
++        if _comparable_macros(current["macros"]) != _comparable_macros(self.macros):
++            changes["macros"] = self.macros
++
++        if self.inventory:
++            if str(current["inventory_mode"]) == INVENTORY_DISABLED:
++                changes["inventory_mode"] = INVENTORY_MANUAL
++            # Zabbix sends a list when inventory is disabled.
++            current_inventory = current.get("inventory") or {}
++            if not isinstance(current_inventory, dict) or any(
++                current_inventory.get(k) != v for k, v in self.inventory.items()
++            ):
++                changes["inventory"] = self.inventory
++        return changes
++
++
++class SiteHostExtension(BaseExtension):
++    """Creates and updates a Zabbix host for every NetBox site."""
++
++    @property
++    def hooks(self):
++        return [Hooks.SYNC_END.bind(self.sync_site_hosts)]
++
++    @cached_property
++    def settings(self) -> SiteHostSettings:
++        return SiteHostSettings.from_dict(self._config, self._logger)
++
++    def sync_site_hosts(self, payload: SyncEndPayload) -> None:
++        if not self.settings.SYNC_SITES:
++            self._logger.info("SYNC_SITES is not enabled, skipping site hosts.")
++            return
++        hosts = self._site_hosts()
++        if not hosts:
++            self._logger.info("No sites to create Zabbix hosts for.")
++            return
++        existing = self._zabbix_hosts(hosts)
++        groupids = self._hostgroup_ids(hosts, payload.zabbix_groups)
++        templateids = {t["name"]: t["templateid"] for t in payload.zabbix_templates}
++        for host in hosts:
++            self._sync_host(host, existing.get(host.host), groupids, templateids)
++        self._logger.info("Finished processing %d site host(s).", len(hosts))
++
++    def _site_hosts(self) -> list[SiteHost]:
++        """Render the mapping for every site, skipping sites that fail."""
++        environment = jinja_environment()
++        hosts: dict[str, SiteHost] = {}
++        for site in self._netbox.dcim.sites.filter(**self.settings.SITE_FILTER):
++            try:
++                mapping = render(
++                    self.settings.mapping,
++                    environment,
++                    {"site": site, "nb": self._netbox},
++                )
++                host = SiteHost.from_mapping(site, mapping)
++            except (TemplateError, ValueError) as e:
++                self._logger.error("Site %s: invalid SITE_MAPPING: %s", site.name, e)
++                continue
++            if not host.host:
++                self._logger.warning("Site %s: rendered an empty host name.", site.name)
++                continue
++            if host.host in hosts:
++                self._logger.warning(
++                    "Site %s: host name %s is already used by site %s, skipping.",
++                    site.name,
++                    host.host,
++                    hosts[host.host].site.name,
++                )
++                continue
++            hosts[host.host] = host
++        return list(hosts.values())
++
++    def _zabbix_hosts(self, hosts: list[SiteHost]) -> dict[str, dict]:
++        """The existing Zabbix hosts of these site hosts, by host name."""
++        query: dict[str, Any] = {
++            "filter": {"host": [host.host for host in hosts]},
++            "output": ["hostid", "host", "name", "inventory_mode"],
++            # selectGroups for Zabbix < 6.2, selectHostGroups for newer versions.
++            "selectGroups": ["groupid"],
++            "selectHostGroups": ["groupid"],
++            "selectParentTemplates": ["templateid"],
++            "selectTags": ["tag", "value"],
++            "selectMacros": ["macro", "value", "type", "description"],
++        }
++        if inventory_fields := sorted({f for host in hosts for f in host.inventory}):
++            query["selectInventory"] = inventory_fields
++        return {h["host"]: h for h in self._zabbix.host.get(**query)}  # type: ignore
++
++    def _hostgroup_ids(
++        self, hosts: list[SiteHost], zabbix_groups: list[dict]
++    ) -> dict[str, str]:
++        """Host group IDs by name, creating the missing groups when allowed."""
++        groupids = {group["name"]: group["groupid"] for group in zabbix_groups}
++        if not self.settings.CREATE_HOSTGROUPS:
++            return groupids
++        wanted = dict.fromkeys(group for host in hosts for group in host.groups)
++        for name in (group for group in wanted if group not in groupids):
++            try:
++                result = self._zabbix.hostgroup.create(name=name)  # type: ignore
++            except APIRequestError as e:
++                self._logger.error("Hostgroup '%s': unable to create: %s", name, e)
++                continue
++            groupids[name] = result["groupids"][0]
++            # Shared with the rest of the sync, so later hooks see the group too.
++            zabbix_groups.append({"groupid": groupids[name], "name": name})
++            self._logger.info("Hostgroup '%s': created in Zabbix.", name)
++        return groupids
++
++    def _ids(
++        self, host: SiteHost, kind: str, names: list[str], ids: dict[str, str]
++    ) -> list[str] | None:
++        """The IDs for these names, or None (logged) when one is not in Zabbix."""
++        if missing := [name for name in names if name not in ids]:
++            self._logger.warning(
++                "Host %s: %s(s) %s not found in Zabbix, skipping.",
++                host.host,
++                kind,
++                missing,
++            )
++            return None
++        return [ids[name] for name in names]
++
++    def _sync_host(
++        self,
++        host: SiteHost,
++        current: dict | None,
++        groupids: dict[str, str],
++        templateids: dict[str, str],
++    ) -> None:
++        if not host.groups:
++            self._logger.warning("Host %s: has no hostgroups, skipping.", host.host)
++            return
++        host_groupids = self._ids(host, "hostgroup", host.groups, groupids)
++        host_templateids = self._ids(host, "template", host.templates, templateids)
++        if host_groupids is None or host_templateids is None:
++            return
++        try:
++            if current is None:
++                result = self._zabbix.host.create(  # type: ignore
++                    **host.create_params(host_groupids, host_templateids)
++                )
++                self._logger.info(
++                    "Host %s: created in Zabbix for site %s (ID:%s).",
++                    host.host,
++                    host.site.name,
++                    result["hostids"][0],
++                )
++                return
++            changes = host.update_params(current, host_groupids, host_templateids)
++            if not changes:
++                self._logger.debug("Host %s: in-sync.", host.host)
++                return
++            self._zabbix.host.update(hostid=current["hostid"], **changes)  # type: ignore
++            # Only the changed fields are logged: macro values may be secret.
++            self._logger.info("Host %s: updated %s.", host.host, sorted(changes))
++        except APIRequestError as e:
++            self._logger.error("Host %s: Zabbix returned an error: %s", host.host, e)
+diff --git a/netbox_zabbix_sync/modules/cli.py b/netbox_zabbix_sync/modules/cli.py
+index 5ba5ee2..9415577 100644
+--- a/netbox_zabbix_sync/modules/cli.py
++++ b/netbox_zabbix_sync/modules/cli.py
+@@ -1,15 +1,11 @@
+ import argparse
+ import logging
+-from importlib import import_module
+ from importlib.metadata import PackageNotFoundError, version
+-from os import environ, sync
++from os import environ
+ 
+ from netbox_zabbix_sync.modules.core import Sync
+ from netbox_zabbix_sync.modules.exceptions import EnvironmentVarError
+-from netbox_zabbix_sync.modules.extensions.base_extension import (
+-    BaseExtension,
+-    ExtensionConfig,
+-)
++from netbox_zabbix_sync.modules.extensions.base_extension import load_extensions
+ from netbox_zabbix_sync.modules.logging import get_logger, set_log_levels, setup_logger
+ from netbox_zabbix_sync.modules.settings import load_config
+ 
+@@ -192,21 +188,7 @@ def main(arguments):
+             "*EXPERIMENTAL* Features have been enabled, see https://github.com/TheNetworkGuy/netbox-zabbix-sync/wiki/Experimental-Features for more information."
+         )
+ 
+-    extensions: list[str] = config.get("extensions", [])
+-    extensions_instances: list[ExtensionConfig] = []
+-
+-    for extension in extensions:
+-        try:
+-            module = import_module(extension)
+-            extension_config: ExtensionConfig | None = getattr(
+-                module, "extension_config", None
+-            )
+-            if extension_config is not None and extension_config.enabled:
+-                extensions_instances.append(extension_config)
+-        except Exception:
+-            logger.exception("Failed to load extension %s", extension)
+-
+-    syncer.register_extensions(extensions_instances)
++    syncer.register_extensions(load_extensions(config.get("extensions") or {}, logger))
+ 
+     syncer.start()
+     syncer.logout()
+diff --git a/netbox_zabbix_sync/modules/core.py b/netbox_zabbix_sync/modules/core.py
+index 8efee88..ae0002a 100644
+--- a/netbox_zabbix_sync/modules/core.py
++++ b/netbox_zabbix_sync/modules/core.py
+@@ -1,6 +1,7 @@
+ """Core component of the sync process"""
+ 
+ import ssl
++from collections.abc import Mapping
+ from logging import DEBUG, Logger
+ from os import environ
+ from pprint import pformat
+@@ -93,18 +94,25 @@ class Sync:
+             batch_size=self.config["zabbix_fetch_batch_size"],
+         )
+         self.journals = None
+-
+-    def register_extensions(self, extensions: list[ExtensionConfig]):
+         self._extensions: dict[str, BaseExtension] = {}
+-        for extension_config in extensions:
+-            if extension_config is not None:
+-                # Remove the extension from the registry if it is not enabled
+-                if not extension_config.enabled:
+-                    self._extensions.pop(extension_config.name, None)
+-                else:
+-                    self._extensions[extension_config.name] = (
+-                        extension_config.extension(self)
+-                    )  # ty: ignore[invalid-argument-type]
++
++    def register_extensions(self, extensions: Mapping[str, ExtensionConfig]):
++        """
++        Register extensions, replacing any registered before.
++
++        :param extensions: Extensions by the key of their settings in the
++            "extensions" config, which is the module they were loaded from
++            (see load_extensions). Each extension gets the settings under its key.
++        """
++        settings = self.config.get("extensions") or {}
++        self._extensions = {}
++        for key, extension_config in extensions.items():
++            if not extension_config.enabled:
++                continue
++            self._extensions[key] = extension_config.extension(
++                self,  # ty: ignore[invalid-argument-type]
++                settings.get(key) or {},
++            )
+ 
+         if self._extensions:
+             self.logger.info(
+diff --git a/netbox_zabbix_sync/modules/extensions/base_extension.py b/netbox_zabbix_sync/modules/extensions/base_extension.py
+index 0ffb527..a987bd5 100644
+--- a/netbox_zabbix_sync/modules/extensions/base_extension.py
++++ b/netbox_zabbix_sync/modules/extensions/base_extension.py
+@@ -1,6 +1,7 @@
+ from abc import ABC, abstractmethod
+ from collections.abc import Callable, Iterable, Sequence
+ from dataclasses import dataclass
++from importlib import import_module
+ from logging import Logger
+ from types import NoneType
+ from typing import Any, Final, cast
+@@ -94,12 +95,14 @@ class BaseExtension(ABC):
+     __config: dict[str, Any]
+     __logger: "Logger"
+ 
+-    def __init__(self, sync: "Sync"):
++    def __init__(self, sync: "Sync", settings: dict[str, Any] | None = None):
++        """
++        :param sync: The sync this extension is part of.
++        :param settings: This extension's settings from the "extensions" config.
++        """
+         self.__zabbix = sync.zabbix
+         self.__netbox = sync.netbox
+-        self.__config = sync.config.get("extensions", {}).get(
+-            self.__class__.__module__, {}
+-        )
++        self.__config = settings if settings is not None else {}
+         self.__logger = sync.logger
+ 
+     @property
+@@ -149,3 +152,32 @@ class ExtensionConfig:
+     name: str
+     enabled: bool = True
+     extension: type[BaseExtension]
++
++
++def load_extensions(
++    modules: Iterable[str], logger: "Logger"
++) -> dict[str, ExtensionConfig]:
++    """
++    Import extensions by module name, as listed in the "extensions" config.
++
++    Each module provides its ExtensionConfig as ``extension_config``. The
++    result is keyed by module name, which is also the key of the extension's
++    settings, so it can be passed to ``Sync.register_extensions`` as it is.
++    Modules that fail to import or provide no ``extension_config`` are logged
++    and skipped.
++    """
++    loaded: dict[str, ExtensionConfig] = {}
++    for module_name in modules:
++        try:
++            module = import_module(module_name)
++        except Exception:
++            logger.exception("Failed to load extension %s", module_name)
++            continue
++        extension_config = getattr(module, "extension_config", None)
++        if not isinstance(extension_config, ExtensionConfig):
++            logger.error(
++                "Extension %s has no 'extension_config' to load it with.", module_name
++            )
++            continue
++        loaded[module_name] = extension_config
++    return loaded
+diff --git a/pyproject.toml b/pyproject.toml
+index b8e1a5a..fcf48e1 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -27,7 +27,7 @@ requires = ["setuptools>=64", "setuptools_scm>=8"]
+ build-backend = "setuptools.build_meta"
+ 
+ [tool.setuptools.packages.find]
+-include = ["netbox_zabbix_sync*"]
++include = ["netbox_zabbix_sync*", "extensions*"]
+ 
+ [tool.setuptools_scm]
+ version_file = "netbox_zabbix_sync/_version.py"
+diff --git a/tests/functional/docker/compose.yaml b/tests/functional/docker/compose.yaml
+index ff85435..0f78331 100644
+--- a/tests/functional/docker/compose.yaml
++++ b/tests/functional/docker/compose.yaml
+@@ -102,6 +102,8 @@ services:
+       # The supported PG range differs per Zabbix release; without this a
+       # single pinned postgres image cannot serve the whole matrix.
+       ZBX_ALLOW_UNSUPPORTED_DB_VERSIONS: "1"
++      ZBX_CACHESIZE: 256M
++      ZBX_VALUECACHESIZE: 256M
+ 
+   zabbix-web:
+     image: docker.io/zabbix/zabbix-web-nginx-pgsql:${ZABBIX_TAG:-alpine-7.0-latest}
+diff --git a/tests/test_core.py b/tests/test_core.py
+index 6c026ed..33f37aa 100644
+--- a/tests/test_core.py
++++ b/tests/test_core.py
+@@ -1,6 +1,8 @@
+ """Tests for the core sync module."""
+ 
++import sys
+ import unittest
++from types import ModuleType
+ from typing import ClassVar
+ from unittest.mock import MagicMock, patch
+ 
+@@ -8,6 +10,11 @@ from requests.exceptions import ConnectionError as RequestsConnectionError
+ from zabbix_utils import APIRequestError
+ 
+ from netbox_zabbix_sync.modules.core import Sync
++from netbox_zabbix_sync.modules.extensions.base_extension import (
++    BaseExtension,
++    ExtensionConfig,
++    load_extensions,
++)
+ from tests.fakes import FakeNetBox, connect, netbox_mock, zabbix_host, zabbix_mock
+ 
+ # A VM only gets templates from its config context, so one without this is
+@@ -1505,3 +1512,76 @@ class TestRoleTraversal(unittest.TestCase):
+         zabbix.hostgroup.create.assert_not_called()
+         groups = zabbix.host.create.call_args.kwargs["groups"]
+         self.assertEqual(groups, [{"groupid": "1"}])
++
++
++class RecordingExtension(BaseExtension):
++    """An extension that only keeps the settings it was given."""
++
++    @property
++    def hooks(self):
++        return []
++
++    @property
++    def settings(self):
++        return self._config
++
++
++class TestExtensionLoading(unittest.TestCase):
++    """Extensions are loaded by module name and get the settings under it."""
++
++    def setUp(self):
++        self.logger = MagicMock()
++
++    def _module(self, name: str, enabled: bool = True) -> ModuleType:
++        module = ModuleType(name)
++        config = ExtensionConfig(
++            name="recording", extension=RecordingExtension, enabled=enabled
++        )
++        setattr(module, "extension_config", config)  # noqa: B010
++        return module
++
++    def test_extensions_get_the_settings_under_their_module_name(self):
++        """Also when the class lives in a submodule of the loaded package."""
++        modules = {
++            "ext.one": self._module("ext.one"),
++            "ext.two": self._module("ext.two"),
++        }
++        syncer = Sync(
++            config={"extensions": {"ext.one": {"A": 1}, "ext.two": None}},
++            logger=self.logger,
++        )
++
++        with patch.dict(sys.modules, modules):
++            syncer.register_extensions(
++                load_extensions(syncer.config["extensions"], self.logger)
++            )
++
++        settings = [
++            ext.settings
++            for ext in syncer.extensions
++            if isinstance(ext, RecordingExtension)
++        ]
++        self.assertEqual(settings, [{"A": 1}, {}])
++
++    def test_disabled_extension_is_not_registered(self):
++        syncer = Sync(config={"extensions": {"ext.off": {}}}, logger=self.logger)
++
++        with patch.dict(sys.modules, {"ext.off": self._module("ext.off", False)}):
++            syncer.register_extensions(load_extensions(["ext.off"], self.logger))
++
++        self.assertEqual(syncer.extensions, [])
++
++    def test_unloadable_modules_are_logged_and_skipped(self):
++        modules = {
++            "ext.empty": ModuleType("ext.empty"),
++            "ext.ok": self._module("ext.ok"),
++        }
++
++        with patch.dict(sys.modules, modules):
++            loaded = load_extensions(
++                ["ext.missing", "ext.empty", "ext.ok"], self.logger
++            )
++
++        self.assertEqual(list(loaded), ["ext.ok"])
++        self.logger.exception.assert_called_once()
++        self.logger.error.assert_called_once()
