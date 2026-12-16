@@ -408,9 +408,18 @@ def run_cycle(*, force: bool = False) -> None:
 
     fstate = json.loads(FEEDER_STATE_P.read_text()) if FEEDER_STATE_P.is_file() else {"q_cursor": 0}
     q_cur = int(fstate.get("q_cursor") or 0) % len(ALL_QUERIES)
-    # Pace Search API at 27 queries / 18s across max_workers=3 so single static proxy IP never hits GitHub 403 burst limit!
+    max_pg: dict[str, int] = dict(fstate.get("max_pg") or {})
+    # Pace Search API at 27 queries / cycle across max_workers=3, skipping known-exhausted pg>=2 in 0ms!
     batch_size = min(len(toks), 27)
-    batch = [ALL_QUERIES[(q_cur + i) % len(ALL_QUERIES)] for i in range(batch_size)]
+    batch: list[tuple[str, str, str, int]] = []
+    scanned_steps = 0
+    while len(batch) < batch_size and scanned_steps < len(ALL_QUERIES):
+        cand = ALL_QUERIES[(q_cur + scanned_steps) % len(ALL_QUERIES)]
+        scanned_steps += 1
+        qk = f"{cand[0]}|{cand[1]}|{cand[2]}"
+        if cand[3] > int(max_pg.get(qk, 99)):
+            continue
+        batch.append(cand)
 
     def fetch_one(ix_item):
         ix, (q, sb, od, pg) = ix_item
@@ -437,9 +446,14 @@ def run_cycle(*, force: bool = False) -> None:
     seen = set(cov_seen)
     ok_cnt = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
-        for ok, items in ex.map(fetch_one, enumerate(batch)):
+        for q_tuple, (ok, items) in zip(batch, ex.map(fetch_one, enumerate(batch))):
             if ok:
                 ok_cnt += 1
+                if len(items) < 95:
+                    qk = f"{q_tuple[0]}|{q_tuple[1]}|{q_tuple[2]}"
+                    prev_m = int(max_pg.get(qk, 99))
+                    if q_tuple[3] < prev_m:
+                        max_pg[qk] = q_tuple[3]
             for it in items:
                 fn = str(it.get("full_name") or "").strip()
                 k = fn.casefold()
@@ -535,7 +549,10 @@ def run_cycle(*, force: bool = False) -> None:
         subprocess.run(["ssh", "-o", "ConnectTimeout=8", "jiangty9@172.16.108.236", remote_apply], timeout=35, check=False)
 
     if ok_cnt > 0:
-        fstate["q_cursor"] = (q_cur + batch_size) % len(ALL_QUERIES)
+        fstate["q_cursor"] = (q_cur + max(scanned_steps, 1)) % len(ALL_QUERIES)
+        if len(max_pg) > 20000:
+            max_pg = dict(list(max_pg.items())[-12000:])
+        fstate["max_pg"] = max_pg
         FEEDER_STATE_P.write_text(json.dumps(fstate))
     print(f"[repofeeder {ts}] ok_queries={ok_cnt}/{batch_size} topped up +{len(s0_items)} (205 Shard 0/2) and +{len(s1_items)} (236 Shard 1/2) >=200* fast repos!", flush=True)
 
