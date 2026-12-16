@@ -1,0 +1,331 @@
+diff --git a/components/GraphDiagram/useLoadGraph.ts b/components/GraphDiagram/useLoadGraph.ts
+index 902555d..86285ef 100644
+--- a/components/GraphDiagram/useLoadGraph.ts
++++ b/components/GraphDiagram/useLoadGraph.ts
+@@ -4,7 +4,6 @@ import useDependencyTypes from '../../hooks/useDependencyTypes.ts';
+ import useHashParam from '../../hooks/useHashParam.ts';
+ import { useQuery } from '../../hooks/useQuery.ts';
+ import { PaneType, PARAM_PACKAGES } from '../../lib/constants.ts';
+-import { createAbortable } from '../../lib/createAbortable.ts';
+ import { celebrate } from '../../lib/flash.ts';
+ import { useGlobalState } from '../../lib/GlobalStore.ts';
+ import { getGraphForQuery, type GraphState } from '../../lib/graph-util.ts';
+@@ -42,27 +41,32 @@ export default function useLoadGraph(
+   const sortedQuery = useMemo(() => [...query].toSorted(), [query]);
+ 
+   useEffect(() => {
+-    const { signal, abort } = createAbortable();
+-    void getGraphForQuery(sortedQuery, dependencyTypes, isModuleVisible).then(
+-      newGraph => {
+-        // Check after async
+-        if (signal.aborted) {
+-          return;
+-        }
++    const controller = new AbortController();
++    void getGraphForQuery(
++      sortedQuery,
++      dependencyTypes,
++      isModuleVisible,
++      controller.signal,
++    ).then(newGraph => {
++      // Check after async
++      if (controller.signal.aborted) {
++        return;
++      }
+ 
+-        celebrateZeroDependencies(newGraph, isModuleVisible);
+-        setGraph(newGraph);
++      celebrateZeroDependencies(newGraph, isModuleVisible);
++      setGraph(newGraph);
+ 
+-        if (
+-          newGraph.entryModules.size === 0 &&
+-          newGraph.failedEntryModules.size > 0
+-        ) {
+-          setPane(PaneType.INFO);
+-        }
+-      },
+-    );
++      if (
++        newGraph.entryModules.size === 0 &&
++        newGraph.failedEntryModules.size > 0
++      ) {
++        setPane(PaneType.INFO);
++      }
++    });
+ 
+-    return abort;
++    return () => {
++      controller.abort();
++    };
+   }, [
+     sortedQuery,
+     dependencyTypes,
+diff --git a/lib/ModuleCache.ts b/lib/ModuleCache.ts
+index 1de321b..afb09bb 100644
+--- a/lib/ModuleCache.ts
++++ b/lib/ModuleCache.ts
+@@ -47,8 +47,9 @@ function isCurrent(entry: ModuleCacheEntry) {
+ async function fetchModuleFromNPM(
+   moduleName: string,
+   version?: string,
++  signal?: AbortSignal,
+ ): Promise<Module> {
+-  const packument = await getNPMPackument(moduleName);
++  const packument = await getNPMPackument(moduleName, signal);
+ 
+   if (!packument) {
+     throw new Error(`Could not find ${moduleName} module`);
+@@ -73,7 +74,7 @@ async function fetchModuleFromNPM(
+   return new Module(packumentVersion, packument);
+ }
+ 
+-async function fetchModuleFromURL(urlString: string) {
++async function fetchModuleFromURL(urlString: string, signal?: AbortSignal) {
+   const url = new URL(urlString);
+ 
+   // TODO: We should probably be fetching github content via their REST API, but
+@@ -84,7 +85,7 @@ async function fetchModuleFromURL(urlString: string) {
+     url.pathname = url.pathname.replace('/blob', '');
+   }
+ 
+-  const pkg: PackageJSON = await fetchJson<PackageJSON>(url);
++  const pkg: PackageJSON = await fetchJson<PackageJSON>(url, { signal });
+ 
+   pkg.name ||= url.href;
+ 
+@@ -95,11 +96,16 @@ async function fetchModuleFromURL(urlString: string) {
+ 
+ // Note: This method should not throw!  Errors should be returned as part of a
+ // stub module
+-export async function getModule(moduleKey: string): Promise<Module> {
++export async function getModule(
++  moduleKey: string,
++  signal?: AbortSignal,
++): Promise<Module> {
+   if (!moduleKey) {
+     throw new Error('Undefined module name');
+   }
+ 
++  signal?.throwIfAborted();
++
+   moduleKey = resolveGitHubShorthand(moduleKey);
+   let [name, version] = parseModuleKey(moduleKey);
+ 
+@@ -124,14 +130,25 @@ export async function getModule(moduleKey: string): Promise<Module> {
+   const cacheEntry = Promise.withResolvers() as ModuleCacheEntry;
+   moduleCache.set(moduleKey, cacheEntry);
+ 
++  // Don't leave an aborted request in the cache for the next query to find
++  signal?.addEventListener(
++    'abort',
++    () => {
++      if (!cacheEntry.module && moduleCache.get(moduleKey) === cacheEntry) {
++        moduleCache.delete(moduleKey);
++      }
++    },
++    { once: true },
++  );
++
+   let promise: Promise<Module>;
+ 
+   // Fetch module based on type
+   if (isHttpModule(moduleKey)) {
+-    promise = fetchModuleFromURL(moduleKey);
++    promise = fetchModuleFromURL(moduleKey, signal);
+   } else {
+     cacheEntry.registry = getRegistry();
+-    promise = fetchModuleFromNPM(name, version);
++    promise = fetchModuleFromNPM(name, version, signal);
+   }
+ 
+   void promise
+@@ -146,7 +163,9 @@ export async function getModule(moduleKey: string): Promise<Module> {
+       cacheEntry.module = module;
+ 
+       // Add cache entry for module's computed key
+-      moduleCache.set(module.key, cacheEntry);
++      if (!signal?.aborted) {
++        moduleCache.set(module.key, cacheEntry);
++      }
+ 
+       // Resolve promise
+       cacheEntry.resolve(module);
+diff --git a/lib/PackumentCache.ts b/lib/PackumentCache.ts
+index 51c00fb..1ecb28e 100644
+--- a/lib/PackumentCache.ts
++++ b/lib/PackumentCache.ts
+@@ -11,7 +11,9 @@ type PackumentCacheEntry = PromiseWithResolvers<Packument | undefined> & {
+ 
+ export async function getNPMPackument(
+   moduleName: string,
++  signal?: AbortSignal,
+ ): PackumentCacheEntry['promise'] {
++  signal?.throwIfAborted();
+   const registry = getRegistry();
+ 
+   let cacheEntry = packumentCache.get(moduleName);
+@@ -25,6 +27,18 @@ export async function getNPMPackument(
+     cacheEntry.registry = registry;
+     packumentCache.set(moduleName, cacheEntry);
+     const entry = cacheEntry;
++    let isPending = true;
++
++    // Don't leave an aborted request in the cache for the next query to find
++    signal?.addEventListener(
++      'abort',
++      () => {
++        if (isPending && packumentCache.get(moduleName) === entry) {
++          packumentCache.delete(moduleName);
++        }
++      },
++      { once: true },
++    );
+ 
+     await fetchJson<Packument>(`${registry}/${moduleName}`, {
+       // Per
+@@ -39,12 +53,17 @@ export async function getNPMPackument(
+       // and we get full "version" objects, so we don't have to send follow-up
+       // requests.
+       headers: { Accept: 'application/json' },
++      signal,
+     })
+       .catch(error => {
+-        console.warn('Failed to fetch packument', moduleName, error.message);
++        if (!signal?.aborted) {
++          console.warn('Failed to fetch packument', moduleName, error.message);
++        }
++
+         return undefined;
+       })
+       .then(packument => {
++        isPending = false;
+         entry.packument = packument;
+         entry.resolve(packument);
+       });
+diff --git a/lib/fetchJson.ts b/lib/fetchJson.ts
+index 9303931..2ee73a0 100644
+--- a/lib/fetchJson.ts
++++ b/lib/fetchJson.ts
+@@ -16,7 +16,9 @@ export default async function fetchJson<T>(
+   const url = String(input);
+   const cacheKey = `${url} ${JSON.stringify(init)}`;
+ 
+-  if (requestCache.has(cacheKey)) {
++  // Requests with a signal aren't shared: aborting one would fail whoever gets it next
++  const isCacheable = !init?.signal;
++  if (isCacheable && requestCache.has(cacheKey)) {
+     return requestCache.get(cacheKey) as Promise<T>;
+   }
+ 
+@@ -63,7 +65,9 @@ export default async function fetchJson<T>(
+       finish?.();
+     });
+ 
+-  requestCache.set(cacheKey, p);
++  if (isCacheable) {
++    requestCache.set(cacheKey, p);
++  }
+ 
+   return p as Promise<T>;
+ }
+diff --git a/lib/graph-abort.test.ts b/lib/graph-abort.test.ts
+index 150e6aa..97c89d7 100644
+--- a/lib/graph-abort.test.ts
++++ b/lib/graph-abort.test.ts
+@@ -23,26 +23,25 @@ beforeEach(() => {
+   requests.clear();
+   hanging.clear();
+ 
+-  vi.mocked(fetchJson).mockImplementation((async (
+-    input: URL | string,
+-    init?: RequestInit,
+-  ) => {
+-    const name = String(input).replace('test://registry/', '');
+-    requests.set(name, init);
++  vi.mocked(fetchJson).mockImplementation(
++    async (input: URL | string, init?: RequestInit) => {
++      const name = String(input).replace('test://registry/', '');
++      requests.set(name, init);
+ 
+-    if (hanging.has(name)) {
+-      return new Promise((_resolve, reject) => {
+-        init?.signal?.addEventListener('abort', () => {
+-          reject(new DOMException('Aborted', 'AbortError'));
++      if (hanging.has(name)) {
++        return new Promise((_resolve, reject) => {
++          init?.signal?.addEventListener('abort', () => {
++            reject(new DOMException('Aborted', 'AbortError'));
++          });
+         });
+-      });
+-    }
++      }
+ 
+-    return packument(
+-      name,
+-      /^xo-[a-c]$/.test(name) ? { [`${name}-dep`]: '1' } : {},
+-    );
+-  }) as never);
++      return packument(
++        name,
++        /^xo-[a-c]$/.test(name) ? { [`${name}-dep`]: '1' } : {},
++      );
++    },
++  );
+ });
+ 
+ describe('getGraphForQuery signal', () => {
+diff --git a/lib/graph-util.ts b/lib/graph-util.ts
+index 061c04e..391d257 100644
+--- a/lib/graph-util.ts
++++ b/lib/graph-util.ts
+@@ -136,6 +136,8 @@ export async function getGraphForQuery(
+   dependencyTypes: Set<DependencyKey>,
+   // eslint-disable-next-line unicorn/consistent-boolean-name
+   moduleFilter: (m: Module) => boolean,
++  // Stops the loading of modules. The graph returned after aborting is incomplete
++  signal?: AbortSignal,
+ ) {
+   const graphState: GraphState = {
+     moduleInfos: new Map(),
+@@ -204,6 +206,7 @@ export async function getGraphForQuery(
+ 
+         const downstreamModule = await getModule(
+           getModuleKey(downstreamName, downstreamVersion),
++          signal,
+         );
+ 
+         // Compute the overrides context to pass into this child's subtree
+@@ -232,7 +235,7 @@ export async function getGraphForQuery(
+   // deep-resolve all modules in query
+   await Promise.allSettled(
+     query.map(async moduleKey => {
+-      const m = await getModule(moduleKey);
++      const m = await getModule(moduleKey, signal);
+       if (m.isStub) {
+         graphState.failedEntryModules.set(
+           moduleKey,
+@@ -255,6 +258,10 @@ export async function getGraphForQuery(
+     }),
+   );
+ 
++  if (signal?.aborted) {
++    return graphState;
++  }
++
+   // Second pass: resolve peer dependencies.
+   // Build a name → Module[] index for O(1) lookups of already-present modules.
+   const modulesByName = new Map<string, Module[]>();
+@@ -299,7 +306,10 @@ export async function getGraphForQuery(
+             if (!peerModule) {
+               // Not yet in graph — fetch and traverse the resolved version.
+               try {
+-                peerModule = await getModule(getModuleKey(name, versionRange));
++                peerModule = await getModule(
++                  getModuleKey(name, versionRange),
++                  signal,
++                );
+                 if (peerModule.isStub) {
+                   return;
+                 }
