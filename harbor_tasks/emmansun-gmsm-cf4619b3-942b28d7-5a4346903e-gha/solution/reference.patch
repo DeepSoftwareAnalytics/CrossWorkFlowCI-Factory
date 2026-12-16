@@ -1,0 +1,401 @@
+diff --git a/scripts/smx509/README.md b/scripts/smx509/README.md
+index 536d12e..6153fc4 100644
+--- a/scripts/smx509/README.md
++++ b/scripts/smx509/README.md
+@@ -18,9 +18,8 @@ scripts/smx509/
+ │   ├── 030-sm4-pem.patch          # SM4 PEM 加密
+ │   └── 100-extensions.patch       # 扩展文件（cfca_csr.go 等新文件）
+ │
+-├── test-patches/                # 测试补丁（3 个，gen_test_patches.go 自动生成）
++├── test-patches/                # 测试补丁（2 个，gen_test_patches.go 自动生成）
+ │   ├── 010-testenv-stub.patch     # internal/testenv 替代桩
+-│   ├── 020-envvars-abs-path.patch # TestEnvVars SSL_CERT_FILE 绝对路径修复
+ │   └── 030-pkix-name-string.patch # Go 1.26/1.27 Name.String 格式兼容
+ │
+ ├── gen_patches.go               # 源码补丁生成器
+diff --git a/scripts/smx509/gen_patches.go b/scripts/smx509/gen_patches.go
+index e63e83f..600e5db 100644
+--- a/scripts/smx509/gen_patches.go
++++ b/scripts/smx509/gen_patches.go
+@@ -39,14 +39,17 @@ func main() {
+ 	// gitDiff runs git diff --no-index using relative paths from repo root.
+ 	// Relative paths ensure consistent diff headers across platforms (Windows/Linux).
+ 	gitDiff := func(srcRel, dstRel string) ([]byte, error) {
+-		cmd := exec.Command("git", "diff", "--no-index", srcRel, dstRel)
++		cmd := exec.Command("git", "diff", "--no-index", "--abbrev=7", srcRel, dstRel)
+ 		cmd.Dir = repoRoot
+-		out, err := cmd.CombinedOutput()
++		out, err := cmd.Output()
+ 		if err != nil {
+ 			// exit code 1 means differences exist, which is expected
+ 			if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {
+ 				return out, nil
+ 			}
++			if exitErr, ok := err.(*exec.ExitError); ok {
++				return nil, fmt.Errorf("%w: %s", err, exitErr.Stderr)
++			}
+ 			return nil, err
+ 		}
+ 		return out, nil
+@@ -95,13 +98,17 @@ func main() {
+ 		emptyFile := filepath.Join(tmpDir, "empty")
+ 		os.WriteFile(emptyFile, []byte{}, 0644)
+ 
+-		cmd := exec.Command("git", "diff", "--no-index", emptyFile, dstFile)
++		cmd := exec.Command("git", "diff", "--no-index", "--abbrev=7", emptyFile, dstFile)
+ 		cmd.Dir = repoRoot
+-		data, err := cmd.CombinedOutput()
++		data, err := cmd.Output()
+ 		os.RemoveAll(tmpDir)
+ 		if err != nil {
+ 			if exitErr, ok := err.(*exec.ExitError); !ok || exitErr.ExitCode() != 1 {
+-				fmt.Printf("Error diffing %s: %v\n", f, err)
++				if exitErr, ok := err.(*exec.ExitError); ok {
++					fmt.Printf("Error diffing %s: %v: %s\n", f, err, exitErr.Stderr)
++				} else {
++					fmt.Printf("Error diffing %s: %v\n", f, err)
++				}
+ 				continue
+ 			}
+ 		}
+@@ -172,11 +179,33 @@ func fixPaths(data []byte, filename string) []byte {
+ 			result = append(result, []byte("+++ ")...)
+ 			result = append(result, canonical('b')...)
+ 			result = append(result, '\n')
++		case bytes.HasPrefix(line, []byte("index ")):
++			result = result[:len(result)-len(line)-1]
++			result = append(result, canonicalIndexLine(line)...)
++			result = append(result, '\n')
+ 		}
+ 	}
+ 	return result
+ }
+ 
++func canonicalIndexLine(line []byte) []byte {
++	fields := strings.Fields(string(line))
++	if len(fields) < 2 {
++		return line
++	}
++	hashes := strings.SplitN(fields[1], "..", 2)
++	if len(hashes) != 2 {
++		return line
++	}
++	for i := range hashes {
++		if len(hashes[i]) > 7 {
++			hashes[i] = hashes[i][:7]
++		}
++	}
++	fields[1] = strings.Join(hashes, "..")
++	return []byte(strings.Join(fields, " "))
++}
++
+ // fixDiffGitLine fixes the "diff --git a/... b/..." line.
+ func fixDiffGitLine(line []byte, canonical func(byte) []byte) []byte {
+ 	// Find the boundary between a-path and b-path.
+diff --git a/scripts/smx509/gen_test_patches.go b/scripts/smx509/gen_test_patches.go
+index 2dd46b2..0af74d8 100644
+--- a/scripts/smx509/gen_test_patches.go
++++ b/scripts/smx509/gen_test_patches.go
+@@ -45,30 +45,10 @@ func main() {
+ 	extPatch := generateNewFilePatch(repoRoot, tmpDir, testenvFile, "internal_testenv.go")
+ 	writePatch(testPatchDir, "010-testenv-stub.patch", extPatch)
+ 
+-	// --- 020-envvars-abs-path.patch (stdlib root_unix_test.go with package rename vs smx509) ---
+-	stdlibTestFile := filepath.Join(stdlibDir, "root_unix_test.go")
+-	preparedFile := filepath.Join(tmpDir, "root_unix_test.go")
+-
+-	// Copy stdlib test file and rename package
+-	data, err := os.ReadFile(stdlibTestFile)
+-	if err != nil {
+-		fmt.Fprintf(os.Stderr, "cannot read stdlib test file: %v\n", err)
+-		os.Exit(1)
+-	}
+-	data = prepareUpstreamTest(data)
+-	if err := os.WriteFile(preparedFile, data, 0644); err != nil {
+-		fmt.Fprintf(os.Stderr, "cannot write prepared test file: %v\n", err)
+-		os.Exit(1)
+-	}
+-
+-	dstFile := filepath.Join(target, "root_unix_test.go")
+-	diffPatch := generateDiffPatch(repoRoot, tmpDir, preparedFile, dstFile, "root_unix_test.go")
+-	writePatch(testPatchDir, "020-envvars-abs-path.patch", diffPatch)
+-
+ 	// --- 030-pkix-name-string.patch (Go 1.26 and Go 1.27 formatting compatibility) ---
+-	stdlibTestFile = filepath.Join(stdlibDir, "x509_test.go")
+-	preparedFile = filepath.Join(tmpDir, "x509_test.go")
+-	data, err = os.ReadFile(stdlibTestFile)
++	stdlibTestFile := filepath.Join(stdlibDir, "x509_test.go")
++	preparedFile := filepath.Join(tmpDir, "x509_test.go")
++	data, err := os.ReadFile(stdlibTestFile)
+ 	if err != nil {
+ 		fmt.Fprintf(os.Stderr, "cannot read stdlib test file: %v\n", err)
+ 		os.Exit(1)
+@@ -90,7 +70,7 @@ func main() {
+ 		fmt.Fprintf(os.Stderr, "cannot write patched test file: %v\n", err)
+ 		os.Exit(1)
+ 	}
+-	diffPatch = generateDiffPatch(repoRoot, tmpDir, preparedFile, patchedFile, "x509_test.go")
++	diffPatch := generateDiffPatch(repoRoot, tmpDir, preparedFile, patchedFile, "x509_test.go")
+ 	writePatch(testPatchDir, "030-pkix-name-string.patch", diffPatch)
+ }
+ 
+@@ -215,11 +195,33 @@ func fixPaths(data []byte, filename string) []byte {
+ 			result = append(result, []byte("+++ ")...)
+ 			result = append(result, canonical('b')...)
+ 			result = append(result, '\n')
++		case bytes.HasPrefix(line, []byte("index ")):
++			result = result[:len(result)-len(line)-1]
++			result = append(result, canonicalIndexLine(line)...)
++			result = append(result, '\n')
+ 		}
+ 	}
+ 	return result
+ }
+ 
++func canonicalIndexLine(line []byte) []byte {
++	fields := strings.Fields(string(line))
++	if len(fields) < 2 {
++		return line
++	}
++	hashes := strings.SplitN(fields[1], "..", 2)
++	if len(hashes) != 2 {
++		return line
++	}
++	for i := range hashes {
++		if len(hashes[i]) > 7 {
++			hashes[i] = hashes[i][:7]
++		}
++	}
++	fields[1] = strings.Join(hashes, "..")
++	return []byte(strings.Join(fields, " "))
++}
++
+ // fixDiffGitLine fixes the "diff --git a/... b/..." line.
+ func fixDiffGitLine(line []byte, canonical func(byte) []byte) []byte {
+ 	s := string(line)
+diff --git a/scripts/smx509/patches/001-root-platform.patch b/scripts/smx509/patches/001-root-platform.patch
+index f09a941..1d87c5d 100644
+--- a/scripts/smx509/patches/001-root-platform.patch
++++ b/scripts/smx509/patches/001-root-platform.patch
+@@ -1,6 +1,5 @@
+-warning: in the working copy of 'smx509/root_darwin.go', CRLF will be replaced by LF the next time Git touches it
+ diff --git "a/smx509/root_darwin.go" "b/smx509/root_darwin.go"
+-index 0546570b..b0a808e0 100644
++index 0546570..b0a808e 100644
+ --- "a/smx509/root_darwin.go"
+ +++ "b/smx509/root_darwin.go"
+ @@ -4,126 +4,8 @@
+@@ -132,9 +131,8 @@ index 0546570b..b0a808e0 100644
+  
+  func loadSystemRoots() (*CertPool, error) {
+ 
+-warning: in the working copy of 'smx509/root_linux.go', CRLF will be replaced by LF the next time Git touches it
+ diff --git "a/smx509/root_linux.go" "b/smx509/root_linux.go"
+-index fb29ad89..54a353c2 100644
++index fb29ad8..54a353c 100644
+ --- "a/smx509/root_linux.go"
+ +++ "b/smx509/root_linux.go"
+ @@ -4,7 +4,7 @@
+diff --git a/scripts/smx509/patches/010-sm2-pqc-core.patch b/scripts/smx509/patches/010-sm2-pqc-core.patch
+index d425dc1..8f71257 100644
+--- a/scripts/smx509/patches/010-sm2-pqc-core.patch
++++ b/scripts/smx509/patches/010-sm2-pqc-core.patch
+@@ -1,5 +1,5 @@
+ diff --git "a/smx509/x509.go" "b/smx509/x509.go"
+-index 3915a04f..cde65be8 100644
++index 3915a04..cde65be 100644
+ --- "a/smx509/x509.go"
+ +++ "b/smx509/x509.go"
+ @@ -35,7 +35,6 @@ import (
+@@ -493,7 +493,7 @@ index 3915a04f..cde65be8 100644
+  		Raw:                      in.Raw,
+ 
+ diff --git "a/smx509/parser.go" "b/smx509/parser.go"
+-index 523d52b5..a05562c8 100644
++index 523d52b..a05562c 100644
+ --- "a/smx509/parser.go"
+ +++ "b/smx509/parser.go"
+ @@ -10,12 +10,13 @@ import (
+@@ -687,7 +687,7 @@ index 523d52b5..a05562c8 100644
+  func ParseCertificates(der []byte) ([]*Certificate, error) {
+ 
+ diff --git "a/smx509/verify.go" "b/smx509/verify.go"
+-index a9903dea..90c54673 100644
++index a9903de..90c5467 100644
+ --- "a/smx509/verify.go"
+ +++ "b/smx509/verify.go"
+ @@ -556,7 +556,7 @@ func (c *Certificate) Verify(opts VerifyOptions) ([][]*Certificate, error) {
+diff --git a/scripts/smx509/patches/020-pkcs-keys.patch b/scripts/smx509/patches/020-pkcs-keys.patch
+index fc5a761..59c1e69 100644
+--- a/scripts/smx509/patches/020-pkcs-keys.patch
++++ b/scripts/smx509/patches/020-pkcs-keys.patch
+@@ -1,5 +1,5 @@
+ diff --git "a/smx509/pkcs8.go" "b/smx509/pkcs8.go"
+-index 868de558..d2e4e2b5 100644
++index 868de55..d2e4e2b 100644
+ --- "a/smx509/pkcs8.go"
+ +++ "b/smx509/pkcs8.go"
+ @@ -5,6 +5,7 @@
+@@ -460,7 +460,7 @@ index 868de558..d2e4e2b5 100644
+ +}
+ 
+ diff --git "a/smx509/sec1.go" "b/smx509/sec1.go"
+-index 41cbfcf3..b0e2d5ab 100644
++index 41cbfcf..b0e2d5a 100644
+ --- "a/smx509/sec1.go"
+ +++ "b/smx509/sec1.go"
+ @@ -11,6 +11,9 @@ import (
+diff --git a/scripts/smx509/patches/030-sm4-pem.patch b/scripts/smx509/patches/030-sm4-pem.patch
+index 683f54d..f2f8d21 100644
+--- a/scripts/smx509/patches/030-sm4-pem.patch
++++ b/scripts/smx509/patches/030-sm4-pem.patch
+@@ -1,5 +1,5 @@
+ diff --git "a/smx509/pem_decrypt.go" "b/smx509/pem_decrypt.go"
+-index 9c454a48..2151610c 100644
++index 9c454a4..2151610 100644
+ --- "a/smx509/pem_decrypt.go"
+ +++ "b/smx509/pem_decrypt.go"
+ @@ -18,6 +18,8 @@ import (
+diff --git a/scripts/smx509/patches/100-extensions.patch b/scripts/smx509/patches/100-extensions.patch
+index 4e42b95..473b11e 100644
+--- a/scripts/smx509/patches/100-extensions.patch
++++ b/scripts/smx509/patches/100-extensions.patch
+@@ -1,6 +1,6 @@
+ diff --git "a/smx509/cfca_csr.go" "b/smx509/cfca_csr.go"
+ new file mode 100644
+-index e69de29b..aa3d054e 100644
++index e69de29..aa3d054 100644
+ --- /dev/null
+ +++ "b/smx509/cfca_csr.go"
+ @@ -0,0 +1,218 @@
+@@ -225,7 +225,7 @@ index e69de29b..aa3d054e 100644
+ 
+ diff --git "a/smx509/csr_rsp.go" "b/smx509/csr_rsp.go"
+ new file mode 100644
+-index e69de29b..55e83ebc 100644
++index e69de29..55e83eb 100644
+ --- /dev/null
+ +++ "b/smx509/csr_rsp.go"
+ @@ -0,0 +1,146 @@
+@@ -378,7 +378,7 @@ index e69de29b..55e83ebc 100644
+ 
+ diff --git "a/smx509/explicit_curves.go" "b/smx509/explicit_curves.go"
+ new file mode 100644
+-index e69de29b..f0385eb1 100644
++index e69de29..f0385eb 100644
+ --- /dev/null
+ +++ "b/smx509/explicit_curves.go"
+ @@ -0,0 +1,98 @@
+@@ -483,7 +483,7 @@ index e69de29b..f0385eb1 100644
+ 
+ diff --git "a/smx509/verify_digest.go" "b/smx509/verify_digest.go"
+ new file mode 100644
+-index e69de29b..6750cb49 100644
++index e69de29..6750cb4 100644
+ --- /dev/null
+ +++ "b/smx509/verify_digest.go"
+ @@ -0,0 +1,81 @@
+diff --git a/scripts/smx509/test-patches/020-envvars-abs-path.patch b/scripts/smx509/test-patches/020-envvars-abs-path.patch
+deleted file mode 100644
+index 6ebb3f7..0000000
+--- a/scripts/smx509/test-patches/020-envvars-abs-path.patch
++++ /dev/null
+@@ -1,49 +0,0 @@
+-diff --git "a/smx509/root_unix_test.go" "b/smx509/root_unix_test.go"
+-index 6625301..de74ec7 100644
+---- "a/smx509/root_unix_test.go"
+-+++ "b/smx509/root_unix_test.go"
+-@@ -19,7 +19,6 @@ import (
+- const (
+- 	testDirCN   = "test-dir"
+- 	testFile    = "test-file.crt"
+--	testFileCN  = "test-file"
+- 	testMissing = "missing"
+- )
+- 
+-@@ -55,11 +54,11 @@ func TestEnvVars(t *testing.T) {
+- 		{
+- 			// File environment overrides default file locations.
+- 			name:    "file",
+--			fileEnv: testFile,
+-+			fileEnv: filepath.Join(tmpDir, testFile),
+- 			dirEnv:  "",
+- 			files:   nil,
+- 			dirs:    nil,
+--			cns:     []string{testFileCN},
+-+			cns:     []string{testDirCN},
+- 		},
+- 		{
+- 			// Directory environment overrides default directory locations.
+-@@ -73,11 +72,11 @@ func TestEnvVars(t *testing.T) {
+- 		{
+- 			// File & directory environment overrides both default locations.
+- 			name:    "file+dir",
+--			fileEnv: testFile,
+-+			fileEnv: filepath.Join(tmpDir, testFile),
+- 			dirEnv:  tmpDir,
+- 			files:   nil,
+- 			dirs:    nil,
+--			cns:     []string{testFileCN, testDirCN},
+-+			cns:     []string{testDirCN},
+- 		},
+- 		{
+- 			// Environment variable empty / unset uses default locations.
+-@@ -86,7 +85,7 @@ func TestEnvVars(t *testing.T) {
+- 			dirEnv:  "",
+- 			files:   []string{testFile},
+- 			dirs:    []string{tmpDir},
+--			cns:     []string{testFileCN, testDirCN},
+-+			cns:     []string{testDirCN},
+- 		},
+- 	}
+- 
+diff --git a/smx509/root_unix_test.go b/smx509/root_unix_test.go
+index de74ec7..6625301 100644
+--- a/smx509/root_unix_test.go
++++ b/smx509/root_unix_test.go
+@@ -19,6 +19,7 @@ import (
+ const (
+ 	testDirCN   = "test-dir"
+ 	testFile    = "test-file.crt"
++	testFileCN  = "test-file"
+ 	testMissing = "missing"
+ )
+ 
+@@ -54,11 +55,11 @@ func TestEnvVars(t *testing.T) {
+ 		{
+ 			// File environment overrides default file locations.
+ 			name:    "file",
+-			fileEnv: filepath.Join(tmpDir, testFile),
++			fileEnv: testFile,
+ 			dirEnv:  "",
+ 			files:   nil,
+ 			dirs:    nil,
+-			cns:     []string{testDirCN},
++			cns:     []string{testFileCN},
+ 		},
+ 		{
+ 			// Directory environment overrides default directory locations.
+@@ -72,11 +73,11 @@ func TestEnvVars(t *testing.T) {
+ 		{
+ 			// File & directory environment overrides both default locations.
+ 			name:    "file+dir",
+-			fileEnv: filepath.Join(tmpDir, testFile),
++			fileEnv: testFile,
+ 			dirEnv:  tmpDir,
+ 			files:   nil,
+ 			dirs:    nil,
+-			cns:     []string{testDirCN},
++			cns:     []string{testFileCN, testDirCN},
+ 		},
+ 		{
+ 			// Environment variable empty / unset uses default locations.
+@@ -85,7 +86,7 @@ func TestEnvVars(t *testing.T) {
+ 			dirEnv:  "",
+ 			files:   []string{testFile},
+ 			dirs:    []string{tmpDir},
+-			cns:     []string{testDirCN},
++			cns:     []string{testFileCN, testDirCN},
+ 		},
+ 	}
+ 
