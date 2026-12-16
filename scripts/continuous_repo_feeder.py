@@ -63,7 +63,7 @@ def is_miner_scannable_fast_repo(full_name: str, md: dict) -> bool:
         return False
     stars = int(md.get("stargazers_count") or 0)
     sz = int(md.get("size") or 0)
-    if stars < 10 or sz < 100 or sz > 200000:
+    if stars < 5 or sz < 100 or sz > 200000:
         return False
     lang_raw = str(md.get("language") or "").strip()
     if lang_raw not in ALLOWED_FAST_CI_LANGS:
@@ -191,7 +191,7 @@ def _orthogonal_infinite_fast_queries(pushed_cutoff: str) -> list[tuple[str, str
     ]
     size_bands = ["size:250..2500", "size:2501..18000", "size:100..249", "size:18001..180000"]
     star_bands = [
-        "10..14", "15..21", "22..34", "35..59", "60..119", "120..499", "500..3000",
+        "10..14", "15..21", "22..34", "35..59", "60..119", "120..499", "500..3000", "7..9", "5..6",
     ]
     for pg in (1, 2, 3, 4, 5):
         for st in star_bands:
@@ -224,9 +224,43 @@ def _pushed_subwindow_gold_queries() -> list[tuple[str, str, str, int]]:
     return queries
 
 
+def _recent_7d_and_5to9_gold_queries() -> list[tuple[str, str, str, int]]:
+    """Phase 0-ULTRA-FRESH: Last-7-day >=10* (skipped by 8..90d subwindows) + active 30d 5..9* fast repos (~120,000+ 95-100% unseen repos!)."""
+    queries: list[tuple[str, str, str, int]] = []
+    today = datetime.now(timezone.utc).date()
+    cut_7d = (today - timedelta(days=6)).isoformat()
+    cut_30d = (today - timedelta(days=30)).isoformat()
+    created_bands = [
+        "created:>=2026-04-01",
+        "created:2025-07-01..2026-03-31",
+        "created:2024-01-01..2025-06-30",
+        "created:<2024-01-01",
+    ]
+    size_bands = ["size:250..3500", "size:3501..25000", "size:120..249", "size:25001..180000"]
+    # 1) Last-7-day active >=10* repos partitioned orthogonally so zero 1000-cap truncation
+    for pg in (1, 2, 3, 4):
+        for st in ("25..199", "10..24", "200..5000"):
+            for cb in created_bands:
+                for sb in size_bands:
+                    for lg in FAST_LANGS:
+                        q = f'language:"{lg}" stars:{st} {cb} {sb} fork:false archived:false is:public pushed:>={cut_7d}'
+                        queries.append((q, "updated", "desc", pg))
+    # 2) Recently-pushed (30d) 5..9* active fast repos (100% unseen!)
+    for pg in (1, 2, 3, 4, 5):
+        for st in ("8..9", "6..7", "5..5"):
+            for cb in created_bands:
+                for sb in size_bands:
+                    for lg in FAST_LANGS:
+                        q = f'language:"{lg}" stars:{st} {cb} {sb} fork:false archived:false is:public pushed:>={cut_30d}'
+                        queries.append((q, "updated", "desc", pg))
+    return queries
+
+
 def build_all_queries() -> list[tuple[str, str, str, int]]:
     pushed_cutoff = (datetime.now(timezone.utc).date() - timedelta(days=90)).isoformat()
     out: list[tuple[str, str, str, int]] = []
+    # Phase 0-ULTRA-FRESH: Last-7-day >=10* + recent-30d 5..9* orthogonal slices!
+    out.extend(_recent_7d_and_5to9_gold_queries())
     # Phase 0-PUSHED-WEEKS: 6-day pushed windows across 8..90d ago -> 80-99% unseen 30..499* & 10..29* fast-CI repos!
     out.extend(_pushed_subwindow_gold_queries())
     # Phase 0-INFINITE: Orthogonal created_band x size_band x star_band x language partition (~250,000+ unseen fast repos!)

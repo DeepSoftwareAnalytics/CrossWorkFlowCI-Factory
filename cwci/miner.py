@@ -2122,8 +2122,7 @@ def work(item):
             return
         if isinstance(week, str) and week.startswith("fast15-"):
             chunk_idx = int(week.split("-", 1)[1])
-            is_seed = repo.casefold() in {r.casefold() for r in (*FLAGSHIP_REPOS, *REPOS)}
-            n = fast_repo_scan(repo, chunk=chunk_idx, chunk_days=15, include_push=is_seed)
+            n = fast_repo_scan(repo, chunk=chunk_idx, chunk_days=15, include_push=None)
             save(eligibility, dict(policy=COVERAGE_POLICY, workflows=n))
             save(dest, dict(done=True, policy=COVERAGE_POLICY, replayable_workflows=n))
             return
