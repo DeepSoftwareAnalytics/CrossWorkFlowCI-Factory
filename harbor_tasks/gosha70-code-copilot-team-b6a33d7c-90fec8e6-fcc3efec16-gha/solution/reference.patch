@@ -1,0 +1,2340 @@
+diff --git a/.github/workflows/session-analytics-smoke.yml b/.github/workflows/session-analytics-smoke.yml
+index d6236c3..d7bf50b 100644
+--- a/.github/workflows/session-analytics-smoke.yml
++++ b/.github/workflows/session-analytics-smoke.yml
+@@ -373,8 +373,7 @@ jobs:
+ 
+       - name: Run the agentic-records unittest suite
+         run: |
+-          PYTHONPATH=packages/agentic-records python3 -m unittest discover \
+-            -s packages/agentic-records/tests -v
++          PYTHONPATH=packages/agentic-records python3 -m unittest discover -s packages/agentic-records/tests -v
+ 
+   studio:
+     runs-on: ubuntu-latest
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 1050302..99e4538 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -245,6 +245,37 @@ enforced runtime. See `adapters/pi/docs/quickstart.md`.
+   so the first `--llm` launch after upgrading is refused, naming `cct llm
+   test` and `--allow-unverified`. Part of #400.
+ 
++- **A record contract for agent harnesses, and Session Analytics on it
++  (issue #583).** The new package `packages/agentic-records` (contract
++  version 0.1.0, standard library only, installable offline) defines agent
++  records and their steps, runs, expectations, observations, feedback,
++  evaluations and event-log events, eight rules (a missing fact is `None`,
++  never zero; every source declares what it can show; no timestamp is
++  invented; native statuses are kept verbatim; lineage comes only from native
++  identifiers; tool names and activities are data; redaction comes before the
++  first write; `kind` and `driver` are separate), JSON Schemas, a registry
++  that also loads sources, evaluators, projectors and sinks from
++  `agentic_records.*` entry points, and a conformance kit. Session Analytics
++  now stores records: the Claude Code, Aider and Pi adapters keep working
++  through a compatibility layer, the auto-build ledgers and the benchmark
++  attempts are read as runs, and `session-analytics list` shows each source's
++  capabilities. New sources: **`kiro-stream-json`**, read from a root you
++  configure (`sources."kiro-stream-json"`, default none) and derived from one
++  recorded capture of `kiro-cli 3.8.1`, which may need a second pass against
++  other versions. New commands: **`session-analytics evaluate`** runs the
++  built-in evaluators (`headless.trajectory`, `headless.efficiency`,
++  `run.expectations`) and stores their evaluations, and **`session-analytics
++  eventlog`** writes an OCEL 2.0 JSON event log, with ids, activities, times
++  and a few status attributes and no step text, tool input or output. Under the
++  default `code` redaction `headless.trajectory` is `not_measurable`, because
++  it needs tool input. Two defects are corrected: lineage detection no longer runs
++  on a source that does not declare native turn identifiers, so another
++  source's file is never read as a Claude Code transcript, and a tool result
++  that completed with no reported outcome is stored with `is_error` NULL
++  instead of "not an error". **Limit:** rule 8 (human-interaction metrics
++  need `driver` human) is enforced for contract evaluators only; Session
++  Analytics' existing judge KPIs are not gated on `driver`.
++
+ ### Security
+ 
+ - **A routing probe's backend can run the canary's command and nothing
+@@ -289,6 +320,14 @@ enforced runtime. See `adapters/pi/docs/quickstart.md`.
+ 
+ ### Changed
+ 
++- **The Session Analytics store is schema 15: recreate it.** There is no
++  migration. Delete the SQLite file (or drop the Postgres schema) and run
++  `session-analytics ingest --full`; an older store is refused with that
++  remedy. Recreating loses human feedback and labels, the verdicts on
++  auto-build runs, the judge's labels and analyses, and any session whose
++  source transcript is no longer on disk, so keep a copy of the store file
++  first (issue #583).
++
+ - **The LLM rule table is version 5: test your targets again.** The table's
+   `codex` row no longer requires `model_identity` or `limit_controls`, which
+   Codex cannot show, its `pi` row no longer requires `model_identity`, which
+diff --git a/docs/configuration-reference.md b/docs/configuration-reference.md
+index bebc7cf..31ef9ed 100644
+--- a/docs/configuration-reference.md
++++ b/docs/configuration-reference.md
+@@ -215,6 +215,7 @@ from that directory instead (see [cct-home.md](cct-home.md)).
+ | `similarity.top_k` | `5` | `CCT_SA_SIMILARITY_TOP_K` |
+ | `sources.aider` | *(empty)* |  |
+ | `sources.claude-code` | `"~/.claude/projects"` |  |
++| `sources.kiro-stream-json` | *(empty)* |  |
+ | `team.active_window_seconds` | `300` |  |
+ | `team.budgets.team_daily_usd` | *(empty)* | `CCT_SA_BUDGET_TEAM_DAILY_USD` |
+ | `team.budgets.team_monthly_usd` | *(empty)* | `CCT_SA_BUDGET_TEAM_MONTHLY_USD` |
+diff --git a/docs/repo-structure.md b/docs/repo-structure.md
+index 2b61bb8..ca5357c 100644
+--- a/docs/repo-structure.md
++++ b/docs/repo-structure.md
+@@ -31,6 +31,8 @@ code-copilot-team/
+ │   ├── windsurf/                        .windsurf/rules/rules.md, setup.sh
+ │   ├── aider/                           CONVENTIONS.md, setup.sh
+ │   └── pi/                              bin/pi-code, runtime/, resources/, docs/, setup.sh
++├── packages/
++│   └── agentic-records/                 Versioned record contract (#583): records, protocols, vocabularies, schemas, conformance kit; its own tests; stdlib only
+ ├── scripts/
+ │   ├── cct                              The `cct` CLI: start, init, templates, sync, build, permissions, playwright, features, list, routing, doctor, config, home, llm, harness
+ │   ├── generate.sh                      Builds adapter configs from shared/
+diff --git a/packages/agentic-records/README.md b/packages/agentic-records/README.md
+new file mode 100644
+index 0000000..db9f16e
+--- /dev/null
++++ b/packages/agentic-records/README.md
+@@ -0,0 +1,135 @@
++# agentic-records
++
++A versioned record contract for agent harnesses: **agent records** (one agent
++execution, as an ordered list of steps), **runs** (a unit of work over one or
++more records), expectations, observations, feedback, evaluations and event-log
++events, with the protocols a source, evaluator, projector, sink and judge
++implement. Records and rules only: no storage, no third-party dependency
++(standard library, Python 3.11 or later).
++
++It is the contract Session Analytics (`scripts/session_analytics/`) reads and
++writes, published on its own so another harness can produce records Session
++Analytics understands, or consume them, without importing Session Analytics.
++The design is issue #583.
++
++## Contract version
++
++`CONTRACT_VERSION` is **0.1.0** (`agentic_records.CONTRACT_VERSION`). It
++follows semantic versioning. The package's own version is the same, each
++packaged JSON Schema carries it as `x-contract-version`, and so does the
++`version` key of `vocab/activities.json`; `vocab/tool-names.json` has no version
++key.
++
++- **0.x is unstable.** Nothing is promised across a 0.x minor version beyond
++  what the conformance kit checks for that version.
++- A minor version adds optional fields only; a major version is breaking.
++- A source's `contract_version` is compatible with this package when the major
++  version matches and, while the major version is 0, the minor matches too.
++
++## The eight rules
++
++1. **None means "not provided"; `0` and `False` mean provided.** Never coerce one into the other.
++2. **Every source declares `Capabilities`.** An evaluator whose `requires` is not met returns `not_measurable`, never a number.
++3. **A timestamp is never fabricated.** A step without one is `order_only`, and a projector leaves it out of duration figures and counts it.
++4. **Native outcomes, statuses and stop reasons are stored verbatim.** Normalising them belongs to evaluators.
++5. **Lineage comes from native identifiers.** Anything else is marked `heuristic`; detection runs only for records whose `turn_identity` capability is `True`.
++6. **Raw tool names are kept.** Canonical tool names and activity names come from the data files in `agentic_records/vocab/`, not from code.
++7. **Redaction belongs to the consumer, before its first write.** A consumer recomputes `Capabilities` after redaction; under the `code` mode `tool_input` and `tool_output` become `False`.
++8. **`kind` says how the agent was started; `driver` says who supplied the input.** Human-interaction metrics require `driver == human`; nothing else is inferred from `kind`.
++
++### The limit of rule 8 in Session Analytics
++
++`protocols.run_evaluator()` enforces rule 8 (and rule 2) for every contract
++`Evaluator`. Session Analytics' existing judge KPIs (`judge/kpis.py`) are not
++contract evaluators and are **not** gated on `driver`: a Claude Code session,
++whose driver is `unknown`, still gets them. Rule 8 therefore holds for
++contract evaluators only until those KPIs are moved onto the contract.
++
++## Layout
++
++| Path | What it is |
++|---|---|
++| `agentic_records/model.py` | The records, enums, `to_dict` / `from_dict`, `ref_of`, `step_key`. |
++| `agentic_records/protocols.py` | `RecordSource`, `Evaluator`, `Projector`, `Sink`, `Judge`, and `run_evaluator`. |
++| `agentic_records/registry.py` | Registering components, and loading them from entry points. |
++| `agentic_records/compat.py` | Conversion between the legacy session shapes and records. |
++| `agentic_records/testing.py` | The conformance kit and sample records. |
++| `agentic_records/vocab/` | `tool-names.json` and `activities.json`, data files (only `activities.json` carries a `version`). |
++| `agentic_records/schemas/` | JSON Schemas (`*.v1.json`) of the record types. |
++| `agentic_records/builtin/` | The default evaluators, the `default` projector and the OCEL 2.0 JSON sink. |
++| `tests/` | The package's own tests (`tests/test_ar_*.py`). |
++
++## Install, offline
++
++Build a wheel with an interpreter that has `setuptools` and `wheel` (they are
++build tools, not dependencies of the package), then install the wheel without
++an index. Run from the repository root; the build happens in a copy so the
++checkout receives no build output:
++
++```bash
++WORK="$(mktemp -d)"
++cp -R packages/agentic-records "$WORK/src"
++python3.11 -m pip wheel --no-index --no-deps --no-build-isolation -w "$WORK/wheels" "$WORK/src"
++python3.11 -m venv "$WORK/venv"
++"$WORK/venv/bin/python" -m pip install --no-index --no-deps "$WORK"/wheels/agentic_records-0.1.0-py3-none-any.whl
++"$WORK/venv/bin/python" -c "import agentic_records; print(agentic_records.CONTRACT_VERSION)"
++```
++
++The last line prints `0.1.0`. This is what the package's install test does
++(`tests/test_ar_install.py`). Inside this repository nothing needs installing:
++Session Analytics puts `packages/agentic-records` on its import path when the
++package is not installed.
++
++## Registering a source from another package
++
++A harness ships its own source in its own distribution and declares it as an
++entry point; nobody edits Session Analytics. The groups are
++`agentic_records.sources`, `agentic_records.evaluators`,
++`agentic_records.projectors` and `agentic_records.sinks`, and the entry point's
++name is the component's id:
++
++```ini
++[agentic_records.sources]
++my-harness = my_harness.records:MyHarnessSource
++```
++
++The value is a class or factory taking no arguments. `register_source(id,
++factory)` and the other `register_*` functions register in code; a duplicate id
++raises.
++
++**Entry points load third-party code.** `load_entry_points()` imports whatever
++the installed distributions declare, into the process that calls it. In
++Session Analytics that is the CLI, the API server and the MCP server. Install
++only plugins you trust; a plugin that fails to load is logged and listed by
++`entry_point_errors()`, it does not stop the others.
++
++## Conformance kit
++
++```python
++from pathlib import Path
++from agentic_records.testing import assert_source_conforms
++
++summary = assert_source_conforms(MyHarnessSource(), Path("path/to/fixtures"))
++```
++
++`assert_source_conforms(source, root)` discovers and loads everything the
++source yields under `root` and checks it against the contract: the protocol
++members, a compatible `contract_version`, declared capabilities (each `True`,
++`False` or `None`, and no record claiming more than its source), strictly
++increasing step numbers, a timestamp exactly when `ts_basis` is not
++`order_only`, every tool result paired with a call, scalar attributes, and a
++`to_dict` / `from_dict` round trip. A violation is an `AssertionError` that
++names the rule; the call returns a summary of what it found
++(`refs`, `agent_records`, `runs`, `steps`). `sample_records()` returns one
++instance of every record type for your own tests.
++
++## Tests
++
++From the repository root:
++
++```bash
++PYTHONPATH=packages/agentic-records python3.11 -B -m unittest discover -s packages/agentic-records/tests
++```
++
++The install test needs `setuptools` and `wheel` importable in that interpreter
++and fails, naming the missing module, when they are not.
+diff --git a/packages/agentic-records/agentic_records/vocab/tool-names.json b/packages/agentic-records/agentic_records/vocab/tool-names.json
+index 6f0bfcf..faa0ca9 100644
+--- a/packages/agentic-records/agentic_records/vocab/tool-names.json
++++ b/packages/agentic-records/agentic_records/vocab/tool-names.json
+@@ -11,6 +11,7 @@
+     "execute_bash": "bash",
+     "shell": "bash",
+     "run_command": "bash",
++    "execute": "bash",
+     "read": "file_read",
+     "fsread": "file_read",
+     "read_file": "file_read",
+diff --git a/packages/agentic-records/tests/test_ar_vocab.py b/packages/agentic-records/tests/test_ar_vocab.py
+index 9faa34d..6d0fd19 100644
+--- a/packages/agentic-records/tests/test_ar_vocab.py
++++ b/packages/agentic-records/tests/test_ar_vocab.py
+@@ -14,12 +14,15 @@ from agentic_records import vocab
+ VOCAB_DIR = Path(__file__).resolve().parents[1] / "agentic_records" / "vocab"
+ 
+ # The "map" of scripts/session_analytics/config_data/tool-name-map.json at
+-# 042aab1, before it moved to agentic_records/vocab/tool-names.json.
++# 042aab1, before it moved to agentic_records/vocab/tool-names.json, plus
++# the one addition the spec allows: "execute", the ACP kind of a shell tool
++# call (the kiro-stream-json source, FR-27).
+ TOOL_NAMES_AT_042AAB1 = {
+     "bash": "bash",
+     "execute_bash": "bash",
+     "shell": "bash",
+     "run_command": "bash",
++    "execute": "bash",
+     "read": "file_read",
+     "fsread": "file_read",
+     "read_file": "file_read",
+diff --git a/scripts/session_analytics/README.md b/scripts/session_analytics/README.md
+index d84296f..bfe45b1 100644
+--- a/scripts/session_analytics/README.md
++++ b/scripts/session_analytics/README.md
+@@ -69,6 +69,8 @@ The zero-install path still works without `setup` — just pass `--db`:
+ | `labels`  | Judge validation: sample turns for human labels, import them, report agreement (#313). |
+ | `threads` | Rebuild session lineage from native identifiers (#371 A6). |
+ | `expectations` | Store what auto-build runs were required to achieve, and how it came out (#371 A5). |
++| `evaluate` | Run the record contract's evaluators over stored records and runs and print their evaluations (#583). |
++| `eventlog` | Write the stored records and runs as an OCEL 2.0 JSON event log (#583). |
+ | `calibrate` | Run the routing held-out evaluation and persist its report (#266). |
+ 
+ The Studio renders both read-only (E2 slice 4, #293) — see *Studio:
+@@ -85,6 +87,144 @@ Exit codes: `0` ok, `2` usage or an unknown command, `3` a runtime failure,
+ the store cannot be opened; its JSON then carries the reason, as
+ `"store": {"error": "cannot open the store: …"}`.
+ 
++## Record contract (agentic-records, #583)
++
++Session Analytics reads and writes the record contract of
++[`packages/agentic-records`](../../packages/agentic-records/README.md)
++(contract version 0.1.0, eight rules). **What moved:** an adapter now yields
++an `AgentRecord` (one agent execution as ordered steps) instead of a
++`RawSession`; the auto-build ledgers and the benchmark attempts are read as
++`Run` records; the human verdict on a run, feedback, and the judge's results
++are observations, feedback targets and evaluations of the contract. The
++legacy adapters (Claude Code, Aider, Pi) keep working through
++`agentic_records.compat`. Every API, CLI and MCP response keeps its keys.
++
++### The store is at schema 15: recreate it
++
++**An existing store must be recreated and re-ingested with
++`session-analytics ingest --full`; there is no migration.** A store from an
++earlier schema is refused with the remedy: delete the SQLite file (or drop the
++Postgres schema), then run:
++
++```bash
++./scripts/session-analytics ingest --full
++```
++
++**What recreating loses.** `ingest --full` rebuilds sessions from their
++transcripts and nothing else. Lost with the old store: human feedback and the
++human labels, the verdicts on auto-build runs, the judge's labels and session
++analyses, and any session whose source transcript is no longer on disk (it
++cannot be ingested again). **Keep a copy of the store file first** (for
++Postgres, dump the schema) if you need any of those.
++
++### Sources and what they can show
++
++```bash
++./scripts/session-analytics list
++```
++
++prints every source with its contract version and twelve capabilities
++(`human_turns`, `prompt`, `tool_input`, `tool_output`, `tool_exit_status`,
++`tool_duration`, `thinking`, `tokens`, `cost`, `timestamps`, `turn_identity`,
++`delegation`). `true` and `false` are facts the source establishes; **`null`
++means unknown**, and an evaluator that needs a capability that is not `true`
++reports `not_measurable` rather than a number (rule 2). Lineage detection runs
++only for sources whose `turn_identity` is `true`.
++
++The built-in sources are `claude-code`, `aider`, `pi`, `auto-build`,
++`benchmark` (the last two yield runs and are driven by `expectations` and
++`correlate`) and `kiro-stream-json`. A source shipped by another package
++registers through an `agentic_records.sources` entry point; see the package
++README, including its warning that entry points load third-party code.
++
++**The Studio rule.** A record's steps become the turns the Studio shows:
++`prompt` and `human_input` steps are user turns, `message` steps assistant
++turns; a `tool_call` attaches to the current assistant turn or opens one with
++empty text; a `tool_result` fills its call. `thought`, `delegation`,
++`permission`, `usage`, `lifecycle` and `error` steps are stored in the
++`agent_step` table only, not shown and not counted. A tool result whose source
++reported no outcome is stored with `is_error` NULL (not an error, not a
++success) and served as `is_error: null`.
++
++### Redaction and the stored capabilities
++
++Every step is redacted under the session's mode before the first write
++(rule 7), and the capabilities stored for the record are recomputed after
++redaction: under `code`, `tool_input` and `tool_output` are stored `false`;
++under `metadata-only`, `prompt` and `thinking` as well. Under
++`metadata-only` a step's native `status` string is also stored as a redaction
++marker, so native statuses cannot be read from steps in that mode.
++
++### Evaluate
++
++```bash
++./scripts/session-analytics evaluate --out evaluations.jsonl
++./scripts/session-analytics evaluate --session 1
++./scripts/session-analytics evaluate --run <run key>
++```
++
++Runs the three built-in evaluators (`headless.trajectory`,
++`headless.efficiency`, `run.expectations`) over the stored records and runs,
++stores each evaluation, and writes it as one JSON object per line to `--out`
++(default stdout; the count goes to stderr). `--session` takes a stored
++session's numeric id, `--run` a stored run's key.
++
++Evaluators read what is stored, after redaction. **Under the default `code`
++redaction `headless.trajectory` is `not_measurable`**: it requires
++`tool_input`, which `code` removes (rules 2 and 7 working as designed). It
++measures only a session ingested with `--redact none` while the configured
++mode (`redaction_mode`, `CCT_SA_REDACTION`) is also `none`: a store is never
++read looser than its configuration. `headless.efficiency` needs only
++timestamps and still measures.
++
++### Event log
++
++```bash
++./scripts/session-analytics eventlog --out events.json
++./scripts/session-analytics eventlog --out agent-events.json --process agent
++```
++
++Projects every stored record and run through the default projector and writes
++an OCEL 2.0 JSON document (`objectTypes`, `eventTypes`, `objects`, `events`).
++`--process` keeps one process of the activity vocabulary (`agent` or `run`).
++An event without a timestamp is left out of the file (rule 3). Without
++`--process` the sink counts them: the summary's `events_without_time` and the
++`eventlog:` line report how many were left out. With `--process`, the process
++selection removes the events without a timestamp before the sink sees them, so
++the summary then reports 0 left out. Sessions of a project configured `ingest: off` are left
++out.
++
++**What the file carries:** event, object and record ids, activity names, times,
++and a few status attributes (the canonical tool name, `is_error`,
++`exit_status`, the source's native status). **What it does not carry:** step
++text, tool input, tool output or an observation's value. A benchmark run's key
++is its attempt directory's absolute path, as in the existing export, so the
++file names that path.
++
++### The `kiro-stream-json` source
++
++Reads the event files `kiro-cli chat --no-interactive --output-format
++stream-json` writes. They go to a file of your choosing and have no standard
++location, so the source reads **only a configured root**, and the default is
++none:
++
++```bash
++CCT_SA_SOURCE_KIRO_STREAM_JSON=/path/to/events ./scripts/session-analytics ingest --copilot kiro-stream-json
++./scripts/session-analytics ingest --copilot kiro-stream-json --root /path/to/events
++```
++
++or set `sources."kiro-stream-json"` in `session-analytics.json`. Every
++`*.jsonl` file under the root whose first object is `runStarted` is one stream;
++files of one session are loaded together. Cost is stored in the unit Kiro
++reports (credits), never converted; Kiro's events carry a time only on the turn
++start and end, so only those two steps have one. A line that is not a JSON
++object is skipped and counted (`kiro.skipped_lines`), as is an event this
++version does not know (`kiro.unrecognized_events`).
++
++**This source rests on ONE recorded capture** of `kiro-cli 3.8.1`. It may
++need a second pass against other versions' event files, or against files from
++CI jobs, before it is relied on beyond that format.
++
+ ## Judge (LLM-as-Judge)
+ 
+ By default the judge is **local Ollama** (model `llama3`) — fully local, so no
+@@ -520,7 +660,9 @@ pass/fail/error/timeout, `tests_passed`/`lint_passed`/`typecheck_passed`,
+ analytics session. Outcomes are stored for **every** backend (the table is
+ analytical record); only session *linking* stays claude-code-scoped. It's a
+ new table on purpose: `apply_ddl` re-runs `CREATE TABLE IF NOT EXISTS` on
+-every command, so existing databases pick it up with **no migration**.
++every command, so a current store picks it up with no migration. The
++attempts are also stored as runs (#583); a store from before schema 15 is
++recreated, see *Record contract* above.
+ 
+ **Missing vs malformed** (strictness rule): a missing `score.json`, or missing
+ keys inside one, are tolerated — absent fields become NULL and the row is
+@@ -790,8 +932,10 @@ sources write through the same `feedback.add_feedback` function and name
+ themselves; no judge writes feedback yet.
+ 
+ Targets are sequence numbers, not row ids, so feedback survives a
+-re-ingest of its session. The table lands on an existing store in place
+-(schema 9; a new table needs no recreation). `human_label`, the CSV path
++re-ingest of its session. Since schema 15 (#583) feedback can target any
++record entity (a session, a step, a run), and a store from before schema 15
++is recreated rather than migrated (see *Record contract* above), which drops
++the feedback in it. `human_label`, the CSV path
+ and the judge-agreement statistic are untouched: feedback given here is
+ not counted in that statistic. **Feedback text is a person's own words
+ and is not redacted**; on a shared Postgres store the team sees it, and
+@@ -1571,8 +1715,10 @@ is reported as a fraction of known sources, never of every transcript
+ that ever existed.
+ 
+ **An empty answer is not a finding.** Read three fields in order:
+-`lineage_support` (an `aider` or `pi` session carries no per-turn
+-identifier, so lineage is unknowable rather than absent), `assessment`
++`lineage_support` (a source whose `turn_identity` capability is `false`, such as `aider` or `pi`, carries no
++per-turn identifier, so lineage is unknowable rather than absent; one
++whose `turn_identity` is unknown, such as `kiro-stream-json`, is
++`unsupported` the same way and is never searched for lineage), `assessment`
+ (`unassessed` means no completed assessment is stored — usually a
+ pre-A6 session awaiting the backfill, but also a pass that was rolled
+ back before committing; `incomplete` means a source could not be read), and only then `no_ancestor_found`, which is true
+diff --git a/scripts/session_analytics/_register.py b/scripts/session_analytics/_register.py
+index 3cea30b..efc6fe1 100644
+--- a/scripts/session_analytics/_register.py
++++ b/scripts/session_analytics/_register.py
+@@ -7,9 +7,10 @@
+ # ``register_all()`` — nobody edits this file to add one.
+ #
+ # The pipeline's primary target is Claude Code (the analyzer this tool
+-# implements). Aider is the secondary multi-copilot example. Kiro is NOT an
+-# adapter here — Kiro ingestion is already handled by the upstream
+-# kiro-analyzer this tool mirrors architecturally.
++# implements). Aider is the secondary multi-copilot example. A generic
++# stream-json source for Kiro ships here (kiro-stream-json, read from a
++# configured root); harness-specific Kiro sources stay in their consumer and
++# register through an ``agentic_records.sources`` entry point.
+ # Judges (M3): ``ollama`` (local-only default) and ``claude-code`` (reuses
+ # the benchmark headless invocation).
+ 
+@@ -43,6 +44,8 @@ def _register_everything() -> None:
+     aider_adapter.register()
+     from .adapters import pi as pi_adapter
+     pi_adapter.register()
++    from .adapters import kiro_stream_json as kiro_adapter
++    kiro_adapter.register()
+ 
+     # The auto-build ledgers as Runs (#583). `ingest` skips this source
+     # (DEDICATED_RUN_SOURCES): `session-analytics expectations` drives it
+diff --git a/scripts/session_analytics/adapters/kiro_stream_json.py b/scripts/session_analytics/adapters/kiro_stream_json.py
+new file mode 100644
+index 0000000..6cb6c7f
+--- /dev/null
++++ b/scripts/session_analytics/adapters/kiro_stream_json.py
+@@ -0,0 +1,662 @@
++# session_analytics.adapters.kiro_stream_json — a generic stream-json source (#583).
++#
++# Derived from ONE recorded capture of `kiro-cli 3.8.1 chat --no-interactive
++# --output-format stream-json` (specs/agentic-records/origin/captures/): one
++# JSON object per line, `{"type": ..., "data": {...}}`, the payload an ACP
++# (Agent Client Protocol) update. The mapping to steps is plan D26.
++#
++# Honest absence (rules 1 and 3): the capture stamps only `turn_start` and
++# `turn_end`, so only those two steps carry a time; a tool result that reports
++# no exit status has `exit_status` and `is_error` None; a capability the
++# capture does not establish is None. A line that is not a JSON object is
++# skipped and counted, an event or update kind this module does not know is
++# counted, and neither stops the pass. Credits are never converted.
++#
++# Discovery reads only the configured root (`sources."kiro-stream-json"`,
++# default null): stream-json goes to a file of the caller's choosing and has
++# no standard location.
++
++from __future__ import annotations
++
++import json
++import math
++import os
++from pathlib import Path
++from typing import Any, Iterable, Mapping, Optional
++
++from agentic_records.compat import _epoch
++from agentic_records.model import (
++    CONTRACT_VERSION,
++    ActorType,
++    AgentRecord,
++    Capabilities,
++    Driver,
++    Kind,
++    Step,
++    StepType,
++    TimeBasis,
++    Usage,
++)
++from agentic_records.protocols import RecordRef
++
++from .. import constants as C
++from ..registry import register_source
++
++SOURCE_ID = C.SOURCE_KIRO_STREAM_JSON
++
++KIND_BASIS = "stream-json output implies --no-interactive (kiro-cli 3.8.1, chat --help)"
++
++# ── the stream's own words (event types, update kinds, meta kinds) ─────
++EVENT_RUN_STARTED = "runStarted"
++EVENT_SANDBOX_STATUS = "sandboxStatus"
++EVENT_SESSION_UPDATE = "sessionUpdate"
++EVENT_METADATA = "metadata"
++EVENT_RUN_FINISHED = "runFinished"
++
++UPDATE_TOOL_CALL = "tool_call"
++UPDATE_TOOL_CALL_UPDATE = "tool_call_update"
++UPDATE_MESSAGE_CHUNK = "agent_message_chunk"
++UPDATE_SESSION_INFO = "session_info_update"
++UPDATE_COMMANDS = "available_commands_update"
++UPDATE_CONFIG_OPTIONS = "config_option_update"
++
++TOOL_STATUS_COMPLETED = "completed"
++TOOL_STATUS_FAILED = "failed"
++
++META_TURN_START = "turn_start"
++META_TURN_END = "turn_end"
++META_TURN_COMPLETION = "turn_completion"
++META_FOCUS_UPDATE = "focus_update"
++META_PENDING_INTERACTION = "pending_interaction"
++META_INTERACTION_RESOLVED = "interaction_resolved"
++META_IGNORED = frozenset({"user_message_id_assigned", "context_usage", "session_usage"})
++
++CONFIG_OPTION_MODE = "mode"
++CONFIG_OPTION_MODEL = "model"
++
++# ── the stream's own field names ───────────────────────────────────────
++KEY_TYPE = "type"
++KEY_DATA = "data"
++KEY_SESSION_ID = "sessionId"
++KEY_UPDATE = "update"
++KEY_UPDATE_KIND = "sessionUpdate"
++KEY_META = "_meta"
++KEY_KIRO = "kiro"
++KEY_KIND = "kind"
++KEY_TOOL_CALL_ID = "toolCallId"
++KEY_STATUS = "status"
++KEY_TITLE = "title"
++KEY_RAW_INPUT = "rawInput"
++KEY_RAW_OUTPUT = "rawOutput"
++KEY_OUTPUT = "output"
++KEY_MESSAGE = "message"
++KEY_EXIT_CODE = "exitCode"
++KEY_CONTENT = "content"
++KEY_TEXT = "text"
++KEY_REPLAY_ID = "replayId"
++KEY_TIMESTAMP = "timestamp"
++KEY_TURN_ID = "turnId"
++KEY_EXECUTION_ID = "executionId"
++KEY_STOP_REASON = "stopReason"
++KEY_TURN_END = "turnEnd"
++KEY_ELAPSED_TIME = "elapsedTime"
++KEY_TURN_SUMMARIES = "promptTurnSummaries"
++KEY_USED_TOOLS = "usedTools"
++KEY_PENDING = "pendingInteraction"
++KEY_RESOLVED = "interactionResolved"
++KEY_INTERACTION_TYPE = "interactionType"
++KEY_QUESTION = "question"
++KEY_TOOL_ID = "toolId"
++KEY_CONSENT = "consent"
++KEY_WORKSPACE_ROOT = "workspaceRoot"
++KEY_OUTCOME = "outcome"
++KEY_SELECTED_OPTION = "selectedOption"
++KEY_CONFIG_OPTIONS = "configOptions"
++KEY_OPTION_ID = "id"
++KEY_CURRENT_VALUE = "currentValue"
++KEY_PAYLOAD_SCHEMA = "payloadSchema"
++KEY_PROTOCOL_VERSION = "acpProtocolVersion"
++KEY_ENGINE = "engine"
++KEY_FINAL_TEXT_TRUNCATED = "finalTextTruncated"
++KEY_METERING = "meteringUsage"
++KEY_VALUE = "value"
++KEY_UNIT_PLURAL = "unitPlural"
++
++# ── what this module writes ────────────────────────────────────────────
++# Record attributes.
++ATTR_MODE = "kiro.mode"
++ATTR_MODEL_OPTION = "kiro.model_option"
++ATTR_TITLE = "kiro.title"
++ATTR_SANDBOX_STATUS = "kiro.sandbox_status"
++ATTR_SKIPPED_LINES = "kiro.skipped_lines"
++ATTR_UNRECOGNIZED_EVENTS = "kiro.unrecognized_events"
++ATTR_UNPAIRED_UPDATES = "kiro.unpaired_updates"
++ATTR_UNREADABLE_FILES = "kiro.unreadable_files"
++ATTR_UNUSABLE_VALUES = "kiro.unusable_values"
++# Step attributes (`status` is the key the projector reads as native status).
++STEP_ATTR_EVENT = "event"
++STEP_ATTR_STATUS = "status"
++STEP_ATTR_PAYLOAD_SCHEMA = "payload_schema"
++STEP_ATTR_PROTOCOL_VERSION = "acp_protocol_version"
++STEP_ATTR_TURN_ID = "turn_id"
++STEP_ATTR_EXECUTION_ID = "execution_id"
++STEP_ATTR_STOP_REASON = "stop_reason"
++STEP_ATTR_USED_TOOLS = "used_tools"
++STEP_ATTR_INTERACTION_TYPE = "interaction_type"
++STEP_ATTR_KIRO_TOOL_ID = "kiro_tool_id"
++STEP_ATTR_OUTCOME = "outcome"
++STEP_ATTR_SELECTED_OPTION = "selected_option"
++STEP_ATTR_FINAL_TEXT_TRUNCATED = "final_text_truncated"
++
++USED_TOOLS_SEP = ","
++JSONL_SUFFIX = ".jsonl"
++
++#: What the capture establishes. Everything it does not is unknown (None),
++#: never False.
++CAPABILITIES = Capabilities(
++    human_turns=None,
++    prompt=None,
++    tool_input=True,
++    tool_output=True,
++    tool_exit_status=True,
++    tool_duration=None,
++    thinking=None,
++    tokens=None,
++    cost=True,
++    timestamps=True,
++    turn_identity=None,
++    delegation=None,
++)
++
++
++# ── reading ────────────────────────────────────────────────────────────
++
++#: The store holds integers as 64-bit; a number outside it, or one that is
++#: not finite, is not a usable value.
++INT_MAX = 2**63 - 1
++
++
++def _is_int(value: Any) -> bool:
++    return isinstance(value, int) and not isinstance(value, bool) and -INT_MAX <= value <= INT_MAX
++
++
++def _is_number(value: Any) -> bool:
++    return isinstance(value, (int, float)) and not isinstance(value, bool)
++
++
++def _finite(value: Any) -> Optional[float]:
++    """``value`` as a finite float, else ``None`` (an int too large for a
++    float, an infinity and NaN are not usable)."""
++    try:
++        number = float(value)
++    except OverflowError:
++        return None
++    return number if math.isfinite(number) else None
++
++
++def _str(value: Any) -> Optional[str]:
++    return value if isinstance(value, str) and value != "" else None
++
++
++def _dict(value: Any) -> dict[str, Any]:
++    return value if isinstance(value, dict) else {}
++
++
++def _read_objects(path: Path) -> list[Optional[dict[str, Any]]]:
++    """The JSON objects of ``path`` in order; a non-blank line that is not
++    a JSON object is ``None`` (skipped, to be counted). ``OSError`` when
++    the file cannot be read."""
++    out: list[Optional[dict[str, Any]]] = []
++    with path.open("r", encoding="utf-8", errors="replace") as fh:
++        for line in fh:
++            line = line.strip()
++            if not line:
++                continue
++            try:
++                obj = json.loads(line)
++            except (ValueError, RecursionError):
++                out.append(None)
++                continue
++            out.append(obj if isinstance(obj, dict) else None)
++    return out
++
++
++def _attributed(
++    objects: Iterable[Optional[dict[str, Any]]],
++) -> list[tuple[Optional[str], Optional[dict[str, Any]]]]:
++    """Each line with the session it belongs to: the session its own
++    ``data.sessionId`` names; a ``runStarted`` line, which names none, and
++    the unnamed lines directly after it belong to the NEXT session named; any
++    other unnamed line to the session last named (the lines before the first
++    name belong to the first). ``None`` when the file names no session."""
++    items = list(objects)
++    named = [
++        _str(_dict(obj.get(KEY_DATA)).get(KEY_SESSION_ID)) if obj is not None else None
++        for obj in items
++    ]
++    first = next((sid for sid in named if sid), None)
++    owner: list[Optional[str]] = [None] * len(items)
++    current = first
++    holding: list[int] = []
++    for index, (obj, sid) in enumerate(zip(items, named)):
++        if sid:
++            current = sid
++            owner[index] = sid
++            for held in holding:
++                owner[held] = sid
++            holding = []
++        elif holding or (obj is not None and obj.get(KEY_TYPE) == EVENT_RUN_STARTED):
++            holding.append(index)
++        else:
++            owner[index] = current
++    for held in holding:
++        owner[held] = current
++    return list(zip(owner, items))
++
++
++# ── building one record ────────────────────────────────────────────────
++
++class _Builder:
++    def __init__(self, native_id: str) -> None:
++        self.native_id = native_id
++        self.steps: list[dict[str, Any]] = []
++        self.attributes: dict[str, Any] = {}
++        self.skipped_lines = 0
++        self.unrecognized = 0
++        self.unpaired = 0
++        self.unreadable = 0
++        self.unusable = 0
++        self.engine: Optional[str] = None
++        self.project: Optional[str] = None
++        self.status: Optional[str] = None
++        self.stop_reason: Optional[str] = None
++        self.metering: list[tuple[float, Optional[str]]] = []
++        self._calls: dict[str, int] = {}
++        self._resulted: set[str] = set()
++        self._message: Optional[tuple[int, Optional[str]]] = None
++
++    def _add(self, step_type: StepType, actor: ActorType, **fields: Any) -> int:
++        seq = len(self.steps)
++        self.steps.append({"seq": seq, "type": step_type, "actor": actor, **fields})
++        self._message = None
++        return seq
++
++    def _lifecycle(self, event: str, **fields: Any) -> int:
++        attributes = {STEP_ATTR_EVENT: event, **fields.pop("attributes", {})}
++        return self._add(StepType.LIFECYCLE, ActorType.SCRIPT, attributes=attributes, **fields)
++
++    def feed(self, obj: Optional[dict[str, Any]]) -> None:
++        if obj is None:
++            self.skipped_lines += 1
++            return
++        kind = obj.get(KEY_TYPE)
++        data = _dict(obj.get(KEY_DATA))
++        if kind == EVENT_RUN_STARTED:
++            self._run_started(data)
++        elif kind == EVENT_SANDBOX_STATUS:
++            status = _str(data.get(KEY_STATUS))
++            if status is not None:
++                self.attributes[ATTR_SANDBOX_STATUS] = status
++        elif kind == EVENT_SESSION_UPDATE:
++            self._session_update(_dict(data.get(KEY_UPDATE)))
++        elif kind == EVENT_METADATA:
++            self._metadata(data)
++        elif kind == EVENT_RUN_FINISHED:
++            self._run_finished(data)
++        else:
++            self.unrecognized += 1
++
++    def _run_started(self, data: Mapping[str, Any]) -> None:
++        attributes: dict[str, Any] = {}
++        schema = _str(data.get(KEY_PAYLOAD_SCHEMA))
++        if schema is not None:
++            attributes[STEP_ATTR_PAYLOAD_SCHEMA] = schema
++        version = data.get(KEY_PROTOCOL_VERSION)
++        if _is_int(version):
++            attributes[STEP_ATTR_PROTOCOL_VERSION] = version
++        elif version is not None:
++            self.unusable += 1
++        engine = _str(data.get(KEY_ENGINE))
++        if engine is not None and self.engine is None:
++            self.engine = engine
++        self._lifecycle(EVENT_RUN_STARTED, attributes=attributes)
++
++    def _run_finished(self, data: Mapping[str, Any]) -> None:
++        status = _str(data.get(KEY_STATUS))
++        stop = _str(data.get(KEY_STOP_REASON))
++        self.status = status if status is not None else self.status
++        self.stop_reason = stop if stop is not None else self.stop_reason
++        attributes: dict[str, Any] = {}
++        if status is not None:
++            attributes[STEP_ATTR_STATUS] = status
++        if stop is not None:
++            attributes[STEP_ATTR_STOP_REASON] = stop
++        truncated = data.get(KEY_FINAL_TEXT_TRUNCATED)
++        if isinstance(truncated, bool):
++            attributes[STEP_ATTR_FINAL_TEXT_TRUNCATED] = truncated
++        self._lifecycle(EVENT_RUN_FINISHED, attributes=attributes)
++
++    def _metadata(self, data: Mapping[str, Any]) -> None:
++        entries = data.get(KEY_METERING)
++        valid = []
++        for entry in entries if isinstance(entries, list) else []:
++            if not isinstance(entry, dict) or not _is_number(entry.get(KEY_VALUE)):
++                continue
++            value = _finite(entry[KEY_VALUE])
++            if value is None:
++                self.unusable += 1
++                continue
++            valid.append((value, _str(entry.get(KEY_UNIT_PLURAL))))
++        if not valid:
++            return
++        self.metering.extend(valid)
++        self._add(StepType.USAGE, ActorType.SCRIPT, usage=_usage(valid))
++
++    def _session_update(self, update: Mapping[str, Any]) -> None:
++        kind = update.get(KEY_UPDATE_KIND)
++        if kind == UPDATE_TOOL_CALL:
++            self._tool_call(update)
++        elif kind == UPDATE_TOOL_CALL_UPDATE:
++            self._tool_call_update(update)
++        elif kind == UPDATE_MESSAGE_CHUNK:
++            self._message_chunk(update)
++        elif kind == UPDATE_SESSION_INFO:
++            self._session_info(_dict(_dict(update.get(KEY_META)).get(KEY_KIRO)))
++        elif kind == UPDATE_COMMANDS:
++            return
++        elif kind == UPDATE_CONFIG_OPTIONS:
++            self._config_options(update)
++        else:
++            self.unrecognized += 1
++
++    def _tool_call(self, update: Mapping[str, Any]) -> None:
++        call_id = _str(update.get(KEY_TOOL_CALL_ID))
++        if call_id is None:
++            self.unrecognized += 1
++            return
++        raw_input = update.get(KEY_RAW_INPUT)
++        # The title restates the command (in the capture it equals
++        # rawInput.description), so it is tool input: carried as the step's
++        # text, which the store redacts like a tool result, never as an
++        # attribute, which `code` keeps.
++        self._calls[call_id] = self._add(
++            StepType.TOOL_CALL, ActorType.AGENT,
++            tool_name_raw=_str(update.get(KEY_KIND)),
++            call_id=call_id,
++            text=_str(update.get(KEY_TITLE)),
++            input=raw_input if isinstance(raw_input, dict) else None,
++        )
++
++    def _tool_call_update(self, update: Mapping[str, Any]) -> None:
++        call_id = _str(update.get(KEY_TOOL_CALL_ID))
++        if call_id is None:
++            self.unrecognized += 1
++            return
++        status = _str(update.get(KEY_STATUS))
++        if status not in (TOOL_STATUS_COMPLETED, TOOL_STATUS_FAILED):
++            return
++        if call_id not in self._calls or call_id in self._resulted:
++            self.unpaired += 1
++            return
++        self._resulted.add(call_id)
++        raw_output = _dict(update.get(KEY_RAW_OUTPUT))
++        code = raw_output.get(KEY_EXIT_CODE)
++        exit_status = code if _is_int(code) else None
++        if exit_status is None and _is_number(code):
++            self.unusable += 1
++        if exit_status is not None:
++            is_error: Optional[bool] = exit_status != 0
++        else:
++            is_error = True if status == TOOL_STATUS_FAILED else None
++        self._add(
++            StepType.TOOL_RESULT, ActorType.AGENT,
++            call_id=call_id,
++            output=_tool_output(raw_output, update),
++            exit_status=exit_status,
++            is_error=is_error,
++            parent_seq=self._calls[call_id],
++            attributes={STEP_ATTR_STATUS: status},
++        )
++
++    def _message_chunk(self, update: Mapping[str, Any]) -> None:
++        text = _dict(update.get(KEY_CONTENT)).get(KEY_TEXT)
++        if not isinstance(text, str):
++            self.unrecognized += 1
++            return
++        replay = _str(_dict(_dict(update.get(KEY_META)).get(KEY_KIRO)).get(KEY_REPLAY_ID))
++        if self._message is not None and self._message[1] == replay:
++            self.steps[self._message[0]]["text"] += text
++            return
++        seq = self._add(StepType.MESSAGE, ActorType.AGENT, text=text)
++        self._message = (seq, replay)
++
++    def _config_options(self, update: Mapping[str, Any]) -> None:
++        options = update.get(KEY_CONFIG_OPTIONS)
++        for option in options if isinstance(options, list) else []:
++            option = _dict(option)
++            value = _str(option.get(KEY_CURRENT_VALUE))
++            if value is None:
++                continue
++            if option.get(KEY_OPTION_ID) == CONFIG_OPTION_MODE:
++                self.attributes[ATTR_MODE] = value
++            elif option.get(KEY_OPTION_ID) == CONFIG_OPTION_MODEL:
++                self.attributes[ATTR_MODEL_OPTION] = value
++
++    def _session_info(self, kiro: Mapping[str, Any]) -> None:
++        kind = kiro.get(KEY_KIND)
++        if kind in (META_TURN_START, META_TURN_END):
++            self._turn_boundary(kind, kiro)
++        elif kind == META_TURN_COMPLETION:
++            self._turn_completion(kiro)
++        elif kind == META_FOCUS_UPDATE:
++            title = _str(kiro.get(KEY_TITLE))
++            if title is not None:
++                self.attributes[ATTR_TITLE] = title
++            status = _str(kiro.get(KEY_STATUS))
++            if status is not None:
++                self._lifecycle(kind, attributes={STEP_ATTR_STATUS: status})
++        elif kind == META_PENDING_INTERACTION:
++            self._pending(kiro)
++        elif kind == META_INTERACTION_RESOLVED:
++            self._resolved(kiro)
++        elif kind not in META_IGNORED:
++            self.unrecognized += 1
++
++    def _turn_boundary(self, kind: str, kiro: Mapping[str, Any]) -> None:
++        stamp = _str(kiro.get(KEY_TIMESTAMP))
++        attributes: dict[str, Any] = {}
++        for key, name in ((KEY_TURN_ID, STEP_ATTR_TURN_ID), (KEY_EXECUTION_ID, STEP_ATTR_EXECUTION_ID)):
++            value = _str(kiro.get(key))
++            if value is not None:
++                attributes[name] = value
++        stop = _str(kiro.get(KEY_STOP_REASON)) or _str(_dict(kiro.get(KEY_TURN_END)).get(KEY_STOP_REASON))
++        if kind == META_TURN_END and stop is not None:
++            attributes[STEP_ATTR_STOP_REASON] = stop
++        self._lifecycle(
++            kind, attributes=attributes, ts=stamp,
++            ts_basis=TimeBasis.ORDER_ONLY if stamp is None else TimeBasis.OBSERVED,
++        )
++
++    def _turn_completion(self, kiro: Mapping[str, Any]) -> None:
++        attributes: dict[str, Any] = {}
++        status = _str(kiro.get(KEY_STATUS))
++        if status is not None:
++            attributes[STEP_ATTR_STATUS] = status
++        summaries = kiro.get(KEY_TURN_SUMMARIES)
++        if isinstance(summaries, list):
++            attributes[STEP_ATTR_USED_TOOLS] = USED_TOOLS_SEP.join(
++                tool for s in summaries
++                for tool in (_dict(s).get(KEY_USED_TOOLS) if isinstance(_dict(s).get(KEY_USED_TOOLS), list) else [])
++                if isinstance(tool, str)
++            )
++        elapsed = kiro.get(KEY_ELAPSED_TIME)
++        self._lifecycle(
++            META_TURN_COMPLETION, attributes=attributes,
++            duration_ms=elapsed if _is_int(elapsed) else None,
++        )
++        if _is_number(elapsed) and not _is_int(elapsed):
++            self.unusable += 1
++
++    def _pending(self, kiro: Mapping[str, Any]) -> None:
++        pending = _dict(kiro.get(KEY_PENDING))
++        call_id = _str(pending.get(KEY_TOOL_CALL_ID))
++        if call_id is None:
++            self.unrecognized += 1
++            return
++        attributes: dict[str, Any] = {}
++        interaction = _str(pending.get(KEY_INTERACTION_TYPE))
++        if interaction is not None:
++            attributes[STEP_ATTR_INTERACTION_TYPE] = interaction
++        inner = _dict(_dict(pending.get(KEY_META)).get(KEY_KIRO))
++        tool_id = _str(inner.get(KEY_TOOL_ID))
++        if tool_id is not None:
++            attributes[STEP_ATTR_KIRO_TOOL_ID] = tool_id
++        if self.project is None:
++            self.project = _str(_dict(inner.get(KEY_CONSENT)).get(KEY_WORKSPACE_ROOT))
++        self._add(StepType.PERMISSION, ActorType.AGENT, call_id=call_id,
++                  text=_str(pending.get(KEY_QUESTION)), attributes=attributes)
++
++    def _resolved(self, kiro: Mapping[str, Any]) -> None:
++        resolved = _dict(kiro.get(KEY_RESOLVED))
++        call_id = _str(resolved.get(KEY_TOOL_CALL_ID))
++        if call_id is None:
++            self.unrecognized += 1
++            return
++        attributes: dict[str, Any] = {}
++        for key, name in ((KEY_OUTCOME, STEP_ATTR_OUTCOME), (KEY_SELECTED_OPTION, STEP_ATTR_SELECTED_OPTION)):
++            value = _str(resolved.get(key))
++            if value is not None:
++                attributes[name] = value
++        self._add(StepType.PERMISSION, ActorType.UNKNOWN, call_id=call_id, attributes=attributes)
++
++    def record(self, source_files: tuple[str, ...]) -> AgentRecord:
++        steps = tuple(Step(**fields) for fields in self.steps)
++        stamps = [s.ts for s in steps if s.ts is not None]
++        usage = _usage(self.metering) if self.metering else None
++        attributes = {
++            **self.attributes,
++            ATTR_SKIPPED_LINES: self.skipped_lines,
++            ATTR_UNRECOGNIZED_EVENTS: self.unrecognized,
++            ATTR_UNPAIRED_UPDATES: self.unpaired,
++            ATTR_UNREADABLE_FILES: self.unreadable,
++            ATTR_UNUSABLE_VALUES: self.unusable,
++        }
++        return AgentRecord(
++            source_id=SOURCE_ID,
++            native_id=self.native_id,
++            kind=Kind.HEADLESS,
++            kind_basis=KIND_BASIS,
++            driver=Driver.UNKNOWN,
++            capabilities=CAPABILITIES,
++            steps=steps,
++            engine=self.engine,
++            project=self.project,
++            started_at=stamps[0] if stamps else None,
++            ended_at=stamps[-1] if stamps else None,
++            status=self.status,
++            stop_reason=self.stop_reason,
++            usage=usage,
++            source_files=source_files,
++            attributes=attributes,
++        )
++
++
++def _usage(entries: list[tuple[float, Optional[str]]]) -> Usage:
++    """The summed cost of ``entries`` in their common unit, as the stream
++    reports it. Entries in different units are not added: cost and unit are
++    then both unknown."""
++    units = {unit for _, unit in entries}
++    if len(units) != 1:
++        return Usage()
++    total = sum(value for value, _ in entries)
++    if not math.isfinite(total):
++        return Usage()
++    return Usage(cost=total, cost_unit=units.pop())
++
++
++def _tool_output(raw_output: Mapping[str, Any], update: Mapping[str, Any]) -> Optional[str]:
++    """``rawOutput.output``, else ``rawOutput.message``, else the first text
++    content; ``None`` when the update holds none of them."""
++    for key in (KEY_OUTPUT, KEY_MESSAGE):
++        value = raw_output.get(key)
++        if isinstance(value, str):
++            return value
++    content = update.get(KEY_CONTENT)
++    for item in content if isinstance(content, list) else []:
++        text = _dict(_dict(item).get(KEY_CONTENT)).get(KEY_TEXT)
++        if isinstance(text, str):
++            return text
++    return None
++
++
++# ── the source ─────────────────────────────────────────────────────────
++
++class KiroStreamJsonSource:
++    """Stream-json event files under a configured root as ``AgentRecord``s."""
++
++    source_id = SOURCE_ID
++    contract_version = CONTRACT_VERSION
++    capabilities = CAPABILITIES
++
++    def discover(self, root: Optional[Path], *, since: Optional[str] = None) -> list[RecordRef]:
++        """One ref per session found in the ``*.jsonl`` files under ``root``
++        (``None`` is the configured root; nothing when none is set) whose
++        first object is ``runStarted``, the files of one session in path
++        order. ``since`` is inclusive. A file that cannot be read is
++        skipped."""
++        base = self._resolve_root(root)
++        if base is None or not base.is_dir():
++            return []
++        cutoff = None if since is None else _epoch(since)
++        files: dict[str, list[Path]] = {}
++        mtimes: dict[str, float] = {}
++        for path in _jsonl_paths(base):
++            try:
++                mtime = path.stat().st_mtime
++                objects = [o for o in _read_objects(path) if o is not None]
++            except OSError:
++                continue
++            if not objects or objects[0].get(KEY_TYPE) != EVENT_RUN_STARTED:
++                continue
++            for sid in dict.fromkeys(sid for sid, obj in _attributed(objects) if sid and obj):
++                files.setdefault(sid, []).append(path)
++                mtimes[sid] = max(mtimes.get(sid, 0.0), mtime)
++        return [
++            RecordRef(source_id=SOURCE_ID, native_id=sid, source_files=tuple(paths),
++                      latest_mtime=mtimes[sid])
++            for sid, paths in files.items()
++            if cutoff is None or mtimes[sid] >= cutoff
++        ]
++
++    def load(self, ref: RecordRef) -> list[AgentRecord]:
++        """The record of one session. Never raises on a bad line; a file
++        that cannot be read is counted and skipped."""
++        builder = _Builder(ref.native_id)
++        for path in sorted(Path(p) for p in ref.source_files):
++            try:
++                objects = _read_objects(path)
++            except OSError:
++                builder.unreadable += 1
++                continue
++            for sid, obj in _attributed(objects):
++                if sid == ref.native_id:
++                    builder.feed(obj)
++        return [builder.record(tuple(str(p) for p in sorted(Path(p) for p in ref.source_files)))]
++
++    @staticmethod
++    def _resolve_root(root: Optional[Path]) -> Optional[Path]:
++        if root is not None:
++            return Path(root)
++        from ..config import load_config
++        return load_config().source_root(SOURCE_ID)
++
++
++def _jsonl_paths(base: Path) -> list[Path]:
++    found: list[Path] = []
++    for dirpath, _dirs, names in os.walk(base):
++        found.extend(Path(dirpath) / n for n in names if n.endswith(JSONL_SUFFIX))
++    return sorted(found)
++
++
++def register() -> None:
++    register_source(SOURCE_ID, KiroStreamJsonSource)
+diff --git a/scripts/session_analytics/config_data/defaults.json b/scripts/session_analytics/config_data/defaults.json
+index 1a643a2..ce537a1 100644
+--- a/scripts/session_analytics/config_data/defaults.json
++++ b/scripts/session_analytics/config_data/defaults.json
+@@ -138,7 +138,8 @@
+   },
+   "sources": {
+     "aider": null,
+-    "claude-code": "~/.claude/projects"
++    "claude-code": "~/.claude/projects",
++    "kiro-stream-json": null
+   },
+   "team": {
+     "active_window_seconds": 300,
+diff --git a/scripts/session_analytics/constants.py b/scripts/session_analytics/constants.py
+index dd98ef9..1a1aba1 100644
+--- a/scripts/session_analytics/constants.py
++++ b/scripts/session_analytics/constants.py
+@@ -9,8 +9,8 @@ from __future__ import annotations
+ 
+ # ── Copilot identifiers ────────────────────────────────────────────────
+ # Claude Code is the primary analyzer target; Aider is the secondary
+-# multi-copilot example. Kiro is intentionally NOT here — Kiro ingestion is
+-# owned by the upstream kiro-analyzer this tool mirrors architecturally.
++# multi-copilot example. A generic Kiro stream-json source is registered as
++# SOURCE_KIRO_STREAM_JSON below; harness-specific Kiro sources are not here.
+ COPILOT_CLAUDE_CODE = "claude-code"
+ COPILOT_AIDER = "aider"
+ COPILOT_PI = "pi"
+@@ -22,6 +22,9 @@ COPILOT_PI = "pi"
+ # id whose source is not registered (yet) excludes nothing.
+ SOURCE_AUTO_BUILD = "auto-build"
+ SOURCE_BENCHMARK = "benchmark"
++#: The generic stream-json source (``kiro-cli chat --output-format
++#: stream-json`` event files); ingested like a copilot, under a configured root.
++SOURCE_KIRO_STREAM_JSON = "kiro-stream-json"
+ #: Each of them and the command that stores its runs, with that command's
+ #: own rules: `ingest` refuses to be pointed at one by name.
+ DEDICATED_RUN_COMMANDS: dict[str, str] = {
+diff --git a/scripts/session_analytics/ingest/pipeline.py b/scripts/session_analytics/ingest/pipeline.py
+index 9280513..e2f500c 100644
+--- a/scripts/session_analytics/ingest/pipeline.py
++++ b/scripts/session_analytics/ingest/pipeline.py
+@@ -18,6 +18,7 @@
+ 
+ from __future__ import annotations
+ 
++import json
+ import logging
+ from dataclasses import dataclass, field
+ from pathlib import Path
+@@ -37,7 +38,7 @@ from ..relational import runs as runs_store
+ from ..relational import store
+ from ..heartbeat import ingest_heartbeats
+ from ..relational.db import Database, apply_ddl
+-from . import incremental
++from . import incremental, redaction
+ from ..contracts import SessionRef
+ from .project_key import ProjectKeyResolver
+ from .selection import DISCOVER_LIST_CAP, IngestSelection, describe
+@@ -268,7 +269,9 @@ def ingest(
+                     )
+                     # FU-1: persist RawSession.metadata (adapter-neutral) —
+                     # the subsequent db.commit() persists it with the session.
+-                    store.upsert_session_metadata(db, session_pk, raw.metadata)
++                    store.upsert_session_metadata(
++                        db, session_pk, _metadata_for_store(source, raw.metadata, session_redaction)
++                    )
+                     # #583: every step, redacted under the same mode, in the
+                     # same transaction (committed with the metadata below).
+                     store.upsert_agent_record(db, session_pk, item, session_redaction)
+@@ -328,6 +331,22 @@ def ingest(
+     return stats
+ 
+ 
++def _metadata_for_store(source: object, metadata: Mapping, mode: str) -> Mapping:
++    """``raw.metadata`` as it may be stored. The legacy adapters' metadata was
++    redacted by the adapter; any other source's is not, so every value of it
++    passes through the session's redaction here (rule 7). Which case it is
++    comes from the source the record was loaded from, never from the record's
++    own attributes, which a source sets."""
++    if isinstance(source, compat.LegacyAdapterSource):
++        return metadata
++    return {
++        key: value if value is None or isinstance(value, (bool, int, float))
++        else redaction.redact_text(
++            value if isinstance(value, str) else json.dumps(value, sort_keys=True, default=str), mode)
++        for key, value in metadata.items()
++    }
++
++
+ def _discover(source, root: Optional[Path]) -> list[SessionRef]:
+     """The source's refs as the legacy refs selection, the incremental
+     gate and ``describe`` work on."""
+diff --git a/scripts/session_analytics/tests/fixtures/kiro_stream_json/run-1/events.jsonl b/scripts/session_analytics/tests/fixtures/kiro_stream_json/run-1/events.jsonl
+new file mode 100644
+index 0000000..1f1420e
+--- /dev/null
++++ b/scripts/session_analytics/tests/fixtures/kiro_stream_json/run-1/events.jsonl
+@@ -0,0 +1,101 @@
++{"type":"runStarted","data":{"payloadSchema":"acp","acpProtocolVersion":1,"engine":"v3"}}
++{"type":"sandboxStatus","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","status":"disabled"}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"contextUsage":{"usagePercentage":0.8999999999999999,"summarizationThreshold":80},"breakdown":{"contextFiles":{"tokens":0,"percent":0,"items":[]},"tools":{"tokens":5780,"percent":0.6,"mcp":{"tokens":0,"percent":0},"builtin":{"tokens":5780,"percent":0.6}},"memory":{"tokens":0,"percent":0},"kiroResponses":{"tokens":0,"percent":0},"yourPrompts":{"tokens":3005,"percent":0.3},"sessionFiles":{"tokens":0,"percent":0,"items":[]}},"kind":"context_usage","usagePercentage":0.8999999999999999,"summarizationThreshold":80}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"general-task-execution","description":"General-purpose sub-agent with access to all tools for executing arbitrary tasks","input":{"hint":"task to delegate"},"_meta":{"kiro":{"type":"custom-agent","commandId":"general-task-execution","resource":{"resourceType":"agent","source":{"origin":"bundled"}},"originalName":"general-task-execution"}}}]}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"general-task-execution","description":"General-purpose sub-agent with access to all tools for executing arbitrary tasks","input":{"hint":"task to delegate"},"_meta":{"kiro":{"type":"custom-agent","commandId":"general-task-execution","resource":{"resourceType":"agent","source":{"origin":"bundled"}},"originalName":"general-task-execution"}}}]}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"vibe","options":[{"value":"vibe","name":"Default","description":"General coding assistance","_meta":{"kiro":{"source":"bundled","resource":{"resourceType":"agent","source":{"origin":"bundled"}}}}},{"value":"spec","name":"Spec","description":"Structured feature development","_meta":{"kiro":{"source":"bundled","resource":{"resourceType":"agent","source":{"origin":"bundled"}}}}},{"value":"quick-spec","name":"Quick Spec","description":"Fast spec workflow: clarify, then auto-generate requirements, design, and tasks","_meta":{"kiro":{"source":"bundled","resource":{"resourceType":"agent","source":{"origin":"bundled"}}}}},{"value":"bug-fix","name":"Bug Fix","description":"Structured bug-fix workflow: investigate, diagnose, and resolve bugs","_meta":{"kiro":{"source":"bundled","resource":{"resourceType":"agent","source":{"origin":"bundled"}}}}},{"value":"plan","name":"Plan","description":"Plan-only mode that helps break ideas down into an implementation plan without making any changes","_meta":{"kiro":{"welcomeMessage":"Transform any idea into fully working code. What do you want to build today?","source":"bundled","resource":{"resourceType":"agent","source":{"origin":"bundled"}}}}},{"value":"autonomous","name":"Autonomous","description":"Autonomous agent execution","_meta":{"kiro":{"source":"bundled","resource":{"resourceType":"agent","source":{"origin":"bundled"}}}}},{"value":"semantic_reviewer","name":"semantic_reviewer","description":"Behavioral, narrative code review of a local or PR diff. Writes a review document and a verdict.","_meta":{"kiro":{"source":"bundled","resource":{"resourceType":"agent","source":{"origin":"bundled"}}}}}]},{"id":"model","name":"Model","category":"model","type":"select","currentValue":"auto","options":[{"value":"auto","name":"auto","description":"Models chosen by task for optimal usage and consistent quality","_meta":{"kiro":{"rateMultiplier":1,"rateUnit":"Credit","hasEffort":false,"thinkingToggleable":false}}},{"value":"claude-sonnet-4.5","name":"claude-sonnet-4.5","description":"Claude Sonnet 4.5 model","_meta":{"kiro":{"rateMultiplier":1.3,"rateUnit":"Credit","hasEffort":false,"thinkingToggleable":false}}},{"value":"claude-haiku-4.5","name":"claude-haiku-4.5","description":"The latest Claude Haiku model","_meta":{"kiro":{"rateMultiplier":0.4,"rateUnit":"Credit","hasEffort":false,"thinkingToggleable":false}}},{"value":"deepseek-3.2","name":"deepseek-3.2","description":"Experimental preview of DeepSeek V3.2","_meta":{"kiro":{"rateMultiplier":0.25,"rateUnit":"Credit","hasEffort":false,"thinkingToggleable":false}}},{"value":"minimax-m2.5","name":"minimax-m2.5","description":"MiniMax M2.5 model","_meta":{"kiro":{"rateMultiplier":0.25,"rateUnit":"Credit","hasEffort":false,"thinkingToggleable":false}}},{"value":"minimax-m2.1","name":"minimax-m2.1","description":"Experimental preview of MiniMax M2.1","_meta":{"kiro":{"rateMultiplier":0.15,"rateUnit":"Credit","hasEffort":false,"thinkingToggleable":false}}},{"value":"glm-5","name":"glm-5","description":"GLM-5 model","_meta":{"kiro":{"rateMultiplier":0.5,"rateUnit":"Credit","hasEffort":false,"thinkingToggleable":false}}},{"value":"qwen3-coder-next","name":"qwen3-coder-next","description":"Experimental preview of Qwen3 Coder Next","_meta":{"kiro":{"rateMultiplier":0.05,"rateUnit":"Credit","hasEffort":false,"thinkingToggleable":false}}}]},{"id":"memoryReflection","name":"Memory reflection","description":"Allow this session to reflect on new memory","type":"select","currentValue":"off","options":[{"value":"on","name":"On"},{"value":"off","name":"Off"}]},{"id":"autopilot","name":"Autopilot","type":"select","currentValue":"on","options":[{"value":"on","name":"Autopilot","description":"Agent executes tools without confirmation"},{"value":"off","name":"Supervised","description":"Agent asks for approval before file changes"}]},{"id":"sessionToolsMessaging","name":"Session messaging","description":"Let other sessions message this session, and let it message them","type":"select","currentValue":"off","options":[{"value":"on","name":"On"},{"value":"off","name":"Off"}]},{"id":"contentCollection","name":"Content Collection","type":"select","currentValue":"enabled","options":[{"value":"enabled","name":"Enabled","description":"Allow content to be used for service improvement"},{"value":"disabled","name":"Disabled","description":"Opt out of content collection"}]}]}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"vibe","options":[{"value":"vibe","name":"Default","description":"General coding assistance","_meta":{"kiro":{"source":"bundled","resource":{"resourceType":"agent","source":{"origin":"bundled"}}}}},{"value":"spec","name":"Spec","description":"Structured feature development","_meta":{"kiro":{"source":"bundled","resource":{"resourceType":"agent","source":{"origin":"bundled"}}}}},{"value":"quick-spec","name":"Quick Spec","description":"Fast spec workflow: clarify, then auto-generate requirements, design, and tasks","_meta":{"kiro":{"source":"bundled","resource":{"resourceType":"agent","source":{"origin":"bundled"}}}}},{"value":"bug-fix","name":"Bug Fix","description":"Structured bug-fix workflow: investigate, diagnose, and resolve bugs","_meta":{"kiro":{"source":"bundled","resource":{"resourceType":"agent","source":{"origin":"bundled"}}}}},{"value":"plan","name":"Plan","description":"Plan-only mode that helps break ideas down into an implementation plan without making any changes","_meta":{"kiro":{"welcomeMessage":"Transform any idea into fully working code. What do you want to build today?","source":"bundled","resource":{"resourceType":"agent","source":{"origin":"bundled"}}}}},{"value":"autonomous","name":"Autonomous","description":"Autonomous agent execution","_meta":{"kiro":{"source":"bundled","resource":{"resourceType":"agent","source":{"origin":"bundled"}}}}},{"value":"semantic_reviewer","name":"semantic_reviewer","description":"Behavioral, narrative code review of a local or PR diff. Writes a review document and a verdict.","_meta":{"kiro":{"source":"bundled","resource":{"resourceType":"agent","source":{"origin":"bundled"}}}}}]},{"id":"model","name":"Model","category":"model","type":"select","currentValue":"auto","options":[{"value":"auto","name":"auto","description":"Models chosen by task for optimal usage and consistent quality","_meta":{"kiro":{"rateMultiplier":1,"rateUnit":"Credit","hasEffort":false,"thinkingToggleable":false}}},{"value":"claude-sonnet-4.5","name":"claude-sonnet-4.5","description":"Claude Sonnet 4.5 model","_meta":{"kiro":{"rateMultiplier":1.3,"rateUnit":"Credit","hasEffort":false,"thinkingToggleable":false}}},{"value":"claude-haiku-4.5","name":"claude-haiku-4.5","description":"The latest Claude Haiku model","_meta":{"kiro":{"rateMultiplier":0.4,"rateUnit":"Credit","hasEffort":false,"thinkingToggleable":false}}},{"value":"deepseek-3.2","name":"deepseek-3.2","description":"Experimental preview of DeepSeek V3.2","_meta":{"kiro":{"rateMultiplier":0.25,"rateUnit":"Credit","hasEffort":false,"thinkingToggleable":false}}},{"value":"minimax-m2.5","name":"minimax-m2.5","description":"MiniMax M2.5 model","_meta":{"kiro":{"rateMultiplier":0.25,"rateUnit":"Credit","hasEffort":false,"thinkingToggleable":false}}},{"value":"minimax-m2.1","name":"minimax-m2.1","description":"Experimental preview of MiniMax M2.1","_meta":{"kiro":{"rateMultiplier":0.15,"rateUnit":"Credit","hasEffort":false,"thinkingToggleable":false}}},{"value":"glm-5","name":"glm-5","description":"GLM-5 model","_meta":{"kiro":{"rateMultiplier":0.5,"rateUnit":"Credit","hasEffort":false,"thinkingToggleable":false}}},{"value":"qwen3-coder-next","name":"qwen3-coder-next","description":"Experimental preview of Qwen3 Coder Next","_meta":{"kiro":{"rateMultiplier":0.05,"rateUnit":"Credit","hasEffort":false,"thinkingToggleable":false}}}]},{"id":"memoryReflection","name":"Memory reflection","description":"Allow this session to reflect on new memory","type":"select","currentValue":"off","options":[{"value":"on","name":"On"},{"value":"off","name":"Off"}]},{"id":"autopilot","name":"Autopilot","type":"select","currentValue":"on","options":[{"value":"on","name":"Autopilot","description":"Agent executes tools without confirmation"},{"value":"off","name":"Supervised","description":"Agent asks for approval before file changes"}]},{"id":"sessionToolsMessaging","name":"Session messaging","description":"Let other sessions message this session, and let it message them","type":"select","currentValue":"off","options":[{"value":"on","name":"On"},{"value":"off","name":"Off"}]},{"id":"contentCollection","name":"Content Collection","type":"select","currentValue":"enabled","options":[{"value":"enabled","name":"Enabled","description":"Allow content to be used for service improvement"},{"value":"disabled","name":"Disabled","description":"Opt out of content collection"}]}]}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"userMessageId":"c5d271c6-fbec-4964-a014-3cc4a3e47e3f","kind":"user_message_id_assigned"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","title":"Do exactly these steps in this directory, one tool call each, then stop: 1) r...","_meta":{"kiro":{"focus":{"title":"Do exactly these steps in this directory, one tool call each, then stop: 1) r..."},"kind":"focus_update","title":"Do exactly these steps in this directory, one tool call each, then stop: 1) r..."}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"focus":{"status":"in_progress"},"kind":"focus_update","status":"in_progress","activity":{"turnActive":true,"runningWorkflows":0,"pausedWorkflows":0}}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"turnStart":true,"kind":"turn_start","messageId":"19100371-ede5-46d7-b55c-6d975871125a-turn-start","executionId":"19100371-ede5-46d7-b55c-6d975871125a","turnId":"19100371-ede5-46d7-b55c-6d975871125a","timestamp":"2026-12-08T02:29:09.378Z","boundarySource":"observed","userMessageTag":"prompt_d3624beb-7157-4270-868e-6ee0f0a8fb05"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","title":"Execute Sequential Tool Commands","_meta":{"kiro":{"focus":{"title":"Execute Sequential Tool Commands"},"kind":"focus_update","title":"Execute Sequential Tool Commands"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"tool_call","toolCallId":"tooluse_i7OPZ15zLw1qpofSBchaE6","title":"Read File","kind":"read","locations":[{"path":"/workspace/notes.txt"}],"rawInput":{"path":"/workspace/notes.txt","offset":null,"limit":null},"_meta":{"kiro":{"toolOrigin":"default"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"tool_call_update","toolCallId":"tooluse_i7OPZ15zLw1qpofSBchaE6","status":"in_progress","locations":[{"path":"/workspace/notes.txt"}],"rawInput":{"path":"/workspace/notes.txt","offset":null,"limit":null},"_meta":{"kiro":{"toolOrigin":"default"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"contextUsage":{"usagePercentage":0.6106},"kind":"context_usage","usagePercentage":0.6106}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"contextUsage":{"usagePercentage":0.6106},"breakdown":{"contextFiles":{"tokens":0,"percent":0,"items":[]},"tools":{"tokens":6806,"percent":0.6,"mcp":{"tokens":0,"percent":0},"builtin":{"tokens":6806,"percent":0.6}},"memory":{"tokens":0,"percent":0},"kiroResponses":{"tokens":0,"percent":0},"yourPrompts":{"tokens":0,"percent":0},"sessionFiles":{"tokens":0,"percent":0,"items":[]}},"kind":"context_usage","usagePercentage":0.6106}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"tool_call_update","toolCallId":"tooluse_i7OPZ15zLw1qpofSBchaE6","status":"completed","title":"Read File","content":[{"type":"content","content":{"type":"text","text":"<file name=\"/workspace/notes.txt\" language=\"plaintext\" >\n<content>\nalpha\nbeta needle\ngamma\n\n</content>\n</file>"}}],"locations":[{"path":"/workspace/notes.txt"}],"rawInput":{"path":"/workspace/notes.txt","offset":null,"limit":null},"rawOutput":{"message":"<file name=\"/workspace/notes.txt\" language=\"plaintext\" >\n<content>\nalpha\nbeta needle\ngamma\n\n</content>\n</file>"},"_meta":{"kiro":{"toolOrigin":"default"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"tool_call","toolCallId":"run_command_tooluse_qpHU0guNkTQRtg7Njp2t6C","title":"Search notes.txt for the word needle","kind":"execute","rawInput":{"command":"grep -n \"needle\" /workspace/notes.txt","description":"Search notes.txt for the word needle","run_in_background":false},"_meta":{"kiro":{"toolOrigin":"default"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"contextUsage":{"usagePercentage":0.6287},"kind":"context_usage","usagePercentage":0.6287}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"contextUsage":{"usagePercentage":0.6287},"breakdown":{"contextFiles":{"tokens":0,"percent":0,"items":[]},"tools":{"tokens":6806,"percent":0.6,"mcp":{"tokens":0,"percent":0},"builtin":{"tokens":6806,"percent":0.6}},"memory":{"tokens":0,"percent":0},"kiroResponses":{"tokens":0,"percent":0},"yourPrompts":{"tokens":0,"percent":0},"sessionFiles":{"tokens":0,"percent":0,"items":[]}},"kind":"context_usage","usagePercentage":0.6287}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"pendingInteraction":{"toolCallId":"run_command_tooluse_qpHU0guNkTQRtg7Njp2t6C","interactionType":"tool_approval","question":"grep -n \"needle\" /workspace/notes.txt","options":[{"optionId":"accept","name":"Allow","kind":"allow_once"},{"optionId":"always-accept","name":"Always allow","kind":"allow_always"},{"optionId":"reject","name":"Deny","kind":"reject_once"},{"optionId":"always-reject","name":"Always deny","kind":"reject_always"}],"_meta":{"kiro":{"toolId":"run_command","command":"grep -n \"needle\" /workspace/notes.txt","consent":{"capability":"shell","resource":"grep -n \"needle\" /workspace/notes.txt","askType":"implicit","triggeringResource":"grep -n \"needle\" /workspace/notes.txt","workspaceRoot":"/workspace","scopes":["session","workspace","user"]},"consentRound":1,"askId":"pr-07d84e15-911f-4414-b647-c808a67487f1","askKind":"tool_call_approval","requester":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c"}}}},"kind":"pending_interaction","toolCallId":"run_command_tooluse_qpHU0guNkTQRtg7Njp2t6C","interactionType":"tool_approval","question":"grep -n \"needle\" /workspace/notes.txt","options":[{"optionId":"accept","name":"Allow","kind":"allow_once"},{"optionId":"always-accept","name":"Always allow","kind":"allow_always"},{"optionId":"reject","name":"Deny","kind":"reject_once"},{"optionId":"always-reject","name":"Always deny","kind":"reject_always"}],"consentRound":1,"_meta":{"kiro":{"toolId":"run_command","command":"grep -n \"needle\" /workspace/notes.txt","consent":{"capability":"shell","resource":"grep -n \"needle\" /workspace/notes.txt","askType":"implicit","triggeringResource":"grep -n \"needle\" /workspace/notes.txt","workspaceRoot":"/workspace","scopes":["session","workspace","user"]},"consentRound":1,"askId":"pr-07d84e15-911f-4414-b647-c808a67487f1","askKind":"tool_call_approval","requester":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c"}}}}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"focus":{"status":"waiting_on_user"},"kind":"focus_update","status":"waiting_on_user","activity":{"turnActive":true,"runningWorkflows":0,"pausedWorkflows":0}}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"focus":{"status":"in_progress"},"kind":"focus_update","status":"in_progress","activity":{"turnActive":true,"runningWorkflows":0,"pausedWorkflows":0}}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"interactionResolved":{"toolCallId":"run_command_tooluse_qpHU0guNkTQRtg7Njp2t6C","outcome":"selected","selectedOption":"accept","_meta":{"kiro":{"consentOutcome":{"scope":"invocation","applied":false},"askId":"pr-07d84e15-911f-4414-b647-c808a67487f1","askKind":"tool_call_approval","requester":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c"}}}},"kind":"interaction_resolved","toolCallId":"run_command_tooluse_qpHU0guNkTQRtg7Njp2t6C","outcome":"selected","selectedOption":"accept","consentRound":1,"_meta":{"kiro":{"consentOutcome":{"scope":"invocation","applied":false},"askId":"pr-07d84e15-911f-4414-b647-c808a67487f1","askKind":"tool_call_approval","requester":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c"}}}}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"tool_call_update","toolCallId":"run_command_tooluse_qpHU0guNkTQRtg7Njp2t6C","status":"in_progress","rawInput":{"command":"grep -n \"needle\" /workspace/notes.txt","description":"Search notes.txt for the word needle","run_in_background":false},"_meta":{"kiro":{"toolOrigin":"default"}}}}}
++{"type":"sandboxStatus","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","status":"disabled"}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"tool_call_update","toolCallId":"run_command_tooluse_qpHU0guNkTQRtg7Njp2t6C","status":"in_progress","rawInput":{"command":"grep -n \"needle\" /workspace/notes.txt","description":"Search notes.txt for the word needle","run_in_background":false},"_meta":{"kiro":{"toolOrigin":"default"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"tool_call_update","toolCallId":"run_command_tooluse_qpHU0guNkTQRtg7Njp2t6C","status":"completed","title":"Search notes.txt for the word needle","content":[{"type":"content","content":{"type":"text","text":"Output:\n2:beta needle\n\n\nExit Code: 0"}}],"rawInput":{"command":"grep -n \"needle\" /workspace/notes.txt","description":"Search notes.txt for the word needle","run_in_background":false},"rawOutput":{"output":"2:beta needle\n","exitCode":0,"message":"Output:\n2:beta needle\n\n\nExit Code: 0"},"_meta":{"kiro":{"toolOrigin":"default"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"tool_call","toolCallId":"run_command_tooluse_5qlqupKH1NiZbvQ5JjBiUt","title":"List files matching *.txt","kind":"execute","rawInput":{"command":"ls /workspace/*.txt","description":"List files matching *.txt","run_in_background":false},"_meta":{"kiro":{"toolOrigin":"default"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"contextUsage":{"usagePercentage":0.6415},"kind":"context_usage","usagePercentage":0.6415}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"contextUsage":{"usagePercentage":0.6415},"breakdown":{"contextFiles":{"tokens":0,"percent":0,"items":[]},"tools":{"tokens":6806,"percent":0.6,"mcp":{"tokens":0,"percent":0},"builtin":{"tokens":6806,"percent":0.6}},"memory":{"tokens":0,"percent":0},"kiroResponses":{"tokens":0,"percent":0},"yourPrompts":{"tokens":0,"percent":0},"sessionFiles":{"tokens":0,"percent":0,"items":[]}},"kind":"context_usage","usagePercentage":0.6415}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"pendingInteraction":{"toolCallId":"run_command_tooluse_5qlqupKH1NiZbvQ5JjBiUt","interactionType":"tool_approval","question":"ls /workspace/*.txt","options":[{"optionId":"accept","name":"Allow","kind":"allow_once"},{"optionId":"always-accept","name":"Always allow","kind":"allow_always"},{"optionId":"reject","name":"Deny","kind":"reject_once"},{"optionId":"always-reject","name":"Always deny","kind":"reject_always"}],"_meta":{"kiro":{"toolId":"run_command","command":"ls /workspace/*.txt","consent":{"capability":"shell","resource":"ls /workspace/*.txt","askType":"implicit","triggeringResource":"ls /workspace/*.txt","workspaceRoot":"/workspace","scopes":["session","workspace","user"]},"consentRound":1,"askId":"pr-c1f3dfbb-f5c8-4efd-8d49-935f8b6131fb","askKind":"tool_call_approval","requester":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c"}}}},"kind":"pending_interaction","toolCallId":"run_command_tooluse_5qlqupKH1NiZbvQ5JjBiUt","interactionType":"tool_approval","question":"ls /workspace/*.txt","options":[{"optionId":"accept","name":"Allow","kind":"allow_once"},{"optionId":"always-accept","name":"Always allow","kind":"allow_always"},{"optionId":"reject","name":"Deny","kind":"reject_once"},{"optionId":"always-reject","name":"Always deny","kind":"reject_always"}],"consentRound":1,"_meta":{"kiro":{"toolId":"run_command","command":"ls /workspace/*.txt","consent":{"capability":"shell","resource":"ls /workspace/*.txt","askType":"implicit","triggeringResource":"ls /workspace/*.txt","workspaceRoot":"/workspace","scopes":["session","workspace","user"]},"consentRound":1,"askId":"pr-c1f3dfbb-f5c8-4efd-8d49-935f8b6131fb","askKind":"tool_call_approval","requester":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c"}}}}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"focus":{"status":"waiting_on_user"},"kind":"focus_update","status":"waiting_on_user","activity":{"turnActive":true,"runningWorkflows":0,"pausedWorkflows":0}}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"focus":{"status":"in_progress"},"kind":"focus_update","status":"in_progress","activity":{"turnActive":true,"runningWorkflows":0,"pausedWorkflows":0}}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"interactionResolved":{"toolCallId":"run_command_tooluse_5qlqupKH1NiZbvQ5JjBiUt","outcome":"selected","selectedOption":"accept","_meta":{"kiro":{"consentOutcome":{"scope":"invocation","applied":false},"askId":"pr-c1f3dfbb-f5c8-4efd-8d49-935f8b6131fb","askKind":"tool_call_approval","requester":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c"}}}},"kind":"interaction_resolved","toolCallId":"run_command_tooluse_5qlqupKH1NiZbvQ5JjBiUt","outcome":"selected","selectedOption":"accept","consentRound":1,"_meta":{"kiro":{"consentOutcome":{"scope":"invocation","applied":false},"askId":"pr-c1f3dfbb-f5c8-4efd-8d49-935f8b6131fb","askKind":"tool_call_approval","requester":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c"}}}}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"tool_call_update","toolCallId":"run_command_tooluse_5qlqupKH1NiZbvQ5JjBiUt","status":"in_progress","rawInput":{"command":"ls /workspace/*.txt","description":"List files matching *.txt","run_in_background":false},"_meta":{"kiro":{"toolOrigin":"default"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"tool_call_update","toolCallId":"run_command_tooluse_5qlqupKH1NiZbvQ5JjBiUt","status":"in_progress","rawInput":{"command":"ls /workspace/*.txt","description":"List files matching *.txt","run_in_background":false},"_meta":{"kiro":{"toolOrigin":"default"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"tool_call_update","toolCallId":"run_command_tooluse_5qlqupKH1NiZbvQ5JjBiUt","status":"completed","title":"List files matching *.txt","content":[{"type":"content","content":{"type":"text","text":"Output:\n/workspace/notes.txt\n\n\nExit Code: 0"}}],"rawInput":{"command":"ls /workspace/*.txt","description":"List files matching *.txt","run_in_background":false},"rawOutput":{"output":"/workspace/notes.txt\n","exitCode":0,"message":"Output:\n/workspace/notes.txt\n\n\nExit Code: 0"},"_meta":{"kiro":{"toolOrigin":"default"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"tool_call","toolCallId":"tooluse_zWBhk1ciNw4HYTyOZhDPJT","title":"Write File","kind":"edit","status":"in_progress","locations":[{"path":"/workspace/out.txt"}],"rawInput":{"path":"/workspace/out.txt","text":"done\n"},"_meta":{"kiro":{"toolOrigin":"default"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"tool_call_update","toolCallId":"tooluse_zWBhk1ciNw4HYTyOZhDPJT","status":"pending","locations":[{"path":"/workspace/out.txt"}],"rawInput":{"path":"/workspace/out.txt","text":"done\n"},"_meta":{"kiro":{"toolOrigin":"default"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"contextUsage":{"usagePercentage":0.6566},"kind":"context_usage","usagePercentage":0.6566}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"contextUsage":{"usagePercentage":0.6566},"breakdown":{"contextFiles":{"tokens":0,"percent":0,"items":[]},"tools":{"tokens":6806,"percent":0.7,"mcp":{"tokens":0,"percent":0},"builtin":{"tokens":6806,"percent":0.7}},"memory":{"tokens":0,"percent":0},"kiroResponses":{"tokens":0,"percent":0},"yourPrompts":{"tokens":0,"percent":0},"sessionFiles":{"tokens":0,"percent":0,"items":[]}},"kind":"context_usage","usagePercentage":0.6566}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"pendingInteraction":{"toolCallId":"tooluse_zWBhk1ciNw4HYTyOZhDPJT","interactionType":"tool_approval","question":"Write File","options":[{"optionId":"accept","name":"Allow","kind":"allow_once"},{"optionId":"always-accept","name":"Always allow","kind":"allow_always"},{"optionId":"reject","name":"Deny","kind":"reject_once"},{"optionId":"always-reject","name":"Always deny","kind":"reject_always"}],"_meta":{"kiro":{"toolId":"fs_write","consent":{"capability":"fs_write","resource":"out.txt","askType":"implicit","workspaceRoot":"/workspace","scopes":["session","workspace","user"]},"consentRound":1,"askId":"pr-dccba184-84d4-4d87-b7bf-0e8108fd60cb","askKind":"tool_call_approval","requester":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c"}}}},"kind":"pending_interaction","toolCallId":"tooluse_zWBhk1ciNw4HYTyOZhDPJT","interactionType":"tool_approval","question":"Write File","options":[{"optionId":"accept","name":"Allow","kind":"allow_once"},{"optionId":"always-accept","name":"Always allow","kind":"allow_always"},{"optionId":"reject","name":"Deny","kind":"reject_once"},{"optionId":"always-reject","name":"Always deny","kind":"reject_always"}],"consentRound":1,"_meta":{"kiro":{"toolId":"fs_write","consent":{"capability":"fs_write","resource":"out.txt","askType":"implicit","workspaceRoot":"/workspace","scopes":["session","workspace","user"]},"consentRound":1,"askId":"pr-dccba184-84d4-4d87-b7bf-0e8108fd60cb","askKind":"tool_call_approval","requester":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c"}}}}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"focus":{"status":"waiting_on_user"},"kind":"focus_update","status":"waiting_on_user","activity":{"turnActive":true,"runningWorkflows":0,"pausedWorkflows":0}}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"focus":{"status":"in_progress"},"kind":"focus_update","status":"in_progress","activity":{"turnActive":true,"runningWorkflows":0,"pausedWorkflows":0}}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"interactionResolved":{"toolCallId":"tooluse_zWBhk1ciNw4HYTyOZhDPJT","outcome":"selected","selectedOption":"accept","_meta":{"kiro":{"consentOutcome":{"scope":"invocation","applied":false},"askId":"pr-dccba184-84d4-4d87-b7bf-0e8108fd60cb","askKind":"tool_call_approval","requester":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c"}}}},"kind":"interaction_resolved","toolCallId":"tooluse_zWBhk1ciNw4HYTyOZhDPJT","outcome":"selected","selectedOption":"accept","consentRound":1,"_meta":{"kiro":{"consentOutcome":{"scope":"invocation","applied":false},"askId":"pr-dccba184-84d4-4d87-b7bf-0e8108fd60cb","askKind":"tool_call_approval","requester":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c"}}}}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"tool_call_update","toolCallId":"tooluse_zWBhk1ciNw4HYTyOZhDPJT","status":"completed","title":"Write File","content":[{"type":"diff","path":"file:///workspace/out.txt","oldText":"","newText":"done\n"}],"locations":[{"path":"/workspace/out.txt"}],"rawInput":{"path":"/workspace/out.txt","text":"done\n"},"rawOutput":{"message":"Created the /workspace/out.txt file."},"_meta":{"kiro":{"toolOrigin":"default","checkpoint":{"modified":"kiro-snapshot-v2://sess_20912b52-5abe-4dd2-bfe0-53c17255a87c:699e1535/?originalPath%3Dout.txt","local":"file:///workspace/out.txt"}}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"tool_call","toolCallId":"run_command_tooluse_wvv3CD3LkyHGqanSEDeUGR","title":"Run echo hello","kind":"execute","rawInput":{"command":"echo hello","description":"Run echo hello","run_in_background":false},"_meta":{"kiro":{"toolOrigin":"default"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"contextUsage":{"usagePercentage":0.6684},"kind":"context_usage","usagePercentage":0.6684}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"contextUsage":{"usagePercentage":0.6684},"breakdown":{"contextFiles":{"tokens":0,"percent":0,"items":[]},"tools":{"tokens":6806,"percent":0.7,"mcp":{"tokens":0,"percent":0},"builtin":{"tokens":6806,"percent":0.7}},"memory":{"tokens":0,"percent":0},"kiroResponses":{"tokens":0,"percent":0},"yourPrompts":{"tokens":0,"percent":0},"sessionFiles":{"tokens":0,"percent":0,"items":[]}},"kind":"context_usage","usagePercentage":0.6684}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"pendingInteraction":{"toolCallId":"run_command_tooluse_wvv3CD3LkyHGqanSEDeUGR","interactionType":"tool_approval","question":"echo hello","options":[{"optionId":"accept","name":"Allow","kind":"allow_once"},{"optionId":"always-accept","name":"Always allow","kind":"allow_always"},{"optionId":"reject","name":"Deny","kind":"reject_once"},{"optionId":"always-reject","name":"Always deny","kind":"reject_always"}],"_meta":{"kiro":{"toolId":"run_command","command":"echo hello","consent":{"capability":"shell","resource":"echo hello","askType":"implicit","triggeringResource":"echo hello","workspaceRoot":"/workspace","scopes":["session","workspace","user"]},"consentRound":1,"askId":"pr-07f3e23a-bbb3-43d4-ba45-83f05dc006ee","askKind":"tool_call_approval","requester":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c"}}}},"kind":"pending_interaction","toolCallId":"run_command_tooluse_wvv3CD3LkyHGqanSEDeUGR","interactionType":"tool_approval","question":"echo hello","options":[{"optionId":"accept","name":"Allow","kind":"allow_once"},{"optionId":"always-accept","name":"Always allow","kind":"allow_always"},{"optionId":"reject","name":"Deny","kind":"reject_once"},{"optionId":"always-reject","name":"Always deny","kind":"reject_always"}],"consentRound":1,"_meta":{"kiro":{"toolId":"run_command","command":"echo hello","consent":{"capability":"shell","resource":"echo hello","askType":"implicit","triggeringResource":"echo hello","workspaceRoot":"/workspace","scopes":["session","workspace","user"]},"consentRound":1,"askId":"pr-07f3e23a-bbb3-43d4-ba45-83f05dc006ee","askKind":"tool_call_approval","requester":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c"}}}}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"focus":{"status":"waiting_on_user"},"kind":"focus_update","status":"waiting_on_user","activity":{"turnActive":true,"runningWorkflows":0,"pausedWorkflows":0}}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"focus":{"status":"in_progress"},"kind":"focus_update","status":"in_progress","activity":{"turnActive":true,"runningWorkflows":0,"pausedWorkflows":0}}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"interactionResolved":{"toolCallId":"run_command_tooluse_wvv3CD3LkyHGqanSEDeUGR","outcome":"selected","selectedOption":"accept","_meta":{"kiro":{"consentOutcome":{"scope":"invocation","applied":false},"askId":"pr-07f3e23a-bbb3-43d4-ba45-83f05dc006ee","askKind":"tool_call_approval","requester":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c"}}}},"kind":"interaction_resolved","toolCallId":"run_command_tooluse_wvv3CD3LkyHGqanSEDeUGR","outcome":"selected","selectedOption":"accept","consentRound":1,"_meta":{"kiro":{"consentOutcome":{"scope":"invocation","applied":false},"askId":"pr-07f3e23a-bbb3-43d4-ba45-83f05dc006ee","askKind":"tool_call_approval","requester":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c"}}}}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"tool_call_update","toolCallId":"run_command_tooluse_wvv3CD3LkyHGqanSEDeUGR","status":"in_progress","rawInput":{"command":"echo hello","description":"Run echo hello","run_in_background":false},"_meta":{"kiro":{"toolOrigin":"default"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"tool_call_update","toolCallId":"run_command_tooluse_wvv3CD3LkyHGqanSEDeUGR","status":"in_progress","rawInput":{"command":"echo hello","description":"Run echo hello","run_in_background":false},"_meta":{"kiro":{"toolOrigin":"default"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"tool_call_update","toolCallId":"run_command_tooluse_wvv3CD3LkyHGqanSEDeUGR","status":"completed","title":"Run echo hello","content":[{"type":"content","content":{"type":"text","text":"Output:\nhello\n\n\nExit Code: 0"}}],"rawInput":{"command":"echo hello","description":"Run echo hello","run_in_background":false},"rawOutput":{"output":"hello\n","exitCode":0,"message":"Output:\nhello\n\n\nExit Code: 0"},"_meta":{"kiro":{"toolOrigin":"default"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"tool_call","toolCallId":"run_command_tooluse_4xupQEJohFVMXHFSj2UNE0","title":"Run ls on a nonexistent file","kind":"execute","rawInput":{"command":"ls no-such-file","description":"Run ls on a nonexistent file","run_in_background":false},"_meta":{"kiro":{"toolOrigin":"default"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"contextUsage":{"usagePercentage":0.6788},"kind":"context_usage","usagePercentage":0.6788}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"contextUsage":{"usagePercentage":0.6788},"breakdown":{"contextFiles":{"tokens":0,"percent":0,"items":[]},"tools":{"tokens":6806,"percent":0.7,"mcp":{"tokens":0,"percent":0},"builtin":{"tokens":6806,"percent":0.7}},"memory":{"tokens":0,"percent":0},"kiroResponses":{"tokens":0,"percent":0},"yourPrompts":{"tokens":0,"percent":0},"sessionFiles":{"tokens":0,"percent":0,"items":[]}},"kind":"context_usage","usagePercentage":0.6788}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"pendingInteraction":{"toolCallId":"run_command_tooluse_4xupQEJohFVMXHFSj2UNE0","interactionType":"tool_approval","question":"ls no-such-file","options":[{"optionId":"accept","name":"Allow","kind":"allow_once"},{"optionId":"always-accept","name":"Always allow","kind":"allow_always"},{"optionId":"reject","name":"Deny","kind":"reject_once"},{"optionId":"always-reject","name":"Always deny","kind":"reject_always"}],"_meta":{"kiro":{"toolId":"run_command","command":"ls no-such-file","consent":{"capability":"shell","resource":"ls no-such-file","askType":"implicit","triggeringResource":"ls no-such-file","workspaceRoot":"/workspace","scopes":["session","workspace","user"]},"consentRound":1,"askId":"pr-67bb5037-f7af-41a1-b45d-362490fe3b84","askKind":"tool_call_approval","requester":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c"}}}},"kind":"pending_interaction","toolCallId":"run_command_tooluse_4xupQEJohFVMXHFSj2UNE0","interactionType":"tool_approval","question":"ls no-such-file","options":[{"optionId":"accept","name":"Allow","kind":"allow_once"},{"optionId":"always-accept","name":"Always allow","kind":"allow_always"},{"optionId":"reject","name":"Deny","kind":"reject_once"},{"optionId":"always-reject","name":"Always deny","kind":"reject_always"}],"consentRound":1,"_meta":{"kiro":{"toolId":"run_command","command":"ls no-such-file","consent":{"capability":"shell","resource":"ls no-such-file","askType":"implicit","triggeringResource":"ls no-such-file","workspaceRoot":"/workspace","scopes":["session","workspace","user"]},"consentRound":1,"askId":"pr-67bb5037-f7af-41a1-b45d-362490fe3b84","askKind":"tool_call_approval","requester":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c"}}}}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"focus":{"status":"waiting_on_user"},"kind":"focus_update","status":"waiting_on_user","activity":{"turnActive":true,"runningWorkflows":0,"pausedWorkflows":0}}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"focus":{"status":"in_progress"},"kind":"focus_update","status":"in_progress","activity":{"turnActive":true,"runningWorkflows":0,"pausedWorkflows":0}}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"interactionResolved":{"toolCallId":"run_command_tooluse_4xupQEJohFVMXHFSj2UNE0","outcome":"selected","selectedOption":"accept","_meta":{"kiro":{"consentOutcome":{"scope":"invocation","applied":false},"askId":"pr-67bb5037-f7af-41a1-b45d-362490fe3b84","askKind":"tool_call_approval","requester":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c"}}}},"kind":"interaction_resolved","toolCallId":"run_command_tooluse_4xupQEJohFVMXHFSj2UNE0","outcome":"selected","selectedOption":"accept","consentRound":1,"_meta":{"kiro":{"consentOutcome":{"scope":"invocation","applied":false},"askId":"pr-67bb5037-f7af-41a1-b45d-362490fe3b84","askKind":"tool_call_approval","requester":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c"}}}}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"tool_call_update","toolCallId":"run_command_tooluse_4xupQEJohFVMXHFSj2UNE0","status":"in_progress","rawInput":{"command":"ls no-such-file","description":"Run ls on a nonexistent file","run_in_background":false},"_meta":{"kiro":{"toolOrigin":"default"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"tool_call_update","toolCallId":"run_command_tooluse_4xupQEJohFVMXHFSj2UNE0","status":"in_progress","rawInput":{"command":"ls no-such-file","description":"Run ls on a nonexistent file","run_in_background":false},"_meta":{"kiro":{"toolOrigin":"default"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"tool_call_update","toolCallId":"run_command_tooluse_4xupQEJohFVMXHFSj2UNE0","status":"failed","title":"Run ls on a nonexistent file","content":[{"type":"content","content":{"type":"text","text":"Output:\nls: no-such-file: No such file or directory\n\n\nExit Code: 1"}}],"rawInput":{"command":"ls no-such-file","description":"Run ls on a nonexistent file","run_in_background":false},"rawOutput":{"output":"ls: no-such-file: No such file or directory\n","exitCode":1,"message":"Output:\nls: no-such-file: No such file or directory\n\n\nExit Code: 1"},"_meta":{"kiro":{"toolOrigin":"default"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"All"},"_meta":{"kiro":{"executionId":"19100371-ede5-46d7-b55c-6d975871125a","turnId":"19100371-ede5-46d7-b55c-6d975871125a","replayId":"bee3508a-67f1-4be9-bec4-657686cbbaea-say"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" six"},"_meta":{"kiro":{"executionId":"19100371-ede5-46d7-b55c-6d975871125a","turnId":"19100371-ede5-46d7-b55c-6d975871125a","replayId":"bee3508a-67f1-4be9-bec4-657686cbbaea-say"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" steps"},"_meta":{"kiro":{"executionId":"19100371-ede5-46d7-b55c-6d975871125a","turnId":"19100371-ede5-46d7-b55c-6d975871125a","replayId":"bee3508a-67f1-4be9-bec4-657686cbbaea-say"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" completed:"},"_meta":{"kiro":{"executionId":"19100371-ede5-46d7-b55c-6d975871125a","turnId":"19100371-ede5-46d7-b55c-6d975871125a","replayId":"bee3508a-67f1-4be9-bec4-657686cbbaea-say"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" `"},"_meta":{"kiro":{"executionId":"19100371-ede5-46d7-b55c-6d975871125a","turnId":"19100371-ede5-46d7-b55c-6d975871125a","replayId":"bee3508a-67f1-4be9-bec4-657686cbbaea-say"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"notes"},"_meta":{"kiro":{"executionId":"19100371-ede5-46d7-b55c-6d975871125a","turnId":"19100371-ede5-46d7-b55c-6d975871125a","replayId":"bee3508a-67f1-4be9-bec4-657686cbbaea-say"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":".txt` read"},"_meta":{"kiro":{"executionId":"19100371-ede5-46d7-b55c-6d975871125a","turnId":"19100371-ede5-46d7-b55c-6d975871125a","replayId":"bee3508a-67f1-4be9-bec4-657686cbbaea-say"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":", \""},"_meta":{"kiro":{"executionId":"19100371-ede5-46d7-b55c-6d975871125a","turnId":"19100371-ede5-46d7-b55c-6d975871125a","replayId":"bee3508a-67f1-4be9-bec4-657686cbbaea-say"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"needle\" found"},"_meta":{"kiro":{"executionId":"19100371-ede5-46d7-b55c-6d975871125a","turnId":"19100371-ede5-46d7-b55c-6d975871125a","replayId":"bee3508a-67f1-4be9-bec4-657686cbbaea-say"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" on"},"_meta":{"kiro":{"executionId":"19100371-ede5-46d7-b55c-6d975871125a","turnId":"19100371-ede5-46d7-b55c-6d975871125a","replayId":"bee3508a-67f1-4be9-bec4-657686cbbaea-say"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" line"},"_meta":{"kiro":{"executionId":"19100371-ede5-46d7-b55c-6d975871125a","turnId":"19100371-ede5-46d7-b55c-6d975871125a","replayId":"bee3508a-67f1-4be9-bec4-657686cbbaea-say"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" 2, `*."},"_meta":{"kiro":{"executionId":"19100371-ede5-46d7-b55c-6d975871125a","turnId":"19100371-ede5-46d7-b55c-6d975871125a","replayId":"bee3508a-67f1-4be9-bec4-657686cbbaea-say"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"txt` listed"},"_meta":{"kiro":{"executionId":"19100371-ede5-46d7-b55c-6d975871125a","turnId":"19100371-ede5-46d7-b55c-6d975871125a","replayId":"bee3508a-67f1-4be9-bec4-657686cbbaea-say"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":", `out.txt` written"},"_meta":{"kiro":{"executionId":"19100371-ede5-46d7-b55c-6d975871125a","turnId":"19100371-ede5-46d7-b55c-6d975871125a","replayId":"bee3508a-67f1-4be9-bec4-657686cbbaea-say"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":", `"},"_meta":{"kiro":{"executionId":"19100371-ede5-46d7-b55c-6d975871125a","turnId":"19100371-ede5-46d7-b55c-6d975871125a","replayId":"bee3508a-67f1-4be9-bec4-657686cbbaea-say"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"echo"},"_meta":{"kiro":{"executionId":"19100371-ede5-46d7-b55c-6d975871125a","turnId":"19100371-ede5-46d7-b55c-6d975871125a","replayId":"bee3508a-67f1-4be9-bec4-657686cbbaea-say"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" hello` printed"},"_meta":{"kiro":{"executionId":"19100371-ede5-46d7-b55c-6d975871125a","turnId":"19100371-ede5-46d7-b55c-6d975871125a","replayId":"bee3508a-67f1-4be9-bec4-657686cbbaea-say"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" \""},"_meta":{"kiro":{"executionId":"19100371-ede5-46d7-b55c-6d975871125a","turnId":"19100371-ede5-46d7-b55c-6d975871125a","replayId":"bee3508a-67f1-4be9-bec4-657686cbbaea-say"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hello\", and"},"_meta":{"kiro":{"executionId":"19100371-ede5-46d7-b55c-6d975871125a","turnId":"19100371-ede5-46d7-b55c-6d975871125a","replayId":"bee3508a-67f1-4be9-bec4-657686cbbaea-say"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" `ls no-such-file`"},"_meta":{"kiro":{"executionId":"19100371-ede5-46d7-b55c-6d975871125a","turnId":"19100371-ede5-46d7-b55c-6d975871125a","replayId":"bee3508a-67f1-4be9-bec4-657686cbbaea-say"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" returned"},"_meta":{"kiro":{"executionId":"19100371-ede5-46d7-b55c-6d975871125a","turnId":"19100371-ede5-46d7-b55c-6d975871125a","replayId":"bee3508a-67f1-4be9-bec4-657686cbbaea-say"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" exit code 1 "},"_meta":{"kiro":{"executionId":"19100371-ede5-46d7-b55c-6d975871125a","turnId":"19100371-ede5-46d7-b55c-6d975871125a","replayId":"bee3508a-67f1-4be9-bec4-657686cbbaea-say"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"with"},"_meta":{"kiro":{"executionId":"19100371-ede5-46d7-b55c-6d975871125a","turnId":"19100371-ede5-46d7-b55c-6d975871125a","replayId":"bee3508a-67f1-4be9-bec4-657686cbbaea-say"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" the"},"_meta":{"kiro":{"executionId":"19100371-ede5-46d7-b55c-6d975871125a","turnId":"19100371-ede5-46d7-b55c-6d975871125a","replayId":"bee3508a-67f1-4be9-bec4-657686cbbaea-say"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" expected"},"_meta":{"kiro":{"executionId":"19100371-ede5-46d7-b55c-6d975871125a","turnId":"19100371-ede5-46d7-b55c-6d975871125a","replayId":"bee3508a-67f1-4be9-bec4-657686cbbaea-say"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" error."},"_meta":{"kiro":{"executionId":"19100371-ede5-46d7-b55c-6d975871125a","turnId":"19100371-ede5-46d7-b55c-6d975871125a","replayId":"bee3508a-67f1-4be9-bec4-657686cbbaea-say"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"contextUsage":{"usagePercentage":0.6887},"kind":"context_usage","usagePercentage":0.6887}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"contextUsage":{"usagePercentage":0.6887},"breakdown":{"contextFiles":{"tokens":0,"percent":0,"items":[]},"tools":{"tokens":6806,"percent":0.7,"mcp":{"tokens":0,"percent":0},"builtin":{"tokens":6806,"percent":0.7}},"memory":{"tokens":0,"percent":0},"kiroResponses":{"tokens":0,"percent":0},"yourPrompts":{"tokens":0,"percent":0},"sessionFiles":{"tokens":0,"percent":0,"items":[]}},"kind":"context_usage","usagePercentage":0.6887}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"promptTurnSummaries":[{"unit":"credit","unitPlural":"credits","usage":0.1641288135986733,"usedTools":["read_file","execute_bash","execute_bash","fs_write","execute_bash","execute_bash"]}],"elapsedTime":7787,"status":"success","kind":"turn_completion","executionId":"19100371-ede5-46d7-b55c-6d975871125a","turnId":"19100371-ede5-46d7-b55c-6d975871125a","requestIds":["2c27cd8a-d6e9-4f48-8317-290b5aa71ba8","c8357bea-10a3-439d-97a2-0a21bc46ac18","0e569bdf-546b-4841-b155-e55baa049800","644998ce-e78d-48aa-a099-ad2af27e8762","3ad11d29-3d73-414c-bec7-6af0749a79fa","2b1b8573-8de0-4741-883d-00911e2ee13e","a5f4566b-6f4c-4737-a88d-4fcbc00f7d2e"]}}}}}
++{"type":"metadata","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","meteringUsage":[{"value":0.1641288135986733,"unit":"credit","unitPlural":"credits"}],"turnDurationMs":7787,"contextUsagePercentage":0.6887}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"kind":"session_usage","credits":[{"usage":0.1641288135986733,"unit":"credit","unitPlural":"credits"}]}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"turnEnd":{"stopReason":"end_turn"},"kind":"turn_end","executionId":"19100371-ede5-46d7-b55c-6d975871125a","turnId":"19100371-ede5-46d7-b55c-6d975871125a","timestamp":"2026-12-08T02:29:17.165Z","boundarySource":"observed","stopReason":"end_turn","messageId":"19100371-ede5-46d7-b55c-6d975871125a-turn-end"}}}}}
++{"type":"sessionUpdate","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"focus":{"status":"idle"},"kind":"focus_update","status":"idle","activity":{"turnActive":false,"runningWorkflows":0,"pausedWorkflows":0}}}}}}
++{"type":"runFinished","data":{"sessionId":"sess_20912b52-5abe-4dd2-bfe0-53c17255a87c","status":"success","stopReason":"end_turn","finalText":"All six steps completed: `notes.txt` read, \"needle\" found on line 2, `*.txt` listed, `out.txt` written, `echo hello` printed \"hello\", and `ls no-such-file` returned exit code 1 with the expected error.","finalTextTruncated":false}}
+diff --git a/scripts/session_analytics/tests/test_adapter_kiro_stream_json.py b/scripts/session_analytics/tests/test_adapter_kiro_stream_json.py
+new file mode 100644
+index 0000000..6a94999
+--- /dev/null
++++ b/scripts/session_analytics/tests/test_adapter_kiro_stream_json.py
+@@ -0,0 +1,787 @@
++# The kiro-stream-json source (FR-27, FR-28), derived from ONE recorded
++# capture of `kiro-cli 3.8.1` (specs/agentic-records/origin/captures/). The
++# fixture is a byte-identical copy of that capture and every expected value
++# below was read from its lines. The robustness cases build SYNTHETIC inputs
++# (marked as such): their shapes are not from a recorded capture.
++
++from __future__ import annotations
++
++import dataclasses
++import hashlib
++import io
++import json
++import os
++import tempfile
++import unittest
++from contextlib import redirect_stderr, redirect_stdout
++from pathlib import Path
++from typing import Any, Optional
++
++from agentic_records import compat
++from agentic_records.model import (
++    CONTRACT_VERSION, ActorType, AgentRecord, Driver, Kind, Step, StepType, TimeBasis)
++from agentic_records.protocols import RecordRef
++from agentic_records.testing import assert_source_conforms
++
++from session_analytics import _register
++from session_analytics import constants as C
++from session_analytics.adapters import kiro_stream_json as kiro
++from session_analytics.cli import main
++from session_analytics.config import ENV_HARNESS_STAMPS
++from session_analytics.ingest.pipeline import ingest
++from session_analytics.registry import get_source, register_source
++from session_analytics.relational.db import Database
++from session_analytics.tests.support import FIXTURES, RegistryResetTestCase, packaged_config
++
++FIXTURE_ROOT = FIXTURES / "kiro_stream_json"
++FIXTURE = FIXTURE_ROOT / "run-1" / "events.jsonl"
++CAPTURE = (
++    Path(__file__).resolve().parents[3]
++    / "specs" / "agentic-records" / "origin" / "captures" / "kiro-cli-3.8.1-stream-json.jsonl"
++)
++
++NATIVE_ID = "sess_20912b52-5abe-4dd2-bfe0-53c17255a87c"
++OTHER_ID = "sess_00000000-0000-4000-8000-000000000000"
++FIXTURE_LINES = 101
++STEP_COUNT = 41
++TURN_START = "2026-12-08T02:29:09.378Z"
++TURN_END = "2026-12-08T02:29:17.165Z"
++
++# One letter per step of the fixture, in order; the letters name the types.
++STEP_LETTERS = {
++    "L": StepType.LIFECYCLE, "C": StepType.TOOL_CALL, "R": StepType.TOOL_RESULT,
++    "P": StepType.PERMISSION, "M": StepType.MESSAGE, "U": StepType.USAGE,
++}
++STEP_ORDER = "LLLCRCPLLPRCPLLPRCPLLPRCPLLPRCPLLPRMLULLL"
++
++EXPECTED_CAPABILITIES = {
++    "human_turns": None, "prompt": None, "tool_input": True, "tool_output": True,
++    "tool_exit_status": True, "tool_duration": None, "thinking": None, "tokens": None,
++    "cost": True, "timestamps": True, "turn_identity": None, "delegation": None,
++}
++
++
++def _fixture_lines() -> list[str]:
++    return FIXTURE.read_text(encoding="utf-8").splitlines()
++
++
++def _final_text() -> str:
++    """``runFinished.finalText``, read from the fixture's own last line."""
++    last = json.loads(_fixture_lines()[-1])
++    assert last["type"] == "runFinished"
++    return last["data"]["finalText"]
++
++
++def _load(root: Path) -> list[Any]:
++    source = kiro.KiroStreamJsonSource()
++    return [item for ref in source.discover(root) for item in source.load(ref)]
++
++
++class KiroTempCase(unittest.TestCase):
++    def setUp(self) -> None:
++        tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        self.tmp = Path(tmp.name)
++
++    def write(self, name: str, lines: list[str]) -> Path:
++        path = self.tmp / name
++        path.parent.mkdir(parents=True, exist_ok=True)
++        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
++        return path
++
++
++class TestKiroFixtureIsTheCapture(unittest.TestCase):
++    def test_the_fixture_is_a_byte_identical_copy_of_the_capture(self) -> None:
++        self.assertEqual(
++            hashlib.sha256(FIXTURE.read_bytes()).hexdigest(),
++            hashlib.sha256(CAPTURE.read_bytes()).hexdigest(),
++        )
++        self.assertEqual(FIXTURE.read_bytes(), CAPTURE.read_bytes())
++
++    def test_the_capture_has_the_recorded_shape(self) -> None:
++        lines = _fixture_lines()
++        self.assertEqual(len(lines), FIXTURE_LINES)
++        for line in lines:
++            self.assertIsInstance(json.loads(line), dict)
++
++    def test_no_absolute_path_of_a_test_machine_in_the_fixture(self) -> None:
++        text = FIXTURE.read_text(encoding="utf-8")
++        for fragment in ("/Users/", "/home/", "/private/", "/Volumes/"):
++            self.assertNotIn(fragment, text)
++
++
++class TestKiroRecord(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls) -> None:
++        records = _load(FIXTURE_ROOT)
++        assert len(records) == 1
++        cls.record = records[0]
++        cls.steps = cls.record.steps
++
++    def of_type(self, step_type: StepType) -> list[Any]:
++        return [s for s in self.steps if s.type is step_type]
++
++    def test_one_record_with_the_pinned_identity(self) -> None:
++        r = self.record
++        self.assertEqual(r.source_id, "kiro-stream-json")
++        self.assertEqual(r.native_id, NATIVE_ID)
++        self.assertEqual(r.engine, "v3")
++        self.assertEqual(r.status, "success")
++        self.assertEqual(r.stop_reason, "end_turn")
++        self.assertIsNone(r.model)
++        self.assertEqual(r.project, "/workspace")
++        self.assertEqual(r.source_files, (str(FIXTURE),))
++
++    def test_kind_and_driver(self) -> None:
++        self.assertIs(self.record.kind, Kind.HEADLESS)
++        self.assertEqual(
++            self.record.kind_basis,
++            "stream-json output implies --no-interactive (kiro-cli 3.8.1, chat --help)",
++        )
++        self.assertIs(self.record.driver, Driver.UNKNOWN)
++
++    def test_the_steps_in_file_order(self) -> None:
++        self.assertEqual(len(self.steps), STEP_COUNT)
++        self.assertEqual([s.seq for s in self.steps], list(range(STEP_COUNT)))
++        self.assertEqual(
++            [s.type for s in self.steps], [STEP_LETTERS[c] for c in STEP_ORDER])
++
++    def test_six_calls_and_six_results_with_the_exit_statuses(self) -> None:
++        calls = self.of_type(StepType.TOOL_CALL)
++        results = self.of_type(StepType.TOOL_RESULT)
++        self.assertEqual(len(calls), 6)
++        self.assertEqual(len(results), 6)
++        self.assertEqual([c.tool_name_raw for c in calls],
++                         ["read", "execute", "execute", "edit", "execute", "execute"])
++        self.assertEqual([r.exit_status for r in results], [None, 0, 0, None, 0, 1])
++        self.assertEqual([r.is_error for r in results], [None, False, False, None, False, True])
++        for result in results:
++            if result.exit_status is not None:
++                # exit status 0 stays the int 0, is_error False stays False
++                self.assertIs(type(result.exit_status), int)
++                self.assertIs(type(result.is_error), bool)
++            else:
++                self.assertIsNone(result.is_error)
++        self.assertEqual([r.attributes["status"] for r in results],
++                         ["completed"] * 5 + ["failed"])
++
++    def test_results_pair_with_their_calls(self) -> None:
++        by_seq = {s.seq: s for s in self.steps}
++        for result in self.of_type(StepType.TOOL_RESULT):
++            call = by_seq[result.parent_seq]
++            self.assertIs(call.type, StepType.TOOL_CALL)
++            self.assertEqual(call.call_id, result.call_id)
++        self.assertEqual(
++            self.of_type(StepType.TOOL_CALL)[1].input,
++            {"command": 'grep -n "needle" /workspace/notes.txt',
++             "description": "Search notes.txt for the word needle",
++             "run_in_background": False},
++        )
++        self.assertEqual(self.of_type(StepType.TOOL_RESULT)[1].output, "2:beta needle\n")
++        self.assertEqual(self.of_type(StepType.TOOL_RESULT)[3].output,
++                         "Created the /workspace/out.txt file.")
++        self.assertEqual([c.text for c in self.of_type(StepType.TOOL_CALL)][:2],
++                         ["Read File", "Search notes.txt for the word needle"])
++
++    def test_ten_permission_steps(self) -> None:
++        permissions = self.of_type(StepType.PERMISSION)
++        self.assertEqual(len(permissions), 10)
++        self.assertEqual([p.actor for p in permissions], [ActorType.AGENT, ActorType.UNKNOWN] * 5)
++        self.assertEqual(permissions[0].text, 'grep -n "needle" /workspace/notes.txt')
++        self.assertEqual(permissions[1].attributes["outcome"], "selected")
++        self.assertEqual(permissions[1].attributes["selected_option"], "accept")
++
++    def test_one_message_equal_to_the_final_text(self) -> None:
++        messages = self.of_type(StepType.MESSAGE)
++        self.assertEqual(len(messages), 1)
++        self.assertEqual(messages[0].text, _final_text())
++        self.assertEqual(
++            messages[0].text,
++            'All six steps completed: `notes.txt` read, "needle" found on line 2, '
++            '`*.txt` listed, `out.txt` written, `echo hello` printed "hello", and '
++            '`ls no-such-file` returned exit code 1 with the expected error.')
++        self.assertIs(messages[0].actor, ActorType.AGENT)
++
++    def test_exactly_two_stamped_steps(self) -> None:
++        stamped = [s for s in self.steps if s.ts is not None]
++        self.assertEqual([(s.seq, s.ts) for s in stamped], [(2, TURN_START), (38, TURN_END)])
++        for step in stamped:
++            self.assertIs(step.type, StepType.LIFECYCLE)
++            self.assertIs(step.ts_basis, TimeBasis.OBSERVED)
++        for step in self.steps:
++            if step.ts is None:
++                self.assertIs(step.ts_basis, TimeBasis.ORDER_ONLY)
++        for step in self.of_type(StepType.TOOL_CALL) + self.of_type(StepType.TOOL_RESULT):
++            self.assertIsNone(step.ts)
++        self.assertEqual(self.record.started_at, TURN_START)
++        self.assertEqual(self.record.ended_at, TURN_END)
++
++    def test_cost_is_in_credits_and_not_converted(self) -> None:
++        usage = self.record.usage
++        self.assertEqual(usage.cost, 0.1641288135986733)
++        self.assertEqual(usage.cost_unit, "credits")
++        step = self.of_type(StepType.USAGE)[0]
++        self.assertEqual(step.usage.cost, 0.1641288135986733)
++        self.assertEqual(step.usage.cost_unit, "credits")
++        self.assertIsNone(usage.tokens_input)
++
++    def test_attributes(self) -> None:
++        attrs = self.record.attributes
++        self.assertEqual(attrs["kiro.mode"], "vibe")
++        self.assertEqual(attrs["kiro.model_option"], "auto")
++        self.assertEqual(attrs["kiro.sandbox_status"], "disabled")
++        self.assertEqual(attrs["kiro.title"], "Execute Sequential Tool Commands")
++        self.assertEqual(attrs["kiro.skipped_lines"], 0)
++        self.assertEqual(attrs["kiro.unrecognized_events"], 0)
++        self.assertEqual(attrs["kiro.unpaired_updates"], 0)
++        self.assertEqual(attrs["kiro.unusable_values"], 0)
++
++    def test_a_tool_title_is_step_text_never_an_attribute(self) -> None:
++        for call in self.of_type(StepType.TOOL_CALL):
++            self.assertNotIn("title", call.attributes)
++            self.assertIsInstance(call.text, str)
++        for step in self.steps:
++            if step.type is not StepType.TOOL_CALL:
++                self.assertNotIn("title", step.attributes)
++
++    def test_lifecycle_steps_say_which_event_they_are(self) -> None:
++        events = [s.attributes["event"] for s in self.of_type(StepType.LIFECYCLE)]
++        self.assertEqual(events[0], "runStarted")
++        self.assertEqual(events[-1], "runFinished")
++        self.assertEqual(events.count("turn_start"), 1)
++        self.assertEqual(events.count("turn_end"), 1)
++        self.assertEqual(events.count("turn_completion"), 1)
++        self.assertEqual(events.count("focus_update"), 12)
++        completion = next(s for s in self.of_type(StepType.LIFECYCLE)
++                          if s.attributes["event"] == "turn_completion")
++        self.assertEqual(completion.duration_ms, 7787)
++        self.assertEqual(
++            completion.attributes["used_tools"],
++            "read_file,execute_bash,execute_bash,fs_write,execute_bash,execute_bash")
++
++    def test_the_fixture_conforms_to_the_contract(self) -> None:
++        summary = assert_source_conforms(kiro.KiroStreamJsonSource(), FIXTURE_ROOT)
++        self.assertEqual((summary["refs"], summary["agent_records"], summary["steps"]),
++                         (1, 1, STEP_COUNT))
++
++
++class TestKiroCapabilities(unittest.TestCase):
++    def test_exactly_twelve_values(self) -> None:
++        source = kiro.KiroStreamJsonSource()
++        self.assertEqual(dataclasses.asdict(source.capabilities), EXPECTED_CAPABILITIES)
++        self.assertEqual(len(EXPECTED_CAPABILITIES), 12)
++
++    def test_unknown_facts_are_none_never_false(self) -> None:
++        caps = kiro.KiroStreamJsonSource.capabilities
++        for name in ("human_turns", "prompt", "tool_duration", "thinking", "tokens",
++                     "turn_identity", "delegation"):
++            self.assertIsNone(getattr(caps, name), name)
++        for name in ("tool_input", "tool_output", "tool_exit_status", "cost", "timestamps"):
++            self.assertIs(getattr(caps, name), True, name)
++
++    def test_the_record_declares_what_the_source_declares(self) -> None:
++        record = _load(FIXTURE_ROOT)[0]
++        self.assertEqual(record.capabilities, kiro.KiroStreamJsonSource.capabilities)
++        self.assertEqual(kiro.KiroStreamJsonSource.contract_version, "0.1.0")
++        self.assertEqual(kiro.KiroStreamJsonSource.source_id, C.SOURCE_KIRO_STREAM_JSON)
++
++
++class TestKiroRobustness(KiroTempCase):
++    """SYNTHETIC inputs: none of these shapes is from a recorded capture;
++    they are the capture's lines plus lines a real stream could hold."""
++
++    def _copy(self, extra: list[str], name: str = "run.jsonl", keep: Optional[int] = None) -> Path:
++        lines = _fixture_lines()
++        return self.write(name, (lines if keep is None else lines[:keep]) + extra)
++
++    def _record(self) -> Any:
++        records = _load(self.tmp)
++        self.assertEqual(len(records), 1)
++        return records[0]
++
++    def test_bad_lines_are_skipped_and_counted_never_raised(self) -> None:
++        self._copy(['"a JSON string"', "[1, 2]", '{"type": "sessionUpdate", "data": {',
++                    json.dumps({"type": "futureEvent", "data": {}})])
++        with self.assertNoLogs(level="WARNING"):
++            record = self._record()
++        self.assertEqual(record.attributes["kiro.skipped_lines"], 3)
++        self.assertEqual(record.attributes["kiro.unrecognized_events"], 1)
++        self.assertEqual(len(record.steps), STEP_COUNT)
++        self.assertEqual(record.status, "success")
++
++    def test_a_truncated_file_has_no_status_and_no_invented_end(self) -> None:
++        # Cut in the middle of the first tool call's result line (line 17).
++        lines = _fixture_lines()
++        self.write("cut.jsonl", lines[:16] + [lines[16][:40]])
++        record = self._record()
++        self.assertIsNone(record.status)
++        self.assertIsNone(record.stop_reason)
++        self.assertIsNone(record.usage)
++        self.assertEqual(record.attributes["kiro.skipped_lines"], 1)
++        self.assertEqual([s.type for s in record.steps if s.type is StepType.TOOL_CALL],
++                         [StepType.TOOL_CALL])
++        self.assertEqual([s for s in record.steps if s.type is StepType.TOOL_RESULT], [])
++        self.assertEqual(record.ended_at, TURN_START)
++
++    def test_an_update_for_an_unknown_call_id_is_counted_not_paired(self) -> None:
++        orphan = {"type": "sessionUpdate", "data": {"sessionId": NATIVE_ID, "update": {
++            "sessionUpdate": "tool_call_update", "toolCallId": "no-such-call",
++            "status": "completed", "rawOutput": {"output": "x", "exitCode": 0}}}}
++        self._copy([json.dumps(orphan), json.dumps(orphan)])
++        record = self._record()
++        self.assertEqual(record.attributes["kiro.unpaired_updates"], 2)
++        self.assertEqual(len([s for s in record.steps if s.type is StepType.TOOL_RESULT]), 6)
++
++    def test_a_second_result_for_one_call_is_not_paired(self) -> None:
++        lines = _fixture_lines()
++        again = lines[27]  # the first execute call's completed update
++        self.assertEqual(json.loads(again)["data"]["update"]["status"], "completed")
++        self._copy([again])
++        record = self._record()
++        self.assertEqual(record.attributes["kiro.unpaired_updates"], 1)
++        self.assertEqual(len([s for s in record.steps if s.type is StepType.TOOL_RESULT]), 6)
++
++    def test_two_sessions_in_one_file_are_two_records(self) -> None:
++        def event(update: dict[str, Any]) -> str:
++            return json.dumps({"type": "sessionUpdate",
++                               "data": {"sessionId": OTHER_ID, "update": update}})
++        self._copy([
++            json.dumps({"type": "runStarted", "data": {"engine": "v4"}}),
++            json.dumps({"type": "sandboxStatus", "data": {"sessionId": OTHER_ID, "status": "disabled"}}),
++            event({"sessionUpdate": "tool_call", "toolCallId": "b-1", "kind": "execute",
++                   "rawInput": {"command": "true"}}),
++            event({"sessionUpdate": "tool_call_update", "toolCallId": "b-1", "status": "completed",
++                   "rawOutput": {"output": "", "exitCode": 0}}),
++        ])
++        source = kiro.KiroStreamJsonSource()
++        refs = source.discover(self.tmp)
++        self.assertEqual([r.native_id for r in refs], [NATIVE_ID, OTHER_ID])
++        first, second = (source.load(r)[0] for r in refs)
++        self.assertEqual(len(first.steps), STEP_COUNT)
++        self.assertEqual([s.attributes["event"] for s in first.steps if s.type is StepType.LIFECYCLE][-2:],
++                         ["focus_update", "runFinished"])
++        self.assertEqual([s.type for s in second.steps],
++                         [StepType.LIFECYCLE, StepType.TOOL_CALL, StepType.TOOL_RESULT])
++        self.assertEqual(second.steps[2].exit_status, 0)
++        self.assertIs(second.steps[2].is_error, False)
++        # Each run's own runStarted is its own: not left at the end of the other.
++        self.assertEqual((first.engine, second.engine), ("v3", "v4"))
++        self.assertEqual(first.steps[0].attributes["event"], "runStarted")
++        self.assertEqual(first.steps[-1].attributes["event"], "runFinished")
++        self.assertEqual(second.steps[0].attributes["event"], "runStarted")
++        self.assertIsNone(second.status)
++
++    def test_a_result_with_an_odd_exit_code_does_not_invent_one(self) -> None:
++        def call(call_id: str) -> str:
++            return json.dumps({"type": "sessionUpdate", "data": {"sessionId": NATIVE_ID, "update": {
++                "sessionUpdate": "tool_call", "toolCallId": call_id, "kind": "execute"}}})
++
++        def done(call_id: str, status: str, raw: Any) -> str:
++            return json.dumps({"type": "sessionUpdate", "data": {"sessionId": NATIVE_ID, "update": {
++                "sessionUpdate": "tool_call_update", "toolCallId": call_id,
++                "status": status, "rawOutput": raw}}})
++        self.write("odd.jsonl", [
++            json.dumps({"type": "runStarted", "data": {}}),
++            json.dumps({"type": "sandboxStatus", "data": {"sessionId": NATIVE_ID}}),
++            call("a"), done("a", "failed", {"message": "boom"}),
++            call("b"), done("b", "completed", {"exitCode": "1"}),
++            call("c"), done("c", "completed", {"exitCode": True}),
++            call("d"), done("d", "completed", "plain text"),
++        ])
++        results = [s for s in self._record().steps if s.type is StepType.TOOL_RESULT]
++        self.assertEqual([r.exit_status for r in results], [None] * 4)
++        self.assertEqual([r.is_error for r in results], [True, None, None, None])
++        self.assertEqual(results[0].output, "boom")
++
++    def test_numbers_that_are_not_usable_are_none_and_counted(self) -> None:
++        """SYNTHETIC: an unbounded or non-finite number is not a value."""
++        def line(update: dict[str, Any]) -> str:
++            return json.dumps({"type": "sessionUpdate",
++                               "data": {"sessionId": NATIVE_ID, "update": update}})
++        huge = "1" + "0" * 400
++        self.write("big.jsonl", [
++            '{"type": "runStarted", "data": {"acpProtocolVersion": ' + huge + '}}',
++            json.dumps({"type": "sandboxStatus", "data": {"sessionId": NATIVE_ID}}),
++            line({"sessionUpdate": "tool_call", "toolCallId": "a", "kind": "execute"}),
++            line({"sessionUpdate": "tool_call_update", "toolCallId": "a", "status": "completed",
++                  "rawOutput": {"output": "", "exitCode": 2 ** 70}}),
++            line({"sessionUpdate": "tool_call", "toolCallId": "b", "kind": "execute"}),
++            line({"sessionUpdate": "tool_call_update", "toolCallId": "b", "status": "failed",
++                  "rawOutput": {"exitCode": 1e999}}),
++            line({"sessionUpdate": "session_info_update", "_meta": {"kiro": {
++                "kind": "turn_completion", "elapsedTime": 2 ** 70}}}),
++            '{"type": "metadata", "data": {"meteringUsage": [{"value": ' + huge
++            + ', "unitPlural": "credits"}, {"value": NaN, "unitPlural": "credits"}]}}',
++            '{"type": "metadata", "data": {"meteringUsage": [{"value": 1.5e308, '
++            '"unitPlural": "credits"}, {"value": 1.5e308, "unitPlural": "credits"}]}}',
++        ])
++        record = self._record()
++        results = [s for s in record.steps if s.type is StepType.TOOL_RESULT]
++        self.assertEqual([r.exit_status for r in results], [None, None])
++        self.assertEqual([r.is_error for r in results], [None, True])
++        completion = next(s for s in record.steps if s.attributes.get("event") == "turn_completion")
++        self.assertIsNone(completion.duration_ms)
++        self.assertEqual(record.steps[0].attributes, {"event": "runStarted"})
++        self.assertIsNone(record.usage.cost)
++        self.assertIsNone(record.usage.cost_unit)
++        self.assertEqual(record.attributes["kiro.unusable_values"], 6)
++        for step in record.steps:
++            json.dumps(dict(step.attributes), allow_nan=False)
++
++    def test_a_turn_boundary_without_a_timestamp_stays_unstamped(self) -> None:
++        boundary = {"type": "sessionUpdate", "data": {"sessionId": NATIVE_ID, "update": {
++            "sessionUpdate": "session_info_update", "_meta": {"kiro": {"kind": "turn_start"}}}}}
++        self.write("nostamp.jsonl", [
++            json.dumps({"type": "runStarted", "data": {}}), json.dumps(boundary)])
++        steps = self._record().steps
++        self.assertEqual([s.ts for s in steps], [None, None])
++        self.assertEqual([s.ts_basis for s in steps], [TimeBasis.ORDER_ONLY] * 2)
++        self.assertIsNone(self._record().started_at)
++        self.assertIsNone(self._record().ended_at)
++
++    def test_an_empty_file_and_files_that_are_not_streams_yield_nothing(self) -> None:
++        self.write("empty.jsonl", [])
++        (self.tmp / "blank.jsonl").write_text("\n\n", encoding="utf-8")
++        self.write("other.jsonl", [json.dumps({"type": "sandboxStatus", "data": {"sessionId": "x"}})])
++        self.write("notes.txt", [json.dumps({"type": "runStarted", "data": {}})])
++        self.write("no-session.jsonl", [json.dumps({"type": "runStarted", "data": {}})])
++        self.assertEqual(kiro.KiroStreamJsonSource().discover(self.tmp), [])
++
++    def test_a_missing_root_yields_nothing(self) -> None:
++        self.assertEqual(kiro.KiroStreamJsonSource().discover(self.tmp / "absent"), [])
++
++    def test_a_file_that_cannot_be_read_is_skipped(self) -> None:
++        good = self._copy([], name="good.jsonl")
++        bad = self._copy([], name="bad.jsonl")
++        bad.chmod(0)
++        self.addCleanup(bad.chmod, 0o600)
++        if os.access(bad, os.R_OK):
++            self.skipTest("permissions are not enforced for this user")
++        refs = kiro.KiroStreamJsonSource().discover(self.tmp)
++        self.assertEqual([r.source_files for r in refs], [(good,)])
++
++    def test_a_file_unreadable_at_load_is_counted(self) -> None:
++        path = self._copy([])
++        source = kiro.KiroStreamJsonSource()
++        ref = source.discover(self.tmp)[0]
++        path.unlink()
++        record = source.load(ref)[0]
++        self.assertEqual(record.attributes["kiro.unreadable_files"], 1)
++        self.assertEqual(record.steps, ())
++
++    def test_files_of_one_session_load_in_path_order(self) -> None:
++        lines = _fixture_lines()
++        # The second file starts with the stream's own first line, as a file
++        # of a resumed run would, so both are stream files of one session.
++        self.write("b.jsonl", [lines[0]] + lines[20:])
++        self.write("a.jsonl", lines[:20])
++        source = kiro.KiroStreamJsonSource()
++        refs = source.discover(self.tmp)
++        self.assertEqual(len(refs), 1)
++        self.assertEqual([p.name for p in refs[0].source_files], ["a.jsonl", "b.jsonl"])
++        record = source.load(refs[0])[0]
++        self.assertEqual(len(record.steps), STEP_COUNT + 1)
++        self.assertEqual([s.seq for s in record.steps], list(range(STEP_COUNT + 1)))
++
++    def test_since_is_inclusive_and_uses_pinned_mtimes(self) -> None:
++        path = self._copy([])
++        os.utime(path, (1_700_000_000, 1_700_000_000))  # 2023-11-14T22:13:20Z
++        source = kiro.KiroStreamJsonSource()
++        self.assertEqual(len(source.discover(self.tmp, since="2023-11-14T22:13:20Z")), 1)
++        self.assertEqual(source.discover(self.tmp, since="2023-11-14T22:13:21Z"), [])
++        self.assertEqual(source.discover(self.tmp, since="2023-01-01T00:00:00Z")[0].latest_mtime,
++                         1_700_000_000.0)
++
++
++class TestKiroRootConfiguration(KiroTempCase):
++    def test_no_configured_root_means_nothing_is_read(self) -> None:
++        with packaged_config():
++            self.assertEqual(kiro.KiroStreamJsonSource().discover(None), [])
++
++    def test_the_configured_root_is_the_only_place_it_reads(self) -> None:
++        env = {"CCT_SA_SOURCE_KIRO_STREAM_JSON": str(FIXTURE_ROOT)}
++        with packaged_config(env):
++            refs = kiro.KiroStreamJsonSource().discover(None)
++        self.assertEqual([r.native_id for r in refs], [NATIVE_ID])
++
++
++# Canaries of the redaction tests: each sits where user content can sit.
++CANARY_TITLE = "TITLECANARY_cmd"
++CANARY_INPUT = "INPUTCANARY_cmd"
++CANARY_OUTPUT = "OUTPUTCANARY_out"
++CANARY_SESSION_PLAIN = "SESSIONPLAINCANARY"
++CANARY_SESSION_FENCED = "SESSIONFENCEDCANARY"
++CANARY_MESSAGE_PLAIN = "MESSAGEPLAINCANARY"
++CANARY_MESSAGE_FENCED = "MESSAGEFENCEDCANARY"
++FENCE = "`" * 3
++UNDER_CODE_ABSENT = (CANARY_TITLE, CANARY_INPUT, CANARY_OUTPUT,
++                     CANARY_SESSION_FENCED, CANARY_MESSAGE_FENCED)
++ALL_CANARIES = UNDER_CODE_ABSENT + (CANARY_SESSION_PLAIN, CANARY_MESSAGE_PLAIN)
++
++
++def _canary_stream() -> list[str]:
++    """SYNTHETIC: not a recorded capture. One tool call whose title, input and
++    output, one session title and one message carry a canary each."""
++    def line(update: dict[str, Any]) -> str:
++        return json.dumps({"type": "sessionUpdate",
++                           "data": {"sessionId": NATIVE_ID, "update": update}})
++
++    def info(**kiro: Any) -> str:
++        return line({"sessionUpdate": "session_info_update", "_meta": {"kiro": kiro}})
++    title = f"{CANARY_SESSION_PLAIN} {FENCE}\n{CANARY_SESSION_FENCED}\n{FENCE}"
++    message = f"{CANARY_MESSAGE_PLAIN} {FENCE}\n{CANARY_MESSAGE_FENCED}\n{FENCE}"
++    return [
++        json.dumps({"type": "runStarted", "data": {"engine": "v3"}}),
++        json.dumps({"type": "sandboxStatus", "data": {"sessionId": NATIVE_ID, "status": "disabled"}}),
++        info(kind="focus_update", title=title, focus={"title": title}),
++        info(kind="turn_start", timestamp=TURN_START),
++        line({"sessionUpdate": "tool_call", "toolCallId": "c-1", "kind": "execute",
++              "title": f"Run {CANARY_TITLE}",
++              "rawInput": {"command": CANARY_INPUT, "description": f"Run {CANARY_TITLE}"}}),
++        info(kind="pending_interaction", pendingInteraction={
++            "toolCallId": "c-1", "interactionType": "tool_approval", "question": CANARY_INPUT}),
++        line({"sessionUpdate": "tool_call_update", "toolCallId": "c-1", "status": "completed",
++              "content": [{"type": "content", "content": {"type": "text", "text": CANARY_OUTPUT}}],
++              "rawOutput": {"output": CANARY_OUTPUT, "exitCode": 0, "message": CANARY_OUTPUT}}),
++        line({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": message},
++              "_meta": {"kiro": {"replayId": "r-1"}}}),
++        info(kind="turn_end", timestamp=TURN_END, stopReason="end_turn"),
++        json.dumps({"type": "runFinished", "data": {
++            "sessionId": NATIVE_ID, "status": "success", "stopReason": "end_turn"}}),
++    ]
++
++
++CANARY_RESERVED_JSON = "RESERVEDJSONCANARY"
++CANARY_RESERVED_ATTR = "RESERVEDATTRCANARY"
++
++
++class _ReservedKeySource:
++    """SYNTHETIC native source (not the legacy wrapper) whose record sets the
++    reserved `compat.metadata_json` attribute and a string attribute."""
++
++    source_id = "reserved-key-test"
++    contract_version = CONTRACT_VERSION
++    capabilities = kiro.CAPABILITIES
++
++    def discover(self, root: Any, *, since: Any = None) -> list[RecordRef]:
++        path = Path(root) / "one.txt"
++        return [RecordRef(self.source_id, "one", (path,), path.stat().st_mtime)]
++
++    def load(self, ref: RecordRef) -> list[AgentRecord]:
++        return [AgentRecord(
++            source_id=self.source_id, native_id=ref.native_id, kind=Kind.HEADLESS,
++            kind_basis="test", driver=Driver.UNKNOWN, capabilities=self.capabilities,
++            steps=(Step(0, StepType.LIFECYCLE, ActorType.SCRIPT),),
++            attributes={compat.ATTR_METADATA_JSON: json.dumps({"leak": CANARY_RESERVED_JSON}),
++                        "note": CANARY_RESERVED_ATTR})]
++
++
++class TestKiroRedaction(KiroTempCase):
++    """Nothing a source copies from an event is stored readable in a mode
++    that redacts it, in any column of any table (rule 7, FR-15)."""
++
++    def setUp(self) -> None:
++        super().setUp()
++        self.write("canary/events.jsonl", _canary_stream())
++        context = packaged_config({ENV_HARNESS_STAMPS: str(self.tmp / "no-stamps.jsonl")})
++        context.__enter__()
++        self.addCleanup(context.__exit__, None, None, None)
++        unregister = _register.unregister_all_for_tests
++        unregister()
++        self.addCleanup(unregister)
++        _register.register_all()
++        self.dsn = f"sqlite:///{self.tmp / 'sa.db'}"
++
++    def _store_text(self) -> str:
++        db = Database.connect(self.dsn)
++        try:
++            tables = [r[0] for r in db.query(
++                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")]
++            cells = [str(v) for table in tables for row in db.query(f'SELECT * FROM "{table}"')
++                     for v in row if v is not None]
++        finally:
++            db.close()
++        self.assertGreater(len(cells), 40)
++        return "\n".join(cells)
++
++    def _ingest(self, mode: str) -> str:
++        with self.assertNoLogs(level="WARNING"):
++            ingest(copilots=[C.SOURCE_KIRO_STREAM_JSON], root=self.tmp / "canary",
++                   dsn=self.dsn, redaction_mode=mode)
++        return self._store_text()
++
++    def test_the_canary_stream_loads_whole(self) -> None:
++        record = _load(self.tmp / "canary")[0]
++        call = next(st for st in record.steps if st.type is StepType.TOOL_CALL)
++        self.assertEqual(call.text, f"Run {CANARY_TITLE}")
++        self.assertEqual(call.input["command"], CANARY_INPUT)
++
++    def test_under_code_nothing_that_is_tool_content_or_code_is_stored(self) -> None:
++        text = self._ingest(C.REDACT_CODE)
++        for canary in UNDER_CODE_ABSENT:
++            self.assertNotIn(canary, text, canary)
++        self.assertIn(CANARY_MESSAGE_PLAIN, text)  # code keeps prose
++
++    def test_under_metadata_only_no_canary_is_stored(self) -> None:
++        text = self._ingest(C.REDACT_METADATA_ONLY)
++        for canary in ALL_CANARIES:
++            self.assertNotIn(canary, text, canary)
++
++    def test_under_metadata_only_the_fixtures_prompt_is_not_stored(self) -> None:
++        with self.assertNoLogs(level="WARNING"):
++            ingest(copilots=[C.SOURCE_KIRO_STREAM_JSON], root=FIXTURE_ROOT, dsn=self.dsn,
++                   redaction_mode=C.REDACT_METADATA_ONLY)
++        text = self._store_text()
++        for prompt_text in ("Do exactly these steps", "Execute Sequential Tool Commands",
++                            "needle", "echo hello", "no-such-file"):
++            self.assertNotIn(prompt_text, text, prompt_text)
++
++    def test_with_redaction_off_the_content_is_kept(self) -> None:
++        text = self._ingest(C.REDACT_NONE)
++        for canary in ALL_CANARIES:
++            self.assertIn(canary, text, canary)
++
++    def test_a_reserved_attribute_key_does_not_switch_metadata_redaction_off(self) -> None:
++        (self.tmp / "reserved").mkdir()
++        (self.tmp / "reserved" / "one.txt").write_text("x", encoding="utf-8")
++        register_source(_ReservedKeySource.source_id, _ReservedKeySource)
++        with self.assertNoLogs(level="WARNING"):
++            ingest(copilots=[_ReservedKeySource.source_id], root=self.tmp / "reserved",
++                   dsn=self.dsn, redaction_mode=C.REDACT_METADATA_ONLY)
++        text = self._store_text()
++        for canary in (CANARY_RESERVED_JSON, CANARY_RESERVED_ATTR):
++            self.assertNotIn(canary, text, canary)
++        self.assertIn("[redacted ", text)  # the metadata was written, as a marker
++
++    def test_the_title_in_session_metadata_is_redacted_like_the_record(self) -> None:
++        self._ingest(C.REDACT_CODE)
++        db = Database.connect(self.dsn)
++        try:
++            row = db.query_one("SELECT value FROM copilot_session_metadata WHERE key = 'kiro.title'")
++        finally:
++            db.close()
++        self.assertIn("code redacted", row[0])
++        self.assertNotIn(CANARY_SESSION_FENCED, row[0])
++
++    def test_evaluations_and_the_event_log_carry_no_canary(self) -> None:
++        self._ingest(C.REDACT_CODE)
++        evaluations, events = self.tmp / "evaluations.jsonl", self.tmp / "events.json"
++        for argv in (["evaluate", "--db", self.dsn, "--out", str(evaluations)],
++                     ["eventlog", "--db", self.dsn, "--out", str(events)]):
++            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
++                self.assertEqual(main(argv), C.EXIT_OK, argv)
++        for path in (evaluations, events):
++            text = path.read_text(encoding="utf-8")
++            self.assertGreater(len(text), 10)
++            for canary in UNDER_CODE_ABSENT:
++                self.assertNotIn(canary, text, f"{canary} in {path.name}")
++
++
++class TestKiroIngest(RegistryResetTestCase):
++    def setUp(self) -> None:
++        super().setUp()
++        tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        self.dsn = f"sqlite:///{Path(tmp.name) / 'sa.db'}"
++        context = packaged_config({ENV_HARNESS_STAMPS: str(Path(tmp.name) / "no-stamps.jsonl")})
++        context.__enter__()
++        self.addCleanup(context.__exit__, None, None, None)
++        _register.register_all()
++
++    def _ingest(self, **kwargs: Any) -> None:
++        with self.assertNoLogs(level="WARNING"):
++            ingest(copilots=[C.SOURCE_KIRO_STREAM_JSON], root=FIXTURE_ROOT, dsn=self.dsn, **kwargs)
++
++    def _rows(self, sql: str) -> list[tuple]:
++        db = Database.connect(self.dsn)
++        try:
++            return [tuple(r) for r in db.query(sql)]
++        finally:
++            db.close()
++
++    def _one(self, sql: str) -> Any:
++        return self._rows(sql)[0][0]
++
++    def test_the_source_is_registered_as_a_native_source(self) -> None:
++        self.assertIsInstance(get_source(C.SOURCE_KIRO_STREAM_JSON), kiro.KiroStreamJsonSource)
++
++    def test_ingesting_the_fixture_writes_the_pinned_rows(self) -> None:
++        self._ingest()
++        self.assertEqual(self._rows("SELECT copilot, session_id, turn_count, tool_call_count, "
++                                    "error_count FROM copilot_session"),
++                         [("kiro-stream-json", NATIVE_ID, 2, 6, 1)])
++        self.assertEqual(self._one("SELECT COUNT(*) FROM copilot_turn"), 2)
++        self.assertEqual(self._one("SELECT COUNT(*) FROM copilot_tool_call"), 6)
++        self.assertEqual(self._one("SELECT COUNT(*) FROM copilot_tool_result"), 6)
++        self.assertEqual(
++            self._one("SELECT COUNT(*) FROM copilot_tool_result WHERE is_error IS NULL"), 2)
++        self.assertEqual(
++            self._one("SELECT COUNT(*) FROM copilot_tool_result WHERE is_error IS NOT NULL "
++                      "AND NOT is_error"), 3)
++        self.assertEqual(self._one("SELECT COUNT(*) FROM agent_step"), STEP_COUNT)
++        self.assertEqual(self._one("SELECT COUNT(*) FROM thread_member"), 0)
++
++    def test_the_two_turns_follow_the_studio_rule(self) -> None:
++        self._ingest()
++        self.assertEqual(
++            self._rows("SELECT sequence_num, role, content_length, has_tool_use "
++                       "FROM copilot_turn ORDER BY sequence_num")[0][:3],
++            (0, "assistant", 0))
++        self.assertEqual(
++            self._rows("SELECT role FROM copilot_turn ORDER BY sequence_num"),
++            [("assistant",), ("assistant",)])
++
++    def test_the_agent_record_row_keeps_the_source_words(self) -> None:
++        self._ingest()
++        kind, basis, driver, engine, status, stop = self._rows(
++            "SELECT kind, kind_basis, driver, engine, status, stop_reason FROM agent_record")[0]
++        self.assertEqual((kind, driver, engine, status, stop),
++                         ("headless", "unknown", "v3", "success", "end_turn"))
++        self.assertEqual(basis, kiro.KIND_BASIS)
++
++    def test_exit_statuses_are_stored_in_order_with_null_where_unreported(self) -> None:
++        self._ingest()
++        self.assertEqual(
++            self._rows("SELECT exit_status, is_error FROM agent_step "
++                       "WHERE step_type = 'tool_result' ORDER BY seq"),
++            [(None, None), (0, 0), (0, 0), (None, None), (0, 0), (1, 1)])
++
++    def test_under_code_redaction_tool_input_and_output_are_redacted_before_the_write(self) -> None:
++        self._ingest()
++        stored = json.loads(self._one("SELECT capabilities_json FROM agent_record"))
++        self.assertIs(stored["tool_input"], False)
++        self.assertIs(stored["tool_output"], False)
++        self.assertIs(stored["tool_exit_status"], True)
++        self.assertIsNone(stored["prompt"])
++        rows = self._rows("SELECT input, output FROM agent_step WHERE step_type IN "
++                          "('tool_call', 'tool_result')")
++        text = " ".join(str(v) for row in rows for v in row if v is not None)
++        for secret in ("needle", "out.txt", "no-such-file", "echo hello"):
++            self.assertNotIn(secret, text)
++        previews = " ".join(r[0] for r in self._rows(
++            "SELECT input_preview FROM copilot_tool_call"))
++        self.assertNotIn("needle", previews)
++
++    def test_with_redaction_off_the_capabilities_keep_tool_content(self) -> None:
++        self._ingest(redaction_mode=C.REDACT_NONE)
++        stored = json.loads(self._one("SELECT capabilities_json FROM agent_record"))
++        self.assertIs(stored["tool_input"], True)
++        self.assertIs(stored["tool_output"], True)
++        outputs = [r[0] for r in self._rows(
++            "SELECT output FROM agent_step WHERE step_type = 'tool_result' ORDER BY seq")]
++        self.assertEqual(outputs[1], "2:beta needle\n")
++
++    def test_a_second_ingest_is_idempotent(self) -> None:
++        self._ingest()
++        self._ingest(full=True)
++        self.assertEqual(self._one("SELECT COUNT(*) FROM copilot_session"), 1)
++        self.assertEqual(self._one("SELECT COUNT(*) FROM agent_step"), STEP_COUNT)
++
++    def test_ingest_with_no_root_reads_nothing_from_the_default_source(self) -> None:
++        with self.assertNoLogs(level="WARNING"):
++            stats = ingest(copilots=[C.SOURCE_KIRO_STREAM_JSON], dsn=self.dsn)
++        self.assertEqual(stats.sessions_ingested, 0)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/scripts/session_analytics/tests/test_contract_docs.py b/scripts/session_analytics/tests/test_contract_docs.py
+new file mode 100644
+index 0000000..75e26a3
+--- /dev/null
++++ b/scripts/session_analytics/tests/test_contract_docs.py
+@@ -0,0 +1,154 @@
++# The documentation and CI of the record contract (FR-29): the Session
++# Analytics README says the store is recreated, not migrated, and documents
++# `evaluate` and `eventlog`; the package README states the contract version,
++# the eight rules and the offline install; the CHANGELOG and the repository
++# map name the feature; the smoke workflow runs the package's tests.
++
++from __future__ import annotations
++
++import re
++import unittest
++from pathlib import Path
++
++from agentic_records.model import CONTRACT_VERSION
++
++REPO = Path(__file__).resolve().parents[3]
++SA_README = REPO / "scripts" / "session_analytics" / "README.md"
++PACKAGE_README = REPO / "packages" / "agentic-records" / "README.md"
++CHANGELOG = REPO / "CHANGELOG.md"
++REPO_STRUCTURE = REPO / "docs" / "repo-structure.md"
++WORKFLOW = REPO / ".github" / "workflows" / "session-analytics-smoke.yml"
++
++SECTION_HEADING = "## Record contract (agentic-records, #583)"
++ISSUE = "#583"
++RULE_COUNT = 8
++#: A closing verb directly before ANY issue number closes it on merge, in any form.
++CLOSING_VERB = re.compile(r"\b(?:close[sd]?|closing|fix(?:e[sd])?|resolve[sd]?)\b:?\s+(?:[\w.-]+/[\w.-]+)?#\d+", re.I)
++
++#: A distinctive phrase of each rule's substance, from the issue's "Rules the
++#: contract states (normative)", as the package README states it.
++RULE_SUBSTANCE = {
++    1: ("`0` and `False` mean provided", "Never coerce one into the other"),
++    2: ("returns `not_measurable`, never a number",),
++    3: ("`order_only`", "duration figures and counts it"),
++    4: ("stored verbatim", "belongs to evaluators"),
++    5: ("`turn_identity` capability is `True`", "marked `heuristic`"),
++    6: ("Raw tool names are kept", "data files", "not from code"),
++    7: ("before its first write", "`tool_input` and `tool_output` become `False`"),
++    8: ("`driver == human`", "nothing else is inferred from `kind`"),
++}
++
++
++def read(path: Path) -> str:
++    return path.read_text(encoding="utf-8")
++
++
++def flat(text: str) -> str:
++    """``text`` with every run of whitespace (hard wraps included) as one space."""
++    return " ".join(text.split())
++
++
++def section(text: str, heading: str) -> str:
++    """The text from ``heading`` to the next heading of the same level."""
++    level = heading.split(" ")[0]
++    start = text.index(heading)
++    after = re.search(rf"^{re.escape(level)} ", text[start + len(heading):], re.M)
++    return text[start:] if after is None else text[start:start + len(heading) + after.start()]
++
++
++class TestContractDocs(unittest.TestCase):
++    def test_session_analytics_readme_has_the_record_contract_section(self) -> None:
++        text = read(SA_README)
++        self.assertIn(SECTION_HEADING, text)
++        body = section(text, SECTION_HEADING).lower()
++        self.assertIn("ingest --full", body)
++        self.assertIn("no migration", body)
++        self.assertIn("recreate", body)
++
++    def test_the_section_says_what_recreating_loses(self) -> None:
++        body = flat(section(read(SA_README), SECTION_HEADING)).lower()
++        for lost in ("human feedback", "verdicts", "judge's labels", "no longer on disk",
++                     "keep a copy"):
++            self.assertIn(lost, body)
++
++    def test_the_commands_are_documented(self) -> None:
++        text = read(SA_README)
++        body = section(text, SECTION_HEADING)
++        for command in ("evaluate", "eventlog"):
++            self.assertIn(f"session-analytics {command}", body)
++            self.assertRegex(text, rf"\| `{command}`")
++
++    def test_the_section_states_the_limits_it_promises(self) -> None:
++        body = flat(section(read(SA_README), SECTION_HEADING))
++        self.assertIn("not_measurable", body)
++        self.assertIn("headless.trajectory", body)
++        self.assertIn("does not carry:** step text, tool input, tool output or an observation's value", body)
++        self.assertIn("attempt directory's absolute path", body)
++        self.assertIn("ONE recorded capture", body)
++        self.assertIn("kiro-stream-json", body)
++
++    def test_the_package_readme_states_version_rules_and_offline_install(self) -> None:
++        text = read(PACKAGE_README)
++        self.assertEqual(CONTRACT_VERSION, "0.1.0")
++        self.assertIn(CONTRACT_VERSION, text)
++        self.assertIn("--no-index", text)
++        self.assertIn("--no-deps", text)
++        rules = section(text, "## The eight rules")
++        numbers = re.findall(r"^(\d+)\. \*\*", rules, re.M)
++        self.assertEqual(numbers, [str(n) for n in range(1, RULE_COUNT + 1)])
++        self.assertIn("0.x is unstable", text)
++        by_number = {int(m.group(1)): m.group(0) for m in re.finditer(r"^(\d+)\. .*$", rules, re.M)}
++        for number, phrases in RULE_SUBSTANCE.items():
++            for phrase in phrases:
++                self.assertIn(phrase, by_number[number], f"rule {number}: {phrase}")
++
++    def test_the_package_readme_states_its_two_limits(self) -> None:
++        text = flat(read(PACKAGE_README))
++        self.assertIn("judge KPIs", text)
++        self.assertIn("not** gated on `driver`", text)
++        self.assertIn("load_entry_points()", text)
++        self.assertIn("third-party code", text)
++        self.assertIn("only plugins you trust", text)
++
++    def test_the_changelog_unreleased_block_names_the_issue_and_the_recreate(self) -> None:
++        text = read(CHANGELOG)
++        start = text.index("## [Unreleased]")
++        end = text.index("\n## [", start + 1)
++        block = flat(text[start:end])
++        self.assertIn(ISSUE, block)
++        self.assertIn("schema 15", block)
++        self.assertIn("recreate", block)
++        self.assertIn("rule 8", block)
++        self.assertIn("kiro-stream-json", block)
++
++    def test_no_closing_verb_directly_precedes_any_issue_number_in_the_docs(self) -> None:
++        for path in (SA_README, PACKAGE_README, REPO_STRUCTURE):
++            with self.subTest(path=path.name):
++                self.assertIsNone(CLOSING_VERB.search(read(path)))
++        # The CHANGELOG also holds entries merged from elsewhere, which close
++        # their own issues; this feature's entries are the ones naming #583.
++        ours = [p for p in re.split(r"\n\s*\n", read(CHANGELOG)) if ISSUE in p]
++        self.assertGreaterEqual(len(ours), 2)
++        for paragraph in ours:
++            self.assertIsNone(CLOSING_VERB.search(paragraph), paragraph[:60])
++
++    def test_the_closing_verb_pattern_catches_what_it_should(self) -> None:
++        for bad in ("Closes #12", "fixed #3", "resolve: #7", "closing gosha70/x#9", "FIXES  #5"):
++            self.assertIsNotNone(CLOSING_VERB.search(bad), bad)
++        for fine in ("issue #583", "(#583)", "part of #400", "resolve a target (#479)"):
++            self.assertIsNone(CLOSING_VERB.search(fine), fine)
++
++    def test_the_repository_map_lists_the_package(self) -> None:
++        text = read(REPO_STRUCTURE)
++        self.assertIn("packages/", text)
++        self.assertIn("agentic-records", text)
++
++    def test_the_smoke_workflow_runs_the_packages_tests_under_python_311(self) -> None:
++        text = read(WORKFLOW)
++        self.assertIn("packages/agentic-records/**", text)
++        self.assertIn("python-version: '3.11'", text)
++        self.assertIn("discover -s packages/agentic-records/tests", text)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/scripts/session_analytics/tests/test_contract_protocols.py b/scripts/session_analytics/tests/test_contract_protocols.py
+index 6593096..7daf79a 100644
+--- a/scripts/session_analytics/tests/test_contract_protocols.py
++++ b/scripts/session_analytics/tests/test_contract_protocols.py
+@@ -8,7 +8,7 @@ from session_analytics._register import register_all
+ from session_analytics.judge import ollama_judge, openai_judge, session_judge
+ from session_analytics.judge.registry import get_judge, list_judge_ids
+ 
+-from .support import RegistryResetTestCase, packaged_config
++from session_analytics.tests.support import RegistryResetTestCase, packaged_config
+ 
+ _MODEL = "contract-test-model"
+ 
+diff --git a/scripts/session_analytics/tests/test_contract_sources.py b/scripts/session_analytics/tests/test_contract_sources.py
+index caf22ec..837bb33 100644
+--- a/scripts/session_analytics/tests/test_contract_sources.py
++++ b/scripts/session_analytics/tests/test_contract_sources.py
+@@ -259,6 +259,8 @@ class TestBuiltinSourcesConform(TempCase):
+             C.COPILOT_CLAUDE_CODE: CLAUDE_CODE_ROOT,
+             C.COPILOT_AIDER: FIXTURES / "aider",
+             C.COPILOT_PI: pi_root,
++            # The recorded capture (FR-27), a native source.
++            C.SOURCE_KIRO_STREAM_JSON: FIXTURES / "kiro_stream_json",
+         }
+         # The auto-build source yields runs, not sessions: a temp ledger.
+         ledger_root = self.tmp / "ledgers"
