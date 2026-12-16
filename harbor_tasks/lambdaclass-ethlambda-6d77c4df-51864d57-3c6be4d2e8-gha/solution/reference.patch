@@ -1,0 +1,287 @@
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/execution_payload_bid.rs b/crates/blockchain/state_transition/src/beacon/gossip/execution_payload_bid.rs
+index 5e53409..8ee152b 100644
+--- a/crates/blockchain/state_transition/src/beacon/gossip/execution_payload_bid.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/execution_payload_bid.rs
+@@ -477,6 +477,7 @@ mod tests {
+     use crate::beacon::gossip::test_support::{slot_start_ms, store};
+     use crate::beacon::helpers::accessors::get_current_epoch;
+     use crate::beacon::precheck::fixed_proposer;
++    use crate::beacon::preset::SLOTS_PER_EPOCH;
+ 
+     fn ignore(reason: IgnoreReason) -> Outcome {
+         Outcome::Ignore(reason)
+@@ -583,7 +584,7 @@ mod tests {
+     fn a_bid_is_timely_from_just_before_the_previous_slot_until_just_after_its_own() {
+         let store = store(0);
+         let config = store.config();
+-        let slot = 34;
++        let slot = BID_SLOT;
+         let earliest = slot_start_ms(&store, slot - 1) - 500;
+         let latest = slot_start_ms(&store, slot + 1) + 500;
+         assert!(is_current_or_next_slot(&config, slot, earliest));
+@@ -634,7 +635,7 @@ mod tests {
+     #[test]
+     fn a_bid_for_a_distant_slot_is_not_current_or_next() {
+         let scene = scene();
+-        let far = scene.signed(|bid| bid.slot = 40);
++        let far = scene.signed(|bid| bid.slot = BID_SLOT + 6);
+         assert_eq!(
+             cheap(&scene, &far),
+             Err(ignore(IgnoreReason::NotCurrentOrNextSlot))
+@@ -702,7 +703,7 @@ mod tests {
+     #[test]
+     fn a_bid_not_after_its_parent_is_rejected() {
+         let scene = scene();
+-        let bid = scene.signed(|bid| bid.slot = 32);
++        let bid = scene.signed(|bid| bid.slot = PARENT_SLOT);
+         assert_eq!(stateful(&scene, &bid), reject(RejectReason::NotAfterParent));
+     }
+ 
+@@ -712,7 +713,7 @@ mod tests {
+         let stateless = Root::repeat_byte(0x60);
+         scene
+             .store
+-            .insert_pending_block(stateless, block_at(10))
++            .insert_pending_block(stateless, block_at(PARENT_SLOT))
+             .expect("insert the block");
+         let bid = scene.signed(|bid| bid.parent_block_root = stateless);
+         assert_eq!(
+@@ -725,7 +726,7 @@ mod tests {
+     fn a_bid_beyond_the_parents_lookahead_is_ignored() {
+         let scene = scene();
+         // The parent is in epoch 1, so epoch 3 is past its lookahead.
+-        let bid = scene.signed(|bid| bid.slot = 96);
++        let bid = scene.signed(|bid| bid.slot = 3 * SLOTS_PER_EPOCH);
+         assert_eq!(
+             stateful(&scene, &bid),
+             ignore(IgnoreReason::BeyondLookahead)
+@@ -897,7 +898,7 @@ mod tests {
+             message: envelope_with_gas_limit(parent_block_hash(), PARENT_GAS_LIMIT, PARENT, exits),
+             signature: Default::default(),
+         };
+-        scene.store.insert_verified_payload(32, &envelope);
++        scene.store.insert_verified_payload(PARENT_SLOT, &envelope);
+         assert_eq!(
+             stateful(&scene, &scene.bid),
+             ignore(IgnoreReason::BuilderMayExit)
+@@ -964,8 +965,8 @@ mod tests {
+     fn a_bid_across_an_epoch_uses_and_caches_the_checkpoint_state() {
+         // The parent is in epoch 2: a funded builder is active only after
+         // finality passes its deposit epoch, which an epoch-1 chain cannot have.
+-        let scene = scene_at(64, |_| {});
+-        let slot = 96;
++        let scene = scene_at(2 * SLOTS_PER_EPOCH, |_| {});
++        let slot = 3 * SLOTS_PER_EPOCH;
+         // Preferences for the later epoch's proposer.
+         let dependent = dependent_root_at(&scene.state, PARENT, slot).expect("in the window");
+         let proposer = fixed_proposer(&scene.state, slot).expect("in the lookahead window");
+@@ -1010,8 +1011,9 @@ mod tests {
+             .with_fork_epoch(ForkName::Gloas, 2);
+         let parent = Root::repeat_byte(0x70);
+         let header_hash = ExecutionBlockHash::repeat_byte(0x41);
++        let parent_slot = 2 * SLOTS_PER_EPOCH - 2;
+         let mut state = with_signing_validators_at(ForkName::Fulu, 64);
+-        *state.slot_mut() = 62;
++        *state.slot_mut() = parent_slot;
+         if let BeaconState::Fulu(fulu) = &mut state {
+             fulu.latest_execution_payload_header.block_hash = header_hash;
+             fulu.latest_execution_payload_header.gas_limit = 30_000_000;
+@@ -1026,12 +1028,12 @@ mod tests {
+             parent,
+             ethlambda_types::checkpoint::Checkpoint {
+                 root: parent,
+-                slot: 62,
++                slot: parent_slot,
+             },
+-            62,
++            parent_slot,
+         );
+         store
+-            .insert_pending_block(parent, block_at(62))
++            .insert_pending_block(parent, block_at(parent_slot))
+             .expect("insert the parent");
+         store
+             .insert_state(parent, state.clone())
+@@ -1042,7 +1044,7 @@ mod tests {
+         // The status the chain actor records; a pre-gloas head has one node.
+         store.set_head_payload_status(parent, PayloadStatus::Empty);
+ 
+-        let slot = 64;
++        let slot = 2 * SLOTS_PER_EPOCH;
+         let market = BuilderMarket::default();
+         let proposer = fixed_proposer(&state, slot).expect("in the window");
+         let dependent_root = dependent_root_at(&state, parent, slot).expect("in the window");
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/proposer_preferences.rs b/crates/blockchain/state_transition/src/beacon/gossip/proposer_preferences.rs
+index a3bb007..21abad0 100644
+--- a/crates/blockchain/state_transition/src/beacon/gossip/proposer_preferences.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/proposer_preferences.rs
+@@ -265,14 +265,17 @@ mod tests {
+     use crate::beacon::gossip::test_support::builder_scene::*;
+     use crate::beacon::gossip::test_support::{slot_start_ms, store};
+     use crate::beacon::helpers::test_state::{secret_key_for, with_signing_validators_at};
++    use crate::beacon::preset::SLOTS_PER_EPOCH;
+     use crate::beacon::primitives::ValidatorIndex;
+     use crate::beacon::stf;
+ 
+     /// The epoch-2 slot the scene's proposer preferences name, and the block
+     /// that fixed its proposer: the genesis-slot block, an ancestor of the
+-    /// head (slot 32) whose `block_roots` entry covers slot 31.
+-    const PROPOSAL_SLOT: Slot = 64;
++    /// head (`PARENT_SLOT`) whose `block_roots` entry covers `DEPENDENT_SLOT`.
++    const PROPOSAL_SLOT: Slot = 2 * SLOTS_PER_EPOCH;
+     const DEPENDENT: Root = Root::repeat_byte(0x31);
++    /// `PROPOSAL_SLOT`'s shuffling dependent slot: the last of epoch 0.
++    const DEPENDENT_SLOT: Slot = PARENT_SLOT - 1;
+ 
+     fn ignore(reason: IgnoreReason) -> Outcome {
+         Outcome::Ignore(reason)
+@@ -283,9 +286,9 @@ mod tests {
+     }
+ 
+     /// The builder scene, with the parent's `block_roots` naming `DEPENDENT` at
+-    /// slot 31, and `DEPENDENT` stored (block and state) as the head's parent.
++    /// `DEPENDENT_SLOT`, and `DEPENDENT` stored (block and state) as the head's parent.
+     fn dependent_scene() -> Scene {
+-        let mut scene = scene_with(|state| state.block_roots[31] = DEPENDENT);
++        let mut scene = scene_with(|state| state.block_roots[DEPENDENT_SLOT as usize] = DEPENDENT);
+         scene
+             .store
+             .insert_pending_block(DEPENDENT, block_at(0))
+@@ -294,7 +297,7 @@ mod tests {
+         // that a dependent block is possible reads the live chain.
+         scene
+             .store
+-            .insert_signed_block(PARENT, block_with_parent(32, DEPENDENT))
++            .insert_signed_block(PARENT, block_with_parent(PARENT_SLOT, DEPENDENT))
+             .expect("link the head to the dependent block");
+         let mut dependent_state = scene.state.clone();
+         *dependent_state.slot_mut() = 0;
+@@ -353,7 +356,11 @@ mod tests {
+     fn a_second_message_for_a_key_is_already_seen() {
+         let scene = dependent_scene();
+         let preferences = valid_preferences(&scene);
+-        assert!(scene.market.record_preferences(preferences.clone(), 33));
++        assert!(
++            scene
++                .market
++                .record_preferences(preferences.clone(), PARENT_SLOT + 1)
++        );
+         assert_eq!(
+             cheap_checks(&scene.market, &scene.store, &preferences, now_ms(&scene)),
+             Err(ignore(IgnoreReason::AlreadySeen))
+@@ -385,9 +392,9 @@ mod tests {
+     fn preferences_are_early_before_the_lookahead_opens() {
+         let scene = dependent_scene();
+         let mut preferences = valid_preferences(&scene);
+-        // Epoch 3's lookahead opens with epoch 2, at slot 64.
+-        preferences.message.proposal_slot = 96;
+-        let opens = slot_start_ms(&scene.store, 64);
++        // Epoch 3's lookahead opens with epoch 2's first slot.
++        preferences.message.proposal_slot = 3 * SLOTS_PER_EPOCH;
++        let opens = slot_start_ms(&scene.store, 2 * SLOTS_PER_EPOCH);
+         let check = |now| cheap_checks(&scene.market, &scene.store, &preferences, now);
+         assert_eq!(check(opens - 500), Ok(()));
+         assert_eq!(
+@@ -414,7 +421,7 @@ mod tests {
+         let stateless = Root::repeat_byte(0x62);
+         scene
+             .store
+-            .insert_pending_block(stateless, block_at(20))
++            .insert_pending_block(stateless, block_at(DEPENDENT_SLOT - 1))
+             .expect("insert the block");
+         let preferences = preferences_for(&scene, stateless, 0);
+         assert_eq!(
+@@ -426,7 +433,7 @@ mod tests {
+     #[test]
+     fn a_dependent_block_after_the_dependent_slot_is_rejected() {
+         let scene = dependent_scene();
+-        // The head itself is at slot 32, after slot 31.
++        // The head itself is at `PARENT_SLOT`, after `DEPENDENT_SLOT`.
+         let preferences = preferences_for(&scene, PARENT, 0);
+         assert_eq!(
+             stateful_checks(&scene.store, &preferences),
+@@ -440,7 +447,7 @@ mod tests {
+         let stray = Root::repeat_byte(0x63);
+         scene
+             .store
+-            .insert_pending_block(stray, block_at(10))
++            .insert_pending_block(stray, block_at(DEPENDENT_SLOT - 1))
+             .expect("insert the block");
+         scene
+             .store
+@@ -451,8 +458,16 @@ mod tests {
+             stateful_checks(&scene.store, &preferences),
+             ignore(IgnoreReason::ImpossibleDependentRoot)
+         );
+-        assert!(!is_valid_dependent_root(&scene.store, stray, 31));
+-        assert!(is_valid_dependent_root(&scene.store, PARENT, 31));
++        assert!(!is_valid_dependent_root(
++            &scene.store,
++            stray,
++            DEPENDENT_SLOT
++        ));
++        assert!(is_valid_dependent_root(
++            &scene.store,
++            PARENT,
++            DEPENDENT_SLOT
++        ));
+     }
+ 
+     #[test]
+@@ -493,7 +508,7 @@ mod tests {
+             .cached_state(CacheKey::BlockState(DEPENDENT))
+             .expect("stored");
+         let mut owned = (*advanced).clone();
+-        stf::process_slots(&mut owned, 32, &scene.store.config()).expect("advance");
++        stf::process_slots(&mut owned, PARENT_SLOT, &scene.store.config()).expect("advance");
+         advanced = std::sync::Arc::new(owned);
+         let proposer =
+             crate::beacon::precheck::fixed_proposer(&advanced, PROPOSAL_SLOT).expect("window");
+@@ -584,7 +599,7 @@ mod tests {
+ 
+         // A signature under either verifies; one under neither does not.
+         let preferences = gloas::ProposerPreferences {
+-            proposal_slot: 64,
++            proposal_slot: 2 * SLOTS_PER_EPOCH,
+             ..Default::default()
+         };
+         let message_root = preferences.hash_tree_root();
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/test_support.rs b/crates/blockchain/state_transition/src/beacon/gossip/test_support.rs
+index 7d9bf63..f7e8a98 100644
+--- a/crates/blockchain/state_transition/src/beacon/gossip/test_support.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/test_support.rs
+@@ -99,9 +99,9 @@ pub(crate) fn fulu_parent(proposer: ValidatorIndex) -> BeaconState {
+ }
+ 
+ /// The builder-market rules' shared scene: a gloas chain whose head `PARENT`
+-/// (slot 32, epoch 1) is a FULL block with a funded active builder 0, the
+-/// proposer preferences and parent payload gossip would have delivered, and a
+-/// signed bid for slot 34 that passes every rule.
++/// (`PARENT_SLOT`, epoch 1) is a FULL block with a funded active builder 0,
++/// the proposer preferences and parent payload gossip would have delivered,
++/// and a signed bid for `BID_SLOT` that passes every rule.
+ pub(crate) mod builder_scene {
+     use ethlambda_storage::ForkCheckpoints;
+     use ethlambda_types::beacon::containers::{SignedBeaconBlock, electra, gloas};
+@@ -112,17 +112,18 @@ pub(crate) mod builder_scene {
+     use crate::beacon::gloas_block_production::test_support as gloas_support;
+     use crate::beacon::gossip::proposer_preferences::dependent_root_at;
+     use crate::beacon::helpers::accessors::{get_current_epoch, get_randao_mix};
++    use crate::beacon::preset;
+     use crate::beacon::primitives::{ExecutionAddress, ExecutionBlockHash};
+ 
+     pub(crate) const PARENT: Root = Root::repeat_byte(0x50);
+-    pub(crate) const BID_SLOT: Slot = 34;
+-    /// The slot the scene's parent sits at: epoch 1, whose state can hold a
++    pub(crate) const BID_SLOT: Slot = PARENT_SLOT + 2;
++    /// The slot the scene's parent sits at: epoch 1's first, whose state can hold a
+     /// funded builder only with a finalized epoch that a real chain cannot have
+     /// there (a builder is active once the finalized epoch passes its deposit
+     /// epoch, and the finalized epoch never exceeds the previous one). Fine for
+     /// a rule that reads the state as it is; a test that advances it through
+     /// an epoch's end needs [`scene_at`] with a parent in epoch 2 or later.
+-    pub(crate) const PARENT_SLOT: Slot = 32;
++    pub(crate) const PARENT_SLOT: Slot = preset::SLOTS_PER_EPOCH;
+     pub(crate) const PARENT_GAS_LIMIT: u64 = 30_000_000;
+ 
+     pub(crate) fn fee_recipient() -> ExecutionAddress {
