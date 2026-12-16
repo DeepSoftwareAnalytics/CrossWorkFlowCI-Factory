@@ -1,0 +1,339 @@
+diff --git a/bridges/openfoam/foames_openfoam/__main__.py b/bridges/openfoam/foames_openfoam/__main__.py
+index 1e4241a..3bfa887 100644
+--- a/bridges/openfoam/foames_openfoam/__main__.py
++++ b/bridges/openfoam/foames_openfoam/__main__.py
+@@ -55,7 +55,7 @@ def main(argv=None) -> int:
+ 	tutorials = cfg.get("tutorials_root") or DEFAULT_TUTORIALS
+ 	if args.command == "cases":
+ 		for spec in BUILTIN_CASES.values():
+-			print("{0}: {1} ({2}) params={3}".format(spec.name, spec.solver, spec.tutorial, ",".join(spec.params) or "-"))
++			print(f"{spec.name}: {spec.solver} ({spec.tutorial}) params={','.join(spec.params) or '-'}")
+ 		return 0
+ 	if args.command == "serve":
+ 		if not tutorials:
+@@ -74,7 +74,7 @@ def main(argv=None) -> int:
+ 	try:
+ 		params = json.loads(args.params)
+ 	except ValueError as e:
+-		print("--params is not valid JSON: {0}".format(e), file=sys.stderr)
++		print(f"--params is not valid JSON: {e}", file=sys.stderr)
+ 		return 2
+ 	try:
+ 		manifest = validate_manifest({"case": args.case, "params": params}, known_cases=tuple(BUILTIN_CASES))
+@@ -86,7 +86,7 @@ def main(argv=None) -> int:
+ 	try:
+ 		result = run_case(spec, manifest["params"], work_dir, tutorials_root=tutorials)
+ 	except RunnerError as e:
+-		print("runner: {0}".format(e), file=sys.stderr)
++		print(f"runner: {e}", file=sys.stderr)
+ 		return 1
+ 	print(json.dumps(result, indent=1, sort_keys=True))
+ 	return 0 if result.get("status") == "succeeded" else 1
+diff --git a/bridges/openfoam/foames_openfoam/cases.py b/bridges/openfoam/foames_openfoam/cases.py
+index 6e02597..16333e4 100644
+--- a/bridges/openfoam/foames_openfoam/cases.py
++++ b/bridges/openfoam/foames_openfoam/cases.py
+@@ -60,4 +60,4 @@ def get_case(name: str) -> CaseSpec:
+ 	try:
+ 		return BUILTIN_CASES[name]
+ 	except KeyError:
+-		raise ManifestError("unknown case {0!r}; known cases: {1}".format(name, ", ".join(case_names())))
++		raise ManifestError(f"unknown case {name!r}; known cases: {', '.join(case_names())}")
+diff --git a/bridges/openfoam/foames_openfoam/lifecycle.py b/bridges/openfoam/foames_openfoam/lifecycle.py
+index 712011a..be20e2b 100644
+--- a/bridges/openfoam/foames_openfoam/lifecycle.py
++++ b/bridges/openfoam/foames_openfoam/lifecycle.py
+@@ -37,13 +37,13 @@ class TransitionError(Exception):
+ def transition(current: str, target: str) -> str:
+ 	"""Validate a state change; returns the target state."""
+ 	if current not in RUN_STATES:
+-		raise TransitionError("unknown state {0!r}".format(current))
++		raise TransitionError(f"unknown state {current!r}")
+ 	if target not in RUN_STATES:
+-		raise TransitionError("unknown state {0!r}".format(target))
++		raise TransitionError(f"unknown state {target!r}")
+ 	if current in TERMINAL_STATES:
+-		raise TransitionError("run is already terminal ({0}); cannot move to {1}".format(current, target))
++		raise TransitionError(f"run is already terminal ({current}); cannot move to {target}")
+ 	if target not in _ALLOWED.get(current, set()):
+-		raise TransitionError("cannot move a run from {0} to {1}".format(current, target))
++		raise TransitionError(f"cannot move a run from {current} to {target}")
+ 	return target
+ 
+ 
+@@ -79,7 +79,7 @@ class Run:
+ 
+ 	def __post_init__(self):
+ 		if self.status not in RUN_STATES:
+-			raise TransitionError("unknown state {0!r}".format(self.status))
++			raise TransitionError(f"unknown state {self.status!r}")
+ 
+ 	def set_status(self, target: str) -> None:
+ 		self.status = transition(self.status, target)
+@@ -109,7 +109,7 @@ class Run:
+ 
+ 	@classmethod
+ 	def from_dict(cls, data: dict) -> "Run":
+-		known = {f for f in cls.__dataclass_fields__}  # noqa: SLF001 - same module family
++		known = set(cls.__dataclass_fields__)  # noqa: SLF001 - same module family
+ 		return cls(**{k: v for k, v in data.items() if k in known})
+ 
+ 
+@@ -135,7 +135,6 @@ class RunStore:
+ 		return os.path.join(self.directory, run_id + ".json")
+ 
+ 	def save(self, run: Run) -> None:
+-		import json
+ 		import os
+ 
+ 		path = self._path(run.run_id)
+@@ -145,7 +144,6 @@ class RunStore:
+ 		os.replace(tmp, path)
+ 
+ 	def load(self, run_id: str) -> Run | None:
+-		import json
+ 		import os
+ 
+ 		path = self._path(run_id)
+@@ -156,7 +154,6 @@ class RunStore:
+ 
+ 	def find_by_key(self, key: str) -> Run | None:
+ 		import glob
+-		import json
+ 		import os
+ 
+ 		for path in glob.glob(os.path.join(self.directory, "run-*.json")):
+diff --git a/bridges/openfoam/foames_openfoam/manifest.py b/bridges/openfoam/foames_openfoam/manifest.py
+index 5ed9b36..4edfedd 100644
+--- a/bridges/openfoam/foames_openfoam/manifest.py
++++ b/bridges/openfoam/foames_openfoam/manifest.py
+@@ -35,18 +35,18 @@ def validate_manifest(data: dict, *, known_cases: tuple | list | None = None) ->
+ 	if not isinstance(case, str) or not _NAME.match(case):
+ 		raise ManifestError("case must be a lowercase name (a-z, 0-9, -, _)")
+ 	if known_cases is not None and case not in known_cases:
+-		raise ManifestError("unknown case {0!r}; known cases: {1}".format(case, ", ".join(known_cases)))
++		raise ManifestError(f"unknown case {case!r}; known cases: {', '.join(known_cases)}")
+ 	params = data.get("params") or {}
+ 	if not isinstance(params, dict) or len(params) > MAX_PARAMS:
+-		raise ManifestError("params must be an object of at most {0} entries".format(MAX_PARAMS))
++		raise ManifestError(f"params must be an object of at most {MAX_PARAMS} entries")
+ 	clean = {}
+ 	for key, value in params.items():
+ 		if not isinstance(key, str) or not _NAME.match(key):
+-			raise ManifestError("param name {0!r} is not a safe identifier".format(key))
++			raise ManifestError(f"param name {key!r} is not a safe identifier")
+ 		if isinstance(value, bool) or not isinstance(value, (int, float)):
+-			raise ManifestError("param {0!r} must be numeric".format(key))
++			raise ManifestError(f"param {key!r} must be numeric")
+ 		if abs(float(value)) > MAX_VALUE:
+-			raise ManifestError("param {0!r} is out of range".format(key))
++			raise ManifestError(f"param {key!r} is out of range")
+ 		clean[key] = float(value)
+ 	return {"case": case, "params": clean}
+ 
+diff --git a/bridges/openfoam/foames_openfoam/runner.py b/bridges/openfoam/foames_openfoam/runner.py
+index af26728..3ef1bac 100644
+--- a/bridges/openfoam/foames_openfoam/runner.py
++++ b/bridges/openfoam/foames_openfoam/runner.py
+@@ -66,10 +66,10 @@ def _apply_params(case_dir: str, spec: CaseSpec, params: dict) -> list:
+ 		if field is None or field not in spec.params:
+ 			continue
+ 		pattern = re.compile(r"(\b" + re.escape(field) + r"\s+)[0-9.eE+-]+")
+-		new_text, count = pattern.subn(r"\g<1>{0:g}".format(float(value)), text, count=1)
++		new_text, count = pattern.subn(rf"\g<1>{float(value):g}", text, count=1)
+ 		if count:
+ 			text = new_text
+-			applied.append("{0}={1:g}".format(field, float(value)))
++			applied.append(f"{field}={float(value):g}")
+ 	with open(control, "w", encoding="utf-8") as f:
+ 		f.write(text)
+ 	return applied
+@@ -85,10 +85,10 @@ def _run_command(cmd: list, cwd: str, log_path: str, timeout: float, work_dir: s
+ 				cmd, cwd=cwd, stdout=log, stderr=subprocess.STDOUT,
+ 				timeout=timeout, check=False,
+ 			)
+-			except subprocess.TimeoutExpired:
++		except subprocess.TimeoutExpired:
+ 			return "timeout", time.monotonic() - start
+ 		except FileNotFoundError as e:
+-			raise RunnerError("solver command not found: {0}".format(cmd[0])) from e
++			raise RunnerError(f"solver command not found: {cmd[0]}") from e
+ 	return proc.returncode, time.monotonic() - start
+ 
+ 
+@@ -129,7 +129,7 @@ def run_case(spec: CaseSpec, params: dict, work_dir: str, *, tutorials_root: str
+ 	"""
+ 	case_src = os.path.join(tutorials_root, spec.tutorial)
+ 	if not os.path.isdir(case_src):
+-		raise RunnerError("case files not found: {0}".format(case_src))
++		raise RunnerError(f"case files not found: {case_src}")
+ 	os.makedirs(work_dir, exist_ok=True)
+ 	case_dir = os.path.join(work_dir, "case")
+ 	if os.path.exists(case_dir):
+@@ -146,7 +146,7 @@ def run_case(spec: CaseSpec, params: dict, work_dir: str, *, tutorials_root: str
+ 		remaining = deadline - time.monotonic()
+ 		if remaining <= 0:
+ 			return {"status": "timed_out", "step": step, "logs": logs, "artifacts": artifacts}
+-		log_name = "{0:02d}-{1}.log".format(index, step)
++		log_name = f"{index:02d}-{step}.log"
+ 		log_path = os.path.join(work_dir, log_name)
+ 		code, seconds = _run_command(
+ 			[step], case_dir, log_path, min(command_timeout, remaining), work_dir
+@@ -160,10 +160,10 @@ def run_case(spec: CaseSpec, params: dict, work_dir: str, *, tutorials_root: str
+ 			if not mesh_ok:
+ 				return {"status": "failed", "step": step, "reason": "checkMesh failed", "logs": logs, "artifacts": artifacts}
+ 		if code != 0:
+-			return {"status": "failed", "step": step, "reason": "{0} exited {1}".format(step, code), "logs": logs, "artifacts": artifacts}
++			return {"status": "failed", "step": step, "reason": f"{step} exited {code}", "logs": logs, "artifacts": artifacts}
+ 
+ 	# Collect result fields: residuals from the solver log and postProcess output listing.
+-	solver_log = os.path.join(work_dir, "{0:02d}-{1}.log".format(steps.index(spec.solver), spec.solver))
++	solver_log = os.path.join(work_dir, f"{steps.index(spec.solver):02d}-{spec.solver}.log")
+ 	residuals = {}
+ 	try:
+ 		with open(solver_log, "r", encoding="utf-8", errors="replace") as f:
+diff --git a/bridges/openfoam/foames_openfoam/service.py b/bridges/openfoam/foames_openfoam/service.py
+index e82bfa2..48938cc 100644
+--- a/bridges/openfoam/foames_openfoam/service.py
++++ b/bridges/openfoam/foames_openfoam/service.py
+@@ -22,7 +22,6 @@ from __future__ import annotations
+ import json
+ import os
+ import threading
+-import time
+ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+ from urllib.parse import unquote, urlsplit
+ 
+@@ -48,7 +47,7 @@ class Provider:
+ 		self.command_timeout = command_timeout
+ 		self.run_timeout = run_timeout
+ 		self.solver_version = solver_version
+-		self._threads = {}
++		self._threads: dict = {}
+ 		self._lock = threading.Lock()
+ 
+ 	def submit(self, manifest: dict, requester: str = "") -> tuple:
+@@ -107,7 +106,7 @@ class Provider:
+ 			run.error = str(e)
+ 			run.set_status("failed")
+ 		except Exception as e:  # never leave a run stuck in running
+-			run.error = "{0}: {1}".format(type(e).__name__, e)
++			run.error = f"{type(e).__name__}: {e}"
+ 			run.set_status("failed")
+ 		self.store.save(run)
+ 
+@@ -224,6 +223,7 @@ def make_handler(provider: Provider):
+ 			self._send(404, {"ok": False, "error": "not found"})
+ 
+ 		def log_message(self, *args):
++			# silenced: request logs are noise in tests and the worker journal
+ 			pass
+ 
+ 	return Handler
+@@ -231,5 +231,5 @@ def make_handler(provider: Provider):
+ 
+ def serve(provider: Provider, host: str = "127.0.0.1", port: int = 8765) -> None:
+ 	server = ThreadingHTTPServer((host, port), make_handler(provider))
+-	print("foames-openfoam provider on http://{0}:{1} (api v{2})".format(host, port, API_VERSION))
++	print(f"foames-openfoam provider on http://{host}:{port} (api v{API_VERSION})")
+ 	server.serve_forever()
+diff --git a/bridges/openfoam/tests/test_openfoam.py b/bridges/openfoam/tests/test_openfoam.py
+index eba4994..25301d8 100644
+--- a/bridges/openfoam/tests/test_openfoam.py
++++ b/bridges/openfoam/tests/test_openfoam.py
+@@ -1,8 +1,6 @@
+ # Copyright (c) 2026 CLR Technologies Inc. and contributors
+ # SPDX-License-Identifier: Apache-2.0
+ 
+-import json
+-import os
+ import tempfile
+ import unittest
+ 
+diff --git a/bridges/openfoam/worker/Dockerfile b/bridges/openfoam/worker/Dockerfile
+index 0770112..a2a55c1 100644
+--- a/bridges/openfoam/worker/Dockerfile
++++ b/bridges/openfoam/worker/Dockerfile
+@@ -15,7 +15,7 @@ FROM ${OPENFOAM_IMAGE}
+ 
+ # The runner itself is standard-library Python; install it without dependencies.
+ COPY bridges/openfoam /opt/foames-openfoam
+-RUN python3 -m pip install --no-deps /opt/foames-openfoam
++RUN python3 -m pip install --no-cache-dir --no-deps /opt/foames-openfoam
+ 
+ # Non-root execution: the solver never needs root.
+ RUN useradd --create-home --uid 10001 foames && chown -R foames /work 2>/dev/null || true
+diff --git a/foames/foames_simulation/api.py b/foames/foames_simulation/api.py
+index 2e52251..a89865f 100644
+--- a/foames/foames_simulation/api.py
++++ b/foames/foames_simulation/api.py
+@@ -46,6 +46,7 @@ def simulation_cases() -> list:
+ 		return _client().cases()
+ 	except ProviderError as e:
+ 		frappe.throw(str(e), title=_("Simulation provider unreachable"))
++		return []
+ 
+ 
+ @frappe.whitelist()
+diff --git a/foames/foames_simulation/client.py b/foames/foames_simulation/client.py
+index 43fd866..7c8461c 100644
+--- a/foames/foames_simulation/client.py
++++ b/foames/foames_simulation/client.py
+@@ -47,8 +47,8 @@ def urllib_transport(method: str, url: str, headers: dict, body: bytes | None, t
+ 	except urllib.error.HTTPError as e:
+ 		raw = e.read() if e.fp else b""
+ 		return e.code, dict(e.headers or {}), _parse(e.headers.get("Content-Type", "") if e.headers else "", raw)
+-	except (urllib.error.URLError, TimeoutError, OSError) as e:
+-	raise ProviderError(str(e), retryable=True) from e
++	except OSError as e:
++		raise ProviderError(str(e), retryable=True) from e
+ 
+ 
+ def _parse(content_type: str, raw: bytes):
+@@ -93,9 +93,9 @@ class ProviderClient:
+ 		if status == 400:
+ 			raise ProviderError(_message(data) or "provider rejected the request", status=status)
+ 		if status >= 500:
+-			raise ProviderError("provider error HTTP {0}".format(status), status=status, retryable=True)
++			raise ProviderError(f"provider error HTTP {status}", status=status, retryable=True)
+ 		if not 200 <= status < 300:
+-			raise ProviderError("provider error HTTP {0}".format(status), status=status)
++			raise ProviderError(f"provider error HTTP {status}", status=status)
+ 		if isinstance(data, dict):
+ 			return data
+ 		try:
+diff --git a/foames/foames_simulation/doctype/simulation_run/simulation_run.py b/foames/foames_simulation/doctype/simulation_run/simulation_run.py
+index 2db533b..6a17452 100644
+--- a/foames/foames_simulation/doctype/simulation_run/simulation_run.py
++++ b/foames/foames_simulation/doctype/simulation_run/simulation_run.py
+@@ -32,7 +32,7 @@ class SimulationRun(Document):
+ 	def before_insert(self):
+ 		self.submitted_on = self.submitted_on or frappe.utils.now_datetime()
+ 		if not self.title:
+-			self.title = "{0} {1}".format(self.case or "simulation", self.run_id or "")
++			self.title = f"{self.case or 'simulation'} {self.run_id or ''}"
+ 
+ 	@frappe.whitelist()
+ 	def refresh(self):
+diff --git a/foames/foames_simulation/simulation.py b/foames/foames_simulation/simulation.py
+index 50d7055..7371be8 100644
+--- a/foames/foames_simulation/simulation.py
++++ b/foames/foames_simulation/simulation.py
+@@ -27,13 +27,13 @@ class TransitionError(Exception):
+ 
+ def transition(current: str, target: str) -> str:
+ 	if current not in RUN_STATES:
+-		raise TransitionError("unknown state {0!r}".format(current))
++		raise TransitionError(f"unknown state {current!r}")
+ 	if target not in RUN_STATES:
+-		raise TransitionError("unknown state {0!r}".format(target))
++		raise TransitionError(f"unknown state {target!r}")
+ 	if current in TERMINAL_STATES:
+-		raise TransitionError("run is already terminal ({0}); cannot move to {1}".format(current, target))
++		raise TransitionError(f"run is already terminal ({current}); cannot move to {target}")
+ 	if target not in _ALLOWED.get(current, set()):
+-		raise TransitionError("cannot move a run from {0} to {1}".format(current, target))
++		raise TransitionError(f"cannot move a run from {current} to {target}")
+ 	return target
+ 
+ 

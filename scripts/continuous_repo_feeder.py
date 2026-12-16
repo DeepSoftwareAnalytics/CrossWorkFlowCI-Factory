@@ -178,9 +178,36 @@ def _gold_80_499_lang_queries(pushed_cutoff: str) -> list[tuple[str, str, str, i
     return queries
 
 
+def _orthogonal_infinite_fast_queries(pushed_cutoff: str) -> list[tuple[str, str, str, int]]:
+    """Orthogonal (language x stars x created_band x size_band) partition: zero 1000-item GitHub Search truncation (~250,000+ unseen active 90d fast repos!)."""
+    queries: list[tuple[str, str, str, int]] = []
+    created_bands = [
+        "created:>=2026-04-01",
+        "created:2025-09-01..2026-03-31",
+        "created:2025-01-01..2025-08-31",
+        "created:2024-01-01..2024-12-31",
+        "created:2022-01-01..2023-12-31",
+        "created:<2022-01-01",
+    ]
+    size_bands = ["size:250..2500", "size:2501..18000", "size:100..249", "size:18001..180000"]
+    star_bands = [
+        "120..499", "60..119", "35..59", "22..34", "15..21", "10..14", "500..3000",
+    ]
+    for pg in (1, 2, 3, 4, 5):
+        for st in star_bands:
+            for cb in created_bands:
+                for sb_sz in size_bands:
+                    for lg in FAST_LANGS:
+                        q = f'language:"{lg}" stars:{st} {cb} {sb_sz} fork:false archived:false is:public pushed:>={pushed_cutoff}'
+                        queries.append((q, "updated", "desc", pg))
+    return queries
+
+
 def build_all_queries() -> list[tuple[str, str, str, int]]:
     pushed_cutoff = (datetime.now(timezone.utc).date() - timedelta(days=90)).isoformat()
     out: list[tuple[str, str, str, int]] = []
+    # Phase 0-INFINITE: Orthogonal created_band x size_band x star_band x language partition (~250,000+ unseen fast repos!)
+    out.extend(_orthogonal_infinite_fast_queries(pushed_cutoff))
     # Phase 0-GOLD: 80..499* & >=500* per-language fine star slices first (highest CI conversion & build speed!)
     out.extend(_gold_80_499_lang_queries(pushed_cutoff))
     # Phase 00A: Untapped pages 4..10 of 25..79* + per-language pages 1..8 across 10..79* (~100,000+ fresh repos!)
