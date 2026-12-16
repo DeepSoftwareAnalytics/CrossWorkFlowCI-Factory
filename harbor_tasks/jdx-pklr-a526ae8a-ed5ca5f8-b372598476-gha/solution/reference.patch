@@ -1,0 +1,702 @@
+diff --git a/src/eval.rs b/src/eval.rs
+index 11c0666..3f327d9 100644
+--- a/src/eval.rs
++++ b/src/eval.rs
+@@ -2752,9 +2752,18 @@ impl Evaluator {
+         let mut receiver_scope = scope.clone();
+         receiver_scope.receiver_entries = Some(entries.clone());
+         receiver_scope.receiver_list_base = None;
+-        self.eval_entries_with_lexical_scopes(entries, &receiver_scope, depth, None, None, None)
++        self.eval_entries_with_lexical_scopes(
++            entries,
++            &receiver_scope,
++            depth,
++            None,
++            None,
++            false,
++            None,
++        )
+     }
+ 
++    #[allow(clippy::too_many_arguments)] // Mapping context is independent of inherited source.
+     fn eval_entries_with_lexical_scopes(
+         &mut self,
+         entries: &Body,
+@@ -2762,6 +2771,9 @@ impl Evaluator {
+         depth: usize,
+         entry_scopes: Option<&[Option<Arc<CapturedScope>>]>,
+         inherited_source: Option<&ObjectSource>,
++        // Generator bodies do not inherit the receiver's source entries, but
++        // they do inherit its mapping-key semantics.
++        mapping_context: bool,
+         // For a generator body, the members its receiver holds so far. Its
+         // members are the receiver's, so a body amendment (`o { ... }` or
+         // `["k"] { ... }`) amends the receiver's existing member.
+@@ -2771,8 +2783,8 @@ impl Evaluator {
+         // Pkl identity is its normalized amount. Keep that rule in the shared
+         // amendment evaluator rather than selecting a second evaluator from
+         // the key's surface syntax.
+-        let mapping_entries = inherited_source
+-            .is_some_and(|source| source.kind == ObjectKind::Mapping);
++        let mapping_entries = mapping_context
++            || inherited_source.is_some_and(|source| source.kind == ObjectKind::Mapping);
+         let mut child_scope = scope.child();
+         let entry_owners = entry_scope_owners(entries, entry_scopes, inherited_source);
+         let own_body = own_body_names(entries, entry_scopes, inherited_source);
+@@ -2852,7 +2864,21 @@ impl Evaluator {
+         // output properties can close over the amended instance. Bind `this`
+         // before locals are evaluated, then keep direct aliases synchronized as
+         // properties populate the instance.
+-        let mut all_props: Arc<ObjectMap> = Arc::default();
++        // A generator body is evaluated as a temporary object, but its `this`
++        // is the enclosing receiver. Seed its receiver view without copying
++        // those members into its output map.
++        let mut all_props: Arc<ObjectMap> = receiver_members.map_or_else(Arc::default, |members| {
++            let mut receiver = members
++                .outer
++                .map_or_else(ObjectMap::default, |outer| (*outer.own).clone());
++            receiver.extend(
++                members
++                    .own
++                    .iter()
++                    .map(|(key, value)| (key.clone(), value.clone())),
++            );
++            Arc::new(receiver)
++        });
+         let mut this_aliases = Vec::new();
+         refresh_this_aliases(&mut child_scope, &this_aliases, &all_props);
+         // First pass: collect locals, class definitions, and type aliases in
+@@ -3099,7 +3125,10 @@ impl Evaluator {
+                         let duplicate = mapping_entries
+                             && defined_by_layer.iter().any(|(defined_layer, defined_key)| {
+                                 *defined_layer == layer
+-                                    && crate::value::mapping_storage_keys_equal(defined_key, &key_str)
++                                    && crate::value::mapping_storage_keys_equal(
++                                        defined_key,
++                                        &key_str,
++                                    )
+                             });
+                         if duplicate || !defined_by_layer.insert((layer, key_str.clone())) {
+                             let key = match key.as_ref() {
+@@ -3118,7 +3147,22 @@ impl Evaluator {
+                     if let Expr::ObjectBody(body) = val_expr
+                         && let Some(existing @ (Value::Object(..) | Value::List(_))) = map
+                             .get(&storage_key)
+-                            .or_else(|| receiver_members.and_then(|members| members.get(&key_str)))
++                            .or_else(|| {
++                                receiver_members.and_then(|members| {
++                                    if mapping_entries {
++                                        equivalent_mapping_key(members.own, &key_str)
++                                            .and_then(|key| members.own.get(&key))
++                                            .or_else(|| {
++                                                members.outer.and_then(|outer| {
++                                                    equivalent_mapping_key(outer.own, &key_str)
++                                                        .and_then(|key| outer.own.get(&key))
++                                                })
++                                            })
++                                    } else {
++                                        members.get(&key_str)
++                                    }
++                                })
++                            })
+                             .cloned()
+                     {
+                         // A listing amendment only takes elements, so a property
+@@ -3225,13 +3269,14 @@ impl Evaluator {
+                         Value::Object(m, source) => {
+                             drop(active_scope);
+                             entry_owners.release_this(&this_aliases);
+-                            props_extend(
++                            props_extend_mapping(
+                                 &mut child_scope,
+                                 &this_aliases,
+                                 &mut all_props,
+                                 m.iter().map(|(k, v)| (k.clone(), v.clone())),
++                                mapping_entries,
+                             );
+-                            map.extend(m.iter().map(|(k, v)| (k.clone(), v.clone())));
++                            extend_object_entries(&mut map, &m, mapping_entries);
+                             if let Some(source) = source {
+                                 elements.extend(source.elements.iter().cloned());
+                             }
+@@ -3263,6 +3308,7 @@ impl Evaluator {
+                             depth,
+                             None,
+                             None,
++                            mapping_entries,
+                             Some(&ReceiverMembers {
+                                 own: &all_props,
+                                 outer: receiver_members,
+@@ -3275,17 +3321,19 @@ impl Evaluator {
+                                     entry_layer(entry_scopes, entry_index),
+                                     &m,
+                                     &fgen.body,
++                                    mapping_entries,
+                                 )?;
+                             }
+                             entry_owners.release_this(&this_aliases);
+-                            props_extend(
++                            props_extend_mapping(
+                                 &mut child_scope,
+                                 &this_aliases,
+                                 &mut all_props,
+                                 m.iter().map(|(k, v)| (k.clone(), v.clone())),
++                                mapping_entries,
+                             );
+                             generated.extend(m.keys().cloned());
+-                            map.extend(m.iter().map(|(k, v)| (k.clone(), v.clone())));
++                            extend_object_entries(&mut map, &m, mapping_entries);
+                             if let Some(source) = source {
+                                 elements.extend(source.elements.iter().cloned());
+                             }
+@@ -3309,6 +3357,7 @@ impl Evaluator {
+                             depth,
+                             None,
+                             None,
++                            mapping_entries,
+                             Some(&ReceiverMembers {
+                                 own: &all_props,
+                                 outer: receiver_members,
+@@ -3321,17 +3370,19 @@ impl Evaluator {
+                                     entry_layer(entry_scopes, entry_index),
+                                     &m,
+                                     &wgen.body,
++                                    mapping_entries,
+                                 )?;
+                             }
+                             entry_owners.release_this(&this_aliases);
+-                            props_extend(
++                            props_extend_mapping(
+                                 &mut child_scope,
+                                 &this_aliases,
+                                 &mut all_props,
+                                 m.iter().map(|(k, v)| (k.clone(), v.clone())),
++                                mapping_entries,
+                             );
+                             generated.extend(m.keys().cloned());
+-                            map.extend(m.iter().map(|(k, v)| (k.clone(), v.clone())));
++                            extend_object_entries(&mut map, &m, mapping_entries);
+                             if let Some(source) = source {
+                                 elements.extend(source.elements.iter().cloned());
+                             }
+@@ -3344,6 +3395,7 @@ impl Evaluator {
+                             depth,
+                             None,
+                             None,
++                            mapping_entries,
+                             Some(&ReceiverMembers {
+                                 own: &all_props,
+                                 outer: receiver_members,
+@@ -3356,17 +3408,19 @@ impl Evaluator {
+                                     entry_layer(entry_scopes, entry_index),
+                                     &m,
+                                     else_body,
++                                    mapping_entries,
+                                 )?;
+                             }
+                             entry_owners.release_this(&this_aliases);
+-                            props_extend(
++                            props_extend_mapping(
+                                 &mut child_scope,
+                                 &this_aliases,
+                                 &mut all_props,
+                                 m.iter().map(|(k, v)| (k.clone(), v.clone())),
++                                mapping_entries,
+                             );
+                             generated.extend(m.keys().cloned());
+-                            map.extend(m.iter().map(|(k, v)| (k.clone(), v.clone())));
++                            extend_object_entries(&mut map, &m, mapping_entries);
+                             if let Some(source) = source {
+                                 elements.extend(source.elements.iter().cloned());
+                             }
+@@ -4098,6 +4152,7 @@ impl Evaluator {
+             depth + 1,
+             Some(&merged_entry_scopes),
+             Some(base_source),
++            false,
+             None,
+         )?;
+         if let Value::Object(map, Some(source)) = result {
+@@ -5639,7 +5694,11 @@ impl Evaluator {
+                     &base_src.mapping_value_types,
+                     MappingInheritedDefault::default(),
+                 )?;
+-                amended.extend(base_map.iter().map(|(key, value)| (key.clone(), value.clone())));
++                amended.extend(
++                    base_map
++                        .iter()
++                        .map(|(key, value)| (key.clone(), value.clone())),
++                );
+                 self.eval_mapping_entries_with_type_default(
+                     overlay_entries,
+                     &amendment_scope,
+@@ -5652,7 +5711,20 @@ impl Evaluator {
+                         entries: find_default_body_entries(&base_src.entries),
+                     },
+                 )?;
+-                return Ok(Value::Object(Arc::new(amended), Some(Arc::clone(base_src))));
++                // A metadata-only Mapping has no entries of its own, so this
++                // specialized first amendment must retain the overlay as its
++                // future source. Otherwise a later ordinary amendment loses
++                // an introduced `default` (and any captured bindings it uses).
++                let mut source = Arc::unwrap_or_clone(Arc::clone(base_src));
++                source.entries = base_src
++                    .entries
++                    .iter()
++                    .cloned()
++                    .chain(overlay_entries.iter().cloned())
++                    .collect::<Vec<_>>()
++                    .into();
++                source.captured = SourceScope::lazy(scope, Vec::new(), Vec::new());
++                return Ok(Value::Object(Arc::new(amended), Some(Arc::new(source))));
+             }
+         }
+         if let Value::List(existing) = base {
+@@ -6480,6 +6552,16 @@ fn insert_mapping_entry(map: &mut ObjectMap, key: Arc<str>, value: Value) {
+     map.insert(storage_key, value);
+ }
+ 
++fn extend_object_entries(target: &mut ObjectMap, entries: &ObjectMap, mapping_entries: bool) {
++    for (key, value) in entries {
++        if mapping_entries {
++            insert_mapping_entry(target, key.clone(), value.clone());
++        } else {
++            target.insert(key.clone(), value.clone());
++        }
++    }
++}
++
+ fn converter_is_blocked(blocked: &[(String, Value)], name: &str, value: &Value) -> bool {
+     blocked
+         .iter()
+@@ -6500,8 +6582,9 @@ fn same_value_identity(a: &Value, b: &Value) -> bool {
+         // have no allocation identity to compare. Their value identity is
+         // sufficient here: only the converter root is blocked, while a
+         // distinct nested object/list still follows its normal converter path.
+-        (Value::Duration(a), Value::Duration(b)) => a == b,
+-        (Value::DataSize(a), Value::DataSize(b)) => a == b,
++        (Value::Duration(_) | Value::DataSize(_), Value::Duration(_) | Value::DataSize(_)) => {
++            crate::value::mapping_storage_key(a) == crate::value::mapping_storage_key(b)
++        }
+         (Value::Regex(a), Value::Regex(b)) => Arc::ptr_eq(a, b),
+         _ => false,
+     }
+diff --git a/src/eval/mapping.rs b/src/eval/mapping.rs
+index d83ff2a..0dd3069 100644
+--- a/src/eval/mapping.rs
++++ b/src/eval/mapping.rs
+@@ -55,14 +55,24 @@ pub(super) fn props_insert(
+     Arc::make_mut(properties).insert(key.into(), value);
+ }
+ 
+-pub(super) fn props_extend(
++/// Extend a receiver snapshot while retaining a Mapping's semantic key
++/// identity for subsequent entries and `this` lookups.
++pub(super) fn props_extend_mapping(
+     scope: &mut Scope,
+     aliases: &[String],
+     properties: &mut Arc<ObjectMap>,
+     entries: impl Iterator<Item = (Arc<str>, Value)>,
++    mapping_entries: bool,
+ ) {
+     release_this_aliases(scope, aliases);
+-    Arc::make_mut(properties).extend(entries);
++    let properties = Arc::make_mut(properties);
++    for (key, value) in entries {
++        if mapping_entries {
++            super::insert_mapping_entry(properties, key, value);
++        } else {
++            properties.insert(key, value);
++        }
++    }
+ }
+ 
+ /// Apply a mapping's default template to an `["key"] = expr` entry.
+diff --git a/src/eval/stdlib/numbers.rs b/src/eval/stdlib/numbers.rs
+index 04968a9..925c28c 100644
+--- a/src/eval/stdlib/numbers.rs
++++ b/src/eval/stdlib/numbers.rs
+@@ -79,14 +79,17 @@ fn to_fixed(x: f64, digits: usize) -> String {
+         .bytes()
+         .filter(|digit| *digit != b'.')
+         .count();
+-    let sci = if x.abs() == FLOAT_INT_LIMIT {
+-        // 2^63 is an exact power of two. FloatingDecimal suppresses the
+-        // insignificant low decimal digits here, unlike adjacent values.
+-        format!("{:.15e}", x.abs())
+-    } else if x.abs() >= FLOAT_INT_LIMIT && significant_digits > 1 {
+-        format!("{:.16e}", x.abs())
+-    } else if x.abs() >= FLOAT_INT_LIMIT {
+-        format!("{:.15e}", x.abs())
++    let sci = if shortest_decimal_is_midpoint(x.abs(), &shortest) {
++        // A shortest decimal exactly on a binary64 interval boundary leaves
++        // both adjacent representations viable. FloatingDecimal continues
++        // digit generation in that case; the extra digit selects the same
++        // side of the interval as Java's DecimalFormat. This is deliberately
++        // an interval test rather than a magnitude-specific precision hack.
++        if significant_digits > 1 {
++            format!("{:.16e}", x.abs())
++        } else {
++            format!("{:.15e}", x.abs())
++        }
+     } else {
+         shortest
+     };
+@@ -150,6 +153,51 @@ fn to_fixed(x: f64, digits: usize) -> String {
+     out
+ }
+ 
++/// Whether Ryu's shortest decimal lies exactly halfway between `x` and an
++/// adjacent binary64 value. Whole values up to 38 decimal digits fit in
++/// `u128`; outside that range DecimalFormat's requested scale (0..20) makes
++/// the shortest representation unambiguous for this formatter path.
++fn shortest_decimal_is_midpoint(x: f64, shortest: &str) -> bool {
++    if !x.is_finite() || x < FLOAT_INT_LIMIT {
++        return false;
++    }
++    let Some((mantissa, exponent)) = shortest.split_once('e') else {
++        return false;
++    };
++    let exponent: i32 = match exponent.parse() {
++        Ok(exponent) => exponent,
++        Err(_) => return false,
++    };
++    let digits = mantissa
++        .bytes()
++        .filter(|byte| *byte != b'.')
++        .collect::<Vec<_>>();
++    let fractional = mantissa.len() - mantissa.find('.').map_or(mantissa.len(), |dot| dot + 1);
++    let Ok(significand) = std::str::from_utf8(&digits)
++        .ok()
++        .unwrap_or("")
++        .parse::<u128>()
++    else {
++        return false;
++    };
++    let decimal_power = exponent - fractional as i32;
++    if decimal_power < 0 || decimal_power as u32 >= 39 {
++        return false;
++    }
++    let Some(decimal) = significand.checked_mul(10u128.pow(decimal_power as u32)) else {
++        return false;
++    };
++    let bits = x.to_bits();
++    let binary_exponent = ((bits >> 52) & 0x7ff) as i32 - 1023;
++    let shift = binary_exponent - 52;
++    if !(0..128).contains(&shift) {
++        return false;
++    }
++    let significand = (bits & ((1u64 << 52) - 1)) | (1u64 << 52);
++    let exact = (significand as u128) << shift;
++    let half_ulp = 1u128 << (shift - 1);
++    exact.abs_diff(decimal) == half_ulp
++}
+ 
+ /// The digits Java's `FloatingDecimal` (behind `DecimalFormat`) produces for
+ /// a whole number below 2^63: the exact value, with the low digits that the
+@@ -703,7 +751,10 @@ mod tests {
+             (9_223_372_036_854_776_000.0, "9223372036854776000"),
+             (1e18, "1000000000000000000"),
+             (1e19, "10000000000000000000"),
++            (9_223_372_036_854_775_000.0, "9223372036854774800"),
+             (1.0000000000000002e19, "10000000000000002000"),
++            (9_223_372_036_854_776_000.0, "9223372036854776000"),
++            (9_223_372_036_854_778_000.0, "9223372036854778000"),
+             (1e20, "100000000000000000000"),
+             (1e21, "1000000000000000000000"),
+             (1e22, "10000000000000000000000"),
+@@ -711,6 +762,7 @@ mod tests {
+             (1.08e23, "108000000000000010000000"),
+             (1.16e23, "115999999999999990000000"),
+             (1.24e23, "124000000000000010000000"),
++            (1.03e23, "103000000000000000000000"),
+         ] {
+             assert_eq!(to_fixed(value, 0), expected, "{value:e}");
+             assert_eq!(to_fixed(-value, 0), format!("-{expected}"), "-{value:e}");
+diff --git a/src/eval/types.rs b/src/eval/types.rs
+index f631bde..a77a4e7 100644
+--- a/src/eval/types.rs
++++ b/src/eval/types.rs
+@@ -554,9 +554,14 @@ pub(super) fn record_generated_members(
+     layer: usize,
+     members: &ObjectMap,
+     body: &[Entry],
++    mapping_entries: bool,
+ ) -> Result<()> {
+     for name in members.keys() {
+-        if !seen.insert((layer, name.clone())) {
++        let duplicate = mapping_entries
++            && seen.iter().any(|(seen_layer, seen_name)| {
++                *seen_layer == layer && crate::value::mapping_storage_keys_equal(seen_name, name)
++            });
++        if duplicate || !seen.insert((layer, name.clone())) {
+             let is_property = body
+                 .iter()
+                 .any(|entry| matches!(entry, Entry::Property(prop) if *prop.name == **name));
+diff --git a/src/value.rs b/src/value.rs
+index acc0dc3..ea6ed08 100644
+--- a/src/value.rs
++++ b/src/value.rs
+@@ -93,6 +93,13 @@ pub(crate) fn mapping_storage_key(value: &Value) -> Option<Arc<str>> {
+             mapping_compound_identity(&Value::List(value.clone())),
+             Value::List(value.clone()).to_json().to_string(),
+         ),
++        Value::Object(map, source) => (
++            "object",
++            mapping_object_identity(map, source.as_deref()),
++            Value::Object(map.clone(), source.clone())
++                .to_json()
++                .to_string(),
++        ),
+         other => (
+             "display",
+             "0000000000000000".to_string(),
+@@ -126,12 +133,43 @@ fn mapping_compound_identity(value: &Value) -> String {
+             identity.push(']');
+             identity
+         }
+-        // Keep the established fallback for object/function keys until their
+-        // full Pkl identity has a native representation.
++        Value::Object(map, source) => mapping_object_identity(map, source.as_deref()),
++        // Functions have identity semantics and are not structurally keyable.
+         other => format!("debug:{other:?}"),
+     }
+ }
+ 
++fn mapping_object_identity(map: &ObjectMap, source: Option<&ObjectSource>) -> String {
++    let mut members = map
++        .iter()
++        .map(|(key, value)| {
++            let value = mapping_compound_identity(value);
++            format!("{}:{key}:{}:{value}", key.len(), value.len())
++        })
++        .collect::<Vec<_>>();
++    // Mapping and Dynamic equality compare members independent of declaration
++    // order. Sorting also makes this identity independent of hash/map layout.
++    members.sort_unstable();
++    let kind = source.map_or_else(
++        || "Dynamic".to_string(),
++        |source| match source.kind {
++            ObjectKind::Mapping => "Mapping".to_string(),
++            // A class object and an instance intentionally share the class's
++            // definition-site identity, but they are not equal Pkl values and
++            // therefore must remain distinct when used as mapping keys.
++            ObjectKind::Object => source.type_identity.as_deref().map_or_else(
++                || "Dynamic".to_string(),
++                |identity| format!("instance:{identity}"),
++            ),
++            ObjectKind::Class => source.type_identity.as_deref().map_or_else(
++                || "Class".to_string(),
++                |identity| format!("class:{identity}"),
++            ),
++        },
++    );
++    format!("object:{kind}:{}", members.join("|"))
++}
++
+ /// Whether two storage keys name equal native-unit mapping keys. Their final
+ /// display component deliberately differs when equivalent units were spelled
+ /// differently at insertion and lookup time.
+@@ -176,10 +214,14 @@ pub(crate) fn mapping_storage_value(key: &str) -> Value {
+             .map(Value::Float)
+             .unwrap_or_else(|_| Value::String(display.into())),
+         "duration" => parse_unit_value(display, DurationUnit::parse)
+-            .map(|(value, unit)| Value::Duration(Duration::with_nan_identity(value, unit, identity)))
++            .map(|(value, unit)| {
++                Value::Duration(Duration::with_mapping_identity(value, unit, identity))
++            })
+             .unwrap_or_else(|| Value::String(display.into())),
+         "dataSize" => parse_unit_value(display, DataSizeUnit::parse)
+-            .map(|(value, unit)| Value::DataSize(DataSize::with_nan_identity(value, unit, identity)))
++            .map(|(value, unit)| {
++                Value::DataSize(DataSize::with_mapping_identity(value, unit, identity))
++            })
+             .unwrap_or_else(|| Value::String(display.into())),
+         _ => Value::String(display.into()),
+     }
+@@ -190,6 +232,14 @@ fn parse_unit_value<U>(display: &str, unit: impl FnOnce(&str) -> Option<U>) -> O
+     Some((value.parse().ok()?, unit(unit_name)?))
+ }
+ 
++fn mapping_nan_identity(identity: &str) -> Option<(u64, u64)> {
++    let mut parts = identity.strip_prefix("nan-")?.split('-');
++    let _unit = parts.next()?;
++    let bits = u64::from_str_radix(parts.next()?, 16).ok()?;
++    let nonce = u64::from_str_radix(parts.next()?, 16).ok()?;
++    parts.next().is_none().then_some((bits, nonce))
++}
++
+ /// Captured lexical bindings. The same type as [`ObjectMap`], so a scope can
+ /// become an object (and back) without rebuilding it.
+ pub type ScopeMap = ObjectMap;
+@@ -530,12 +580,15 @@ impl Duration {
+         }
+     }
+ 
+-    fn with_nan_identity(value: f64, unit: DurationUnit, identity: &str) -> Self {
+-        let nan_identity = identity
+-            .rsplit_once('-')
+-            .and_then(|(_, id)| u64::from_str_radix(id, 16).ok())
+-            .unwrap_or_else(|| NEXT_NAN_MAPPING_KEY.fetch_add(1, Ordering::Relaxed));
+-        Self { value, unit, nan_identity }
++    fn with_mapping_identity(value: f64, unit: DurationUnit, identity: &str) -> Self {
++        let (value, nan_identity) = mapping_nan_identity(identity)
++            .map(|(bits, nonce)| (f64::from_bits(bits), nonce))
++            .unwrap_or_else(|| (value, NEXT_NAN_MAPPING_KEY.fetch_add(1, Ordering::Relaxed)));
++        Self {
++            value,
++            unit,
++            nan_identity,
++        }
+     }
+ 
+     /// The value converted to `unit`.
+@@ -638,12 +691,15 @@ impl DataSize {
+         }
+     }
+ 
+-    fn with_nan_identity(value: f64, unit: DataSizeUnit, identity: &str) -> Self {
+-        let nan_identity = identity
+-            .rsplit_once('-')
+-            .and_then(|(_, id)| u64::from_str_radix(id, 16).ok())
+-            .unwrap_or_else(|| NEXT_NAN_MAPPING_KEY.fetch_add(1, Ordering::Relaxed));
+-        Self { value, unit, nan_identity }
++    fn with_mapping_identity(value: f64, unit: DataSizeUnit, identity: &str) -> Self {
++        let (value, nan_identity) = mapping_nan_identity(identity)
++            .map(|(bits, nonce)| (f64::from_bits(bits), nonce))
++            .unwrap_or_else(|| (value, NEXT_NAN_MAPPING_KEY.fetch_add(1, Ordering::Relaxed)));
++        Self {
++            value,
++            unit,
++            nan_identity,
++        }
+     }
+ 
+     /// The value converted to `unit`.
+diff --git a/tests/pkl_features/numbers.rs b/tests/pkl_features/numbers.rs
+index 77383c4..b862e9b 100644
+--- a/tests/pkl_features/numbers.rs
++++ b/tests/pkl_features/numbers.rs
+@@ -139,10 +139,17 @@ overwritten = a { [1.s] = 2 } {}
+ listing = new Mapping { [1.s] = new Listing { 1 } } { [1.s] { 2 } }
+ typed = new Mapping<Duration, C> {} { [1.s] {} }
+ explicitDefault = new Mapping<Duration, C> { default = new C { x = 7 } } { [1.s] {} }
+-values = List(c.length, overwritten.length, overwritten[1.s], listing[1.s].length, listing[1.s].first, listing[1.s].last, typed[1.s].x, explicitDefault[1.s].x)
++metadataBase = new Mapping {}
++metadataDefault = metadataBase { default { x = 7 } }
++metadataStringAmended = metadataDefault { ["k"] {} }
++metadataUnitAmended = metadataDefault { [1.s] {} }
++values = List(c.length, overwritten.length, overwritten[1.s], listing[1.s].length, listing[1.s].first, listing[1.s].last, typed[1.s].x, explicitDefault[1.s].x, metadataStringAmended["k"].x, metadataUnitAmended[1.s].x)
+ "#,
+     );
+-    assert_eq!(json["values"], serde_json::json!([3, 1, 2, 2, 1, 2, 1, 7]));
++    assert_eq!(
++        json["values"],
++        serde_json::json!([3, 1, 2, 2, 1, 2, 1, 7, 7, 7])
++    );
+ }
+ 
+ #[test]
+@@ -151,9 +158,56 @@ fn compound_mapping_keys_do_not_capture_native_unit_debug_identity() {
+         r#"
+ m = Map(List(1.s), "value")
+ value = m[List(1.s)]
++object = Map(Map("d", 1.s), "object-value")
++objectValue = object[Map("d", 1.s)]
+ "#,
+     );
+     assert_eq!(json["value"], "value");
++    assert_eq!(json["objectValue"], "object-value");
++}
++
++#[test]
++fn class_and_instance_mapping_keys_have_distinct_identities() {
++    let json = eval(
++        r#"
++class C { x = 1 }
++m = Map(C, "class", new C {}, "instance")
++values = List(m.length, m[C], m[new C {}])
++"#,
++    );
++    assert_eq!(json["values"], serde_json::json!([2, "class", "instance"]));
++}
++
++#[test]
++fn generated_mapping_entries_use_native_unit_identity() {
++    let json = eval(
++        r#"
++a = new Mapping { [1.s] = 1 }
++whenAmended = a { when (true) { [1000.ms] = 2 } }
++forAmended = a { for (n in List(1000)) { [n.ms] = 2 } }
++objectAmended = new Mapping { [1.s] = new Dynamic { x = 1 } } {
++  when (true) { [1000.ms] { y = 2 } }
++}
++receiverAmended = a {
++  when (true) { [1000.ms] = 2 }
++  ["seen"] = this[1.s]
++}
++values = List(
++  whenAmended.length, whenAmended[1.s], whenAmended[1000.ms],
++  forAmended.length, forAmended[1.s], forAmended[1000.ms],
++  objectAmended[1.s].x, objectAmended[1.s].y,
++  receiverAmended[1.s], receiverAmended["seen"],
++)
++"#,
++    );
++    assert_eq!(
++        json["values"],
++        serde_json::json!([1, 2, 2, 1, 2, 2, 1, 2, 2, 2])
++    );
++    assert!(
++        eval_fails(r#"x = new Mapping { when (true) { [1.s] = 1; [1000.ms] = 2 } }"#)
++            .contains("Duplicate definition")
++    );
+ }
+ 
+ #[test]
+@@ -168,6 +222,8 @@ local sameUnitNan = Map(nan.ns, "first", nan.ns, "second")
+ local finiteAndNan = Map(nan.ns, "nan", 9.580033485766655e293.ns, "finite")
+ local nanKey = nan.s
+ local nanLookup = Map(nanKey, "found")
++local negativeNanKey = (-0.0 / 0.0).s
++local negativeNanLookup = Map(negativeNanKey, "negative")
+ values = List(
+   signedZero.length,
+   signedZero[0.ns],
+@@ -178,12 +234,15 @@ values = List(
+   finiteAndNan.length,
+   nanLookup[nanKey],
+   nanLookup[nanLookup.keys.first],
++  negativeNanLookup[negativeNanLookup.keys.first],
+ )
+ "#,
+     );
+     assert_eq!(
+         json["values"],
+-        serde_json::json!([1, "positive", 1, "second", 2, 2, 2, "found", "found"])
++        serde_json::json!([
++            1, "positive", 1, "second", 2, 2, 2, "found", "found", "negative"
++        ])
+     );
+ }
+ 
+diff --git a/tests/pkl_features/render.rs b/tests/pkl_features/render.rs
+index 458c883..bf623b3 100644
+--- a/tests/pkl_features/render.rs
++++ b/tests/pkl_features/render.rs
+@@ -462,6 +462,7 @@ fn apply_converters_does_not_reenter_native_scalar_converter_roots() {
+             r#"
+ d = 1.s
+ size = 1.kb
++nan = (0.0 / 0.0).s
+ pattern = Regex("x")
+ output {
+   renderer {
+@@ -484,6 +485,7 @@ output {
+         serde_json::json!({
+             "d": ["1.s"],
+             "size": ["1.kb"],
++            "nan": ["NaN.s"],
+             "pattern": [{"_type": "regex", "pattern": "x"}],
+         })
+     );
