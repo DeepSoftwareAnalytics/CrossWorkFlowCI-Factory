@@ -408,7 +408,7 @@ def usable_tokens(tokens: list[str]) -> list[str]:
             d = gh_get("https://api.github.com/rate_limit", t)
             c_rem = int(d["resources"]["core"]["remaining"])
             s_rem = int(d["resources"]["search"]["remaining"])
-            if c_rem > 300 and s_rem > 6:
+            if c_rem > 300 and s_rem > 3:
                 return t
         except Exception:
             pass
@@ -570,9 +570,9 @@ def run_cycle(*, force: bool = False) -> None:
     fstate = json.loads(FEEDER_STATE_P.read_text()) if FEEDER_STATE_P.is_file() else {"q_cursor": 0}
     q_cur = int(fstate.get("q_cursor") or 0) % len(ALL_QUERIES)
     max_pg: dict[str, int] = dict(fstate.get("max_pg") or {})
-    # Use up to 5 Search API calls/token (out of 30/min budget across 27 tokens = 108 queries/batch) when either shard is below floor!
+    # Pace <=2 Search API calls/token across 6 workers to avoid GitHub secondary burst 403s while keeping ~54 queries/cycle!
     need_fast = (rem205 < MIN_ZERO_COV_205) or (rem236 < MIN_ZERO_COV)
-    target_q = min(len(toks) * 4, 108) if need_fast else min(len(toks), 27)
+    target_q = min(len(toks) * 2, 54) if need_fast else min(len(toks), 27)
     batch_size = max(1, target_q)
     batch: list[tuple[str, str, str, int]] = []
     scanned_steps = 0
@@ -592,7 +592,7 @@ def run_cycle(*, force: bool = False) -> None:
             + urllib.parse.quote(q)
             + f"&sort={sb}&order={od}&per_page=100&page={pg}"
         )
-        time.sleep(0.05 * (ix % 3))
+        time.sleep(0.25 * (ix % 6))
         for attempt in range(2):
             try:
                 return True, (gh_get(url, tok).get("items") or [])
@@ -608,7 +608,7 @@ def run_cycle(*, force: bool = False) -> None:
     s1_items: list[tuple[str, dict]] = []
     seen = set(cov_seen)
     ok_cnt = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
         for q_tuple, (ok, items) in zip(batch, ex.map(fetch_one, enumerate(batch))):
             if ok:
                 ok_cnt += 1
