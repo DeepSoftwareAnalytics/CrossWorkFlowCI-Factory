@@ -701,10 +701,11 @@ def save(path, obj):
 
 def record_backoff(delay):
     pause = ROOT / "api-backoff.json"
+    eff_delay = min(max(12, delay), 20) if os.environ.get("HARDCI_GH_TOKENS_FILE") else max(60, delay)
     with (ROOT / "api-backoff.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         previous = json.loads(pause.read_bytes())["until"] if pause.exists() else 0
-        save(pause, dict(until=max(previous, time.time() + max(60, delay))))
+        save(pause, dict(until=max(previous, time.time() + eff_delay)))
 
 
 _GH_HTTP_LOCK = threading.Lock()

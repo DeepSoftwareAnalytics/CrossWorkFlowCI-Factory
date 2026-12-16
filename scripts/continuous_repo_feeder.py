@@ -140,13 +140,32 @@ def _gold_80_499_lang_queries(pushed_cutoff: str) -> list[tuple[str, str, str, i
             for lg in extra_langs:
                 q = f'language:"{lg}" stars:{st} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
                 queries.append((q, "updated", "desc", pg))
-    # B) Single-star 1-star slices (stars:S..S) for Python/TypeScript/Go/JS from 120 down to 25 across pages 2..7 & sort=stars/updated
-    #    (5-star pg1..3 earlier missed >75% of dense Python/TS/JS/Go repos in 25..120*!)
-    for pg in (2, 3, 4, 5, 6, 1):
-        for s in range(120, 24, -1):
-            for lg in ("Python", "TypeScript", "JavaScript", "Go"):
-                q = f'language:"{lg}" stars:{s}..{s} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
+    # B) Dense 5-star deep pages 4..10 across 124..25* for Python/TypeScript/JavaScript + 10-star pg 3..8 for Go/PHP/Ruby
+    for pg in (4, 5, 6, 7, 8, 9, 10):
+        cur = 124
+        while cur >= 25:
+            lo = max(25, cur - 4)
+            for lg in ("Python", "TypeScript", "JavaScript"):
+                q = f'language:"{lg}" stars:{lo}..{cur} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
                 queries.append((q, "updated", "desc", pg))
+            cur = lo - 1
+    for pg in (3, 4, 5, 6, 7):
+        cur = 129
+        while cur >= 25:
+            lo = max(25, cur - 9)
+            for lg in ("Go", "PHP", "Ruby"):
+                q = f'language:"{lg}" stars:{lo}..{cur} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
+                queries.append((q, "updated", "desc", pg))
+            cur = lo - 1
+    # B2) Untapped 24 down to 10* per fast language (2-star slices, pages 1..6 -> ~65,000+ fresh repos!)
+    for pg in (1, 2, 3, 4, 5, 6):
+        cur = 24
+        while cur >= 10:
+            lo = max(10, cur - 1)
+            for lg in FAST_LANGS:
+                q = f'language:"{lg}" stars:{lo}..{cur} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
+                queries.append((q, "updated", "desc", pg))
+            cur = lo - 1
     # C) Deep pages 6..10 of 80..499* per fast language + sort="updated" asc
     for pg in (6, 7, 8, 9, 10):
         cur = 499
