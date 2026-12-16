@@ -272,6 +272,33 @@ def _ge50_199_deep_orthogonal_queries(pushed_cutoff: str) -> list[tuple[str, str
         hi = lo + 9
         for lg in ("PHP", "Ruby", "Elixir", "Vue", "Svelte", "Astro"):
             queries.append((f'language:"{lg}" stars:{lo}..{hi} size:100..280000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "desc", 1))
+
+    # Wave D (UNTOUCHED FAST PAGES): Deep unseen pages for Py (285-450/star!), TS (155-240/star!), JS, Go, PHP, Ruby + >=1000* PHP/Ruby + 50..199* polyglot fast langs!
+    for s in range(50, 95):
+        for pg, od in ((4, "desc"), (2, "asc"), (5, "desc"), (3, "asc")):
+            queries.append((f'language:"Python" stars:{s}..{s} size:100..350000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", od, pg))
+        for pg, od in ((3, "desc"), (1, "asc"), (2, "asc")):
+            queries.append((f'language:"TypeScript" stars:{s}..{s} size:100..350000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", od, pg))
+        queries.append((f'language:"JavaScript" stars:{s}..{s} size:100..350000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "desc", 2))
+        queries.append((f'language:"Go" stars:{s}..{s} size:100..350000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "asc", 1))
+        queries.append((f'language:"PHP" stars:{s}..{s} size:100..280000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "asc", 1))
+    for s in range(100, 200):
+        queries.append((f'language:"Python" stars:{s}..{s} size:100..350000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "asc", 1))
+        queries.append((f'language:"TypeScript" stars:{s}..{s} size:100..350000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "asc", 1))
+        if s >= 150:
+            queries.append((f'language:"Python" stars:{s}..{s} size:100..350000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "desc", 2))
+    # Untouched 50..199* & >=1000* for PHP/Ruby/Elixir/Vue/Svelte/Astro/HCL/Shell/Lua/OCaml/Gleam/Clojure
+    for lo in range(50, 200, 5):
+        hi = min(199, lo + 4)
+        for lg in ("Elixir", "Vue", "Svelte", "Astro", "HCL", "Shell", "Lua", "OCaml", "Gleam", "Clojure"):
+            queries.append((f'language:"{lg}" stars:{lo}..{hi} size:100..250000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "desc", 1))
+    for st in ("1000..1499", "1500..2499", "2500..4999", "5000..14999", "15000..350000"):
+        for pg in (1, 2, 3):
+            for lg in ("PHP", "Ruby", "Elixir", "Vue", "Svelte", "Astro", "HCL", "Shell", "Lua"):
+                queries.append((f'language:"{lg}" stars:{st} size:100..280000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "desc", pg))
+    # Wave E (BACKFALL LIGHT-RUST <=32MB, strictly ranked behind all fast languages in queue dispatcher so idle slots stay utilized):
+    for s in range(50, 200):
+        queries.append((f'language:"Rust" stars:{s}..{s} size:100..32000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "desc", 1))
     return queries
 
 
