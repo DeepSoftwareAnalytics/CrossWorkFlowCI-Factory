@@ -1,0 +1,606 @@
+diff --git a/crates/acp/src/bin/fake_codex.rs b/crates/acp/src/bin/fake_codex.rs
+index 8c7b944..822ebf7 100644
+--- a/crates/acp/src/bin/fake_codex.rs
++++ b/crates/acp/src/bin/fake_codex.rs
+@@ -67,6 +67,18 @@ fn main() {
+                 reply(json!({ "turn": { "id": turn, "status": "inProgress", "items": [] } }));
+                 let text = params["input"][0]["text"].as_str().unwrap_or("").to_string();
+                 note("turn/started", json!({ "threadId": THREAD, "turn": { "id": turn } }));
++                if text == "ask" {
++                    send(json!({ "id": 904, "method": "item/tool/requestUserInput", "params": {
++                        "threadId": THREAD, "turnId": turn, "itemId": "question-1", "isBlocking": false,
++                        "questions": [{ "id": "launch", "header": "Swarm", "question": "How did you launch it?",
++                            "options": [{ "label": "Plain language", "description": "Asked the agent" },
++                                        { "label": "Slash command", "description": "Entered /swarm" }] }]
++                    } }));
++                    let answer = wait_reply(&mut lines, 904);
++                    note("item/completed", json!({ "item": { "type": "agentMessage", "id": "answer", "text": answer.to_string() } }));
++                    note("turn/completed", json!({ "threadId": THREAD, "turn": { "id": turn, "status": "completed" } }));
++                    continue;
++                }
+                 if text == "sleep" {
+                     while let Some(Ok(l)) = lines.next() {
+                         let Ok(m) = serde_json::from_str::<Value>(&l) else { continue };
+diff --git a/crates/acp/src/claude/mod.rs b/crates/acp/src/claude/mod.rs
+index 08f1a62..ea46518 100644
+--- a/crates/acp/src/claude/mod.rs
++++ b/crates/acp/src/claude/mod.rs
+@@ -1150,7 +1150,7 @@ fn answer_indices(answer: &str, size: usize, multiple: bool) -> Option<Vec<usize
+ /// The permission request for question `qi` of an `AskUserQuestion` call:
+ /// the tool call (its own id per question, the question as its title), the
+ /// options (each choice, then "none of these"), and the choices' labels.
+-fn question_request(tool_use_id: &Value, qi: usize, q: &Value) -> (Value, Value, Vec<String>) {
++pub(crate) fn question_request(tool_use_id: &Value, qi: usize, q: &Value) -> (Value, Value, Vec<String>) {
+     let text = q.get("question").and_then(Value::as_str).unwrap_or("").trim();
+     let header = q.get("header").and_then(Value::as_str).map(str::trim).filter(|h| !h.is_empty());
+     let multi = q.get("multiSelect").and_then(Value::as_bool).unwrap_or(false);
+diff --git a/crates/acp/src/codex/mod.rs b/crates/acp/src/codex/mod.rs
+index c7eb6a3..7af2497 100644
+--- a/crates/acp/src/codex/mod.rs
++++ b/crates/acp/src/codex/mod.rs
+@@ -711,13 +711,35 @@ impl Agent {
+                 };
+                 s.codex.reply(id, grant);
+             }
+-            // Questions to the user and MCP elicitations can't be answered over ACP.
+-            "item/tool/requestUserInput" => s.codex.reply(id, json!({ "answers": {} })),
++            "item/tool/requestUserInput" => match self.ask_questions(s, p) {
++                Ok(answers) => s.codex.reply(id, json!({ "answers": answers })),
++                Err(message) => s.codex.stdin.send(&json!({ "id": id, "error": { "code": -32602, "message": message } })),
++            },
++            // MCP elicitations have a separate schema; they remain explicitly declined.
+             "mcpServer/elicitation/request" => s.codex.reply(id, json!({ "action": "decline" })),
+             other => s.codex.stdin.send(&json!({ "id": id, "error": { "code": -32601, "message": format!("axel does not handle {other}") } })),
+         }
+     }
+ 
++    /// Use the host's question path so Autopilot cannot answer for the owner.
++    fn ask_questions(&self, session: &Session, params: &Value) -> Result<Value, String> {
++        let questions = user_questions(params)?;
++        let mut answers = serde_json::Map::new();
++        for (index, question) in questions.iter().enumerate() {
++            let (call, options, labels) = crate::claude::question_request(&params["itemId"], index, question);
++            let options = options.as_array().expect("question options are an array").clone();
++            let selected = self.ask(session, &call, options);
++            let label = selected.as_deref()
++                .and_then(|id| id.strip_prefix(crate::claude::ANSWER_PREFIX))
++                .and_then(|index| index.parse::<usize>().ok())
++                .and_then(|index| labels.get(index));
++            let values: Vec<&String> = label.into_iter().collect();
++            let id = question["id"].as_str().expect("validated question id");
++            assert!(answers.insert(id.into(), json!({ "answers": values })).is_none());
++        }
++        Ok(Value::Object(answers))
++    }
++
+     /// `session/request_permission`: the option picked, or `None` if cancelled.
+     fn ask(&self, s: &Session, tool_call: &Value, options: Vec<Value>) -> Option<String> {
+         // A failed request (the client went away) is a cancelled one: Codex
+@@ -728,6 +750,36 @@ impl Agent {
+     }
+ }
+ 
++/// A bounded batch can be shown sequentially without flooding the owner.
++fn user_questions(params: &Value) -> Result<&Vec<Value>, String> {
++    // Codex normally asks at most three questions; leave room for other clients.
++    const QUESTIONS_MAX: usize = 16;
++    // Larger pick lists are unwieldy in a terminal popup.
++    const OPTIONS_MAX: usize = 32;
++    let questions = params.get("questions").and_then(Value::as_array)
++        .ok_or("missing question list")?;
++    if questions.is_empty() || questions.len() > QUESTIONS_MAX {
++        return Err("expected 1..16 questions".into());
++    }
++    let mut ids = HashSet::new();
++    for question in questions {
++        let id = question.get("id").and_then(Value::as_str).filter(|id| !id.is_empty())
++            .ok_or("missing question id")?;
++        if !ids.insert(id) { return Err("duplicate question id".into()) }
++        if question.get("question").and_then(Value::as_str).is_none_or(|text| text.trim().is_empty()) {
++            return Err("missing question text".into());
++        }
++        if let Some(options) = question.get("options").filter(|value| !value.is_null()) {
++            let options = options.as_array().ok_or("invalid question options")?;
++            if options.len() > OPTIONS_MAX { return Err("too many question options".into()) }
++            if options.iter().any(|option| option.get("label").and_then(Value::as_str).is_none_or(|label| label.trim().is_empty())) {
++                return Err("missing option label".into());
++            }
++        }
++    }
++    Ok(questions)
++}
++
+ /// `codex app-server` in `cwd`, with a reader that routes its messages.
+ fn spawn_codex(cwd: &PathBuf) -> Result<Arc<Codex>, RpcError> {
+     let exe = std::env::var("CODEX_EXECUTABLE").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "codex".into());
+@@ -979,3 +1031,21 @@ mod tests {
+         assert_eq!(c["axel"], json!({ "command": "/bin/axel", "args": ["mcp"], "env": { "A": "1" } }));
+     }
+ }
++
++#[cfg(test)]
++mod question_tests {
++    use super::*;
++
++    #[test]
++    fn malformed_or_excessive_questions_are_rejected_before_prompting() {
++        let question = json!({ "id": "one", "question": "Choose?", "options": [{ "label": "yes" }] });
++        assert!(user_questions(&json!({ "questions": [question.clone()] })).is_ok());
++        for questions in [json!([]), json!([question.clone(), question.clone()]), json!([{"id":"one"}]), json!([{"question":"Choose?"}])] {
++            assert!(user_questions(&json!({ "questions": questions })).is_err());
++        }
++        assert!(user_questions(&json!({ "questions": vec![question.clone(); 17] })).is_err());
++        let mut too_many = question;
++        too_many["options"] = json!(vec![json!({ "label": "yes" }); 33]);
++        assert!(user_questions(&json!({ "questions": [too_many] })).is_err());
++    }
++}
+diff --git a/crates/acp/tests/codex_acp.rs b/crates/acp/tests/codex_acp.rs
+index a3afb55..48f0df6 100644
+--- a/crates/acp/tests/codex_acp.rs
++++ b/crates/acp/tests/codex_acp.rs
+@@ -286,3 +286,29 @@ fn the_agents_effort_is_a_config_override_on_new_and_resumed_threads() {
+     assert_eq!(starts[1]["config"]["mcp_servers"]["axel"]["command"], "/bin/axel", "the MCP override stays");
+     assert_eq!(logged(&log, "thread/resume")[0]["config"], json!({ "model_reasoning_effort": "low" }));
+ }
++
++#[test]
++fn user_questions_reach_the_client_and_answers_return_by_question_id() {
++    for choice in ["answer:0", "answer:none"] {
++        let dir = tempfile::tempdir().unwrap();
++        let mut agent = Agent::start(dir.path());
++        init(&mut agent);
++        let (_, session) = agent.call("session/new", json!({ "cwd": dir.path(), "mcpServers": [] }), |_| json!({}));
++        let mut asked = 0;
++        let (_, reply) = agent.call("session/prompt", json!({
++            "sessionId": session["result"]["sessionId"], "prompt": [{ "type": "text", "text": "ask" }]
++        }), |request| {
++            asked += 1;
++            assert_eq!(request["method"], "session/request_permission");
++            assert_eq!(request["params"]["toolCall"]["title"], "Swarm: How did you launch it?");
++            assert_eq!(request["params"]["options"][0]["optionId"], "answer:0");
++            json!({ "outcome": { "outcome": "selected", "optionId": choice } })
++        });
++        assert_eq!(asked, 1);
++        assert_eq!(reply["result"]["stopReason"], "end_turn");
++        let log = codex_log(dir.path());
++        let answer = log.iter().find_map(|entry| entry.get("approval_reply")).unwrap();
++        let expected = if choice == "answer:0" { json!(["Plain language"]) } else { json!([]) };
++        assert_eq!(answer["answers"]["launch"]["answers"], expected);
++    }
++}
+diff --git a/crates/acp/tests/host.rs b/crates/acp/tests/host.rs
+index a86165a..89ccc1a 100644
+--- a/crates/acp/tests/host.rs
++++ b/crates/acp/tests/host.rs
+@@ -1556,3 +1556,33 @@ fn supervised_host_deadline_does_not_need_the_controller() {
+     assert!(!fixture.cfg.socket_path.exists());
+     assert!(fixture.pane.text().contains("session deadline reached"));
+ }
++
++#[test]
++fn codex_question_blocks_autopilot_and_emits_osc_until_the_owner_answers() {
++    let harness = Harness::Custom(env!("CARGO_BIN_EXE_codex_acp").into());
++    let mut f = fixture(RuntimeMode::Autopilot, harness, None);
++    f.cfg.env.push(("CODEX_EXECUTABLE".into(), env!("CARGO_BIN_EXE_fake_codex").into()));
++    let host = spawn_host(&f);
++    wait_until("codex idle", Duration::from_secs(10), || {
++        f.store.get_session(&f.session_id).unwrap().unwrap().state == SessionState::Idle
++    });
++    send_ok(&f.cfg.socket_path, Command::Prompt { text: "ask".into(), attachments: vec![], steer: false, from: None });
++    let question = || f.store.items(&f.session_id, 0, 100).unwrap().into_iter().find(|item| item.kind == ItemKind::Question);
++    wait_until("codex question and OSC", Duration::from_secs(10), || {
++        question().is_some_and(|item| item.status == Some(ItemStatus::Pending))
++            && f.pane.text().contains("state=blocked:kind=question")
++    });
++    let item = question().unwrap();
++    assert_eq!(item.content["title"], "Swarm: How did you launch it?");
++    assert_eq!(f.store.get_session(&f.session_id).unwrap().unwrap().state, SessionState::Blocked);
++    send_ok(&f.cfg.socket_path, Command::Answer { item_id: item.id, option_id: "answer:0".into() });
++    // The turn row is saved before the final OSC record, so it is not a completion barrier.
++    wait_until("codex done OSC", Duration::from_secs(10), || f.pane.text().contains("state=done"));
++    assert_eq!(question().unwrap().status, Some(ItemStatus::Answered));
++    assert!(f.pane.text().contains("Plain language"));
++    let text = f.pane.text();
++    let after = text.split("state=blocked:kind=question").last().unwrap();
++    assert!(after.contains("state=working") && after.contains("state=done"));
++    send_ok(&f.cfg.socket_path, Command::Stop);
++    host.join().unwrap().unwrap();
++}
+diff --git a/crates/axel/src/cmd/swarm/controller.rs b/crates/axel/src/cmd/swarm/controller.rs
+index 866faeb..a50ec31 100644
+--- a/crates/axel/src/cmd/swarm/controller.rs
++++ b/crates/axel/src/cmd/swarm/controller.rs
+@@ -34,6 +34,10 @@ pub(super) fn spawn(run: &str) -> Result<()> {
+         .current_dir(&plan.cwd)
+         .env_remove("AXEL_RESUME")
+         .env_remove("AXEL_PROMPT_FROM")
++        // The supervisor restores the admitted caller from the durable plan.
++        .env_remove("AXEL_AGENT")
++        .env_remove("AXEL_SESSION")
++        .env_remove("AXEL_AGENT_NAME")
+         .stdin(Stdio::null())
+         .stdout(log.try_clone()?)
+         .stderr(log)
+@@ -54,6 +58,14 @@ pub(super) fn drive(run: &str) -> Result<()> {
+     let plan = load_plan(run)?;
+     let mut store = journal()?;
+     let mut ctx = Ctx::open()?;
++    let _caller = match &plan.caller {
++        Some(caller) => {
++            let guard = super::super::policy::act_as(&caller.agent, Some(&caller.session));
++            super::start_caller(&ctx)?;
++            guard
++        }
++        None => super::super::policy::act_as_owner(),
++    };
+     // The controller owns child processes directly, never hidden Rex terminals.
+     ctx.rex = None;
+     ensure!(
+diff --git a/crates/axel/src/cmd/swarm/mod.rs b/crates/axel/src/cmd/swarm/mod.rs
+index 0b4e7f5..d9811cb 100644
+--- a/crates/axel/src/cmd/swarm/mod.rs
++++ b/crates/axel/src/cmd/swarm/mod.rs
+@@ -70,6 +70,12 @@ struct Worker {
+     pubkey: String,
+ }
+ 
++#[derive(Clone, Serialize, Deserialize)]
++struct Caller {
++    agent: String,
++    session: String,
++}
++
+ #[derive(Serialize, Deserialize)]
+ struct Plan {
+     version: u32,
+@@ -77,6 +83,8 @@ struct Plan {
+     cwd: PathBuf,
+     agents: Vec<Worker>,
+     reservation_microusd: u64,
++    #[serde(default)]
++    caller: Option<Caller>,
+ }
+ 
+ pub fn run(command: SwarmCommand) -> Result<()> {
+@@ -88,10 +96,7 @@ pub fn run(command: SwarmCommand) -> Result<()> {
+             workers,
+             minutes,
+             no_watch,
+-        } => {
+-            owner_only()?;
+-            start(brief, agents, budget_usd, workers, minutes, no_watch)
+-        }
++        } => start(brief, agents, budget_usd, workers, minutes, no_watch),
+         SwarmCommand::Status { run, json } => {
+             let mut store = journal()?;
+             let state = store.state(&run)?;
+@@ -126,6 +131,33 @@ fn owner_only() -> Result<()> {
+     Ok(())
+ }
+ 
++fn start_caller(ctx: &Ctx) -> Result<Option<Caller>> {
++    let Some(agent) = super::policy::caller_agent() else {
++        ensure!(
++            super::policy::caller_session().is_none(),
++            "swarm caller session has no agent identity"
++        );
++        return Ok(None);
++    };
++    let session =
++        super::policy::caller_session().context("agent swarm launch requires an Axel session")?;
++    let stored = ctx
++        .store
++        .get_session(&session)?
++        .context("swarm caller session is unknown")?;
++    ensure!(
++        stored.agent_pubkey == agent,
++        "swarm caller identity does not match its session"
++    );
++    ensure!(
++        !directory(&stored.thread_id)?
++            .join("plan.json")
++            .try_exists()?,
++        "swarm workers cannot launch nested swarms"
++    );
++    Ok(Some(Caller { agent, session }))
++}
++
+ fn start(
+     brief: String,
+     names: Vec<String>,
+@@ -161,6 +193,7 @@ fn create_run(
+ ) -> Result<String> {
+     validate_start(&brief, &names, budget, workers, minutes)?;
+     let ctx = Ctx::open()?;
++    let caller = start_caller(&ctx)?;
+     let agents = resolve_agents(&ctx, &names)?;
+     let cwd = cwd.canonicalize()?;
+     let budget_microusd = (budget * 1_000_000.0).floor() as u64;
+@@ -198,6 +231,7 @@ fn create_run(
+         cwd,
+         agents,
+         reservation_microusd: budget_microusd / u64::from(starts),
++        caller,
+     };
+     attach_workspace(&ctx, &plan, &spec.controller_environment)?;
+     let mut store = journal()?;
+@@ -347,6 +381,7 @@ fn resolve_agents(ctx: &Ctx, names: &[String]) -> Result<Vec<Worker>> {
+                 agent.device.is_none(),
+                 "{name} is remote; this pilot needs local agents"
+             );
++            super::policy::check_summon(ctx, &agent.pubkey)?;
+             ctx.agent_signer(&agent.pubkey, None)?;
+             let adapter = axel_acp::adapter_command(&agent.harness);
+             ensure!(
+diff --git a/crates/axel/tests/swarm.rs b/crates/axel/tests/swarm.rs
+index d1c2c83..ba5313c 100644
+--- a/crates/axel/tests/swarm.rs
++++ b/crates/axel/tests/swarm.rs
+@@ -219,7 +219,7 @@ fn restart_recovers_completed_hosts_without_duplicate_starts() {
+ }
+ 
+ #[test]
+-fn invalid_or_agent_requested_runs_start_nothing() {
++fn invalid_or_unidentified_agent_requested_runs_start_nothing() {
+     let fixture = Fixture::new();
+     for agents in ["scout,scout", "missing,critic", "scout"] {
+         assert!(
+@@ -257,6 +257,104 @@ fn invalid_or_agent_requested_runs_start_nothing() {
+     assert!(!fixture.home.path().join("swarms/runs.db").exists());
+ }
+ 
++fn caller_session(fixture: &Fixture) -> (axel_store::Store, axel_store::Session) {
++    let peer = fixture.home.path().join("peer");
++    fixture.ok(&["agent", "new", "coordinator", peer.to_str().unwrap()]);
++    let store = axel_store::Store::open(&fixture.home.path().join("axel.db")).unwrap();
++    let keys =
++        axel_identity::Keystore::open_at(fixture.home.path().join("secrets.json"), false).unwrap();
++    let caller = store.agent_by_name("coordinator").unwrap().unwrap();
++    let key = keys
++        .agent(&caller.pubkey.parse().unwrap())
++        .unwrap()
++        .unwrap();
++    let thread = store
++        .create_thread(&keys.owner().unwrap(), "owner request", "research", None)
++        .unwrap();
++    let environment = store.local_environment().unwrap();
++    let session = store
++        .start_session(
++            &key,
++            &axel_store::NewSession {
++                thread_id: thread.id,
++                agent_pubkey: caller.pubkey,
++                environment_id: environment.id,
++                environment_label: environment.label,
++                project_repo_key: None,
++                harness: caller.harness,
++                runtime_mode: axel_store::RuntimeMode::Plan,
++                resumed_from: None,
++                runtime: axel_store::SessionRuntime::Managed,
++            },
++        )
++        .unwrap();
++    (store, session)
++}
++
++#[test]
++fn agent_requested_swarm_preserves_policy_parentage_and_rejects_nested_runs() {
++    let fixture = Fixture::new();
++    let (store, caller) = caller_session(&fixture);
++    let start = |agent: &str, session: &str| {
++        fixture
++            .command(&[
++                "swarm",
++                "start",
++                "research",
++                "--agents",
++                "scout,critic",
++                "--budget-usd",
++                "1",
++                "--minutes",
++                "1",
++                "--no-watch",
++            ])
++            .env("AXEL_AGENT", agent)
++            .env("AXEL_SESSION", session)
++            .output()
++            .unwrap()
++    };
++    let denied = start(&caller.agent_pubkey, &caller.id);
++    assert!(!denied.status.success());
++    assert!(String::from_utf8_lossy(&denied.stderr).contains("may not reach"));
++    assert!(!fixture.home.path().join("swarms/runs.db").exists());
++    store
++        .set_agent_policy(
++            &caller.agent_pubkey,
++            &axel_store::AgentPolicy {
++                reach: axel_store::Reach::Anyone,
++                ..Default::default()
++            },
++        )
++        .unwrap();
++    let mismatch = start("wrong-agent", &caller.id);
++    assert!(!mismatch.status.success());
++    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("does not match"));
++    let output = start(&caller.agent_pubkey, &caller.id);
++    success(&output);
++    let text = String::from_utf8(output.stdout).unwrap();
++    let run = text.lines().next().unwrap().strip_prefix("Swarm ").unwrap();
++    fixture.wait(run, |state| {
++        state.tasks.values().all(|task| task.is_accepted)
++    });
++    let sessions = store
++        .list_sessions(axel_store::SessionFilter {
++            thread_id: Some(run.into()),
++            ..Default::default()
++        })
++        .unwrap();
++    assert_eq!(sessions.len(), 3);
++    for session in &sessions {
++        assert_eq!(store.session_depth(&session.id).unwrap(), 1);
++        assert_eq!(session.runtime_mode, axel_store::RuntimeMode::Plan);
++    }
++    let nested = start(&sessions[0].agent_pubkey, &sessions[0].id);
++    assert!(!nested.status.success());
++    assert!(String::from_utf8_lossy(&nested.stderr).contains("cannot launch nested"));
++    fixture.ok(&["swarm", "resume", run]);
++    assert_eq!(fixture.state(run).attempts.len(), 3);
++}
++
+ const PEER: &str = r#"#!/usr/bin/python3
+ import json, sys, os, time
+ 
+diff --git a/crates/i18n/translations.yaml b/crates/i18n/translations.yaml
+index 2008414..765e91b 100644
+--- a/crates/i18n/translations.yaml
++++ b/crates/i18n/translations.yaml
+@@ -742,10 +742,10 @@
+   zh-Hans: "发送消息以拒绝并重定向智能体 · 按 Tab 回答"
+ "agent is working · Enter sends into its turn · ^S interrupts":
+   zh-Hans: "智能体正在工作 · Enter 发送到当前轮次 · ^S 打断"
+-"message the thread · @name for someone else":
+-  zh-Hans: "在话题中发消息 · 用 @name 找其他智能体"
+-"message the thread · @name for someone else · Esc dashboard":
+-  zh-Hans: "在话题中发消息 · 用 @name 找其他智能体 · Esc 仪表盘"
++"message the thread · @name · /swarm agents $budget brief":
++  zh-Hans: "在话题中发消息 · @name · /swarm 智能体 $预算 任务描述"
++"message the thread · @name · /swarm agents $budget brief · Esc dashboard":
++  zh-Hans: "在话题中发消息 · @name · /swarm 智能体 $预算 任务描述 · Esc 仪表盘"
+ "last hour":
+   zh-Hans: "最近 1 小时"
+ "no tokens spent yet":
+diff --git a/crates/tui/src/tools.rs b/crates/tui/src/tools.rs
+index 21c375a..97260a0 100644
+--- a/crates/tui/src/tools.rs
++++ b/crates/tui/src/tools.rs
+@@ -456,6 +456,12 @@ impl Splitter {
+     /// The lines after the current one up to `delim`, leaving `i` on the
+     /// newline that ends the delimiter's line (or at the end).
+     fn heredoc_body(&mut self, delim: &str) -> String {
++        assert!(self.i <= self.chars.len(), "heredoc cursor stays within the input");
++        // A prior body may consume the rest of a truncated or streaming command.
++        if self.i == self.chars.len() {
++            return String::new();
++        }
++        assert_eq!(self.chars[self.i], '\n', "heredoc bodies begin after a line");
+         let mut body = String::new();
+         self.i += 1;
+         loop {
+@@ -1296,6 +1302,26 @@ mod tests {
+         describe_line(&format!("`{c}`"), Some("execute"), &json!({ "command": c }))
+     }
+ 
++    #[test]
++    fn incomplete_multiple_heredocs_never_slice_past_the_input() {
++        let commands = split("cat <<FIRST; cat <<SECOND\npartial body");
++        assert_eq!(commands.len(), 2);
++        assert_eq!(commands[0].heredoc.as_deref(), Some("partial body"));
++        assert_eq!(commands[1].heredoc.as_deref(), Some(""));
++    }
++
++    #[test]
++    fn streamed_heredoc_prefixes_render_without_panicking() {
++        let text = "cat <<FIRST; python3 - <<'SECOND'\nπ🙂\nFIRST\nprint('done')\nSECOND\necho ready";
++        for end in text.char_indices().map(|(at, _)| at).chain(std::iter::once(text.len())) {
++            let _description = cmd(&text[..end]);
++        }
++        let commands = split(text);
++        assert_eq!(commands[0].heredoc.as_deref(), Some("π🙂\n"));
++        assert_eq!(commands[1].heredoc.as_deref(), Some("print('done')\n"));
++        assert_eq!(commands[2].words, ["echo", "ready"]);
++    }
++
+     /// Commands from real threads, and what each should say.
+     #[test]
+     fn real_commands_say_what_they_do() {
+diff --git a/docs/CONTRACTS.md b/docs/CONTRACTS.md
+index 290e189..5f2c829 100644
+--- a/docs/CONTRACTS.md
++++ b/docs/CONTRACTS.md
+@@ -1070,3 +1070,24 @@ The same CLI validation and admission apply. Launch requires Rex, uses the
+ thread workspace, and opens the existing live swarm panel. Attachments are
+ rejected. A panel-open failure after launch returns the run ID as success so
+ retrying the draft cannot accidentally create a duplicate run.
++
++### Agent-requested swarm launch
++
++A regular agent may start a research run from a plain-language owner request.
++Start requires a known caller session matching its agent identity. Admission
++checks the existing summon policy for every worker before creating a run.
++The immutable plan records the requesting agent and session. Controllers restore
++that caller on start and resume, preserving parentage, reach, depth and mode
++caps. Sessions on a swarm's thread cannot start nested swarms. Cancel and resume
++remain owner-only. Old plans without a caller retain owner-launched semantics.
++
++### Codex question bridge
++
++Codex `item/tool/requestUserInput` is translated to one ACP
++`session/request_permission` per question, with `answer:` option IDs.
++The host records pending question items even in Autopilot, notifies Rex,
++and emits OSC 7501 `state=blocked:kind=question`. The composer opens the
++existing Rex question prompt with a floating-pane fallback. Selected labels
++are returned as `answers[question_id].answers`. Declining returns an empty
++answer list, with chat available for free text. Requests are limited to 16
++questions and 32 options per question; malformed requests get an RPC error.
+diff --git a/docs/DESIGN.md b/docs/DESIGN.md
+index 6cce528..8d7f427 100644
+--- a/docs/DESIGN.md
++++ b/docs/DESIGN.md
+@@ -1279,3 +1279,16 @@ The thread composer also launches research runs with
+ The command uses the thread's workspace and opens the live swarm panel in Rex.
+ It is handled locally before agent dispatch. Invalid commands keep their draft
+ and show an error. The empty composer advertises the command syntax.
++
++An agent can also run `axel swarm start` when the owner asks in plain language.
++We admit the request under that agent's existing summon policy and persist its
++identity in the plan. Each worker remains a child of the requesting session,
++including after a controller restart. A swarm worker cannot start another swarm.
++This replaces the blanket owner-only start restriction; cancel and resume still
++require the owner.
++
++Codex user-input requests pass through the same pending-question path as Claude
++questions. The host marks the session blocked, emits OSC 7501 with
++`kind=question`, and the composer opens the Rex prompt or its pane fallback.
++Selecting an answer sends its label back under Codex's original question ID.
++Choosing to answer in chat leaves an empty answer list, never an invented choice.
+diff --git a/docs/adr/0016-agent-requested-research-swarms.md b/docs/adr/0016-agent-requested-research-swarms.md
+new file mode 100644
+index 0000000..42391bb
+--- /dev/null
++++ b/docs/adr/0016-agent-requested-research-swarms.md
+@@ -0,0 +1,25 @@
++# ADR 0016: Admit agent-requested research swarms through summon policy
++
++Status: accepted (2026-12-03)
++
++## Context
++
++An owner asking in the composer for a swarm reaches an ordinary agent.
++The blanket owner-only CLI guard then refuses the request, despite the
++explicit task and spend allowance. Removing caller identity would bypass
++existing reach, ancestry and runtime-mode restrictions.
++
++## Decision
++
++We allow a regular agent with a matching known session to start a run.
++We check every selected worker against summon policy before admission.
++We persist the caller in the local plan and restore it in the supervisor,
++including after restart. Swarm-thread sessions cannot launch nested runs.
++Cancel and resume remain owner-only.
++
++## Consequences
++
++Plain-language requests can launch a swarm without changing agent permissions.
++Existing reach, cycle, depth and spend restrictions can still refuse a launch.
++Old plans without caller metadata remain owner-launched. This extends the
++[research launch flow](../DESIGN.md#launch-a-research-swarm) from ADR 0015.
+diff --git a/docs/adr/README.md b/docs/adr/README.md
+index d2b0818..957c1c6 100644
+--- a/docs/adr/README.md
++++ b/docs/adr/README.md
+@@ -58,3 +58,4 @@ or a plan with open questions (an RFD).
+ | [0014](0014-embed-scoped-headless-agent-sessions.md) | Embed scoped headless agent sessions without the managed host | accepted |
+ | [0013](0013-local-swarm-controller.md) | Keep swarm admission under one local controller | accepted |
+ | [0015](0015-research-swarm-mode.md) | Ship research swarms as finite managed turns with a live panel | accepted |
++| [0016](0016-agent-requested-research-swarms.md) | Admit agent-requested research swarms through summon policy | accepted |
