@@ -1,0 +1,771 @@
+diff --git a/aegis/annotation.py b/aegis/annotation.py
+index da74e0a..aec33c8 100644
+--- a/aegis/annotation.py
++++ b/aegis/annotation.py
+@@ -22,7 +22,7 @@ import warnings
+ import math
+ import re
+ 
+-from multiprocessing import Pool
++import multiprocessing
+ from pathlib import Path
+ 
+ from .feature import Feature, _GenomeContext
+@@ -2885,7 +2885,8 @@ class Annotation():
+         if processes > 1:
+             if not quiet:
+                 print(f"Parallel mode chosen for {self.id}")
+-            with Pool(processes=processes) as pool:
++            ctx_name = "forkserver" if "forkserver" in multiprocessing.get_all_start_methods() else "spawn"
++            with multiprocessing.get_context(ctx_name).Pool(processes=processes) as pool:
+                 if not quiet:
+                     print(f"Parallel sorting started pool for {self.id}")
+                 for chrom, sorted_genes in pool.starmap(sort_and_update_genes, [(chrom, genes) for chrom, genes in self.chrs.items()]):
+diff --git a/aegis/annotation_components/overlaps.py b/aegis/annotation_components/overlaps.py
+index c116356..afdfb15 100644
+--- a/aegis/annotation_components/overlaps.py
++++ b/aegis/annotation_components/overlaps.py
+@@ -242,7 +242,7 @@ class AnnotationOverlaps(AnnotationComponent):
+                                                                     CDS_target_percent,
+                                                                     protein_query_percent,
+                                                                     protein_target_percent,
+-                                                                    g2.synteny.liftover_conserved,
++                                                                    g2.synteny.liftover_conserved if other.original_annotation is not None else None,
+                                                                     g2.extra_copy))
+ 
+                                     g2.overlaps["other"].append(OverlapHit(g1.id,
+@@ -258,7 +258,7 @@ class AnnotationOverlaps(AnnotationComponent):
+                                                                     CDS_query_percent,
+                                                                     protein_target_percent,
+                                                                     protein_query_percent,
+-                                                                    g1.synteny.liftover_conserved,
++                                                                    g1.synteny.liftover_conserved if self._annot.original_annotation is not None else None,
+                                                                     g1.extra_copy))
+                     self._annot.add_aliases()
+                     other.add_aliases()
+@@ -448,7 +448,7 @@ class AnnotationOverlaps(AnnotationComponent):
+                                                                 CDS_target_percent,
+                                                                 protein_query_percent,
+                                                                 protein_target_percent,
+-                                                                g2.synteny.liftover_conserved,
++                                                                g2.synteny.liftover_conserved if self._annot.original_annotation is not None else None,
+                                                                 g2.extra_copy))
+ 
+                             g2.overlaps["self"].append(OverlapHit(g1.id, self._annot.name,
+@@ -463,7 +463,7 @@ class AnnotationOverlaps(AnnotationComponent):
+                                                                 CDS_query_percent,
+                                                                 protein_target_percent,
+                                                                 protein_query_percent,
+-                                                                g1.synteny.liftover_conserved,
++                                                                g1.synteny.liftover_conserved if self._annot.original_annotation is not None else None,
+                                                                 g1.extra_copy))
+                         try:
+                             gl.remove(g1.id)
+@@ -576,7 +576,7 @@ class AnnotationOverlaps(AnnotationComponent):
+             for g in genes.values():
+                 g.quality.overlap_with_selected_exon = False
+ 
+-    def export(self, filepath: str | None = None, output_dir: str | None = None, filename: str | None = None, subfolder_name: str = "overlaps", subfolder: bool = False, save_csv: bool = False, use_annot_dir: bool = False, overlap_threshold: int = 6, verbose: bool = True, synteny: bool = False, NAs: bool = True, export_self: bool = False, quiet: bool = False, copies_info: bool = False, sep: str = "\t", extension: str = "", use_name_not_id: bool = False,
++    def export(self, filepath: str | None = None, output_dir: str | None = None, filename: str | None = None, subfolder_name: str = "overlaps", subfolder: bool = False, save_csv: bool = False, use_annot_dir: bool = False, overlap_threshold: int = 6, verbose: bool = True, synteny: bool = False, NAs: bool = True, export_self: bool = False, quiet: bool = False, copies_info: bool = False, include_duplicates: bool = False, sep: str = "\t", extension: str = "", use_name_not_id: bool = False,
+                # Deprecated arguments
+                output_file: str | None = None, custom_path: str | None = None, export_csv: bool | None = None
+                ) -> pd.DataFrame:
+@@ -640,7 +640,7 @@ class AnnotationOverlaps(AnnotationComponent):
+ 
+                             if synteny:
+                                 row["gene_id_A_synteny_conserved"] = g.synteny.liftover_conserved if self._annot.original_annotation is not None else pd.NA
+-                                row["gene_id_B_synteny_conserved"] = hit.target_synteny_conserved
++                                row["gene_id_B_synteny_conserved"] = hit.target_synteny_conserved if hit.target_synteny_conserved is not None else pd.NA
+ 
+                             if verbose:
+                                 row["same_strand"] = hit.orientation
+@@ -658,10 +658,11 @@ class AnnotationOverlaps(AnnotationComponent):
+ 
+         if eq_df.empty:
+ 
+-            if export_mode == "self":
+-                print(f"\nNo {self._annot.id} self overlaps were detected.")
+-            else:
+-                print(f"\nNo {self._annot.id} overlaps to the following annotation(s) '{self._annot.overlapped_annotations}' were detected.")
++            if not quiet:
++                if export_mode == "self":
++                    print(f"\nNo {self._annot.id} self overlaps were detected.")
++                else:
++                    print(f"\nNo {self._annot.id} overlaps to the following annotation(s) '{self._annot.overlapped_annotations}' were detected.")
+             cols = [
+                 "gene_id_A",
+                 "gene_id_B",
+@@ -693,13 +694,28 @@ class AnnotationOverlaps(AnnotationComponent):
+             eq_df = pd.DataFrame(rows, columns=cols)
+ 
+         if export_mode == "self":
+-            eq_df["sorted_id_pair"] = eq_df.apply(lambda row: tuple(sorted([row["gene_id_A"], row["gene_id_B"]])), axis=1)
+-            eq_df = eq_df.drop_duplicates(subset="sorted_id_pair").drop(columns="sorted_id_pair")
+-            eq_df.drop(inplace=True, columns=["gene_id_A_origin", "gene_id_B_origin"])
++            if include_duplicates:
++                eq_df = eq_df.drop_duplicates(subset=["gene_id_A", "gene_id_B"])
++            else:
++                eq_df["sorted_id_pair"] = eq_df.apply(lambda row: tuple(sorted([row["gene_id_A"], row["gene_id_B"]])), axis=1)
++                eq_df = eq_df.drop_duplicates(subset="sorted_id_pair").drop(columns="sorted_id_pair")
++            eq_df = eq_df.drop(columns=["gene_id_A_origin", "gene_id_B_origin"])
+ 
+         else:
+             eq_df["sorted_id_pair"] = eq_df.apply(lambda row: tuple(sorted([f'{row["gene_id_A"]}_{row["gene_id_A_origin"]}', f'{row["gene_id_B"]}_{row["gene_id_B_origin"]}'])), axis=1)
+             eq_df = eq_df.drop_duplicates(subset="sorted_id_pair").drop(columns="sorted_id_pair")
++            if include_duplicates and not eq_df.empty:
++                flipped = eq_df.copy()
++                for col_a, col_b in (
++                    ("gene_id_A", "gene_id_B"),
++                    ("gene_id_A_origin", "gene_id_B_origin"),
++                    ("gene_id_A_synteny_conserved", "gene_id_B_synteny_conserved"),
++                    ("gene_id_A_copy", "gene_id_B_copy"),
++                ):
++                    if col_a in flipped.columns and col_b in flipped.columns:
++                        flipped[col_a] = eq_df[col_b]
++                        flipped[col_b] = eq_df[col_a]
++                eq_df = pd.concat([eq_df, flipped], ignore_index=True)
+ 
+         if NAs:
+ 
+@@ -708,7 +724,7 @@ class AnnotationOverlaps(AnnotationComponent):
+             if export_mode == "self":
+                 overlapping_genes = set(pd.concat([eq_df["gene_id_A"], eq_df["gene_id_B"]]).dropna()) if not eq_df.empty else set()
+             else:
+-                overlapping_genes = set(eq_df["gene_id_A"].dropna()) if not eq_df.empty else set()
++                overlapping_genes = set(eq_df.loc[eq_df["gene_id_A_origin"] == self._annot.name, "gene_id_A"].dropna()) if not eq_df.empty else set()
+ 
+             na_rows = []
+ 
+@@ -752,8 +768,7 @@ class AnnotationOverlaps(AnnotationComponent):
+             column_sort_order = ["gene_id_A_origin", "gene_id_B_origin", "overlap_score", "gene_id_A", "gene_id_B"]
+             ascending = [True, True, False, True, True]            
+ 
+-        eq_df.sort_values(by=column_sort_order, ascending=ascending, inplace=True)
+-        eq_df.reset_index(drop=True, inplace=True)
++        eq_df = eq_df.sort_values(by=column_sort_order, ascending=ascending).reset_index(drop=True)
+         
+         if save_csv:
+ 
+diff --git a/aegis/cli/motif_search.py b/aegis/cli/motif_search.py
+index b4ff3b9..24b5295 100644
+--- a/aegis/cli/motif_search.py
++++ b/aegis/cli/motif_search.py
+@@ -183,7 +183,7 @@ def main(
+     genelist = genelist_in
+ 
+     if final_motif_len is None:
+-        if re.search(r'[[\](){}+*?|\\]', motif_in):
++        if re.search(r'[\[\](){}+*?|\\]', motif_in):
+             raise typer.BadParameter(
+                 f"Cannot auto-deduce motif length from regular expression '{motif_in}'. "
+                 f"Please specify the actual span/length of the motif explicitly using -ml/--motif-length (e.g. for 'TATA[AT]A', use -ml 6)."
+diff --git a/aegis/cli/overlap.py b/aegis/cli/overlap.py
+index b9863b9..1505ab0 100644
+--- a/aegis/cli/overlap.py
++++ b/aegis/cli/overlap.py
+@@ -39,6 +39,10 @@ def main(
+         "-s", "--simple", help="Whether to remove percentage overlap details at different feature levels for a simplified output table.",
+         rich_help_panel=OVERLAP_PANEL,
+     )] = False,
++    include_duplicates: Annotated[bool, typer.Option(
++        "--include-duplicates", help="Report overlaps in both directions (gene_id_A to gene_id_B and gene_id_B to gene_id_A). Duplicate reciprocal pairs are not included by default.",
++        rich_help_panel=OVERLAP_PANEL,
++    )] = False,
+ 
+     # 2. Input / Output Options
+     annotation_files_opt: Annotated[List[str], typer.Option(
+@@ -170,7 +174,7 @@ def main(
+             output_file = f"{output_filetag}_self_overlaps_t{overlap_threshold}.csv"
+ 
+         annotations[0].overlaps.detect()
+-        _ = annotations[0].overlaps.export(output_dir=output_dir, filename=output_file, verbose=detailed_output, overlap_threshold=overlap_threshold, export_self=True, save_csv=True, NAs=include_nas, quiet=quiet)
++        _ = annotations[0].overlaps.export(output_dir=output_dir, filename=output_file, verbose=detailed_output, overlap_threshold=overlap_threshold, export_self=True, save_csv=True, NAs=include_nas, include_duplicates=include_duplicates, quiet=quiet)
+ 
+     elif len(annot_files) > 1:
+         if output_filetag == "{annotation-name(s)}":
+@@ -178,7 +182,7 @@ def main(
+         elif output_filetag.lower().endswith(".csv") or output_filetag.lower().endswith(".tsv"):
+             output_filetag = os.path.splitext(output_filetag)[0]
+             
+-        export_group_equivalences(annotations, output_folder=output_dir, verbose=detailed_output, synteny=synteny, group_tag=output_filetag, overlap_threshold=overlap_threshold, include_NAs=include_nas, output_also_single_files=False, quiet=quiet)
++        export_group_equivalences(annotations, output_folder=output_dir, verbose=detailed_output, synteny=synteny, group_tag=output_filetag, overlap_threshold=overlap_threshold, include_NAs=include_nas, output_also_single_files=False, include_duplicates=include_duplicates, quiet=quiet)
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/aegis/cli/utils.py b/aegis/cli/utils.py
+index 35dc743..2528098 100644
+--- a/aegis/cli/utils.py
++++ b/aegis/cli/utils.py
+@@ -80,6 +80,30 @@ def _show_full_help(ctx, param, value: bool) -> None:
+         ctx.exit()
+ 
+ 
++def _make_full_help_option(*, hidden: bool, help_text: str) -> typer.core.TyperOption:
++    """Build the ``--full-help`` option via Typer's public API so it stays
++    compatible across Typer versions (e.g. internal ``TyperOption.__init__``
++    signature changes such as ``type_descriptor``)."""
++    dummy_app = typer.Typer()
++
++    @dummy_app.command()
++    def _cmd(
++        full_help: bool = typer.Option(
++            False,
++            "--full-help",
++            expose_value=False,
++            is_eager=True,
++            hidden=hidden,
++            show_default=False,
++            help=help_text,
++            callback=_show_full_help,
++        ),
++    ) -> None:
++        pass
++
++    return typer.main.get_command(dummy_app).params[0]
++
++
+ class AegisGroup(typer.core.TyperGroup):
+     """
+     TyperGroup subclass that accepts ``--full-help`` as a hidden alias for ``--help``
+@@ -94,14 +118,9 @@ class AegisGroup(typer.core.TyperGroup):
+         params = super().get_params(ctx)
+         if self.add_help_option:
+             if self._full_help_option is None:
+-                self._full_help_option = typer.core.TyperOption(
+-                    param_decls=["--full-help"],
+-                    is_flag=True,
+-                    expose_value=False,
+-                    is_eager=True,
++                self._full_help_option = _make_full_help_option(
+                     hidden=True,
+-                    help="Show the full help message and exit.",
+-                    callback=_show_full_help,
++                    help_text="Show the full help message and exit.",
+                 )
+             params = [*params, self._full_help_option]
+         return params
+@@ -146,14 +165,9 @@ class AegisCommand(typer.core.TyperCommand):
+     def _get_full_help_option(self) -> typer.core.TyperOption:
+         if self._full_help_option is None:
+             has_hidden = bool(self._hidden_panel_counts())
+-            self._full_help_option = typer.core.TyperOption(
+-                param_decls=["--full-help"],
+-                is_flag=True,
+-                expose_value=False,
+-                is_eager=True,
++            self._full_help_option = _make_full_help_option(
+                 hidden=not has_hidden,
+-                help="Show all option panels, including advanced options, and exit.",
+-                callback=_show_full_help,
++                help_text="Show all option panels, including advanced options, and exit.",
+             )
+         return self._full_help_option
+ 
+diff --git a/aegis/genome.py b/aegis/genome.py
+index a5a9021..5c6dfdb 100644
+--- a/aegis/genome.py
++++ b/aegis/genome.py
+@@ -903,7 +903,7 @@ class Genome():
+ 
+         try:
+             df = pd.read_csv(DAPseq_output_file, delimiter='\t', dtype=str)
+-            df.dropna(how='all', inplace=True)
++            df = df.dropna(how='all')
+         except FileNotFoundError:
+             print(f"Error: DAPseq file not found: {DAPseq_output_file}")
+             return
+@@ -912,7 +912,7 @@ class Genome():
+             top_df = df
+         else:
+             df['score'] = pd.to_numeric(df['score'], errors='coerce')
+-            df.dropna(subset=['score'], inplace=True)
++            df = df.dropna(subset=['score'])
+             top_df = df.nlargest(top, 'score')
+ 
+         peaks = {}
+diff --git a/aegis/hits.py b/aegis/hits.py
+index 9c4231f..12389fd 100644
+--- a/aegis/hits.py
++++ b/aegis/hits.py
+@@ -23,7 +23,7 @@ class OverlapHit():
+     min_exon_percent: float | None
+     min_CDS_percent: float | None
+     min_protein_percent: float | None
+-    target_synteny_conserved: bool
++    target_synteny_conserved: bool | None
+ 
+     __slots__ = (
+         'full_exon_overlaps', 'full_protein_overlaps', 'full_CDS_overlaps', 
+diff --git a/aegis/utils/genefunctions.py b/aegis/utils/genefunctions.py
+index af3769b..0e2f87d 100644
+--- a/aegis/utils/genefunctions.py
++++ b/aegis/utils/genefunctions.py
+@@ -638,7 +638,23 @@ def sort_and_update_genes(chrom:str, genes_dict:dict[str, Gene]) -> tuple[str, d
+     sorted_genes = {g.id: g for g in genes} 
+     return chrom, sorted_genes
+ 
+-def export_group_equivalences(annotations:list[Annotation], output_folder:str|Path, group_tag:str="", synteny:bool=False, overlap_threshold:int=6, verbose:bool=True, clear_overlaps:bool=False, include_NAs:bool=False, output_also_single_files:bool=False, quiet:bool=False):
++def _duplicate_overlap_rows(df: pd.DataFrame) -> pd.DataFrame:
++    if df.empty:
++        return df
++    flipped = df.copy()
++    for col_a, col_b in (
++        ("gene_id_A", "gene_id_B"),
++        ("gene_id_A_origin", "gene_id_B_origin"),
++        ("gene_id_A_synteny_conserved", "gene_id_B_synteny_conserved"),
++        ("gene_id_A_copy", "gene_id_B_copy"),
++    ):
++        if col_a in flipped.columns and col_b in flipped.columns:
++            flipped[col_a] = df[col_b]
++            flipped[col_b] = df[col_a]
++    return pd.concat([df, flipped], ignore_index=True)
++
++
++def export_group_equivalences(annotations:list[Annotation], output_folder:str|Path, group_tag:str="", synteny:bool=False, overlap_threshold:int=6, verbose:bool=True, clear_overlaps:bool=False, include_NAs:bool=False, output_also_single_files:bool=False, include_duplicates:bool=False, quiet:bool=False):
+     """
+     This generates equivalences between a set of annotation objects, whether only reporting equivalences to a particular target or between all annotations.
+     """
+@@ -702,7 +718,7 @@ def export_group_equivalences(annotations:list[Annotation], output_folder:str|Pa
+                 if not a1.target and not a2.target:
+                     continue
+ 
+-            a1.overlaps.detect(a2, clear=False)
++            a1.overlaps.detect(a2, clear=False, quiet=quiet)
+ 
+             processed_pairs.add(pair)
+ 
+@@ -715,6 +731,7 @@ def export_group_equivalences(annotations:list[Annotation], output_folder:str|Pa
+             unmapped_genes[a.name] = set(a.unmapped)
+ 
+     eq_df = None
++    seen_annotations = set()
+     for x, a in enumerate(annotations):
+ 
+         if group_tag and (reference or len(annotations) == 2):
+@@ -746,17 +763,22 @@ def export_group_equivalences(annotations:list[Annotation], output_folder:str|Pa
+             if x != 0:
+                 continue
+ 
+-        single_df = a.overlaps.export(overlap_threshold=overlap_threshold, synteny=synteny, verbose=verbose, NAs=False, save_csv=False)
++        single_df = a.overlaps.export(overlap_threshold=overlap_threshold, synteny=synteny, verbose=verbose, NAs=False, save_csv=False, quiet=quiet)
+ 
+         if len(annotations) > 2:
++            group_part = single_df[~single_df["gene_id_B_origin"].isin(seen_annotations)]
++            seen_annotations.add(a.name)
+ 
+             if eq_df is None:
+-                eq_df = single_df.copy()
++                eq_df = group_part.copy()
+             else:
+-                eq_df = pd.concat([eq_df, single_df], ignore_index=True)
++                eq_df = pd.concat([eq_df, group_part], ignore_index=True)
+ 
+         if len(annotations) == 2 or output_also_single_files:
+ 
++            if len(annotations) == 2 and include_duplicates:
++                single_df = _duplicate_overlap_rows(single_df)
++
+             if include_NAs:
+                 na_rows = []
+ 
+@@ -805,8 +827,7 @@ def export_group_equivalences(annotations:list[Annotation], output_folder:str|Pa
+                 if na_rows:
+                     single_df = pd.concat([single_df, pd.DataFrame(na_rows)], ignore_index=True)
+ 
+-            single_df.sort_values(by=column_sort_order, ascending=ascending, inplace=True)
+-            single_df.reset_index(drop=True, inplace=True)
++            single_df = single_df.sort_values(by=column_sort_order, ascending=ascending).reset_index(drop=True)
+             single_df.to_csv(f"{export_folder}{single_tag}", sep="\t", index=False, na_rep="NA")
+ 
+     if len(annotations) > 2:
+@@ -820,6 +841,9 @@ def export_group_equivalences(annotations:list[Annotation], output_folder:str|Pa
+         else:
+             tag = f"{prefix}_overlaps_t{overlap_threshold}.csv"
+ 
++        if include_duplicates:
++            eq_df = _duplicate_overlap_rows(eq_df)
++
+         if include_NAs:
+ 
+             na_rows = []
+@@ -850,8 +874,7 @@ def export_group_equivalences(annotations:list[Annotation], output_folder:str|Pa
+             if na_rows:
+                 eq_df = pd.concat([eq_df, pd.DataFrame(na_rows)], ignore_index=True)
+ 
+-        eq_df.sort_values(by=column_sort_order, ascending=ascending, inplace=True)
+-        eq_df.reset_index(drop=True, inplace=True)
++        eq_df = eq_df.sort_values(by=column_sort_order, ascending=ascending).reset_index(drop=True)
+         eq_df.to_csv(f"{export_folder}{tag}", sep="\t", index=False, na_rep="NA")
+ 
+     now = time.time()
+diff --git a/auto_repo_map.md b/auto_repo_map.md
+index 7a9f56f..e3823fb 100644
+--- a/auto_repo_map.md
++++ b/auto_repo_map.md
+@@ -540,7 +540,7 @@
+         - `def add_qualitative_info(self, quiet:bool=True):`
+         - `def clear_with_selected_CDSs(self):`
+         - `def clear_with_selected_exons(self):`
+-        - `def export(self, filepath: str | None = None, output_dir: str | None = None, filename: str | None = None, subfolder_name: str = "overlaps", subfolder: bool = False, save_csv: bool = False, use_annot_dir: bool = False, overlap_threshold: int = 6, verbose: bool = True, synteny: bool = False, NAs: bool = True, export_self: bool = False, quiet: bool = False, copies_info: bool = False, sep: str = "\t", extension: str = "", use_name_not_id: bool = False,`
++        - `def export(self, filepath: str | None = None, output_dir: str | None = None, filename: str | None = None, subfolder_name: str = "overlaps", subfolder: bool = False, save_csv: bool = False, use_annot_dir: bool = False, overlap_threshold: int = 6, verbose: bool = True, synteny: bool = False, NAs: bool = True, export_self: bool = False, quiet: bool = False, copies_info: bool = False, include_duplicates: bool = False, sep: str = "\t", extension: str = "", use_name_not_id: bool = False,`
+       - redundancy.py
+         - `class AnnotationRedundancy(AnnotationComponent):`
+         - `def __init__(self, annotation: Annotation):`
+@@ -680,6 +680,8 @@
+       - utils.py
+         - `def split_callback(value: Union[str, Sequence[str], None]) -> List[str]:`
+         - `def _show_full_help(ctx, param, value: bool) -> None:`
++        - `def _make_full_help_option(*, hidden: bool, help_text: str) -> typer.core.TyperOption:`
++        - `def _cmd(`
+         - `class AegisGroup(typer.core.TyperGroup):`
+         - `def __init__(self, *args, **kwargs):`
+         - `def get_params(self, ctx):`
+@@ -728,7 +730,8 @@
+         - `def choose_orf(orfs: list[tuple[str, int, int]], mode: Literal["longest", "earliest"]="longest") -> tuple[str, int, int]:`
+         - `def trim_surplus(`
+         - `def sort_and_update_genes(chrom:str, genes_dict:dict[str, Gene]) -> tuple[str, dict[str, Gene]]:`
+-        - `def export_group_equivalences(annotations:list[Annotation], output_folder:str|Path, group_tag:str="", synteny:bool=False, overlap_threshold:int=6, verbose:bool=True, clear_overlaps:bool=False, include_NAs:bool=False, output_also_single_files:bool=False, quiet:bool=False):`
++        - `def _duplicate_overlap_rows(df: pd.DataFrame) -> pd.DataFrame:`
++        - `def export_group_equivalences(annotations:list[Annotation], output_folder:str|Path, group_tag:str="", synteny:bool=False, overlap_threshold:int=6, verbose:bool=True, clear_overlaps:bool=False, include_NAs:bool=False, output_also_single_files:bool=False, include_duplicates:bool=False, quiet:bool=False):`
+       - gtf_gff.py
+         - `def extra_attributes(parsed: dict) -> list[str]:`
+         - `def gff3_escape(value: str) -> str:`
+@@ -1380,12 +1383,18 @@
+       - `class TestExportGroupEquivalences:`
+       - `def test_three_annotations_with_non_first_reference(self, tmp_path):`
+       - `def test_genome_name_used_in_filename_and_equality(self, tmp_path):`
++      - `def test_three_annotations_no_reference_deduplicates_pairs(self, tmp_path):`
++      - `def test_three_annotations_no_reference_include_duplicates(self, tmp_path):`
++      - `def test_two_annotations_and_reference_include_duplicates(self, tmp_path):`
+       - `class TestOverlapCLI:`
+       - `def test_original_annotation_files_reports_synteny_conserved(self, tmp_path):`
+       - `def test_reference_annotation_accepts_basename(self, tmp_path):`
+       - `def test_reference_annotation_rejects_ambiguous_basename(self, tmp_path):`
+       - `def test_duplicate_annotation_basenames_disambiguated(self, tmp_path):`
+       - `def test_duplicate_explicit_annotation_names_disambiguated(self, tmp_path):`
++      - `def test_cli_three_annotations_default_vs_include_duplicates(self, tmp_path):`
++      - `def test_cli_self_overlap_default_vs_include_duplicates(self, tmp_path):`
++      - `def test_cli_quiet_suppresses_overlap_output(self, tmp_path):`
+     - test_cli_prune.py
+       - `def test_prune_keep_gene_and_transcript(tmp_path):`
+     - test_cli_rename.py
+@@ -2135,6 +2144,7 @@
+       - `def test_overlaps_clear_respects_keep_self_and_keep_other(test_data_dir):`
+       - `def test_overlaps_and_redundancy_guard_none_percents_on_exonless_and_noncoding(tmp_path):`
+       - `def test_overlaps_export_self_with_synteny_and_na_columns(test_data_dir):`
++      - `def test_overlaps_export_include_duplicates_self_and_other(tmp_path):`
+     - test_parent_linking.py
+       - `def write(tmp_path, name, rows, header=HEADER):`
+       - `def models(annot):`
+@@ -2468,6 +2478,8 @@
+       - `class DummyGenome:`
+       - `def test_full_utr_exons_with_intra_exon_frameshift(self, make_transcript, make_exon, make_CDS_segment):`
+     - __init__.py
++    - **aegis_output/**
++      - **stats/**
+     - **test_data/**
+       - **features_output/**
+       - **gff_output/**
+diff --git a/tests/test_cli_overlap.py b/tests/test_cli_overlap.py
+index 1cbb52b..8dc90bd 100644
+--- a/tests/test_cli_overlap.py
++++ b/tests/test_cli_overlap.py
+@@ -1,6 +1,7 @@
+ """Tests for aegis overlap CLI and export_group_equivalences."""
+ 
+ import pandas as pd
++import pytest
+ from typer.testing import CliRunner
+ 
+ from aegis.annotation import Annotation
+@@ -8,6 +9,10 @@ from aegis.cli import app
+ from aegis.genome import Genome
+ from aegis.utils.genefunctions import export_group_equivalences
+ 
++pytestmark = pytest.mark.filterwarnings(
++    "ignore:Please verify that all annotations are associated to the same genome version/assembly:UserWarning"
++)
++
+ runner = CliRunner(env={"_TYPER_FORCE_DISABLE_TERMINAL": "1"})
+ 
+ 
+@@ -69,6 +74,85 @@ class TestExportGroupEquivalences:
+         with pytest.raises(ValueError, match="same genome version"):
+             export_group_equivalences([a1b, a2c], tmp_path / "out_diff", quiet=True)
+ 
++    def test_three_annotations_no_reference_deduplicates_pairs(self, tmp_path):
++        _write_simple_gff(tmp_path / "a1.gff3", [("a1_g1", 100, 500)])
++        _write_simple_gff(tmp_path / "a2.gff3", [("a2_g1", 100, 500)])
++        _write_simple_gff(tmp_path / "a3.gff3", [("a3_g1", 100, 500), ("a3_only", 2000, 2500)])
++
++        annots = [Annotation(str(tmp_path / f"{name}.gff3"), name=name, quiet=True) for name in ("a1", "a2", "a3")]
++
++        out_dir = tmp_path / "out"
++        export_group_equivalences(annots, out_dir, include_NAs=True, output_also_single_files=True, quiet=True)
++
++        group_file = out_dir / "overlaps" / "a1...a3_overlaps_t6.csv"
++        df = pd.read_csv(group_file, sep="\t")
++
++        overlap_df = df[df["overlap_score"] > 0]
++        pairs = set(zip(overlap_df["gene_id_A_origin"], overlap_df["gene_id_B_origin"]))
++        assert len(overlap_df) == 3
++        assert pairs == {("a1", "a2"), ("a1", "a3"), ("a2", "a3")}
++
++        # Non-overlapping gene a3_only is reported as NA, while a3_g1 is not spuriously marked NA
++        na_df = df[df["overlap_score"] == 0]
++        assert list(na_df["gene_id_A"]) == ["a3_only"]
++        assert list(na_df["gene_id_A_origin"]) == ["a3"]
++
++        # Per-annotation single files remain complete when output_also_single_files=True
++        a3_single = pd.read_csv(out_dir / "overlaps" / "a3_overlaps_t6.csv", sep="\t")
++        a3_overlaps = a3_single[a3_single["overlap_score"] > 0]
++        assert set(zip(a3_overlaps["gene_id_A_origin"], a3_overlaps["gene_id_B_origin"])) == {
++            ("a3", "a1"),
++            ("a3", "a2"),
++        }
++
++    def test_three_annotations_no_reference_include_duplicates(self, tmp_path):
++        _write_simple_gff(tmp_path / "a1.gff3", [("a1_g1", 100, 500)])
++        _write_simple_gff(tmp_path / "a2.gff3", [("a2_g1", 100, 500)])
++        _write_simple_gff(tmp_path / "a3.gff3", [("a3_g1", 100, 500), ("a3_only", 2000, 2500)])
++
++        annots = [Annotation(str(tmp_path / f"{name}.gff3"), name=name, quiet=True) for name in ("a1", "a2", "a3")]
++
++        out_dir = tmp_path / "out_dup"
++        export_group_equivalences(annots, out_dir, include_NAs=True, include_duplicates=True, quiet=True)
++
++        df = pd.read_csv(out_dir / "overlaps" / "a1...a3_overlaps_t6.csv", sep="\t")
++        overlap_df = df[df["overlap_score"] > 0]
++        pairs = set(zip(overlap_df["gene_id_A_origin"], overlap_df["gene_id_B_origin"]))
++        assert len(overlap_df) == 6
++        assert pairs == {
++            ("a1", "a2"), ("a2", "a1"),
++            ("a1", "a3"), ("a3", "a1"),
++            ("a2", "a3"), ("a3", "a2"),
++        }
++
++        # NA rows are not duplicated
++        na_df = df[df["overlap_score"] == 0]
++        assert list(na_df["gene_id_A"]) == ["a3_only"]
++
++    def test_two_annotations_and_reference_include_duplicates(self, tmp_path):
++        for name in ("a1", "a2", "a3"):
++            _write_simple_gff(tmp_path / f"{name}.gff3", [(f"{name}_g1", 100, 500)])
++
++        # 2 annotations with include_duplicates=True
++        annots2 = [Annotation(str(tmp_path / f"{name}.gff3"), name=name, quiet=True) for name in ("a1", "a2")]
++        out2 = tmp_path / "out2"
++        export_group_equivalences(annots2, out2, include_duplicates=True, quiet=True)
++        df2 = pd.read_csv(out2 / "overlaps" / "a1_a2_overlaps_t6.csv", sep="\t")
++        assert len(df2) == 2
++        assert set(zip(df2["gene_id_A_origin"], df2["gene_id_B_origin"])) == {("a1", "a2"), ("a2", "a1")}
++
++        # 3 annotations with reference=a2 and include_duplicates=True
++        annots3 = [Annotation(str(tmp_path / f"{name}.gff3"), name=name, quiet=True) for name in ("a1", "a2", "a3")]
++        annots3[1].target = True
++        out3 = tmp_path / "out3_ref"
++        export_group_equivalences(annots3, out3, include_duplicates=True, quiet=True)
++        df3 = pd.read_csv(out3 / "overlaps" / "a1...a3_overlaps_t6.csv", sep="\t")
++        assert len(df3) == 4
++        assert set(zip(df3["gene_id_A_origin"], df3["gene_id_B_origin"])) == {
++            ("a2", "a1"), ("a1", "a2"),
++            ("a2", "a3"), ("a3", "a2"),
++        }
++
+ 
+ class TestOverlapCLI:
+     def test_original_annotation_files_reports_synteny_conserved(self, tmp_path):
+@@ -91,7 +175,7 @@ class TestOverlapCLI:
+         assert len(csv_files) == 1
+         df = pd.read_csv(csv_files[0], sep="\t")
+         assert list(df["gene_id_A_synteny_conserved"]) == [True, True]
+-        assert list(df["gene_id_B_synteny_conserved"]) == [False, False]
++        assert df["gene_id_B_synteny_conserved"].isna().all()
+ 
+     def test_reference_annotation_accepts_basename(self, tmp_path):
+         sub = tmp_path / "inputs"
+@@ -175,3 +259,76 @@ class TestOverlapCLI:
+         assert res.exit_code == 0, res.output
+         csv_files = list((out_dir / "overlaps").glob("*.csv"))
+         assert [f.name for f in csv_files] == ["dup_dup_2_overlaps_t6.csv"]
++
++    def test_cli_three_annotations_default_vs_include_duplicates(self, tmp_path):
++        for name in ("a1", "a2", "a3"):
++            _write_simple_gff(tmp_path / f"{name}.gff3", [(f"{name}_g1", 100, 500)])
++
++        out_default = tmp_path / "out_default"
++        res_default = runner.invoke(app, [
++            "overlap",
++            str(tmp_path / "a1.gff3"),
++            str(tmp_path / "a2.gff3"),
++            str(tmp_path / "a3.gff3"),
++            "-d", str(out_default),
++            "-q",
++        ])
++        assert res_default.exit_code == 0, res_default.output
++        df_default = pd.read_csv(out_default / "overlaps" / "a1...a3_overlaps_t6.csv", sep="\t")
++        assert len(df_default) == 3
++
++        out_dup = tmp_path / "out_dup"
++        res_dup = runner.invoke(app, [
++            "overlap",
++            str(tmp_path / "a1.gff3"),
++            str(tmp_path / "a2.gff3"),
++            str(tmp_path / "a3.gff3"),
++            "--include-duplicates",
++            "-d", str(out_dup),
++            "-q",
++        ])
++        assert res_dup.exit_code == 0, res_dup.output
++        df_dup = pd.read_csv(out_dup / "overlaps" / "a1...a3_overlaps_t6.csv", sep="\t")
++        assert len(df_dup) == 6
++
++    def test_cli_self_overlap_default_vs_include_duplicates(self, tmp_path):
++        _write_simple_gff(tmp_path / "single.gff3", [("g1", 100, 500), ("g2", 100, 500)])
++
++        out_default = tmp_path / "self_default"
++        res_default = runner.invoke(app, [
++            "overlap",
++            str(tmp_path / "single.gff3"),
++            "-d", str(out_default),
++            "-q",
++        ])
++        assert res_default.exit_code == 0, res_default.output
++        df_default = pd.read_csv(out_default / "single_self_overlaps_t6.csv", sep="\t")
++        assert len(df_default) == 1
++
++        out_dup = tmp_path / "self_dup"
++        res_dup = runner.invoke(app, [
++            "overlap",
++            str(tmp_path / "single.gff3"),
++            "--include-duplicates",
++            "-d", str(out_dup),
++            "-q",
++        ])
++        assert res_dup.exit_code == 0, res_dup.output
++        df_dup = pd.read_csv(out_dup / "single_self_overlaps_t6.csv", sep="\t")
++        assert len(df_dup) == 2
++        assert set(zip(df_dup["gene_id_A"], df_dup["gene_id_B"])) == {("g1", "g2"), ("g2", "g1")}
++
++    def test_cli_quiet_suppresses_overlap_output(self, tmp_path):
++        _write_simple_gff(tmp_path / "a1.gff3", [("g1", 100, 500)])
++        _write_simple_gff(tmp_path / "a2.gff3", [("h1", 2000, 2500)])
++
++        out_dir = tmp_path / "out_quiet"
++        res = runner.invoke(app, [
++            "overlap",
++            str(tmp_path / "a1.gff3"),
++            str(tmp_path / "a2.gff3"),
++            "-d", str(out_dir),
++            "-q",
++        ])
++        assert res.exit_code == 0, res.output
++        assert res.output.strip() == ""
+diff --git a/tests/test_cli_suite.py b/tests/test_cli_suite.py
+index 1bfa0c7..600bdb0 100644
+--- a/tests/test_cli_suite.py
++++ b/tests/test_cli_suite.py
+@@ -3,7 +3,7 @@ from typer.testing import CliRunner
+ 
+ from aegis.cli import app
+ 
+-runner = CliRunner(env={"_TYPER_FORCE_DISABLE_TERMINAL": "1"})
++runner = CliRunner(env={"_TYPER_FORCE_DISABLE_TERMINAL": "1", "COLUMNS": "160"})
+ 
+ 
+ def test_suite_panel_orders_all_tools():
+@@ -245,14 +245,15 @@ def test_progressive_help_hides_advanced_panels_and_expands_on_full_help():
+         assert res_basic.exit_code == 0
+         assert res_full.exit_code == 0
+         assert "--full-help" in res_basic.stdout
+-        assert "Additional option panels hidden for brevity" in res_basic.stdout
+-        assert hidden_panel in res_basic.stdout  # listed in epilog summary
++        basic_flat = " ".join(res_basic.stdout.split())
++        assert "Additional option panels hidden for brevity" in basic_flat
++        assert hidden_panel in basic_flat  # listed in epilog summary
+         assert f"─ {hidden_panel} ─" not in res_basic.stdout  # not rendered as a panel
+         assert hidden_flag not in res_basic.stdout
+ 
+         assert f"─ {hidden_panel} ─" in res_full.stdout
+         assert hidden_flag in res_full.stdout
+-        assert "Additional option panels hidden for brevity" not in res_full.stdout
++        assert "Additional option panels hidden for brevity" not in " ".join(res_full.stdout.split())
+ 
+ 
+ def test_tidy_full_help_preserves_permanently_hidden_flags():
+diff --git a/tests/test_overlaps_components.py b/tests/test_overlaps_components.py
+index 18c9baa..73726d6 100644
+--- a/tests/test_overlaps_components.py
++++ b/tests/test_overlaps_components.py
+@@ -87,3 +87,51 @@ def test_overlaps_export_self_with_synteny_and_na_columns(test_data_dir):
+     assert "gene_id_A_synteny_conserved" not in df_other_no_syn.columns
+ 
+ 
++def test_overlaps_export_include_duplicates_self_and_other(tmp_path):
++    gff1 = tmp_path / "a1.gff3"
++    gff1.write_text(
++        "##gff-version 3\n"
++        "chr1\taegis\tgene\t100\t500\t.\t+\t.\tID=g1\n"
++        "chr1\taegis\tmRNA\t100\t500\t.\t+\t.\tID=g1.1;Parent=g1\n"
++        "chr1\taegis\texon\t100\t500\t.\t+\t.\tID=g1.1.e1;Parent=g1.1\n"
++        "chr1\taegis\tgene\t100\t500\t.\t+\t.\tID=g2\n"
++        "chr1\taegis\tmRNA\t100\t500\t.\t+\t.\tID=g2.1;Parent=g2\n"
++        "chr1\taegis\texon\t100\t500\t.\t+\t.\tID=g2.1.e1;Parent=g2.1\n"
++        "chr1\taegis\tgene\t2000\t2500\t.\t+\t.\tID=shared_id\n"
++        "chr1\taegis\tmRNA\t2000\t2500\t.\t+\t.\tID=shared_id.1;Parent=shared_id\n"
++        "chr1\taegis\texon\t2000\t2500\t.\t+\t.\tID=shared_id.1.e1;Parent=shared_id.1\n",
++        encoding="utf-8",
++    )
++    gff2 = tmp_path / "a2.gff3"
++    gff2.write_text(
++        "##gff-version 3\n"
++        "chr1\taegis\tgene\t100\t500\t.\t+\t.\tID=shared_id\n"
++        "chr1\taegis\tmRNA\t100\t500\t.\t+\t.\tID=shared_id.1;Parent=shared_id\n"
++        "chr1\taegis\texon\t100\t500\t.\t+\t.\tID=shared_id.1.e1;Parent=shared_id.1\n",
++        encoding="utf-8",
++    )
++
++    a1 = Annotation(str(gff1), name="a1", quiet=True)
++    a2 = Annotation(str(gff2), name="a2", quiet=True)
++
++    a1.overlaps.detect(quiet=True)
++    df_self_unique = a1.overlaps.export(export_self=True, NAs=False, quiet=True)
++    df_self_dup = a1.overlaps.export(export_self=True, NAs=False, include_duplicates=True, quiet=True)
++    assert len(df_self_unique) == 1
++    assert set(zip(df_self_dup["gene_id_A"], df_self_dup["gene_id_B"])) == {("g1", "g2"), ("g2", "g1")}
++
++    a1.overlaps.detect(a2, clear=False, quiet=True)
++    df_other_dup = a1.overlaps.export(export_self=False, NAs=True, include_duplicates=True, quiet=True)
++    overlap_rows = df_other_dup[df_other_dup["overlap_score"] > 0]
++    assert set(zip(overlap_rows["gene_id_A"], overlap_rows["gene_id_A_origin"], overlap_rows["gene_id_B"], overlap_rows["gene_id_B_origin"])) == {
++        ("g1", "a1", "shared_id", "a2"),
++        ("shared_id", "a2", "g1", "a1"),
++        ("g2", "a1", "shared_id", "a2"),
++        ("shared_id", "a2", "g2", "a1"),
++    }
++    # a1's non-overlapping 'shared_id' must still appear as NA even though a2's overlapping gene has the same ID
++    na_rows = df_other_dup[df_other_dup["overlap_score"] == 0]
++    assert list(na_rows["gene_id_A"]) == ["shared_id"]
++    assert list(na_rows["gene_id_A_origin"]) == ["a1"]
++
++
+diff --git a/tests/test_stats_components.py b/tests/test_stats_components.py
+index 1591cfe..ede2630 100644
+--- a/tests/test_stats_components.py
++++ b/tests/test_stats_components.py
+@@ -1,3 +1,5 @@
++import pytest
++
+ from aegis.annotation import Annotation
+ from aegis.genome import Genome
+ 
+@@ -55,7 +57,8 @@ def test_contig_stats_ignores_out_of_bounds_intervals_and_update_counts_transcri
+     assert contig_stats["chr1"]["coverage_pct"] == 62.0
+     assert contig_stats["chr2"]["coverage_pct"] == 0.0
+ 
+-    annot.stats.update(quiet=True)
++    with pytest.warns(UserWarning, match="exceed bounds"):
++        annot.stats.update(quiet=True)
+     assert annot.stats.data["coding_genes"] == 1
+     assert annot.stats.data["noncoding_genes"] == 3
+ 
