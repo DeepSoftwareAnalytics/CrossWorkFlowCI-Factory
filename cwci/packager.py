@@ -2276,6 +2276,10 @@ def _hardcore_dispatch_tier(row: dict) -> tuple[int, float]:
     else:
         tier = 3
 
+    row_stars = int(row.get("stars") or 0)
+    if row.get("is_low_star_backfill") or (0 < row_stars < 200):
+        tier += 10
+
     pts = (
         (60.0 if clean_env else 0.0)
         + (55.0 if strong_multi_j else (30.0 if multi_j else 0.0))

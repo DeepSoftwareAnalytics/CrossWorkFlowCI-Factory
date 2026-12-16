@@ -2166,7 +2166,9 @@ def collect(*, publish=True):
                     min_stars=min_stars,
                     systems_min_stars=min_systems_stars,
                 )
-                if resolved_stars < min(500, req_stars) or resolved_stars < req_stars:
+                backfill_min_stars = int(policy.get("backfill_harvested_min_stars", min_stars) or min_stars)
+                eff_star_floor = min(req_stars, backfill_min_stars) if backfill_min_stars > 0 else req_stars
+                if resolved_stars < min(500, eff_star_floor) or resolved_stars < eff_star_floor:
                     excluded_low_stars += 1
                     continue
             if max_per_repo > 0 and accepted_by_repo.get(repo_cf, 0) >= hard_repo_max_accepted(repo_cf, policy):
@@ -2391,8 +2393,16 @@ def collect(*, publish=True):
         if item_ci_dur > 0:
             item["max_ci_job_duration_sec"] = round(item_ci_dur, 1)
         item["cross_arch_or_multimod"] = cross_arch_or_multimod
+        is_low_star_backfill = bool(
+            min_stars > 0
+            and repo_cf not in policy_priority_repos
+            and int(item.get("stars", 0) or 0) < min_stars
+        )
+        item["is_low_star_backfill"] = is_low_star_backfill
         if HEAVY_GUI_ELECTRON_TRAP_RE.search(str(item.get("repository") or "")):
             item["kickoff_priority"] = 5000
+        elif is_low_star_backfill:
+            item["kickoff_priority"] = 2500
         else:
             _sig_cnt = _clean_env_000_signal_count(item)
             if _sig_cnt >= 3:
@@ -2428,6 +2438,7 @@ def collect(*, publish=True):
     rows = sorted(
         kept_rows,
         key=lambda row: (
+            1 if row.get("is_low_star_backfill") else 0,
             -float(row.get("priority_score", 0.0)),
             -min(row.get("fail_streak", 1), 6),
             -min(row.get("changed_files_count", 0), 15),
