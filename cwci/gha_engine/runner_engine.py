@@ -440,18 +440,33 @@ PY
 """
 
 
+def _atomic_write_if_changed(path: Path, body: str, mode: int) -> None:
+    try:
+        if path.is_file() and path.read_text(encoding="utf-8", errors="ignore") == body:
+            if (path.stat().st_mode & 0o777) == mode:
+                return
+    except OSError:
+        pass
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        tmp.write_text(body, encoding="utf-8")
+        tmp.chmod(mode)
+        os.replace(tmp, path)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+
 def _ensure_offline_runtime_helpers(shared_work_root: Path) -> tuple[Path, Path]:
     env_sh = shared_work_root / "_cwci_offline_env.sh"
     bin_dir = shared_work_root / "_cwci_offline_bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
-    if not env_sh.exists() or env_sh.read_text(encoding="utf-8", errors="ignore") != _OFFLINE_ENV_SH:
-        env_sh.write_text(_OFFLINE_ENV_SH, encoding="utf-8")
-        env_sh.chmod(0o644)
+    _atomic_write_if_changed(env_sh, _OFFLINE_ENV_SH, 0o644)
     for name, body in (("apt-get", _OFFLINE_APT_SHIM), ("apt", _OFFLINE_APT_SHIM), ("sudo", _OFFLINE_SUDO_SHIM), ("npm", _OFFLINE_NPM_SHIM), ("git", _OFFLINE_GIT_SHIM), ("lsof", _OFFLINE_LSOF_SHIM)):
-        p = bin_dir / name
-        if not p.exists() or p.read_text(encoding="utf-8", errors="ignore") != body:
-            p.write_text(body, encoding="utf-8")
-            p.chmod(0o755)
+        _atomic_write_if_changed(bin_dir / name, body, 0o755)
     return env_sh, bin_dir
 
 

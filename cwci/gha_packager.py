@@ -138,9 +138,33 @@ if "PNPM_CONFIG_FETCH_RETRIES=" not in runner_engine._OFFLINE_ENV_SH:
         "if [ \"$_cwci_w_e\" = \"1\" ]; then set -e; fi\n"
         "unset _cwci_w_e _cwci_w_pf\n"
     )
-_orig_helpers = runner_engine._ensure_offline_runtime_helpers
+def _aw(p, body, mode):
+    try:
+        if p.is_file() and p.read_text(encoding="utf-8", errors="ignore") == body:
+            return
+    except OSError:
+        pass
+    import os as _os, uuid as _uuid
+    tmp = p.parent / f".{p.name}.{_os.getpid()}.{_uuid.uuid4().hex[:8]}.tmp"
+    try:
+        tmp.write_text(body, encoding="utf-8")
+        tmp.chmod(mode)
+        _os.replace(tmp, p)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
 def _patched_helpers(sw):
-    env_sh, bin_dir = _orig_helpers(sw)
+    from pathlib import Path as _HP
+    sw = _HP(sw)
+    env_sh = sw / "_cwci_offline_env.sh"
+    bin_dir = sw / "_cwci_offline_bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    _aw(env_sh, runner_engine._OFFLINE_ENV_SH, 0o644)
+    for _hn, _hb in (("apt-get", runner_engine._OFFLINE_APT_SHIM), ("apt", runner_engine._OFFLINE_APT_SHIM), ("sudo", runner_engine._OFFLINE_SUDO_SHIM)):
+        _aw(bin_dir / _hn, _hb, 0o755)
     bun_p = bin_dir / "bun"
     bun_body = (
         "#!/usr/bin/env bash\n"
@@ -154,8 +178,24 @@ def _patched_helpers(sw):
         "esac\n"
         "exec \"$_rb\" \"$@\"\n"
     )
-    if not bun_p.exists() or bun_p.read_text(encoding="utf-8", errors="ignore") != bun_body:
-        bun_p.write_text(bun_body, encoding="utf-8"); bun_p.chmod(0o755)
+    _aw(bun_p, bun_body, 0o755)
+    yarn_p = bin_dir / "yarn"
+    yarn_body = (
+        "#!/usr/bin/env bash\n"
+        "_sd=\"$(cd \"$(dirname \"$0\")\" && pwd)\"; _cp=\":${PATH}:\"; _cp=\"${_cp//:${_sd}:/:}\"; _cp=\"${_cp#:}\"; _cp=\"${_cp%:}\"\n"
+        "_ry=\"$(PATH=\"$_cp\" command -v yarn 2>/dev/null || true)\"\n"
+        "if [ -z \"$_ry\" ]; then for _yf in /usr/local/bin/yarn /usr/bin/yarn; do [ -x \"$_yf\" ] && _ry=\"$_yf\" && break; done; fi\n"
+        "if [ -z \"$_ry\" ]; then echo \"bash: yarn: command not found\" >&2; exit 127; fi\n"
+        "export YARN_ENABLE_NETWORK=0\n"
+        "case \"${1:-}\" in \"\"|install)\n"
+        "  case \"$(\"$_ry\" --version 2>/dev/null || true)\" in 1.*)\n"
+        "    for _a in \"$@\"; do [ \"$_a\" = \"--offline\" ] && exec \"$_ry\" \"$@\"; done\n"
+        "    exec \"$_ry\" \"$@\" --offline ;;\n"
+        "  esac ;;\n"
+        "esac\n"
+        "exec \"$_ry\" \"$@\"\n"
+    )
+    _aw(yarn_p, yarn_body, 0o755)
     pnpm_p = bin_dir / "pnpm"
     pnpm_body = (
         "#!/usr/bin/env bash\n"
@@ -185,8 +225,7 @@ def _patched_helpers(sw):
         "if ! \"$_rp\" --version >/dev/null 2>&1 && head -c 2 \"$_rp\" 2>/dev/null | grep -q '#!'; then exec node \"$_rp\" \"${_args[@]}\"; fi\n"
         "exec \"$_rp\" \"${_args[@]}\"\n"
     )
-    if not pnpm_p.exists() or pnpm_p.read_text(encoding="utf-8", errors="ignore") != pnpm_body:
-        pnpm_p.write_text(pnpm_body, encoding="utf-8"); pnpm_p.chmod(0o755)
+    _aw(pnpm_p, pnpm_body, 0o755)
     npm_p = bin_dir / "npm"
     npm_body = (
         "#!/usr/bin/env bash\n"
@@ -216,8 +255,7 @@ def _patched_helpers(sw):
         "fi\n"
         "exec \"$_rn\" \"$@\"\n"
     )
-    if not npm_p.exists() or npm_p.read_text(encoding="utf-8", errors="ignore") != npm_body:
-        npm_p.write_text(npm_body, encoding="utf-8"); npm_p.chmod(0o755)
+    _aw(npm_p, npm_body, 0o755)
     git_p = bin_dir / "git"
     git_body = (
         "#!/bin/bash\n"
@@ -266,8 +304,7 @@ def _patched_helpers(sw):
         "fi\n"
         "exec /usr/bin/git \"$@\"\n"
     )
-    if not git_p.exists() or git_p.read_text(encoding="utf-8", errors="ignore") != git_body:
-        git_p.write_text(git_body, encoding="utf-8"); git_p.chmod(0o755)
+    _aw(git_p, git_body, 0o755)
     lsof_p = bin_dir / "lsof"
     lsof_body = (
         "#!/usr/bin/env bash\n"
@@ -310,8 +347,7 @@ def _patched_helpers(sw):
         "    print(pid if terse else f'proc {pid} root 0u IPv4 0 0t0 TCP *:{port} (LISTEN)')\n"
         "PY\n"
     )
-    if not lsof_p.exists() or lsof_p.read_text(encoding="utf-8", errors="ignore") != lsof_body:
-        lsof_p.write_text(lsof_body, encoding="utf-8"); lsof_p.chmod(0o755)
+    _aw(lsof_p, lsof_body, 0o755)
     return env_sh, bin_dir
 runner_engine._ensure_offline_runtime_helpers = _patched_helpers
 _orig_shim = runner_engine.ensure_airgap_docker_shim
@@ -379,7 +415,7 @@ def _patched_shim(paths):
             'else\n'
         )
         st = st.replace('\nelse\n  exec "$REAL_DOCKER"', '\n' + _insp_blk + '  exec "$REAL_DOCKER"', 1)
-    sp.write_text(st, encoding="utf-8"); sp.chmod(0o755)
+    _aw(sp, st, 0o755)
     return sp
 runner_engine.ensure_airgap_docker_shim = _patched_shim
 _orig_norm = runner_engine.normalize_repo_workflows
