@@ -1,0 +1,1186 @@
+diff --git a/CLAUDE.md b/CLAUDE.md
+index 63875dd..6c887b7 100644
+--- a/CLAUDE.md
++++ b/CLAUDE.md
+@@ -144,6 +144,8 @@ cargo clippy --workspace  # Lint all crates
+   - `filter.rs` — Ctrl+R / Ctrl+T source-filtered candidate views (`FILTER_CYCLE`, `source_view`, `apply_candidate_filter`)
+   - `guard.rs` — Overload guard: the time budget of a model call, and the rest a model takes after overrunning it (`OverloadGuard`)
+   - `transliterate.rs` — F6–F10 (and Ctrl+K, the same as F7): a conversion listing only the composition's transliterations (hiragana, full/half katakana, full/half alphanumeric), no model call. The alphanumerics are the keystrokes as typed (`InputBuffer::keystrokes`). The converter reports which keys fired each rule (`Converted::spans`, `convert_flush_spans`), so nothing is reconstructed after the fact. Every char a span wrote points at that span (`Rc<Span>`), and `keystrokes` gives a span's keys only while all its chars still stand together; once an edit breaks it up (deleting ょ from 「きょ」, typing between them), those chars give themselves, so F9/F10 never show keys that were not typed (きょ minus ょ gives き, `a` typed inside it きaょ, and deleting that `a` again gives `kyo`). Edits know nothing of this: the check happens when the keys are read. A chain table (`romaji.tsv`) keeps its live tail as display text, so its runs record their text as keys and F9/F10 leave them as written). The pressed form is stamped on the selected row (source and description), which is how a repeated key is told from a switch between forms, and why a surface shared by several forms commits with the pressed one's learnability; opening the list clears the live display like Space does, and a repeated F9/F10 steps through as typed → lower → UPPER → Capitalized. Kana forms commit as `Fallback` (learned); alphanumerics as `CandidateSource::Transliteration`, which is not learnable, so `kai` never heads later かい conversions. There is no katakana input mode: Hiragana is the only lasting `InputMode`, Alphabet and Emoji last one composition (`ModeState`), and katakana is this conversion, so the next word is hiragana again
++  - `segment/split.rs` — Where the segment (文節) boundaries fall, engine-free: aligns a reading with its converted text (`align`: kana pins, dictionary words, unpinned runs, as a min-cost path) and cuts where hiragana gives way to a word (`split_segments`). Pure functions, unit-tested in place
++  - `segment/mod.rs` — What the engine does with segments: focus moves, resizing, per-segment candidate lists, the segmented preedit
+   - `chunk/split.rs` — Where the chunk boundaries fall, engine-free: every char is classified into a `Token`, and `group_chunks` walks them once, packing them into chunks under `ChunkLimits`. Pure functions, unit-tested in place
+   - `chunk/mod.rs` — What the engine does with the chunks: `chunked_auto_suggest`, the chunk-grid conversion, and the manual breaks
+   - `cache.rs` — LRU conversion cache keyed by the computation: (katakana reading, lctx, model role, beam width)
+@@ -210,6 +212,7 @@ The engine-internal `InputMode::Alphabet` (entered via Shift+letter on Linux/fci
+ - Single-kanji conversion is a rewriter (`SingleKanjiRewriter`, in `default_chain` after the symbol/number/emoji lookups and before the width/case variants): the whole reading as one kanji (たか → 高, 嵩, 鷹, …), exact match against the file's readings, so its rows are ordinary `CandidateSource::Rewriter` candidates near the tail of the mixed list and of the Ctrl+R view (behind the kana pair, ahead of the half-width katakana), with no source, cycle stop, or mode handling of their own. The data is `karukan-engine/data/single_kanji.yml`, one entry per kanji (`char`, `readings: [..]`, optional `description`): bootstrapped once by `scripts/single_kanji_porter.py` and hand-maintained since (the porter refuses to overwrite it), so there is no per-reading rank — for one reading the entries higher in the file come out first, and a kanji listed twice is merged. The note (`高の異体字`) is attached in `settle_candidates` (`single_kanji_description`), the funnel every list passes through — mixed, composing suggestions, source views — so the same kanji carries it from any source even though the dedup drops the rewriter row. Single kanji the user has committed before, under any reading, move up in order of use (`rank_by_use`, scores summed per surface by `LearningCache::surface_scores`), so 高 committed as こう heads the たか list; the ranking stays inside the single-kanji rows — `SingleKanjiRewriter` declares itself a catalog (`Rewriter::is_catalog`) and `RewriterChain::rewrite_ranked` ranks only such rewriters' rows — so ﾀｶ and the symbols keep the chain's order. Not ported: the noun-prefix insertion that needs segments and POS. User-facing doc: `docs/single-kanji.md`
+ - Learning cache records user-selected conversions and boosts them on subsequent conversions; candidate priority: Learning → User Dictionary (exact) → Model → System Dictionary (exact) → predictive dictionary matches (user, then system) → Fallback → Rewriter. `search_dictionaries` returns the two kinds apart (`DictionaryHits { exact, predictive }`) and only exact matches sit around the model: a predictive match is a longer word the user may not have meant, so with a user dictionary of several hundred thousand words けいざい would otherwise open on 経済移民 with 経済 pages away. Surfaces longer than `max_surface_chars` (default 50, `[learning]` in config.toml; both learning limits travel as `LearningConfig`) are not recorded. During conversion, Ctrl+Backspace or Ctrl+Delete (the Mac "delete" key is Backspace) removes the selected learning candidate from the history, mozc-style (`DeleteSelectedCandidate`): the removal clears the entry's whole prefix fan-out (`LearningCache::remove_suggestion`) so deduped twins under longer readings can't resurface, and the conversion is then rebuilt in place (mozc's cancel-and-reconvert, minus the window blink) so a surface that the model/dictionary/fallback also produce survives as an ordinary candidate. With a non-learning candidate selected the chord is consumed but does nothing (mozc's `DoNothing`); cancelling stays on plain Backspace/Escape; the chord exists only in the Conversion state (Composing keeps plain char editing). Deletability is derived from `Candidate::source` (`CandidateSource::is_deletable`, mozc's `USER_HISTORY_PREDICTION` analogue), and while a learning candidate is selected the aux text shows the mozc-style footer hint 「Ctrl+Backspaceで履歴から削除」
+ - Typing a printable character during Conversion refines instead of committing (deliberate mozc deviation, incremental-search style): the engine drops back to the untouched composition and feeds the keystroke, so the reading grows and the live suggestion rewrites in place; inside a narrowed source view the filter survives the keystroke (`refine_through_composing` re-enters the conversion with the same source; the intermediate composing render is discarded, so its auto-suggest inference is suppressed for that one call — the view runs its own lookup) and plain Backspace mirrors it by shrinking the reading in place (unfiltered Backspace still cancels back to the composition). Ctrl+digit (1-9) selects a candidate — bare digits refine like any other printable char, so typing numbers never conflicts with selection — Ctrl+J (`rebreak_conversion`) inserts a chunk break at the caret and rebuilds in place, narrowing what the beam covers while keeping the active source filter, and Enter commits
++- Segments (文節, `segment/`): a conversion starts as one segment over the whole reading — everything it was before — and `InputState::Conversion`'s `candidates`/`reading`/`filter` always describe the *focused* segment, with the others in `left`/`right` around it (a zipper), which is why every existing conversion path (navigation, source views, F6–F8, Ctrl+Backspace) works on the focused segment without knowing about segments. The arrow keys are mozc's: ←/→ (Ctrl+B/F) move the focus, wrapping; Home/End (Ctrl+A/E) jump; Shift+←/→ move the focused segment's right edge by one reading char. They used to drop back to editing; that is now Esc/Backspace only, except in Alphabet/Emoji mode, which hold one literal string (`segments_apply`). Splitting converts nothing: it cuts the *selected candidate's text* against that candidate's own reading (`segments` → `split_segments`; a predicted phrase reads longer than what was typed, and the learning entry it came from stores that full reading, so no format change is needed), so segments never change the screen, and a segment's own list is built when it is first focused (`put_segments` → `build_segment_list`, the cut text moved to its head). A conversion opens already split, first segment focused, whatever heads its list — model, history, dictionary (`split_on_entry`, at the end of `start_conversion`); it stays whole when the text is one word, when the reading offers a command (only the whole list carries it), and while a romaji tail is pending (the list is still predicting the word) — and on a conversion left whole, the arrow keys split it on request. There is no morphological analysis; the boundaries are found in the model's answer as a matching problem between the typed kana and the converted text (`align`, a DP over three kinds of step: a kana pinned to the same reading char at cost 0, a dictionary word — reading at this reading position, surface at this text position — at a small flat cost so the longest wins, and an unpinned run taking ≥1 reading chars at a cost high enough that a known word next to an unknown one is taken as a word, which is what settles the unknown one by elimination). A segment starts where hiragana gives way to kanji/katakana/alphanumerics, or after a clause mark, and only at a position the alignment pinned; the dictionary has no POS, so it sharpens the alignment and never decides a boundary, and a hiragana-only stretch stays one segment. A text that is not the reading's conversion stays whole: no alignment exists when the model rewrote a kana, and a dropped kana (わせだにだいがく → 早稲田大学, に absorbed into a neighbour) is caught when the dictionary reads that neighbour as a shorter stretch inside what it was given (`contradicts_dictionary`). A segment is converted like a live chunk with movable edges: its lctx is the editor context plus the text of the segments before it (`segment_ctx`), `chunk_breaks` (positions in the whole reading) are set aside for the call, and its reading is fixed, so no predictive learning/dictionary rows. Resizing rebuilds the focused segment from its new reading and reconverts everything after it top-1 on the chunk grid, then splits that again; segments before the focus stay. Commit concatenates every segment and records (`conversion_commit`) one `(reading, text)` pair per segment whose selection comes from a list built for that reading (`Segment::learned`): a row cut out of the whole conversion carries no reading, so a guessed pairing is never learned — plus the whole reading with the whole text, the pair an unsplit commit always taught, which is exact however the segments were cut (skipped when a segment holds a non-learnable row such as a date). Once split, a printable key commits and starts the next input instead of refining (there is no single reading left to refine), Ctrl+digit picks for the focused segment and moves on, Ctrl+J and F9/F10 are consumed (the keystrokes behind a stretch of the reading are not recorded). The preedit highlights the focused segment and puts the caret at its start so the candidate window follows; fcitx5 gets the range through `karukan_engine_get_preedit_focus_start/len`, which report nothing while the conversion is one segment so that case draws as before, and macOS passes it as the marked text's selection (plus `markedClauseSegment`), since many clients draw every underline alike. A terminal shows none of that, so the aux line, which the IME draws itself, spells the focus out (`segment_outline`: 「今日は[医者に]行く いしゃに 文節2/3」, neighbours only, `…` beyond). The character classes the split rules read are `Script` (`segment/split.rs`). User-facing doc: `docs/segments.md`
+ - Source views query their own source: learning and dictionary use the live buffer's base reading + romaji tail so mid-word consonants narrow predictively — the tail constraint applies to learning predictions too, so a stale exact match can never swallow the tail on commit; the model and rewriter views use the state's settled reading (the exact text Enter commits)
+ - Model candidates — Space's mixed list and the AI view share the same split conversion (`model_candidates`) — beam only a span: the trailing chunks on the live-conversion grid fitting `beam_chars` (`beam_span_start` → `trailing_chunks_start` walks `group_chunks`' own output backwards, so it always lands on a boundary; a chunk with no Japanese and a manual break each wall the span, keeping digits out of the model and the frozen text frozen; cutting anywhere else would leave a prefix live conversion never converted, costing an extra inference and showing a seam the user never saw). Everything before the span converts top-1 on the grid, so the prefix is exactly the chunks typing already cached. Cost stays bounded and beam-width alternatives survive however long the reading grows; the adaptive latency downgrade (main model over `max_latency_ms`) lands on `LightModelBeam`, so a slow main model costs quality but never the candidate count. An empty model list means the model produced nothing; a candidate equal to the reading is a real answer (a kana-only word like きゃりーぱみゅぱみゅ converts to itself) and rides like any other
+ - The model list is headed by the whole-reading top-1 on the live-conversion chunk grid — the exact text live typing displays — and it costs no extra pass: the span is the last chunk, so its `ParallelBeam` main-greedy half *is* what the grid would compute for that chunk, and `prefix + that greedy` is the head. Running it as the beam's main half computes the head and the alternatives in parallel rather than one conversion before the other. The head is normally a pure cache replay, since the cache is keyed by computation and main greedy runs at most once per (reading, lctx) however live typing, Space, and the AI view interleave. A light-model request is additionally served by the main model's entry for the same reading and beam width when one exists (never the reverse — that would downgrade quality), so a latency downgrade doesn't re-infer what the main model already converted. The adaptive gate is fed the main model's own elapsed time — ParallelBeam times its main half separately, and a cache-served half reports no measurement — so an expensive one-shot beam can no longer spuriously downgrade the rest of the word
+diff --git a/README.md b/README.md
+index 5cd33c4..98a2509 100644
+--- a/README.md
++++ b/README.md
+@@ -61,6 +61,7 @@ IME本体(コアエンジン + 各プラットフォームのフロントエン
+ - [辞書](docs/dictionary.md) — システム辞書のインストール、ユーザー辞書、候補の優先順位
+ - [ユーザー辞書](docs/user-dictionary.md) — 対応形式（Mozc/Google IME TSV・バイナリ）と登録方法
+ - [変換ペルソナ](docs/persona.md) — よく書く文章と関連のあるキーワードを書いて、変換をそれに寄せる方法
++- [文節](docs/segments.md) — 変換中に文節ごとに候補を選び直す・区切りを動かす方法と、文節の求め方
+ - [Chunk](docs/chunking.md) — 変換が Chunk に区切られる場所と、自分で区切って表示を固定する方法
+ - [記号・半角全角](docs/symbols.md) — 句読点や括弧の種類、記号・数字・英字の幅、スペースの設定
+ - [単漢字変換](docs/single-kanji.md) — 読みを漢字1文字ずつに変換する候補と、そのデータの編集方法
+diff --git a/docs/key-bindings.md b/docs/key-bindings.md
+index 53d11db..8e9b6ea 100644
+--- a/docs/key-bindings.md
++++ b/docs/key-bindings.md
+@@ -17,7 +17,7 @@ Karukan のキーバインド一覧です。共通キーバインドは Linux (f
+ | Home / End | カーソルを先頭 / 末尾に移動 |
+ | Ctrl+B / Ctrl+F | カーソル移動（Emacs風 ← →） |
+ | Ctrl+A / Ctrl+E | カーソルを先頭 / 末尾に移動（Emacs風） |
+-| Ctrl+1〜9 | 表示中の候補を番号で選択・確定 |
++| Ctrl+1〜9 | 表示中の候補を番号で選択・確定（文節に分かれているときは、選んで次の文節へ進む） |
+ | Ctrl+J | カーソル位置までの変換結果を固定する（続きを入力しても左側が変化しなくなる。[詳細](chunking.md)） |
+ | Ctrl+K | 入力全体を全角カタカナに変換（F7 と同じ） |
+ | Ctrl+I | 変換を開始して🤖AI候補のビューを直接開く |
+@@ -40,7 +40,7 @@ Karukan のキーバインド一覧です。共通キーバインドは Linux (f
+ | ↑ / Shift+Space / Shift+Tab / Ctrl+P | 前の候補 |
+ | PageDown / PageUp | 候補ページの移動 |
+ | Ctrl+1〜9 | 表示中の候補を番号で選択・確定 |
+-| Enter / Ctrl+M | 選択中の候補を確定 |
++| Enter / Ctrl+M | 選択中の候補を確定（文節に分かれているときは全文節をまとめて確定） |
+ | Escape | 変換をキャンセル（ひらがなに戻る） |
+ | Ctrl+Backspace / Ctrl+Delete | 選択中の学習候補を履歴から削除 |
+ | Ctrl+J | カーソル位置で区切り、別候補が出る範囲を狭める（絞り込み中も表示は維持。[詳細](chunking.md)） |
+@@ -49,7 +49,9 @@ Karukan のキーバインド一覧です。共通キーバインドは Linux (f
+ | Ctrl+T / Ctrl+R （次 / 前） | 候補をソース別に絞り込み（📝学習→📚辞書→🤖AI→🔄記号変換をローテーション。📚はユーザー辞書とシステム辞書の両方で、ユーザー辞書が先。🔄は先頭に📅日付・時刻（きょう等の登録フレーズのみ、[詳細](date.md)）、[単漢字](single-kanji.md)の後ろに素のひらがな/カタカナも並ぶ。全体に戻るには Esc→Space） |
+ | 文字キー・数字 | 確定せず読みを伸ばして変換をやり直す（インクリメンタルに候補が更新される。ソース絞り込み中はフィルタを維持したままビュー内で候補が絞られ、補助テキストに入力中の読みが表示される） |
+ | Backspace / Ctrl+H | 変換をキャンセルして入力編集に戻る（Escapeと同様）。ソース絞り込み中は読みを1文字縮めてビューに留まり、候補が広がる |
+-| ← → / Home / End / Ctrl+A・B・E・F | 変換を解いて入力編集に戻り、カーソル移動（ライブ変換中のカーソル移動と同じ挙動。ソース絞り込みも解除される） |
++| ← → / Ctrl+B・F | 注目する文節を移動（最初に押したときに変換結果が文節に分かれる。[詳細](segments.md)） |
++| Home / End / Ctrl+A・E | 最初 / 最後の文節に移動 |
++| Shift+← / Shift+→ | 注目中の文節を1文字縮める / 伸ばす |
+ 
+ ## モード切り替え
+ 
+diff --git a/docs/segments.md b/docs/segments.md
+new file mode 100644
+index 0000000..a10a09c
+--- /dev/null
++++ b/docs/segments.md
+@@ -0,0 +1,133 @@
++# 文節
++
++変換中に、文を文節ごとに直せます。変換結果の一部だけが違うとき、全体を打ち直さずに、その文節に移動して候補を選び直したり、文節の区切りを動かしたりできます。
++
++```
++きょうはいしゃにいく
++  Space  →  [今日は]医者に行く      （文節に分かれ、最初の文節に注目）
++  →      →  今日は[医者に]行く      （2番目に注目）
++  Space  →  今日は[慰謝に]行く      （注目中の文節だけ次の候補へ）
++  Enter  →  確定
++```
++
++## キー
++
++| キー | 動作 |
++|------|------|
++| ← / → （Ctrl+B / Ctrl+F） | 注目する文節を移動。端では反対側の端に回る |
++| Home / End （Ctrl+A / Ctrl+E） | 最初 / 最後の文節に移動 |
++| Shift+← / Shift+→ | 注目中の文節を1文字縮める / 伸ばす |
++| Space / ↓ / ↑ など | 注目中の文節の候補を選ぶ |
++| Ctrl+1〜9 | 注目中の文節の候補を番号で選び、次の文節へ進む |
++| F6〜F8 / Ctrl+K | 注目中の文節だけをひらがな / カタカナ / 半角カタカナにする |
++| Ctrl+T / Ctrl+R / Ctrl+I | 注目中の文節の候補をソース別に絞り込む |
++| Enter | すべての文節をまとめて確定 |
++| Escape / Backspace | 変換をやめて入力編集に戻る |
++| 文字キー | 表示中の内容を確定して、次の入力を始める |
++
++Space を押すと、変換結果が文節に分かれて最初の文節に注目した状態で開きます。先頭の候補がAIの変換でも、学習履歴や辞書の語句でも同じです。表示される文字列は分ける前と変わらないので、そのまま Enter を押せば従来どおり全体が確定します。候補一覧は注目中の文節のものです。
++
++1語だけの変換（きょう → 今日）は分かれず、これまでと同じ全体の候補一覧になります。次の場合も全体のまま開きます。
++
++- 入力途中のローマ字が残っている（わせd）: まだ語を打っている途中で、候補一覧がその続きを予測しているため
++- 設定を切り替える読み（でばっぐもーど）: 切り替えの候補は全体の一覧にだけ出るため
++
++### どの文節に注目しているか
++
++注目中の文節は、入力中の文字列の上では太い下線（macOS では選択範囲としても）で示します。ただしターミナルなど、下線を描き分けないアプリでは見分けがつきません。そのため候補ウィンドウの補助行にも、区切りと注目位置を出します。
++
++```
++今日は[医者に]行く いしゃに 文節2/3
++```
++
++`[ ]` が注目中の文節、その後ろが文節の読みと位置です。文が長いときは両隣の文節だけを出し、それより先は `…` で省略します。
++
++変換を解いて入力編集に戻るには Escape か Backspace を使います（以前は ← → でも戻りましたが、文節の移動に変わりました）。英字の直接入力と絵文字入力には文節がないので、そこでは ← → は従来どおり編集に戻ります。
++
++## 文節の伸縮
++
++Shift+← / Shift+→ は、注目中の文節の右端を読み1文字ぶん動かします。
++
++```
++[今日は]医者に行く
++  Shift+←  →  [今日]歯医者に行く
++```
++
++- 注目中の文節は、新しい読みから変換し直されます
++- その後ろは、まとめて変換し直してから文節に分け直されます。前の文節が変わると続きの読まれ方も変わるためです
++- 注目中の文節より前は、そのまま残ります
++
++## 学習
++
++文節に分かれた変換を確定すると、2種類が学習されます。
++
++- **文全体**: 「全体の読み → 確定した文字列」。これまでの確定と同じです。文節をどう切ったかに関係なく、読みを全部つなげれば打った読み、表記を全部つなげれば確定した文字列なので、この対は常に正確です（`max_surface_chars` を超える長い文は従来どおり記録されません）
++- **文節ごと**: 「文節の読み → 選んだ表記」。注目して候補一覧を出した文節だけが対象です。次に同じ語が別の文で出たときに効きます
++
++一度も注目しなかった文節は、文節単位では学習されません。全体の変換結果から切り出しただけで、読みとの対応が推測だからです。
++
++学習データの形式は変わりません。エントリはもともと「読み全体 → 表記」で保存されていて、途中まで打って予測で出た学習候補も、そのエントリ自身の読み全体を持っています。文節に分けるときは、その読みと表記を対応付けます。
++
++## 文節の求め方
++
++karukan は形態素解析をしません。モデルは読みを受け取って変換結果を返すだけで、どの部分がどの読みから来たかは教えてくれません。そこで、**入力したかなと変換結果の文字列を対応付ける問題**として文節を求めます。
++
++### 1. かなと変換結果を対応付ける
++
++変換結果のかなは、読みの同じ文字がそのまま出てきたものです。それを手がかりに、間にある漢字の読みが決まります。
++
++```
++読み      き ょ う は い し ゃ に い く
++変換結果  今日    は 医者    に 行 く
++          ~~~~~~  ^  ~~~~~~  ^  ~~ ^
++          きょう  は いしゃ  に い  く
++```
++
++対応付けは、次の3種類の対応を組み合わせた最小コストの経路として求めます（動的計画法）。
++
++| 対応 | コスト | 内容 |
++|------|--------|------|
++| かな | 0 | 変換結果のかな1文字 ↔ 読みの同じ1文字（カタカナはひらがなに、全角英数は半角に揃えて比べる） |
++| 辞書の語 | 小 | 読みのその位置から始まる辞書の語で、表記が変換結果の同じ位置にあるもの |
++| それ以外 | 大 | かなでも辞書の語でもない文字の並び ↔ 読みの1文字以上 |
++
++- **辞書の最長一致**: 辞書の語は1語ごとに小さなコストがかかるので、同じ範囲なら短い語2つより長い語1つが選ばれます
++- **消去法**: 辞書にない語は「それ以外」として残りの読みを引き受けます。両隣が辞書やかなで決まれば、間に残った読みがその語の読みです
++- **かなだけでは決まらないとき**: 「はははいしゃです → 母は医者です」は、かなだけでは 母 が「は」か「はは」か決まりません。辞書に 母（はは）があればそちらに決まり、なければ「漢字1文字につき、かな2文字前後」に近いほうを選びます
++
++システム辞書とユーザー辞書の両方を使います。
++
++### 2. 対応付けに失敗したら分けない
++
++変換結果が読みの変換として成り立っていないときは、全体をひとつの文節のままにします。間違った対応のまま分けるより安全だからです。
++
++- **かなが合わない**: モデルがかなを書き換えた場合（こんにちわ → こんにちは）は、対応付けそのものができません
++- **読みを落とした**: 「わせだにだいがく → 早稲田大学」のようにモデルが読みの一部を落とすと、余った「に」は隣の漢字の読みに吸われてしまい、対応付け自体は成立します。そこで辞書と照合します。大学 は辞書では「だいがく」なのに「にだいがく」が割り当たった、という食い違いがあれば失敗とみなします
++- **長すぎる**: 200文字を超える読みは対応付けを行いません
++
++辞書にない語で起きた読み落としは検出できません。その場合は余ったかなが隣の文節の読みに入りますが、その文節に注目すると補助テキストに読みが出るので、ずれていることは見て分かります。
++
++### 3. 切れ目を決める
++
++対応が付いたら、変換結果の字種で切れ目を決めます。
++
++- **ひらがなの後に、漢字・カタカナ・英数字が始まるところ**で切る。助詞や送り仮名は前の語に付くので、「語＋それに続くひらがな」が1文節になります（今日は｜医者に｜行く）
++- **句読点の後**で切る（おい、｜お前だよ）
++- 「お茶」「ご飯」の お・ご は切り離さない
++
++切れ目になれるのは、読み側の位置が決まっている場所だけです。辞書の語の途中や、ひとかたまりで読みを引き受けた漢字の並びの途中では切りません。
++
++辞書には品詞がないので、切れ目は辞書では決めていません。そのため、ひらがなだけが続く部分（これはここにある）は1文節になります。そこは Shift+← で区切ってください。
++
++### 4. 文節ごとに変換する
++
++分けた直後の各文節の表記は、全体の変換結果から切り出したものです。分けるために変換し直すことはないので、分かれても表示は変わりません。
++
++文節に初めて注目したとき、その文節の読みだけで候補一覧を作ります。左文脈は、エディタの文脈にそれより前の文節の表記を足したものです。ライブ変換が Chunk ごとに変換するのと同じ仕組みで、区切りを自分で動かせる点が違います。切り出した表記が一覧の先頭に来るので、注目しただけで表示が変わることはありません。
++
++文節の読みは固定なので、文節の候補には、読みがそれより長い語（予測変換の候補）は出ません。
++
++## 制限
++
++- 文節に分かれている間は、F9 / F10（英数への変換）は使えません。その範囲を打ったキーを記録していないためです
++- 文節に分かれている間は、Ctrl+J（Chunk の区切り）は使えません
+diff --git a/karukan-im/core/src/core/engine/conversion.rs b/karukan-im/core/src/core/engine/conversion.rs
+index cef70d7..8f80543 100644
+--- a/karukan-im/core/src/core/engine/conversion.rs
++++ b/karukan-im/core/src/core/engine/conversion.rs
+@@ -154,7 +154,9 @@ impl InputMethodEngine {
+         }
+ 
+         let candidate_list = self.to_conversion_candidate_list(candidates, &reading);
+-        self.enter_conversion_state(&reading, candidate_list)
++        let result = self.enter_conversion_state(&reading, candidate_list);
++        // A sentence opens already split, its first segment focused.
++        self.split_on_entry().unwrap_or(result)
+     }
+ 
+     /// Map builder output to the public [`CandidateList`] shown in the
+@@ -865,8 +867,12 @@ impl InputMethodEngine {
+     }
+ 
+     /// What committing the conversion types, and the `(reading, text)`
+-    /// pairs it teaches: every segment's text in order, and one pair per
+-    /// segment whose text was chosen from a list built for its reading.
++    /// pairs it teaches: every segment's text in order; one pair per
++    /// segment whose text was chosen from a list built for its reading;
++    /// and, when the conversion was split, the whole reading with the
++    /// whole text — the pair an unsplit commit has always taught, which is
++    /// right however the segments were cut, since the readings add up to
++    /// what was typed and the texts to what was committed.
+     pub(super) fn conversion_commit(&self) -> Option<(String, Vec<(String, String)>)> {
+         let (focused, reading) = self.selected_conversion_info()?;
+         let (left, right) = self.state.neighbours();
+@@ -876,6 +882,26 @@ impl InputMethodEngine {
+         learned.extend(reading.map(|reading| (reading, focused)));
+         text.extend(right.iter().map(Segment::text));
+         learned.extend(right.iter().filter_map(Segment::learned));
++
++        if self.state.is_segmented() {
++            // Not when a segment holds something that must not be learned
++            // (a date is stale tomorrow): the sentence would carry it.
++            let learnable = |list: &CandidateList| {
++                list.selected()
++                    .is_none_or(|c| c.source.is_none_or(|s| s.is_learnable()))
++            };
++            let all_learnable = self.state.candidates().is_some_and(learnable)
++                && left.iter().chain(right).all(|s| learnable(&s.candidates));
++            if all_learnable {
++                let whole: String = left
++                    .iter()
++                    .map(|s| s.reading.as_str())
++                    .chain(self.state.reading())
++                    .chain(right.iter().map(|s| s.reading.as_str()))
++                    .collect();
++                learned.push((whole, text.clone()));
++            }
++        }
+         Some((text, learned))
+     }
+ 
+diff --git a/karukan-im/core/src/core/engine/display.rs b/karukan-im/core/src/core/engine/display.rs
+index 106d9b0..c4276ed 100644
+--- a/karukan-im/core/src/core/engine/display.rs
++++ b/karukan-im/core/src/core/engine/display.rs
+@@ -233,7 +233,8 @@ impl InputMethodEngine {
+         if self.state.is_segmented() {
+             let (left, right) = self.state.neighbours();
+             return format!(
+-                "{shown} 文節{}/{}",
++                "{} {shown} 文節{}/{}",
++                self.segment_outline(),
+                 left.len() + 1,
+                 left.len() + 1 + right.len()
+             );
+diff --git a/karukan-im/core/src/core/engine/segment/mod.rs b/karukan-im/core/src/core/engine/segment/mod.rs
+index 314158b..9d51726 100644
+--- a/karukan-im/core/src/core/engine/segment/mod.rs
++++ b/karukan-im/core/src/core/engine/segment/mod.rs
+@@ -38,8 +38,34 @@ impl InputMethodEngine {
+         self.mode.current() == InputMode::Hiragana
+     }
+ 
++    /// Split a conversion that has just opened: whatever heads its list —
++    /// the model's answer, a phrase from the history or a dictionary — is
++    /// shown in segments from the start, the first one focused, so the
++    /// user never has to ask for them. `None` when it does not come apart
++    /// (one word) and the conversion is left as it was.
++    pub(super) fn split_on_entry(&mut self) -> Option<EngineResult> {
++        // Two lists are the whole reading's and nothing else's: one
++        // offering a setting (でばっぐもーど), which only the unsplit list
++        // carries, and one still narrowed by a romaji tail (わせd), where
++        // the word is not finished and the list is predicting it.
++        let whole_only = self
++            .state
++            .reading()
++            .is_some_and(|reading| self.command_candidate(reading).is_some())
++            || !self.input_buf.pending().is_empty();
++        if !self.segments_apply() || whole_only {
++            return None;
++        }
++        let (segments, focus) = self.segments();
++        if segments.len() < 2 {
++            return None;
++        }
++        self.put_segments(segments, focus);
++        Some(self.render_conversion())
++    }
++
+     /// ←/→/Home/End: move the focus to another segment, wrapping at the
+-    /// ends. The first press on a fresh conversion is what splits it.
++    /// ends. On a conversion still whole, the press is what splits it.
+     pub(super) fn focus_segment(&mut self, to: Focus) -> EngineResult {
+         let (segments, focus) = self.segments();
+         let last = segments.len() - 1;
+@@ -214,10 +240,15 @@ impl InputMethodEngine {
+             return (segments.collect(), left.len());
+         }
+ 
++        // A row carries the reading it converts: a phrase predicted from
++        // what was typed reads longer than that, and is cut against its
++        // own reading.
+         let pieces = match candidates.selected() {
+-            Some(c) if self.splits(c, reading) => {
+-                split_segments(reading, &c.text, &self.word_lookup(&c.text))
+-            }
++            Some(c) if self.splits(c) => split_segments(
++                c.reading.as_deref().unwrap_or(reading),
++                &c.text,
++                &self.word_lookup(&c.text),
++            ),
+             _ => Vec::new(),
+         };
+         if pieces.len() < 2 {
+@@ -226,22 +257,21 @@ impl InputMethodEngine {
+         (pieces.into_iter().map(Segment::from).collect(), 0)
+     }
+ 
+-    /// Whether the selected row is `reading` converted, and so can be cut
+-    /// against it: not a longer word predicted from it, and not a row whose
+-    /// text was never the reading's (a command, a date, the keystrokes).
+-    fn splits(&self, selected: &Candidate, reading: &str) -> bool {
+-        selected.reading.as_deref().is_none_or(|r| r == reading)
+-            && matches!(
+-                selected.source,
+-                None | Some(
+-                    CandidateSource::Model
+-                        | CandidateSource::Learning
+-                        | CandidateSource::UserDictionary
+-                        | CandidateSource::Dictionary
+-                        | CandidateSource::Fallback
+-                        | CandidateSource::Rewriter
+-                )
++    /// Whether the selected row is its reading converted, and so can be
++    /// cut against it: not a row whose text was never the reading's (a
++    /// command, a date, the keystrokes).
++    fn splits(&self, selected: &Candidate) -> bool {
++        matches!(
++            selected.source,
++            None | Some(
++                CandidateSource::Model
++                    | CandidateSource::Learning
++                    | CandidateSource::UserDictionary
++                    | CandidateSource::Dictionary
++                    | CandidateSource::Fallback
++                    | CandidateSource::Rewriter
+             )
++        )
+     }
+ 
+     /// Install `segments` with the one at `focus` focused, building its
+@@ -318,6 +348,27 @@ impl InputMethodEngine {
+         self.lctx_for(&self.truncate_context_for_api(), &before)
+     }
+ 
++    /// The segments as one line with the focused one bracketed, for the
++    /// aux line: 「今日は[医者に]行く」. The preedit marks the focus with
++    /// its underline, which not every application draws (a terminal shows
++    /// all of it alike); this line is drawn by the IME itself. Only the
++    /// neighbours on either side are spelled out, so a long sentence does
++    /// not widen the window.
++    pub(super) fn segment_outline(&self) -> String {
++        let (left, right) = self.state.neighbours();
++        let before = match left {
++            [] => String::new(),
++            [only] => only.text().to_string(),
++            [.., last] => format!("…{}", last.text()),
++        };
++        let after = match right {
++            [] => String::new(),
++            [only] => only.text().to_string(),
++            [first, ..] => format!("{}…", first.text()),
++        };
++        format!("{before}[{}]{after}", self.conversion_preedit_focused())
++    }
++
+     /// The focused segment's text.
+     fn conversion_preedit_focused(&self) -> &str {
+         self.state
+diff --git a/karukan-im/core/src/core/engine/segment/split.rs b/karukan-im/core/src/core/engine/segment/split.rs
+index f8e2774..dcc4e34 100644
+--- a/karukan-im/core/src/core/engine/segment/split.rs
++++ b/karukan-im/core/src/core/engine/segment/split.rs
+@@ -56,24 +56,54 @@ fn run_cost(text_len: usize, reading_len: usize) -> usize {
+     10 + 4 * text_len + reading_len.abs_diff(text_len * 2)
+ }
+ 
+-fn is_hiragana(c: char) -> bool {
+-    matches!(c, '\u{3041}'..='\u{309F}')
++/// What kind of character a text char is, as far as segments care.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum Script {
++    Hiragana,
++    Katakana,
++    /// `ー`: written in either kana, and never the start of a word.
++    ProlongedMark,
++    Kanji,
++    /// Latin letters and digits, either width.
++    Alphanumeric,
++    /// Marks that close a clause: the text after one starts a new segment.
++    ClauseMark,
++    Other,
+ }
+ 
+-fn is_katakana(c: char) -> bool {
+-    matches!(c, '\u{30A1}'..='\u{30FA}' | '\u{30FC}'..='\u{30FF}')
+-}
++impl Script {
++    fn of(c: char) -> Self {
++        match c {
++            'ー' => Self::ProlongedMark,
++            '\u{3041}'..='\u{309F}' => Self::Hiragana,
++            '\u{30A1}'..='\u{30FA}' | '\u{30FD}'..='\u{30FF}' => Self::Katakana,
++            '\u{3400}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '々' | '〆' => Self::Kanji,
++            '、' | '。' | '，' | '．' | '！' | '？' | ',' | '.' | '!' | '?' | '､' | '｡' => {
++                Self::ClauseMark
++            }
++            c if c.is_alphanumeric() => Self::Alphanumeric,
++            _ => Self::Other,
++        }
++    }
+ 
+-fn is_kanji(c: char) -> bool {
+-    matches!(c, '\u{3400}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '々' | '〆' | 'ヶ')
++    /// Whether the char can only be itself in the reading. Kana must be:
++    /// the model writes the reading's kana back as they are. Anything
++    /// else that is not kanji (a digit, a mark) may be itself or may be
++    /// what kana were converted to (いち → 1), so it pins when it matches
++    /// and floats otherwise.
++    fn must_pin(self) -> bool {
++        matches!(self, Self::Hiragana | Self::Katakana | Self::ProlongedMark)
++    }
++
++    /// Whether a word can begin with the char: what follows hiragana as
++    /// the next word rather than as more of the same one.
++    fn starts_word(self) -> bool {
++        matches!(self, Self::Kanji | Self::Katakana | Self::Alphanumeric)
++    }
+ }
+ 
+-/// Marks that close a clause: the text after one starts a new segment.
+-fn is_clause_mark(c: char) -> bool {
+-    matches!(
+-        c,
+-        '、' | '。' | '，' | '．' | '！' | '？' | ',' | '.' | '!' | '?' | '､' | '｡'
+-    )
++fn must_pin(c: char) -> bool {
++    Script::of(c).must_pin()
+ }
+ 
+ /// `c` as the reading would spell it, for comparing: katakana as hiragana,
+@@ -87,14 +117,6 @@ fn fold(c: char) -> char {
+     }
+ }
+ 
+-/// Whether a text char can only be itself in the reading. Kana must be:
+-/// the model writes the reading's kana back as they are. Anything else that
+-/// is not kanji (a digit, a mark) may be itself or may be what kana were
+-/// converted to (いち → 1), so it pins when it matches and floats otherwise.
+-fn must_pin(c: char) -> bool {
+-    is_hiragana(c) || is_katakana(c)
+-}
+-
+ /// For every text position, the reading position it lines up with — `None`
+ /// inside an unpinned run, where no single position exists. `None` overall
+ /// when the text cannot be the reading's conversion at all (the model
+@@ -205,18 +227,15 @@ fn contradicts_dictionary(
+ /// Whether a segment starts at `text[i]`, given what the segment before it
+ /// holds so far.
+ fn starts_segment(text: &[char], i: usize, current: &[char]) -> bool {
+-    let (prev, c) = (text[i - 1], text[i]);
+-    if is_clause_mark(c) {
+-        return false;
++    match (Script::of(text[i - 1]), Script::of(text[i])) {
++        (_, Script::ClauseMark) => false,
++        (Script::ClauseMark, _) => true,
++        // A word begins where hiragana gives way to something that is not:
++        // the particle or inflection before it has ended. 「お茶」「ご飯」
++        // keep their prefix.
++        (Script::Hiragana, next) => next.starts_word() && !matches!(current, ['お'] | ['ご']),
++        _ => false,
+     }
+-    if is_clause_mark(prev) {
+-        return true;
+-    }
+-    // A word begins where hiragana gives way to something that is not: the
+-    // particle or inflection before it has ended. 「お茶」「ご飯」 keep their
+-    // prefix.
+-    let starts_word = is_kanji(c) || is_katakana(c) || c.is_alphanumeric() && !is_hiragana(c);
+-    starts_word && is_hiragana(prev) && !matches!(current, ['お'] | ['ご'])
+ }
+ 
+ /// Split `text`, the conversion of `reading`, into segments. Always at
+@@ -367,6 +386,16 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn a_prolonged_mark_never_starts_a_segment() {
++        // Kana typed and left as kana: ー belongs to what it lengthens.
++        assert_eq!(
++            split("でばっぐもーど", "でばっぐもーど"),
++            "でばっぐもーど=でばっぐもーど"
++        );
++        assert_eq!(split("らーめん", "らーめん"), "らーめん=らーめん");
++    }
++
+     #[test]
+     fn clause_marks_close_a_segment() {
+         assert_eq!(
+diff --git a/karukan-im/core/src/core/engine/tests/conversion.rs b/karukan-im/core/src/core/engine/tests/conversion.rs
+index 27d3a12..4402eec 100644
+--- a/karukan-im/core/src/core/engine/tests/conversion.rs
++++ b/karukan-im/core/src/core/engine/tests/conversion.rs
+@@ -213,30 +213,32 @@ fn test_emoji_digit_selection_does_not_pollute_learning() {
+ }
+ 
+ #[test]
+-fn test_arrow_in_conversion_returns_to_composing_and_moves_caret() {
+-    // Matching live conversion: a caret key dissolves the conversion and
+-    // moves the caret in the raw composition.
++fn test_arrow_in_conversion_of_one_segment_stays_put() {
++    // The arrow keys move between segments. A conversion that is one
++    // segment has nowhere to go: the key is consumed and nothing changes
++    // (Esc or Backspace is the way back to editing).
+     let mut engine = InputMethodEngine::new();
+     for ch in "kyou".chars() {
+         engine.process_key(&press(ch));
+     }
+-    assert_eq!(engine.input_buf.cursor(), 3); // き ょ う
+     engine.process_key(&press_key(Keysym::SPACE));
+     assert!(matches!(engine.state(), InputState::Conversion { .. }));
+ 
+-    let result = engine.process_key(&press_key(Keysym::LEFT));
+-    assert!(result.consumed);
+-    assert!(matches!(engine.state(), InputState::Composing { .. }));
+-    assert_eq!(engine.input_buf.cursor(), 2, "caret must move left");
+-
+-    engine.process_key(&press_key(Keysym::END));
+-    assert_eq!(engine.input_buf.cursor(), 3);
++    for key in [Keysym::LEFT, Keysym::RIGHT, Keysym::HOME, Keysym::END] {
++        let result = engine.process_key(&press_key(key));
++        assert!(result.consumed);
++        assert!(matches!(engine.state(), InputState::Conversion { .. }));
++    }
++    for key in [Keysym::KEY_A, Keysym::KEY_B, Keysym::KEY_E, Keysym::KEY_F] {
++        let result = engine.process_key(&press_ctrl(key));
++        assert!(result.consumed);
++        assert!(matches!(engine.state(), InputState::Conversion { .. }));
++    }
++    assert_eq!(engine.input_buf.cursor(), 3, "the composition is untouched");
+ }
+ 
+ #[test]
+-fn test_arrow_in_source_view_dissolves_the_filter() {
+-    // From the Ctrl+I model view: the caret key exits to editing and the
+-    // filter dies with the conversion state.
++fn test_arrow_in_source_view_keeps_the_filter() {
+     let mut engine = InputMethodEngine::new();
+     for ch in "kyou".chars() {
+         engine.process_key(&press(ch));
+@@ -246,24 +248,23 @@ fn test_arrow_in_source_view_dissolves_the_filter() {
+ 
+     let result = engine.process_key(&press_key(Keysym::LEFT));
+     assert!(result.consumed);
+-    assert!(matches!(engine.state(), InputState::Composing { .. }));
+-    assert_eq!(engine.input_buf.cursor(), 2);
+-    assert!(engine.state().filter().is_none());
++    assert_eq!(engine.state().filter(), Some(CandidateSource::Model));
+ }
+ 
+ #[test]
+-fn test_ctrl_b_in_conversion_moves_caret_like_left() {
++fn test_arrow_in_direct_input_conversion_returns_to_editing() {
++    // Direct input holds one literal string: there are no segments, and
++    // the caret keys drop back to editing it as they always have.
+     let mut engine = InputMethodEngine::new();
+-    for ch in "kyou".chars() {
+-        engine.process_key(&press(ch));
+-    }
+-    engine.process_key(&press_key(Keysym::SPACE));
++    engine.process_key(&press_shift('A'));
++    engine.process_key(&press('b'));
++    engine.process_key(&press_key(Keysym::DOWN));
+     assert!(matches!(engine.state(), InputState::Conversion { .. }));
+ 
+-    let result = engine.process_key(&press_ctrl(Keysym::KEY_B));
++    let result = engine.process_key(&press_key(Keysym::LEFT));
+     assert!(result.consumed);
+     assert!(matches!(engine.state(), InputState::Composing { .. }));
+-    assert_eq!(engine.input_buf.cursor(), 2);
++    assert_eq!(engine.input_buf.cursor(), 1);
+ }
+ 
+ #[test]
+diff --git a/karukan-im/core/src/core/engine/tests/mod.rs b/karukan-im/core/src/core/engine/tests/mod.rs
+index afcbedc..29a40cf 100644
+--- a/karukan-im/core/src/core/engine/tests/mod.rs
++++ b/karukan-im/core/src/core/engine/tests/mod.rs
+@@ -25,6 +25,7 @@ mod pending_romaji;
+ mod persona;
+ mod predictive;
+ mod rewriter;
++mod segment;
+ mod single_kanji;
+ mod source_filter;
+ mod strategy;
+diff --git a/karukan-im/core/src/core/engine/tests/segment.rs b/karukan-im/core/src/core/engine/tests/segment.rs
+new file mode 100644
+index 0000000..3e10468
+--- /dev/null
++++ b/karukan-im/core/src/core/engine/tests/segment.rs
+@@ -0,0 +1,335 @@
++//! Segments (文節): splitting a conversion, moving the focus, resizing,
++//! and what committing types and teaches.
++
++use super::*;
++use crate::core::preedit::AttributeType;
++
++/// きょうはいしゃにいく typed and converted to 今日は医者に行く, the model
++/// stood in for by the conversion cache.
++fn converted_sentence() -> InputMethodEngine {
++    let mut engine = engine_with_learned("__none__", "__none__");
++    seed_model_cache(
++        &mut engine,
++        "キョウハイシャニイク",
++        "",
++        &["今日は医者に行く"],
++    );
++    // What the model gives for each segment alone, after the ones before.
++    seed_model_cache(&mut engine, "キョウハ", "", &["今日は"]);
++    seed_model_cache(&mut engine, "イシャニ", "今日は", &["医者に", "慰謝に"]);
++    seed_model_cache(&mut engine, "イク", "今日は医者に", &["行く", "逝く"]);
++    type_keys(&mut engine, "kyouhaishaniiku");
++    engine.process_key(&press_key(Keysym::SPACE));
++    assert_eq!(preedit_text(&engine), "今日は医者に行く");
++    engine
++}
++
++fn preedit_text(engine: &InputMethodEngine) -> String {
++    engine.preedit().unwrap().text().to_string()
++}
++
++/// The highlighted part of the preedit: the focused segment.
++fn focused_text(engine: &InputMethodEngine) -> String {
++    let preedit = engine.preedit().unwrap();
++    let highlight = preedit
++        .attributes()
++        .iter()
++        .find(|a| a.attr_type == AttributeType::Highlight)
++        .expect("a focused segment");
++    preedit
++        .text()
++        .chars()
++        .skip(highlight.start)
++        .take(highlight.end - highlight.start)
++        .collect()
++}
++
++fn candidate_texts(engine: &InputMethodEngine) -> Vec<String> {
++    engine
++        .candidates()
++        .unwrap()
++        .candidates()
++        .iter()
++        .map(|c| c.text.clone())
++        .collect()
++}
++
++fn committed(result: &EngineResult) -> Option<String> {
++    result.actions.iter().find_map(|a| match a {
++        EngineAction::Commit(text) => Some(text.clone()),
++        _ => None,
++    })
++}
++
++fn learned(engine: &InputMethodEngine, reading: &str) -> Vec<String> {
++    let cache = engine.learning.as_ref().unwrap();
++    cache.lookup(reading).into_iter().map(|(s, _)| s).collect()
++}
++
++#[test]
++fn a_sentence_opens_split_with_its_first_segment_focused() {
++    let engine = converted_sentence();
++    assert!(engine.state().is_segmented());
++    assert_eq!(focused_text(&engine), "今日は");
++    assert_eq!(engine.state().reading(), Some("きょうは"));
++    assert_eq!(engine.preedit().unwrap().caret(), 0);
++}
++
++#[test]
++fn one_word_stays_one_segment() {
++    let mut engine = engine_with_learned("__none__", "__none__");
++    seed_model_cache(&mut engine, "キョウ", "", &["今日"]);
++    type_keys(&mut engine, "kyou");
++    engine.process_key(&press_key(Keysym::SPACE));
++    assert!(!engine.state().is_segmented());
++    assert_eq!(focused_text(&engine), "今日");
++}
++
++#[test]
++fn a_phrase_from_the_history_is_split_like_any_other() {
++    let mut engine = engine_with_learned("きょうはいしゃにいく", "今日は医者に行く");
++    type_keys(&mut engine, "kyouhaishaniiku");
++    engine.process_key(&press_key(Keysym::SPACE));
++    assert_eq!(preedit_text(&engine), "今日は医者に行く");
++    assert!(engine.state().is_segmented());
++    assert_eq!(focused_text(&engine), "今日は");
++}
++
++#[test]
++fn the_aux_line_spells_out_where_the_focus_is() {
++    // Drawn by the IME itself, so it shows in applications that draw every
++    // underline of the preedit alike (a terminal).
++    let mut engine = converted_sentence();
++    let result = engine.process_key(&press_key(Keysym::RIGHT));
++    let aux = result
++        .actions
++        .iter()
++        .find_map(|a| match a {
++            EngineAction::UpdateAuxText(text) => Some(text.clone()),
++            _ => None,
++        })
++        .unwrap();
++    assert!(aux.contains("今日は[医者に]行く"), "aux was: {aux}");
++    assert!(aux.contains("いしゃに 文節2/3"), "aux was: {aux}");
++}
++
++#[test]
++fn right_moves_the_focus_to_the_second_segment() {
++    let mut engine = converted_sentence();
++    let result = engine.process_key(&press_key(Keysym::RIGHT));
++    assert!(result.consumed);
++
++    // Nothing on screen changed; only the focus did.
++    assert_eq!(preedit_text(&engine), "今日は医者に行く");
++    assert_eq!(focused_text(&engine), "医者に");
++    assert_eq!(engine.state().reading(), Some("いしゃに"));
++    // The caret sits where the focused segment starts, so the candidate
++    // window follows it.
++    assert_eq!(engine.preedit().unwrap().caret(), 3);
++    // The segment's own list: what it showed first, then the alternatives.
++    let texts = candidate_texts(&engine);
++    assert_eq!(texts[..2], ["医者に", "慰謝に"]);
++    assert!(texts.contains(&"いしゃに".to_string()));
++}
++
++#[test]
++fn focus_wraps_and_jumps() {
++    let mut engine = converted_sentence();
++    assert_eq!(focused_text(&engine), "今日は");
++    engine.process_key(&press_key(Keysym::LEFT));
++    assert_eq!(focused_text(&engine), "行く", "← from the first wraps");
++    engine.process_key(&press_key(Keysym::RIGHT));
++    assert_eq!(focused_text(&engine), "今日は", "→ from the last wraps");
++    engine.process_key(&press_key(Keysym::END));
++    assert_eq!(focused_text(&engine), "行く");
++    engine.process_key(&press_key(Keysym::HOME));
++    assert_eq!(focused_text(&engine), "今日は");
++    engine.process_key(&press_ctrl(Keysym::KEY_F));
++    assert_eq!(focused_text(&engine), "医者に");
++    engine.process_key(&press_ctrl(Keysym::KEY_B));
++    assert_eq!(focused_text(&engine), "今日は");
++}
++
++#[test]
++fn a_choice_survives_the_focus_moving_away() {
++    let mut engine = converted_sentence();
++    engine.process_key(&press_key(Keysym::RIGHT));
++    engine.process_key(&press_key(Keysym::SPACE));
++    assert_eq!(preedit_text(&engine), "今日は慰謝に行く");
++
++    engine.process_key(&press_key(Keysym::RIGHT));
++    assert_eq!(focused_text(&engine), "行く");
++    engine.process_key(&press_key(Keysym::LEFT));
++    assert_eq!(focused_text(&engine), "慰謝に");
++    assert_eq!(preedit_text(&engine), "今日は慰謝に行く");
++}
++
++#[test]
++fn enter_commits_every_segment_and_learns_the_chosen_ones() {
++    let mut engine = converted_sentence();
++    engine.process_key(&press_key(Keysym::RIGHT));
++    engine.process_key(&press_key(Keysym::SPACE));
++    let result = engine.process_key(&press_key(Keysym::RETURN));
++
++    assert_eq!(committed(&result).as_deref(), Some("今日は慰謝に行く"));
++    assert!(engine.state().is_empty());
++    // A segment that was focused is learned under its own reading: its
++    // text was chosen from a list built for that reading.
++    assert_eq!(learned(&engine, "きょうは"), ["今日は"]);
++    assert_eq!(learned(&engine, "いしゃに"), ["慰謝に"]);
++    // A segment never focused was cut out of the whole conversion: its
++    // pairing with the reading is a guess, and teaches nothing.
++    assert!(learned(&engine, "いく").is_empty());
++    // The sentence as a whole is learned as it always was.
++    assert_eq!(
++        learned(&engine, "きょうはいしゃにいく"),
++        ["今日は慰謝に行く"]
++    );
++}
++
++#[test]
++fn shrinking_reconverts_the_segment_and_what_follows() {
++    let mut engine = converted_sentence();
++    seed_model_cache(&mut engine, "キョウ", "", &["今日", "京"]);
++    seed_model_cache(&mut engine, "ハイシャニイク", "今日", &["歯医者に行く"]);
++
++    engine.process_key(&press_shift_key(Keysym::LEFT));
++    assert_eq!(engine.state().reading(), Some("きょう"));
++    assert_eq!(focused_text(&engine), "今日");
++    assert_eq!(preedit_text(&engine), "今日歯医者に行く");
++    // The rest was converted with the new segment before it, and split.
++    let (left, right) = engine.state().neighbours();
++    assert!(left.is_empty());
++    let rest: Vec<_> = right
++        .iter()
++        .map(|s| (s.reading.as_str(), s.text()))
++        .collect();
++    assert_eq!(rest, [("はいしゃに", "歯医者に"), ("いく", "行く")]);
++}
++
++#[test]
++fn growing_takes_from_what_follows_and_stops_at_the_end() {
++    let mut engine = converted_sentence();
++    seed_model_cache(&mut engine, "キョウハイ", "", &["今日杯"]);
++    seed_model_cache(&mut engine, "シャニイク", "今日杯", &["社に行く"]);
++
++    engine.process_key(&press_shift_key(Keysym::RIGHT));
++    assert_eq!(engine.state().reading(), Some("きょうはい"));
++    assert_eq!(preedit_text(&engine), "今日杯社に行く");
++
++    // The last segment has nothing after it to take.
++    engine.process_key(&press_key(Keysym::END));
++    let before = preedit_text(&engine);
++    let result = engine.process_key(&press_shift_key(Keysym::RIGHT));
++    assert!(result.consumed);
++    assert_eq!(preedit_text(&engine), before);
++}
++
++#[test]
++fn a_segment_of_one_char_does_not_shrink() {
++    let mut engine = engine_with_learned("__none__", "__none__");
++    seed_model_cache(&mut engine, "キ", "", &["木"]);
++    type_keys(&mut engine, "ki");
++    engine.process_key(&press_key(Keysym::SPACE));
++    let result = engine.process_key(&press_shift_key(Keysym::LEFT));
++    assert!(result.consumed);
++    assert_eq!(preedit_text(&engine), "木");
++    assert!(!engine.state().is_segmented());
++}
++
++#[test]
++fn the_rest_stays_kana_when_the_model_has_no_answer() {
++    let mut engine = converted_sentence();
++    engine.process_key(&press_shift_key(Keysym::LEFT));
++    // Nothing seeded for きょう or the rest: both fall back to the reading.
++    assert_eq!(preedit_text(&engine), "きょうはいしゃにいく");
++    assert_eq!(engine.state().reading(), Some("きょう"));
++    assert_eq!(engine.state().neighbours().1.len(), 1);
++}
++
++#[test]
++fn typing_commits_the_segments_and_starts_the_next_input() {
++    let mut engine = converted_sentence();
++    engine.process_key(&press_key(Keysym::RIGHT));
++    let result = engine.process_key(&press('a'));
++
++    assert_eq!(committed(&result).as_deref(), Some("今日は医者に行く"));
++    assert!(matches!(engine.state(), InputState::Composing { .. }));
++    assert_eq!(preedit_text(&engine), "あ");
++}
++
++#[test]
++fn escape_returns_to_the_whole_composition() {
++    let mut engine = converted_sentence();
++    engine.process_key(&press_key(Keysym::RIGHT));
++    engine.process_key(&press_key(Keysym::ESCAPE));
++    assert!(matches!(engine.state(), InputState::Composing { .. }));
++    assert_eq!(preedit_text(&engine), "きょうはいしゃにいく");
++}
++
++#[test]
++fn ctrl_digit_picks_for_the_segment_and_moves_on() {
++    let mut engine = converted_sentence();
++    engine.process_key(&press_key(Keysym::RIGHT));
++    let result = engine.process_key(&press_ctrl(Keysym('2' as u32)));
++
++    assert!(committed(&result).is_none(), "one segment is not the whole");
++    assert_eq!(preedit_text(&engine), "今日は慰謝に行く");
++    assert_eq!(focused_text(&engine), "行く");
++}
++
++#[test]
++fn a_source_view_works_on_the_focused_segment() {
++    let mut engine = converted_sentence();
++    engine.dicts.system = Some(std::sync::Arc::new(dict_from_json(
++        r#"[
++            {"reading":"いしゃに","candidates":[{"surface":"医者に","score":1.0}]},
++            {"reading":"いしゃにかかる","candidates":[{"surface":"医者にかかる","score":1.0}]}
++        ]"#,
++    )));
++    engine.process_key(&press_key(Keysym::RIGHT));
++    engine.process_key(&press_ctrl(Keysym::KEY_T)); // learning
++    engine.process_key(&press_ctrl(Keysym::KEY_T)); // dictionary
++
++    assert_eq!(engine.state().filter(), Some(CandidateSource::Dictionary));
++    // The segment's reading is fixed: no longer word predicted from it.
++    assert_eq!(candidate_texts(&engine), ["医者に"]);
++    assert_eq!(preedit_text(&engine), "今日は医者に行く");
++}
++
++#[test]
++fn katakana_key_rewrites_the_focused_segment_only() {
++    let mut engine = converted_sentence();
++    engine.process_key(&press_key(Keysym::RIGHT));
++    engine.process_key(&press_key(Keysym::F7));
++    assert_eq!(preedit_text(&engine), "今日はイシャニ行く");
++    assert!(engine.state().is_segmented());
++}
++
++#[test]
++fn a_conversion_that_dropped_kana_is_not_split() {
++    // The model answered わせだにだいがく with 早稲田大学. The dictionary
++    // knows both words, and に fits neither: the text cannot be trusted to
++    // line up with the reading, so it stays one segment.
++    let mut engine = engine_with_learned("__none__", "__none__");
++    engine.dicts.system = Some(std::sync::Arc::new(dict_from_json(
++        r#"[
++            {"reading":"わせだ","candidates":[{"surface":"早稲田","score":1.0}]},
++            {"reading":"だいがく","candidates":[{"surface":"大学","score":1.0}]}
++        ]"#,
++    )));
++    seed_model_cache(
++        &mut engine,
++        "ワセダニダイガクヘイク",
++        "",
++        &["早稲田大学へ行く"],
++    );
++    type_keys(&mut engine, "wasedanidaigakuheiku");
++    engine.process_key(&press_key(Keysym::SPACE));
++    assert_eq!(preedit_text(&engine), "早稲田大学へ行く");
++
++    assert!(!engine.state().is_segmented());
++    engine.process_key(&press_key(Keysym::RIGHT));
++    assert!(!engine.state().is_segmented());
++    assert_eq!(preedit_text(&engine), "早稲田大学へ行く");
++}
+diff --git a/karukan-im/core/src/core/engine/tests/source_filter.rs b/karukan-im/core/src/core/engine/tests/source_filter.rs
+index 5f7dfbb..b9699fc 100644
+--- a/karukan-im/core/src/core/engine/tests/source_filter.rs
++++ b/karukan-im/core/src/core/engine/tests/source_filter.rs
+@@ -675,7 +675,6 @@ fn test_model_view_converts_japanese_run_and_passes_digits_through() {
+     for ch in ['a', 'i', '1', '2', '3'] {
+         engine.process_key(&press(ch));
+     }
+-    engine.process_key(&press_key(Keysym::SPACE));
+     open_model_view(&mut engine);
+     assert_eq!(shown_texts(&engine), vec!["合い123"]);
+ }
+@@ -702,11 +701,11 @@ fn test_model_view_beams_a_tail_window_on_long_readings() {
+ }
+ 
+ #[test]
+-fn test_space_conversion_beams_the_tail_window() {
++fn test_space_conversion_keeps_the_alternatives_of_the_tail() {
+     use crate::config::settings::StrategyMode;
+-    // Space shares the tail-window conversion: a reading longer than the
+-    // window cap still gets beam-width model rows in the mixed list
+-    // (prefix top-1 + window beam) instead of one greedy candidate.
++    // Space opens on the live grid's own text, split into segments; the
++    // last segment's list holds what the tail's beam used to put in the
++    // mixed list, converted after the same prefix.
+     let mut engine = InputMethodEngine::new();
+     engine.config.verbose = true;
+     engine.config.chunk_chars = 2;
+@@ -718,8 +717,10 @@ fn test_space_conversion_beams_the_tail_window() {
+         engine.process_key(&press(ch));
+     }
+     engine.process_key(&press_key(Keysym::SPACE));
++    assert_eq!(engine.preedit().unwrap().text(), "合い上");
++    engine.process_key(&press_key(Keysym::END));
+     let texts = shown_texts(&engine);
+-    assert_eq!(&texts[..2], ["合い上", "合い植え"], "texts were: {texts:?}");
++    assert_eq!(&texts[..2], ["上", "植え"], "texts were: {texts:?}");
+ }
+ 
+ #[test]
+@@ -737,8 +738,7 @@ fn test_space_head_is_the_live_grid_conversion() {
+         engine.process_key(&press(ch));
+     }
+     engine.process_key(&press_key(Keysym::SPACE));
+-    let texts = shown_texts(&engine);
+-    assert_eq!(&texts[..2], ["合い上", "合い植え"], "texts were: {texts:?}");
++    assert_eq!(engine.preedit().unwrap().text(), "合い上");
+ }
+ 
+ #[test]
+diff --git a/karukan-im/fcitx5/fcitx5-addon/src/karukan.cpp b/karukan-im/fcitx5/fcitx5-addon/src/karukan.cpp
+index 70b88e6..797e379 100644
+--- a/karukan-im/fcitx5/fcitx5-addon/src/karukan.cpp
++++ b/karukan-im/fcitx5/fcitx5-addon/src/karukan.cpp
+@@ -201,9 +201,21 @@ void KarukanState::updateUI() {
+         uint32_t preeditLen = karukan_engine_get_preedit_len(rustEngine_);
+         uint32_t preeditCaret = karukan_engine_get_preedit_caret(rustEngine_);
+ 
++        uint32_t focusStart = karukan_engine_get_preedit_focus_start(rustEngine_);
++        uint32_t focusLen = karukan_engine_get_preedit_focus_len(rustEngine_);
++
+         Text preedit;
+         if (preeditText && preeditLen > 0) {
+-            preedit.append(std::string(preeditText, preeditLen), TextFormatFlag::Underline);
++            std::string text(preeditText, preeditLen);
++            if (focusLen > 0 && focusStart + focusLen <= preeditLen) {
++                // A conversion split into segments: the focused one stands
++                // out from the ones around it.
++                preedit.append(text.substr(0, focusStart), TextFormatFlag::Underline);
++                preedit.append(text.substr(focusStart, focusLen), TextFormatFlag::HighLight);
++                preedit.append(text.substr(focusStart + focusLen), TextFormatFlag::Underline);
++            } else {
++                preedit.append(text, TextFormatFlag::Underline);
++            }
+             preedit.setCursor(static_cast<int>(preeditCaret));
+         }
+ 
+diff --git a/karukan-im/fcitx5/include/karukan.h b/karukan-im/fcitx5/include/karukan.h
+index fd8c6e6..350344f 100644
+--- a/karukan-im/fcitx5/include/karukan.h
++++ b/karukan-im/fcitx5/include/karukan.h
+@@ -104,6 +104,14 @@ uint32_t karukan_engine_get_preedit_len(const KarukanEngine* engine);
+  */
+ uint32_t karukan_engine_get_preedit_caret(const KarukanEngine* engine);
+ 
++/*
++ * Get the focused segment of the preedit as a byte range: where it starts,
++ * and its length. The length is 0 when the preedit has no segment to set
++ * apart (while composing, or a conversion that is a single segment).
++ */
++uint32_t karukan_engine_get_preedit_focus_start(const KarukanEngine* engine);
++uint32_t karukan_engine_get_preedit_focus_len(const KarukanEngine* engine);
++
+ /* --- Commit text --- */
+ 
+ /*
+diff --git a/karukan-im/fcitx5/src/ffi/mod.rs b/karukan-im/fcitx5/src/ffi/mod.rs
+index a25e631..dd7e2f2 100644
+--- a/karukan-im/fcitx5/src/ffi/mod.rs
++++ b/karukan-im/fcitx5/src/ffi/mod.rs
+@@ -66,6 +66,9 @@ fn init_logging() {
+ struct PreeditCache {
+     text: CString,
+     caret_bytes: u32,
++    /// The focused segment as a byte range, when the preedit has one that
++    /// is not the whole text; `(0, 0)` otherwise.
++    focus_bytes: (u32, u32),
+     dirty: bool,
+ }
+ 
+@@ -97,6 +100,27 @@ struct AuxCache {
+     dirty: bool,
+ }
+ 
++/// The highlighted part of `preedit` as `(start, length)` in bytes: the
++/// focused segment of a conversion split into several. `(0, 0)` when
++/// nothing is highlighted or everything is — a conversion that is one
++/// segment is drawn as it always was.
++fn focus_bytes(preedit: &karukan_im::core::preedit::Preedit) -> (u32, u32) {
++    use karukan_im::core::preedit::AttributeType;
++    let text = preedit.text();
++    let byte_at = |chars: usize| {
++        text.char_indices()
++            .nth(chars)
++            .map_or(text.len(), |(i, _)| i)
++    };
++    preedit
++        .attributes()
++        .iter()
++        .find(|a| a.attr_type == AttributeType::Highlight)
++        .map(|a| (byte_at(a.start), byte_at(a.end)))
++        .filter(|&(start, end)| start < end && (start, end) != (0, text.len()))
++        .map_or((0, 0), |(start, end)| (start as u32, (end - start) as u32))
++}
++
+ /// Opaque handle to an IME engine instance
+ pub struct KarukanEngine {
+     engine: InputMethodEngine,
+@@ -158,6 +182,7 @@ impl KarukanEngine {
+                         .map(|(i, _)| i)
+                         .unwrap_or(preedit.text().len());
+                     self.preedit.caret_bytes = caret_bytes as u32;
++                    self.preedit.focus_bytes = focus_bytes(&preedit);
+                     self.preedit.text = CString::new(preedit.text()).unwrap_or_default();
+                     self.preedit.dirty = true;
+                 }
+diff --git a/karukan-im/fcitx5/src/ffi/query.rs b/karukan-im/fcitx5/src/ffi/query.rs
+index 850f074..52fab74 100644
+--- a/karukan-im/fcitx5/src/ffi/query.rs
++++ b/karukan-im/fcitx5/src/ffi/query.rs
+@@ -34,6 +34,21 @@ pub extern "C" fn karukan_engine_get_preedit_caret(engine: *const KarukanEngine)
+     engine.preedit.caret_bytes as c_uint
+ }
+ 
++/// Get where the focused segment starts in the preedit, in bytes
++#[unsafe(no_mangle)]
++pub extern "C" fn karukan_engine_get_preedit_focus_start(engine: *const KarukanEngine) -> c_uint {
++    let engine = ffi_ref!(engine, 0);
++    engine.preedit.focus_bytes.0 as c_uint
++}
++
++/// Get the focused segment's length in bytes; 0 when the preedit has no
++/// segment to set apart
++#[unsafe(no_mangle)]
++pub extern "C" fn karukan_engine_get_preedit_focus_len(engine: *const KarukanEngine) -> c_uint {
++    let engine = ffi_ref!(engine, 0);
++    engine.preedit.focus_bytes.1 as c_uint
++}
++
+ /// Check if there's a commit pending
+ #[unsafe(no_mangle)]
+ pub extern "C" fn karukan_engine_has_commit(engine: *const KarukanEngine) -> c_int {
+diff --git a/karukan-im/macos/Sources/KarukanIME/KarukanInputController.swift b/karukan-im/macos/Sources/KarukanIME/KarukanInputController.swift
+index 5483cae..58a6e9c 100644
+--- a/karukan-im/macos/Sources/KarukanIME/KarukanInputController.swift
++++ b/karukan-im/macos/Sources/KarukanIME/KarukanInputController.swift
+@@ -262,7 +262,10 @@ class KarukanInputController: IMKInputController {
+             string: text,
+             attributes: [.underlineStyle: NSUnderlineStyle.single.rawValue]
+         )
+-        for attr in attributes {
++        // The focused segment of a conversion split into several: the one
++        // highlighted range that is not the whole text.
++        var focused: NSRange?
++        for (index, attr) in attributes.enumerated() {
+             guard let range = utf16Range(of: attr.start..<attr.end, in: text) else { continue }
+             let style: NSUnderlineStyle
+             switch attr.style {
+@@ -271,16 +274,27 @@ class KarukanInputController: IMKInputController {
+             // text, since background colors are unreliable across apps).
+             case "underline_double", "highlight", "reverse":
+                 style = .thick
++                if range.length < (text as NSString).length {
++                    focused = range
++                }
+             default:
+                 style = .single
+             }
+             attributed.addAttribute(.underlineStyle, value: style.rawValue, range: range)
++            // Tells the client where the clauses are, so it can draw each
++            // one's underline apart from its neighbours'.
++            attributed.addAttribute(.markedClauseSegment, value: index, range: range)
+         }
+ 
++        // Many clients draw every underline alike, so the thick one alone
++        // does not say which segment has the focus. Selecting the focused
++        // segment does: clients show the selected part of the marked text
++        // in their selection colour, which is how the system input methods
++        // mark the clause being converted.
+         let caretUTF16 = utf16Offset(ofScalarOffset: caret, in: text)
+         client.setMarkedText(
+             attributed,
+-            selectionRange: NSRange(location: caretUTF16, length: 0),
++            selectionRange: focused ?? NSRange(location: caretUTF16, length: 0),
+             replacementRange: NSRange(location: NSNotFound, length: 0)
+         )
+     }
