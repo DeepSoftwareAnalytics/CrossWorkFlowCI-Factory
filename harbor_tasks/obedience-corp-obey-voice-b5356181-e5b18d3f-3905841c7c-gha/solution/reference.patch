@@ -1,0 +1,371 @@
+diff --git a/internal/netapi/audio.go b/internal/netapi/audio.go
+index b3ad132..b7ba998 100644
+--- a/internal/netapi/audio.go
++++ b/internal/netapi/audio.go
+@@ -126,8 +126,11 @@ func (a *AudioFanout) PlayStream(ctx context.Context, stream *audio.PCMStream) (
+ 		generation = a.hub.audioGenerationSnapshot()
+ 	}
+ 
+-	sampleRate, err := stream.WaitReady(ctx)
++	silence := stream.NewStallTimer()
++	sampleRate, err := stream.WaitReadyWithStallTimer(ctx, silence)
+ 	if err != nil {
++		silence.Stop()
++		go stream.Drain(ctx)
+ 		return nil, err
+ 	}
+ 
+@@ -158,7 +161,7 @@ func (a *AudioFanout) PlayStream(ctx context.Context, stream *audio.PCMStream) (
+ 	done := make(chan audio.PlaybackResult, 1)
+ 	seg := &fanoutSegment{started: started, done: done}
+ 
+-	go a.pump(ctx, stream, localStream, localReady, sampleRate, segID, generation, identity, seg)
++	go a.pump(ctx, stream, silence, localStream, localReady, sampleRate, segID, generation, identity, seg)
+ 
+ 	playback := audio.NewPlayback(started, done)
+ 	didStart, terminal := playback.WaitStart(ctx.Done())
+@@ -195,6 +198,7 @@ type localStart struct {
+ func (a *AudioFanout) pump(
+ 	ctx context.Context,
+ 	src *audio.PCMStream,
++	silence *audio.StreamStallTimer,
+ 	local *audio.PCMStream,
+ 	localReady <-chan localStart,
+ 	sampleRate int,
+@@ -203,6 +207,7 @@ func (a *AudioFanout) pump(
+ 	identity events.ResponseEnvelope,
+ 	seg *fanoutSegment,
+ ) {
++	defer silence.Stop()
+ 	var (
+ 		hadAudio      bool
+ 		localPlayback *audio.Playback
+@@ -270,6 +275,18 @@ func (a *AudioFanout) pump(
+ 			finish(awaitLocalResult(audio.PlaybackResult{Interrupted: true, Err: ctx.Err()}))
+ 			return
+ 
++		case <-silence.C():
++			result := audio.PlaybackResult{Err: silence.Err()}
++			if err := ctx.Err(); err != nil {
++				result = audio.PlaybackResult{Interrupted: true, Err: err}
++			}
++			if local != nil {
++				local.CloseWithError(result.Err)
++			}
++			finish(result)
++			src.Drain(ctx)
++			return
++
+ 		case frames, ok := <-src.Frames():
+ 			if !ok {
+ 				if local != nil {
+@@ -282,6 +299,8 @@ func (a *AudioFanout) pump(
+ 				continue
+ 			}
+ 
++			silence.ReceivedFrames()
++
+ 			// Wire side-effect: skip all encode work when no stream clients.
+ 			if !attempt.Write(func() { a.emitAudioChunks(segID, sampleRate, generation, identity, frames) }) {
+ 				if local != nil {
+diff --git a/internal/netapi/audio_properties_test.go b/internal/netapi/audio_properties_test.go
+index 5f1b8d3..2f02cb1 100644
+--- a/internal/netapi/audio_properties_test.go
++++ b/internal/netapi/audio_properties_test.go
+@@ -2,7 +2,10 @@ package netapi
+ 
+ import (
+ 	"context"
++	"encoding/json"
++	"errors"
+ 	"testing"
++	"testing/synctest"
+ 	"time"
+ 
+ 	"github.com/Obedience-Corp/obey-voice/pkg/voiceagent/audio"
+@@ -123,3 +126,109 @@ func TestFanoutTeeDoesNotInventStreaming(t *testing.T) {
+ 	}
+ 	<-playback.Done()
+ }
++
++// The startup deadline includes the wait for the sample rate. A provider may
++// announce the rate partway through startup without sending any PCM.
++func TestFanoutStreamClientStartupStall(t *testing.T) {
++	for _, announce := range []bool{false, true} {
++		name := "without sample rate"
++		if announce {
++			name = "sample rate arrives before PCM"
++		}
++		t.Run(name, func(t *testing.T) {
++			synctest.Test(t, func(t *testing.T) {
++				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
++				defer cancel()
++				h := newHub()
++				conn := newTestConn(4, 4)
++				h.add(conn)
++				h.setConnAudio(conn, true, false)
++				fanout := NewAudioFanout(nil)
++				fanout.AttachHub(h)
++				src := audio.NewPCMStream(ctx)
++				defer src.Close()
++				src.SetStallBudgets(time.Second, 20*time.Millisecond)
++				if announce {
++					time.AfterFunc(800*time.Millisecond, func() {
++						if err := src.SetSampleRate(24000); err != nil {
++							t.Error(err)
++						}
++					})
++				}
++				start := time.Now()
++				pb, err := fanout.PlayStream(ctx, src)
++				if pb != nil || !errors.Is(err, audio.ErrStreamStalled) || time.Since(start) != time.Second {
++					t.Fatalf("PlayStream = %v, %v after %v", pb, err, time.Since(start))
++				}
++				if len(conn.audio) != 0 {
++					t.Fatal("stream client got audio for a segment that never started")
++				}
++			})
++		})
++	}
++}
++
++func TestFanoutStreamClientFrameGap(t *testing.T) {
++	for _, tc := range []struct {
++		name  string
++		local audio.Engine
++	}{
++		{"remote only", nil},
++		{"local and remote", newProbeEngine()},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			synctest.Test(t, func(t *testing.T) {
++				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
++				defer cancel()
++				h := newHub()
++				conn := newTestConn(4, 4)
++				h.add(conn)
++				h.setConnAudio(conn, true, false)
++				fanout := NewAudioFanout(tc.local)
++				fanout.AttachHub(h)
++				src := audio.NewPCMStream(ctx)
++				defer src.Close()
++				const gap = 20 * time.Millisecond
++				src.SetStallBudgets(time.Second, gap)
++				if err := src.SetSampleRate(24000); err != nil {
++					t.Fatal(err)
++				}
++				// A healthy first batch can take longer than the frame gap.
++				time.AfterFunc(100*time.Millisecond, func() {
++					if err := src.Write([]float32{0.5}); err != nil {
++						t.Error(err)
++					}
++				})
++				pb, err := fanout.PlayStream(ctx, src)
++				if err != nil {
++					t.Fatal(err)
++				}
++				start := time.Now()
++				time.Sleep(gap / 2)
++				if err := src.Write([]float32{0.25}); err != nil {
++					t.Fatal(err)
++				}
++				result := <-pb.Done()
++				if !errors.Is(result.Err, audio.ErrStreamStalled) || result.Interrupted || time.Since(start) != gap+gap/2 {
++					t.Fatalf("terminal result %+v after %v", result, time.Since(start))
++				}
++				// The wire segment ends once, and later PCM is drained so a
++				// recovering producer can finish without writing stale audio.
++				for range 16 {
++					if err := src.Write([]float32{1}); err != nil {
++						t.Fatal(err)
++					}
++				}
++				if len(conn.audio) != 3 {
++					t.Fatalf("stream client got %d messages, want two chunks and an end", len(conn.audio))
++				}
++				for _, want := range []string{"audio_chunk", "audio_chunk", "audio_end"} {
++					var msg struct{ Type, Reason string }
++					if err := json.Unmarshal(<-conn.audio, &msg); err != nil || msg.Type != want || (want == "audio_end" && msg.Reason != "error") {
++						t.Fatalf("wire message = %+v, %v; want %s", msg, err, want)
++					}
++				}
++			})
++		})
++	}
++}
+diff --git a/pkg/voiceagent/audio/playback/incremental_test.go b/pkg/voiceagent/audio/playback/incremental_test.go
+index 51129a8..8acc1e7 100644
+--- a/pkg/voiceagent/audio/playback/incremental_test.go
++++ b/pkg/voiceagent/audio/playback/incremental_test.go
+@@ -94,7 +94,13 @@ func TestIncrementalSegmentIsAudibleBeforeTheStreamCloses(t *testing.T) {
+ 	if err := stream.SetSampleRate(rate); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	go pumpIncremental(ctx, segment, stream, nil, rate, rate, testStallTimer(t, stream))
++	timer := testStallTimer(t, stream)
++	var pump sync.WaitGroup
++	pump.Go(func() { pumpIncremental(ctx, segment, stream, nil, rate, rate, timer) })
++	defer func() {
++		stream.Close()
++		pump.Wait()
++	}()
+ 
+ 	// One chunk, comfortably more than the pre-roll, and then nothing.
+ 	if err := stream.Write(chunkSamples(0, rate/2, rate)); err != nil {
+@@ -109,7 +115,6 @@ func TestIncrementalSegmentIsAudibleBeforeTheStreamCloses(t *testing.T) {
+ 	if segment.pending() == 0 {
+ 		t.Fatal("segment reported ready with nothing buffered")
+ 	}
+-	stream.Close()
+ }
+ 
+ // The buffered path must keep its old behaviour exactly: a whole-utterance
+diff --git a/pkg/voiceagent/audio/playback/player.go b/pkg/voiceagent/audio/playback/player.go
+index 1bff24b..d0f5539 100644
+--- a/pkg/voiceagent/audio/playback/player.go
++++ b/pkg/voiceagent/audio/playback/player.go
+@@ -172,13 +172,13 @@ func (p *Player) PlayStream(ctx context.Context, stream *audio.PCMStream) (*audi
+ 	if p.closed {
+ 		p.mu.Unlock()
+ 		cancel()
+-		go drainPlaybackStream(producerCtx, stream)
++		go stream.Drain(producerCtx)
+ 		return nil, errors.New("audio player is closed")
+ 	}
+ 	if generation, bound := audio.PlaybackGeneration(ctx, p); bound && generation != p.epoch {
+ 		p.mu.Unlock()
+ 		cancel()
+-		go drainPlaybackStream(producerCtx, stream)
++		go stream.Drain(producerCtx)
+ 		return nil, context.Canceled
+ 	}
+ 	epoch := p.epoch
+@@ -216,7 +216,7 @@ func (p *Player) PlayStream(ctx context.Context, stream *audio.PCMStream) (*audi
+ 	go runPlaybackWorker(ctx, segment, stream, func() {
+ 		defer func() {
+ 			if ctx.Err() != nil {
+-				go drainPlaybackStream(producerCtx, stream)
++				go stream.Drain(producerCtx)
+ 			}
+ 		}()
+ 		p.pumpSegmentGeneration(ctx, segment, stream, epoch)
+@@ -328,16 +328,3 @@ func (p *Player) Close() error {
+ func (p *Player) SubscribeRecording(buffer int, enabled func() bool) (<-chan audio.Frame, func() audio.RecordingStats) {
+ 	return p.recording.SubscribeRecording(buffer, enabled)
+ }
+-
+-func drainPlaybackStream(ctx context.Context, stream *audio.PCMStream) {
+-	for {
+-		select {
+-		case _, ok := <-stream.Frames():
+-			if !ok {
+-				return
+-			}
+-		case <-ctx.Done():
+-			return
+-		}
+-	}
+-}
+diff --git a/pkg/voiceagent/audio/playback/pump.go b/pkg/voiceagent/audio/playback/pump.go
+index 4b3bbb8..d397a0c 100644
+--- a/pkg/voiceagent/audio/playback/pump.go
++++ b/pkg/voiceagent/audio/playback/pump.go
+@@ -2,7 +2,6 @@ package playback
+ 
+ import (
+ 	"context"
+-	"errors"
+ 	"fmt"
+ 
+ 	"github.com/Obedience-Corp/obey-voice/pkg/voiceagent/audio"
+@@ -35,13 +34,6 @@ func runPlaybackWorker(ctx context.Context, segment *playbackSegment, stream *au
+ 	pump()
+ }
+ 
+-func (p *Player) pumpSegment(ctx context.Context, segment *playbackSegment, stream *audio.PCMStream) {
+-	p.mu.Lock()
+-	epoch := p.epoch
+-	p.mu.Unlock()
+-	p.pumpSegmentGeneration(ctx, segment, stream, epoch)
+-}
+-
+ func (p *Player) pumpSegmentGeneration(ctx context.Context, segment *playbackSegment, stream *audio.PCMStream, epoch uint64) {
+ 	// A stalled engine has to surface as a segment failure rather than an
+ 	// unbounded wait: the pipeline can only switch to the fallback voice if
+@@ -49,19 +41,8 @@ func (p *Player) pumpSegmentGeneration(ctx context.Context, segment *playbackSeg
+ 	// budget for gaps between PCM batches.
+ 	silence := stream.NewStallTimer()
+ 	defer silence.Stop()
+-	budget := stream.FirstAudioBudget()
+-
+-	readyCtx := ctx
+-	if budget > 0 {
+-		var cancelReady context.CancelFunc
+-		readyCtx, cancelReady = context.WithTimeout(ctx, budget)
+-		defer cancelReady()
+-	}
+-	inputRate, err := stream.WaitReady(readyCtx)
++	inputRate, err := stream.WaitReadyWithStallTimer(ctx, silence)
+ 	if err != nil {
+-		if budget > 0 && ctx.Err() == nil && errors.Is(readyCtx.Err(), context.DeadlineExceeded) {
+-			err = silence.Err()
+-		}
+ 		segment.fail(err)
+ 		return
+ 	}
+diff --git a/pkg/voiceagent/audio/stream.go b/pkg/voiceagent/audio/stream.go
+index 5527b71..1931c71 100644
+--- a/pkg/voiceagent/audio/stream.go
++++ b/pkg/voiceagent/audio/stream.go
+@@ -172,9 +172,20 @@ func (s *PCMStream) Incremental() bool {
+ 
+ // WaitReady waits until the stream sample rate is known or the stream fails.
+ func (s *PCMStream) WaitReady(ctx context.Context) (int, error) {
++	return s.WaitReadyWithStallTimer(ctx, nil)
++}
++
++// WaitReadyWithStallTimer shares the first-audio deadline with the caller's
++// subsequent wait for PCM. Learning the sample rate does not restart it.
++func (s *PCMStream) WaitReadyWithStallTimer(ctx context.Context, silence *StreamStallTimer) (int, error) {
+ 	select {
+ 	case <-ctx.Done():
+ 		return 0, ctx.Err()
++	case <-silence.C():
++		if err := ctx.Err(); err != nil {
++			return 0, err
++		}
++		return 0, silence.Err()
+ 	case <-s.ready:
+ 		s.mu.Lock()
+ 		defer s.mu.Unlock()
+@@ -316,3 +327,17 @@ func (s *PCMStream) Err() error {
+ 	defer s.mu.Unlock()
+ 	return s.err
+ }
++
++// Drain discards remaining frames until the producer finishes or ctx is canceled.
++func (s *PCMStream) Drain(ctx context.Context) {
++	for {
++		select {
++		case _, ok := <-s.Frames():
++			if !ok {
++				return
++			}
++		case <-ctx.Done():
++			return
++		}
++	}
++}
+diff --git a/pkg/voiceagent/audio/stream_timer.go b/pkg/voiceagent/audio/stream_timer.go
+index fc2ea26..555a06b 100644
+--- a/pkg/voiceagent/audio/stream_timer.go
++++ b/pkg/voiceagent/audio/stream_timer.go
+@@ -24,7 +24,7 @@ func (s *PCMStream) NewStallTimer() *StreamStallTimer {
+ 
+ // C fires when the current phase times out. A nil channel disables that phase.
+ func (t *StreamStallTimer) C() <-chan time.Time {
+-	if t.timer == nil {
++	if t == nil || t.timer == nil {
+ 		return nil
+ 	}
+ 	return t.timer.C
