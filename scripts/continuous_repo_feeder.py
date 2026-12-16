@@ -273,7 +273,18 @@ def _ge50_199_deep_orthogonal_queries(pushed_cutoff: str) -> list[tuple[str, str
         for lg in ("PHP", "Ruby", "Elixir", "Vue", "Svelte", "Astro"):
             queries.append((f'language:"{lg}" stars:{lo}..{hi} size:100..280000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "desc", 1))
 
-    # Wave D (UNTOUCHED FAST PAGES): Deep unseen pages for Py (285-450/star!), TS (155-240/star!), JS, Go, PHP, Ruby + >=1000* PHP/Ruby + 50..199* polyglot fast langs!
+    # Wave D (UNTOUCHED FAST PAGES + 90D SUBWINDOWS, 85-95% UNSEEN!):
+    today = datetime.now(timezone.utc).date()
+    end_d = today - timedelta(days=10)
+    floor_d = today - timedelta(days=89)
+    while end_d >= floor_d:
+        start_d = max(floor_d, end_d - timedelta(days=5))
+        pw = f"pushed:{start_d.isoformat()}..{end_d.isoformat()}"
+        for pg in (1, 2, 3):
+            for st in ("50..69", "70..99", "100..149", "150..199"):
+                for lg, sz_q in wave_a_langs:
+                    queries.append((f'language:"{lg}" stars:{st} {sz_q} fork:false archived:false is:public {pw}', "updated", "desc", pg))
+        end_d = start_d - timedelta(days=1)
     for s in range(50, 95):
         for pg, od in ((4, "desc"), (2, "asc"), (5, "desc"), (3, "asc")):
             queries.append((f'language:"Python" stars:{s}..{s} size:100..350000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", od, pg))
