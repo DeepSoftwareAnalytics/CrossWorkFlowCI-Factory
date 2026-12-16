@@ -61,6 +61,9 @@ ALLOWED_FAST_CI_LANGS = {
     "Julia", "R", "Perl", "Nix", "Erlang", "Crystal", "Groovy",
     "Solidity", "Zig", "MDX", "Dockerfile", "Makefile",
     "Starlark", "Jsonnet", "CUE", "Typst",
+    "", "ReScript", "Elm", "PureScript", "Nim", "V", "Odin",
+    "GraphQL", "Jinja", "Liquid", "Handlebars", "EJS", "Pug",
+    "Cython", "Racket", "Rego", "Dhall", "Haxe",
 }
 
 
@@ -72,7 +75,9 @@ def is_miner_scannable_fast_repo(full_name: str, md: dict) -> bool:
     if stars < 50 or sz < 100 or sz > 350000:
         return False
     lang_raw = str(md.get("language") or "").strip()
-    if lang_raw == "Rust" and sz > 35000:
+    if lang_raw == "Rust" and sz > 110000:
+        return False
+    if lang_raw == "" and sz > 220000:
         return False
     if lang_raw not in ALLOWED_FAST_CI_LANGS:
         return False
@@ -348,6 +353,30 @@ def _ge50_199_deep_orthogonal_queries(pushed_cutoff: str) -> list[tuple[str, str
             for st in ("50..69", "70..109", "110..199"):
                 for lg in FAST_LANGS:
                     queries.append((f'language:"{lg}" stars:{st} size:100..350000 fork:false archived:false is:public {pw}', "updated", "desc", pg))
+
+    # Wave H1 (UNTOUCHED >=50* FAST POLYGLOT / DSL / WEB-TEMPLATE & CREATED-YEAR ORTHOGONAL FAST SLICES):
+    wave_h_fast_langs = [
+        "ReScript", "Elm", "PureScript", "Nim", "V", "Odin",
+        "GraphQL", "Jinja", "Liquid", "Handlebars", "EJS", "Pug",
+        "Cython", "Racket", "Rego", "Dhall", "Haxe",
+    ]
+    for pg in (1, 2, 3):
+        for st in ("200..350000", "100..199", "50..99"):
+            for lg in wave_h_fast_langs:
+                queries.append((f'language:"{lg}" stars:{st} size:100..250000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "desc", pg))
+    poly_excl = "-language:Python -language:TypeScript -language:JavaScript -language:Go -language:Rust -language:HTML -language:Java -language:C++ -language:C -language:C# -language:Swift -language:Kotlin -language:Objective-C"
+    for pg in (1, 2, 3, 4):
+        for st in ("50..59", "60..72", "73..89", "90..114", "115..149", "150..199", "200..349", "350..699", "700..1999", "2000..350000"):
+            queries.append((f"stars:{st} size:100..220000 {poly_excl} fork:false archived:false is:public pushed:>={pushed_cutoff}", "updated", "desc", pg))
+    for cr in ("created:>=2025-07-01", "created:2024-01-01..2025-06-30", "created:2022-01-01..2023-12-31", "created:<2022-01-01"):
+        for st in ("50..64", "65..84", "85..114", "115..154", "155..199"):
+            for lg in FAST_LANGS:
+                queries.append((f'language:"{lg}" stars:{st} {cr} size:100..350000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "stars", "asc", 1))
+
+    # Wave H2 (BACKFALL MEDIUM-RUST 32..110MB >=50*, strictly ranked behind all fast languages in miner tier=2 & packager slow_build_rows):
+    for pg in (1, 2, 3, 4):
+        for st in ("50..64", "65..84", "85..114", "115..154", "155..199", "200..349", "350..699", "700..1999", "2000..350000"):
+            queries.append((f'language:"Rust" stars:{st} size:32001..110000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "desc", pg))
 
     # Wave E (BACKFALL LIGHT-RUST <=32MB, strictly ranked behind all fast languages in queue dispatcher so idle slots stay utilized):
     for s in range(50, 200):
