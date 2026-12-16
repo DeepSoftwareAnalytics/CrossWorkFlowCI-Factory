@@ -1,0 +1,632 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 06c9fab..f83c236 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
+ - Pipeline steps no longer receive an automatic `request` argument. Use
+   `strategy.request_data()` for parameters and the framework strategy's
+   `request` attribute for its native request object.
++- Legacy disconnect partials without a pipeline type must restart the disconnect
++  flow. Legacy authentication partials remain resumable.
+ 
+ ### Added
+ 
+@@ -25,6 +27,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
+ 
+ - Resumed authentication and disconnect pipelines consistently expose their
+   effective request data without replacing the native framework request.
++- Saved request data is deserialized before use, including strategies that
++  encode mappings as strings or bytes.
++- Partial pipelines are bound to authentication or disconnect so an unrelated
++  saved step cannot skip disconnect permission checks.
+ - OpenID Connect partial pipelines now preserve validated ID token claims when
+   resuming with a new backend instance, fixing login failures since 5.1.0.
+ - Shopify partial pipelines now use the saved shop instead of resume request
+diff --git a/social_core/actions.py b/social_core/actions.py
+index 5f73796..b79b6de 100644
+--- a/social_core/actions.py
++++ b/social_core/actions.py
+@@ -60,9 +60,12 @@ def _handle_partial(
+     halt_url_names: tuple[str, ...],
+     halt_error: str,
+     *args,
++    pipeline_type: str = "authentication",
+     **kwargs,
+ ) -> tuple[bool, Any]:
+-    partial = partial_pipeline_result(backend, user, *args, **kwargs)
++    partial = partial_pipeline_result(
++        backend, user, *args, pipeline_type=pipeline_type, **kwargs
++    )
+     if partial.response is not None:
+         return True, partial.response
+     if partial.partial:
+@@ -230,6 +233,7 @@ def do_disconnect(
+         ("DISCONNECT_REDIRECT_URL", "LOGIN_REDIRECT_URL"),
+         "Disallowed URL",
+         *args,
++        pipeline_type="disconnect",
+         **kwargs,
+     )
+     if partial_handled:
+diff --git a/social_core/backends/apple.py b/social_core/backends/apple.py
+index 8ddbc8f..b3fd36c 100644
+--- a/social_core/backends/apple.py
++++ b/social_core/backends/apple.py
+@@ -99,8 +99,8 @@ class AppleIdAuth(BaseOAuth2):
+ 
+         return jwt.encode(payload, key=private_key, algorithm="ES256", headers=headers)
+ 
+-    def get_key_and_secret(self):
+-        client_id = self.data.get("client_id", self.setting("CLIENT"))
++    def get_key_and_secret(self) -> tuple[str, str]:
++        client_id = cast("str", self.data.get("client_id", self.setting("CLIENT")))
+         client_secret = self.generate_client_secret()
+         return client_id, client_secret
+ 
+diff --git a/social_core/backends/base.py b/social_core/backends/base.py
+index 1b26a3c..d4060d4 100644
+--- a/social_core/backends/base.py
++++ b/social_core/backends/base.py
+@@ -3,12 +3,14 @@ from __future__ import annotations
+ import base64
+ import time
+ from contextlib import contextmanager
++from contextvars import ContextVar
+ from typing import TYPE_CHECKING, Any, Literal, cast
+ 
+ import requests
+ 
+ from social_core.exceptions import (
+     AuthConnectionError,
++    AuthForbidden,
+     AuthMissingParameter,
+     AuthUnknownError,
+ )
+@@ -45,6 +47,9 @@ class BaseAuth:
+             strategy if strategy is not None else REGISTRY.default_strategy
+         )
+         self.redirect_uri = redirect_uri
++        self._pipeline_type: ContextVar[str] = ContextVar(
++            "pipeline_type", default="authentication"
++        )
+         self.data = self.strategy.request_data()
+         self.redirect_uri = self.strategy.absolute_uri(self.redirect_uri)
+ 
+@@ -123,7 +128,11 @@ class BaseAuth:
+     def pipeline(
+         self, pipeline, pipeline_index: int = 0, *args, **kwargs
+     ) -> UserProtocol | HttpResponseProtocol | None:
+-        out = self.run_pipeline(pipeline, pipeline_index, *args, **kwargs)
++        token = self._pipeline_type.set("authentication")
++        try:
++            out = self.run_pipeline(pipeline, pipeline_index, *args, **kwargs)
++        finally:
++            self._pipeline_type.reset(token)
+         if not isinstance(out, dict):
+             return cast("HttpResponseProtocol", out)
+         user = cast("UserProtocol | None", out.get("user"))
+@@ -137,7 +146,16 @@ class BaseAuth:
+         pipeline = self.strategy.get_disconnect_pipeline(self)
+         kwargs["name"] = self.name
+         kwargs["user_storage"] = self.strategy.storage.user
+-        return self.run_pipeline(pipeline, *args, **kwargs)
++        token = self._pipeline_type.set("disconnect")
++        try:
++            return self.run_pipeline(pipeline, *args, **kwargs)
++        finally:
++            self._pipeline_type.reset(token)
++
++    @property
++    def pipeline_type(self) -> str:
++        """Type of the currently executing pipeline, saved with its partials."""
++        return self._pipeline_type.get()
+ 
+     def run_pipeline(
+         self, pipeline: list[str], pipeline_index=0, *args, **kwargs
+@@ -317,13 +335,17 @@ class BaseAuth:
+         self, partial: PartialMixin
+     ) -> dict | HttpResponseProtocol:
+         """Continue a halted disconnect with its effective request data."""
+-        with self._partial_pipeline_context(partial):
++        with self._partial_pipeline_context(partial, pipeline_type="disconnect"):
+             return self.disconnect(
+                 *partial.args, pipeline_index=partial.next_step, **partial.kwargs
+             )
+ 
+     @contextmanager
+-    def _partial_pipeline_context(self, partial: PartialMixin) -> Iterator[None]:
++    def _partial_pipeline_context(
++        self, partial: PartialMixin, pipeline_type: str = "authentication"
++    ) -> Iterator[None]:
++        if partial.pipeline_type != pipeline_type:
++            raise AuthForbidden(self)
+         previous_data = self.data
+         with self.strategy.pipeline_request_data(partial.request_data):
+             self.data = self.strategy.request_data()
+diff --git a/social_core/backends/discourse.py b/social_core/backends/discourse.py
+index 4bb081c..344089e 100644
+--- a/social_core/backends/discourse.py
++++ b/social_core/backends/discourse.py
+@@ -5,7 +5,7 @@ from hashlib import sha256
+ from typing import cast
+ from urllib.parse import urlencode
+ 
+-from social_core.exceptions import AuthException, AuthTokenError
++from social_core.exceptions import AuthException, AuthMissingParameter, AuthTokenError
+ from social_core.utils import parse_qs
+ 
+ from .base import BaseAuth
+@@ -71,6 +71,8 @@ class DiscourseAuth(BaseAuth):
+         request_data = self.strategy.request_data()
+ 
+         sso_params = request_data.get("sso")
++        if not sso_params:
++            raise AuthMissingParameter(self, "sso")
+         sso_signature = request_data.get("sig")
+ 
+         param_signature = hmac.new(
+diff --git a/social_core/backends/osso.py b/social_core/backends/osso.py
+index ef99450..74e1329 100644
+--- a/social_core/backends/osso.py
++++ b/social_core/backends/osso.py
+@@ -27,9 +27,9 @@ class OssoOAuth2(BaseOAuth2):
+         client_id, _client_secret = self.get_key_and_secret()
+         params = {"client_id": client_id, "redirect_uri": self.get_redirect_uri(state)}
+         if self.data.get("email"):
+-            params["email"] = self.data.get("email")
++            params["email"] = self.data["email"]
+         if self.data.get("domain") and not self.data.get("email"):
+-            params["domain"] = self.data.get("domain")
++            params["domain"] = self.data["domain"]
+         if self.STATE_PARAMETER and state:
+             params["state"] = state
+         if self.RESPONSE_TYPE:
+diff --git a/social_core/backends/shopify.py b/social_core/backends/shopify.py
+index e8d4b73..2094746 100644
+--- a/social_core/backends/shopify.py
++++ b/social_core/backends/shopify.py
+@@ -57,9 +57,10 @@ class ShopifyOAuth2(BaseOAuth2):
+         scope = self.get_scope()
+         state = self.get_or_create_state()
+         redirect_uri = self.get_redirect_uri(state)
+-        session = shopify.Session(
+-            self.data.get("shop").strip(), version=self.shopify_api_version
+-        )
++        shop = self.data.get("shop")
++        if not shop:
++            raise AuthMissingParameter(self, "shop")
++        session = shopify.Session(shop.strip(), version=self.shopify_api_version)
+         return session.create_permission_url(
+             scope=scope, redirect_uri=redirect_uri, state=state
+         )
+diff --git a/social_core/backends/vk.py b/social_core/backends/vk.py
+index 294fd5e..a62eafd 100644
+--- a/social_core/backends/vk.py
++++ b/social_core/backends/vk.py
+@@ -216,7 +216,7 @@ class VKAppOAuth2(VKOAuth2):
+             raise AuthFailed(self, "Invalid auth key")
+ 
+         user_check = self.setting("USERMODE")
+-        user_id = self.data.get("viewer_id")
++        user_id = self.data["viewer_id"]
+         if user_check is not None:
+             user_check = int(user_check)
+             is_user = 0
+diff --git a/social_core/pipeline/utils.py b/social_core/pipeline/utils.py
+index 6792b7c..1a07efc 100644
+--- a/social_core/pipeline/utils.py
++++ b/social_core/pipeline/utils.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+-from typing import TYPE_CHECKING
++from collections.abc import Mapping
++from typing import TYPE_CHECKING, Any, cast
+ 
+ from social_core.exceptions import (
+     StrategyMissingBackendError,
+@@ -24,11 +25,11 @@ def is_dict_type(value):
+     )
+ 
+ 
+-def to_plain_dict(value):
++def to_plain_dict(value) -> dict[str, Any]:
+     if any(cls.__name__ == "MultiValueDict" for cls in value.__class__.mro()):
+         dict_method = getattr(value, "dict", None)
+         if callable(dict_method):
+-            return dict_method()
++            return cast("dict[str, Any]", dict_method())
+     return dict(value)
+ 
+ 
+@@ -76,6 +77,7 @@ def partial_prepare(
+             "args": clean_args,
+             "kwargs": clean_kwargs,
+             "request_data": strategy.to_session_value(to_plain_dict(request_data)),
++            "pipeline_type": backend.pipeline_type,
+         },
+     )
+ 
+@@ -97,9 +99,11 @@ def partial_load(strategy: BaseStrategy, token: str) -> PartialMixin | None:
+     if partial:
+         args = partial.args
+         kwargs = partial.kwargs.copy()
+-        request_data = partial.request_data
++        request_data = partial.data.pop("request_data", kwargs.get("request"))
+         if request_data is not None:
+-            partial.request_data = strategy.from_session_value(request_data)
++            request_data = strategy.from_session_value(request_data)
++            if isinstance(request_data, Mapping):
++                partial.request_data = to_plain_dict(request_data)
+         kwargs.pop("request", None)
+         user = kwargs.get("user")
+         social = kwargs.get("social")
+diff --git a/social_core/storage.py b/social_core/storage.py
+index 330103d..7b44091 100644
+--- a/social_core/storage.py
++++ b/social_core/storage.py
+@@ -418,6 +418,11 @@ class PartialMixin:
+     def extend_kwargs(self, values) -> None:
+         self.data["kwargs"].update(values)
+ 
++    @property
++    def pipeline_type(self) -> str:
++        """Legacy partials may resume authentication, but never disconnect."""
++        return self.data.get("pipeline_type", "authentication")
++
+     @property
+     def request_data(self) -> Mapping[str, Any] | None:
+         """Effective data for a resume, including legacy partial snapshots."""
+diff --git a/social_core/strategy.py b/social_core/strategy.py
+index a699242..f93b9da 100644
+--- a/social_core/strategy.py
++++ b/social_core/strategy.py
+@@ -12,7 +12,7 @@ from .exceptions import (
+     StrategyMissingFeatureError,
+ )
+ from .pipeline import DEFAULT_AUTH_PIPELINE, DEFAULT_DISCONNECT_PIPELINE
+-from .pipeline.utils import partial_load
++from .pipeline.utils import partial_load, to_plain_dict
+ from .store import OpenIdSessionWrapper, OpenIdStore
+ from .utils import (
+     PARTIAL_TOKEN_PENDING_CONFIRMATION_SESSION_NAME,
+@@ -70,7 +70,7 @@ class BaseStrategy:
+         tpl: type[BaseTemplateStrategy] | None = None,
+     ) -> None:
+         self._storage = storage
+-        self._pipeline_request_data: ContextVar[Mapping[str, Any] | None] = ContextVar(
++        self._pipeline_request_data: ContextVar[dict[str, Any] | None] = ContextVar(
+             "pipeline_request_data", default=None
+         )
+         self.tpl = (tpl or self.DEFAULT_TEMPLATE_STRATEGY)(self)
+@@ -273,7 +273,7 @@ class BaseStrategy:
+         """Return HTTP response with given content"""
+         raise NotImplementedError("Implement in subclass")
+ 
+-    def request_data(self, merge: bool = True):
++    def request_data(self, merge: bool = True) -> dict[str, Any]:
+         """Return effective pipeline data, or data from the current request.
+ 
+         During a partial resume, merge does not change the replayed mapping.
+@@ -288,13 +288,15 @@ class BaseStrategy:
+     @contextmanager
+     def pipeline_request_data(self, data: Mapping[str, Any] | None) -> Iterator[None]:
+         """Scope effective request data to one pipeline execution."""
+-        token = self._pipeline_request_data.set(data)
++        token = self._pipeline_request_data.set(
++            to_plain_dict(data) if data is not None else None
++        )
+         try:
+             yield
+         finally:
+             self._pipeline_request_data.reset(token)
+ 
+-    def get_request_data(self, merge: bool = True):
++    def get_request_data(self, merge: bool = True) -> dict[str, Any]:
+         """Return data from the current framework request (POST or GET)."""
+         raise NotImplementedError("Implement in subclass")
+ 
+diff --git a/social_core/tests/actions/test_disconnect.py b/social_core/tests/actions/test_disconnect.py
+index cc33a25..673c9bb 100644
+--- a/social_core/tests/actions/test_disconnect.py
++++ b/social_core/tests/actions/test_disconnect.py
+@@ -7,13 +7,29 @@ import responses
+ 
+ from social_core.actions import do_disconnect
+ from social_core.exceptions import NotAllowedToDisconnect
+-from social_core.tests.models import TestUserSocialAuth, User
+-from social_core.utils import parse_qs
++from social_core.pipeline.utils import partial_prepare
++from social_core.tests.models import TestPartial, TestUserSocialAuth, User
++from social_core.utils import PARTIAL_TOKEN_SESSION_NAME, parse_qs
+ 
+ from .actions import BaseActionTest
+ 
+ 
+ class DisconnectActionTest(BaseActionTest):
++    def test_authentication_partial_cannot_skip_disconnect_guard(self) -> None:
++        self.do_login()
++        user = cast("User", User.get(self.expected_username))
++        for legacy in (False, True):
++            with self.subTest(legacy=legacy):
++                partial = partial_prepare(self.strategy, self.backend, 1, user=user)
++                if legacy:
++                    partial.data.pop("pipeline_type")
++                partial.save()
++                self.strategy.session_set(PARTIAL_TOKEN_SESSION_NAME, partial.token)
++                with self.assertRaises(NotAllowedToDisconnect):
++                    do_disconnect(self.backend, user)
++                self.assertEqual(len(user.social), 1)
++                self.assertIsNone(TestPartial.load(partial.token))
++
+     def test_not_allowed_to_disconnect(self) -> None:
+         self.do_login()
+         user = cast("User", User.get(self.expected_username))
+@@ -116,6 +132,11 @@ class DisconnectActionTest(BaseActionTest):
+ 
+         url = self.strategy.build_absolute_uri("/password")
+         self.assertEqual(redirect.url, url)
++        token = self.strategy.session_get(PARTIAL_TOKEN_SESSION_NAME)
++        assert isinstance(token, str)
++        partial = TestPartial.load(token)
++        assert partial is not None
++        self.assertEqual(partial.pipeline_type, "disconnect")
+         responses.add(responses.GET, redirect.url, status=200, body="foobar")
+         responses.add(responses.POST, redirect.url, status=200)
+ 
+diff --git a/social_core/tests/backends/test_discourse.py b/social_core/tests/backends/test_discourse.py
+index a1d4e3f..f34349c 100644
+--- a/social_core/tests/backends/test_discourse.py
++++ b/social_core/tests/backends/test_discourse.py
+@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
+ import requests
+ import responses
+ 
+-from social_core.exceptions import AuthException
++from social_core.exceptions import AuthException, AuthMissingParameter
+ 
+ from .base import BaseBackendTest
+ 
+@@ -18,6 +18,10 @@ class DiscourseTest(BaseBackendTest):
+     expected_username = "beepboop"
+     raw_complete_url = "/complete/{0}/"
+ 
++    def test_missing_sso_parameter(self) -> None:
++        with self.assertRaises(AuthMissingParameter):
++            self.backend.complete()
++
+     def post_start(self) -> None:
+         pass
+ 
+diff --git a/social_core/tests/backends/test_open_id.py b/social_core/tests/backends/test_open_id.py
+index bc79964..e8eda88 100644
+--- a/social_core/tests/backends/test_open_id.py
++++ b/social_core/tests/backends/test_open_id.py
+@@ -133,6 +133,7 @@ class OpenIdPartialTest(BaseBackendTest[OpenIdAuth]):
+     def test_verified_response_resume_scopes_request_data(self) -> None:
+         self.start_partial(self.verified_response())
+         token = self.strategy.session_get(PARTIAL_TOKEN_SESSION_NAME)
++        assert isinstance(token, str)
+         partial = self.strategy.partial_load(token)
+         assert partial is not None
+         partial.request_data = {"sentinel": "saved"}
+diff --git a/social_core/tests/backends/test_shopify.py b/social_core/tests/backends/test_shopify.py
+index 7fb98d3..e78afb8 100644
+--- a/social_core/tests/backends/test_shopify.py
++++ b/social_core/tests/backends/test_shopify.py
+@@ -87,6 +87,11 @@ class ShopifyOAuth2Test(BaseBackendTest):
+         self.assertEqual(query["redirect_uri"], "http://myapp.com")
+         self.assertEqual(state, self.strategy.session_get("shopify_state"))
+ 
++    def test_auth_url_requires_shop(self) -> None:
++        self.strategy.remove_from_request_data("shop")
++        with self.assertRaises(AuthMissingParameter):
++            self.backend.start()
++
+     def test_auth_url_reuses_state_for_concurrent_starts(self) -> None:
+         first_url = self.backend.start().url
+         first_state = get_querystring(first_url)["state"]
+diff --git a/social_core/tests/test_request_data.py b/social_core/tests/test_request_data.py
+index 3319fc3..20b0c56 100644
+--- a/social_core/tests/test_request_data.py
++++ b/social_core/tests/test_request_data.py
+@@ -1,9 +1,12 @@
+ from __future__ import annotations
+ 
++import json
+ import unittest
++from types import MappingProxyType
+ from unittest.mock import patch
+ 
+ from social_core.backends.base import BaseAuth
++from social_core.exceptions import AuthForbidden
+ from social_core.pipeline.utils import partial_load, partial_prepare
+ from social_core.utils import PARTIAL_TOKEN_SESSION_NAME, partial_pipeline_result
+ 
+@@ -34,10 +37,29 @@ class PipelineRequestDataTest(unittest.TestCase):
+         with (
+             self.assertRaises(ValueError),
+             self.strategy.pipeline_request_data({"field": "saved"}),
++            patch.object(self.backend, "pipeline", side_effect=ValueError),
+         ):
+-            raise ValueError("pipeline failure")
++            self.backend.pipeline([])
++        self.assertEqual(self.strategy.request_data(), {"field": "current"})
++
++    def test_context_accepts_read_only_mapping(self) -> None:
++        with self.strategy.pipeline_request_data(MappingProxyType({"field": "saved"})):
++            self.strategy.request_data().clear()
++            self.assertEqual(self.strategy.request_data(), {})
+         self.assertEqual(self.strategy.request_data(), {"field": "current"})
+ 
++    def test_context_flattens_multivalue_data(self) -> None:
++        class MultiValueDict(dict):
++            def dict(self):
++                return {key: values[-1] for key, values in self.items()}
++
++        with self.strategy.pipeline_request_data(
++            MultiValueDict({"verification_code": ["old", "saved"]})
++        ):
++            self.assertEqual(
++                self.strategy.request_data(), {"verification_code": "saved"}
++            )
++
+     def test_partial_snapshot_is_separate_from_kwargs(self) -> None:
+         with self.strategy.pipeline_request_data({"field": "saved"}):
+             partial = partial_prepare(self.strategy, self.backend, 0, request=object())
+@@ -57,6 +79,70 @@ class PipelineRequestDataTest(unittest.TestCase):
+         self.assertEqual(loaded.request_data, {"field": "legacy"})
+         self.assertNotIn("request", loaded.kwargs)
+ 
++    def test_encoded_partial_request_data(self) -> None:
++        for as_bytes in (False, True):
++            for legacy in (False, True):
++                with self.subTest(as_bytes=as_bytes, legacy=legacy):
++
++                    def encode(value, as_bytes=as_bytes):
++                        if isinstance(value, dict):
++                            encoded = json.dumps(value)
++                            return encoded.encode() if as_bytes else encoded
++                        return value
++
++                    def decode(value):
++                        if isinstance(value, (str, bytes)):
++                            return json.loads(value)
++                        return value
++
++                    with (
++                        patch.object(
++                            self.strategy, "to_session_value", side_effect=encode
++                        ),
++                        patch.object(
++                            self.strategy, "from_session_value", side_effect=decode
++                        ),
++                    ):
++                        with self.strategy.pipeline_request_data(
++                            {"verification_code": "saved"}
++                        ):
++                            partial = partial_prepare(self.strategy, self.backend, 0)
++                        self.assertIsInstance(
++                            partial.data["request_data"], (str, bytes)
++                        )
++                        if legacy:
++                            partial.kwargs["request"] = partial.data.pop("request_data")
++                        partial.save()
++                        loaded = partial_load(self.strategy, partial.token)
++                        assert loaded is not None
++                        self.assertEqual(
++                            loaded.request_data, {"verification_code": "saved"}
++                        )
++                        self.assertNotIn("request", loaded.kwargs)
++                        with patch.object(
++                            self.backend,
++                            "pipeline",
++                            side_effect=lambda *_args, **_kwargs: (
++                                self.strategy.request_data()
++                            ),
++                        ):
++                            self.assertEqual(
++                                self.backend.continue_pipeline(loaded),
++                                {"verification_code": "saved"},
++                            )
++
++    def test_decoded_snapshot_must_be_a_mapping(self) -> None:
++        for decoded in (None, ["invalid"], "invalid"):
++            with self.subTest(decoded=decoded):
++                partial = partial_prepare(self.strategy, self.backend, 0)
++                partial.save()
++                with patch.object(
++                    self.strategy, "from_session_value", return_value=decoded
++                ):
++                    loaded = partial_load(self.strategy, partial.token)
++                assert loaded is not None
++                self.assertIsNone(loaded.request_data)
++
+     def test_authentication_resume_scopes_strategy_and_backend_data(self) -> None:
+         partial = TestPartial.prepare(
+             self.backend.name,
+@@ -97,7 +183,12 @@ class PipelineRequestDataTest(unittest.TestCase):
+         partial = TestPartial.prepare(
+             self.backend.name,
+             2,
+-            {"request_data": {"field": "saved"}, "kwargs": {}, "args": []},
++            {
++                "request_data": {"field": "saved"},
++                "pipeline_type": "disconnect",
++                "kwargs": {},
++                "args": [],
++            },
+         )
+ 
+         def run_pipeline(pipeline, pipeline_index, **kwargs):
+@@ -113,6 +204,22 @@ class PipelineRequestDataTest(unittest.TestCase):
+         self.assertEqual(self.backend.data, {"field": "current"})
+         self.assertEqual(self.strategy.request_data(), {"field": "current"})
+ 
++    def test_continuations_reject_other_pipeline_types(self) -> None:
++        partial = partial_prepare(self.strategy, self.backend, 1)
++        with (
++            patch.object(self.backend, "run_pipeline") as run_pipeline,
++            self.assertRaises(AuthForbidden),
++        ):
++            self.backend.continue_disconnect_pipeline(partial)
++        run_pipeline.assert_not_called()
++        partial.data["pipeline_type"] = "disconnect"
++        with (
++            patch.object(self.strategy, "authenticate") as authenticate,
++            self.assertRaises(AuthForbidden),
++        ):
++            self.backend.continue_pipeline(partial)
++        authenticate.assert_not_called()
++
+     def test_owned_partial_uses_new_request_data(self) -> None:
+         partial = partial_prepare(self.strategy, self.backend, 0, response={})
+         partial.request_data = {"field": "old"}
+diff --git a/social_core/utils.py b/social_core/utils.py
+index 5998855..e49b91f 100644
+--- a/social_core/utils.py
++++ b/social_core/utils.py
+@@ -221,9 +221,16 @@ def drop_lists(value):
+ 
+ 
+ def _partial_pipeline_matches_request(
+-    backend: BaseAuth, partial: PartialMixin | None, request_data: dict[str, Any]
++    backend: BaseAuth,
++    partial: PartialMixin | None,
++    request_data: dict[str, Any],
++    pipeline_type: str,
+ ) -> bool:
+-    if not partial or partial.backend != backend.name:
++    if (
++        not partial
++        or partial.backend != backend.name
++        or partial.pipeline_type != pipeline_type
++    ):
+         return False
+ 
+     # Normally when resuming a pipeline, request_data will be empty. We only
+@@ -333,12 +340,13 @@ def partial_pipeline_result(
+     user: UserProtocol | None = None,
+     partial_token: str | None = None,
+     *args,
++    pipeline_type: str = "authentication",
+     **kwargs,
+ ) -> PartialPipelineResult:
+     request_data = backend.strategy.get_request_data()
+ 
+-    partial_argument_name = backend.setting(
+-        "PARTIAL_PIPELINE_TOKEN_NAME", "partial_token"
++    partial_argument_name = cast(
++        "str", backend.setting("PARTIAL_PIPELINE_TOKEN_NAME", "partial_token")
+     )
+     request_token = cast(
+         "str | None", partial_token or request_data.get(partial_argument_name)
+@@ -377,7 +385,7 @@ def partial_pipeline_result(
+ 
+     partial: PartialMixin | None = backend.strategy.partial_load(selection.token)
+     partial_matches = _partial_pipeline_matches_request(
+-        backend, partial, effective_request_data
++        backend, partial, effective_request_data, pipeline_type
+     )
+     if partial and partial_matches:
+         backend.validate_partial_pipeline(partial, user)
