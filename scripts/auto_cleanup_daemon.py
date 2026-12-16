@@ -438,24 +438,15 @@ def run_cycle() -> None:
                 pass
         ps_own = subprocess.run(["ps", "-u", str(my_uid), "-o", "args="], capture_output=True, text=True).stdout
         mirror_ttl = 1500 if (not IS_205 and before_disk < 75.0) else (10800 if (not IS_205 or before_root < 95.0) else 21600)
-        for mroot in (intake_dir / "git-mirrors", STATE / "harvest" / "git-mirrors"):
-            if not mroot.is_dir():
-                continue
-            for mp in mroot.iterdir():
-                try:
-                    if (now - mp.stat().st_mtime) > mirror_ttl and mp.name not in ps_own:
-                        if mp.is_dir():
-                            shutil.rmtree(mp, ignore_errors=True)
-                        else:
-                            mp.unlink(missing_ok=True)
-                        rm_state_scratch += 1
-                except Exception:
-                    pass
         for sp in (intake_dir / "builds").glob("*/*/workflow-build/status.json"):
             try:
-                if (now - sp.stat().st_mtime) < 900:
+                age_s = now - sp.stat().st_mtime
+                if age_s < 900:
                     continue
                 st_state = json.loads(sp.read_text()).get("state", "")
+                if st_state == "image_ready" and age_s < 7200:
+                    # Keep source.git & gha-context alive while eval + inline hot-repair rounds run!
+                    continue
                 if st_state in ("image_ready", "build_failed", "filtered_out", "sharded_to_108_236_overflow", "unsupported"):
                     pdir = sp.parent.parent
                     for sub in ("source.git", "wrong", "right", "dest", "workflow-build/gha-context"):
@@ -465,6 +456,24 @@ def run_cycle() -> None:
                             rm_state_scratch += 1
             except Exception:
                 pass
+        for mroot in (intake_dir / "git-mirrors", STATE / "harvest" / "git-mirrors"):
+            if not mroot.is_dir():
+                continue
+            for mp in mroot.iterdir():
+                try:
+                    if mroot == (intake_dir / "git-mirrors") and mp.name.endswith(".git"):
+                        repo_bdir = intake_dir / "builds" / mp.name[:-4]
+                        if repo_bdir.is_dir() and any(repo_bdir.glob("*/source.git")):
+                            # Never break git objects/info/alternates for active source.git worktrees!
+                            continue
+                    if (now - mp.stat().st_mtime) > mirror_ttl and mp.name not in ps_own:
+                        if mp.is_dir():
+                            shutil.rmtree(mp, ignore_errors=True)
+                        else:
+                            mp.unlink(missing_ok=True)
+                        rm_state_scratch += 1
+                except Exception:
+                    pass
 
     after_disk = free_gb(DISK_PATH)
     after_root = free_gb("/")
