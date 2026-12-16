@@ -1,0 +1,368 @@
+diff --git a/nngeometry/object/pspace/pblocks.py b/nngeometry/object/pspace/pblocks.py
+index d654f3d..f3e7573 100644
+--- a/nngeometry/object/pspace/pblocks.py
++++ b/nngeometry/object/pspace/pblocks.py
+@@ -2,6 +2,7 @@ from abc import ABC, abstractmethod
+ 
+ import torch
+ 
++from nngeometry.layercollection import LayerCollection
+ from nngeometry.maths import kronecker
+ 
+ 
+@@ -443,6 +444,30 @@ class PBlockEKFAC(PBlock):
+     def get_KFE_diag(self):
+         return self.diag.reshape(-1)
+ 
++    @staticmethod
++    def update_diag(pmatblockdiag, examples):
++        """Update EKFAC blocks in the PMatBlockDiag this method is bound to."""
++        layer_ids = [
++            layer_id
++            for layer_id, block in pmatblockdiag.data.items()
++            if isinstance(block, PBlockEKFAC)
++        ]
++        layer_collection = LayerCollection()
++        for layer_id in layer_ids:
++            layer_collection.add_layer(
++                layer_id, pmatblockdiag.layer_collection.layers[layer_id]
++            )
++        evecs = {layer_id: pmatblockdiag.data[layer_id].evecs for layer_id in layer_ids}
++        diags = pmatblockdiag.generator.get_kfe_diag(
++            evecs, examples, layer_collection=layer_collection
++        )
++        for layer_id in layer_ids:
++            pmatblockdiag.data[layer_id] = PBlockEKFAC(
++                (evecs[layer_id], diags[layer_id]),
++                layer=pmatblockdiag.layer_collection.layers[layer_id],
++            )
++        pmatblockdiag._kfac_coefficients = False
++
+     def get_diag(self, split_weight_bias=True):
+         return torch.diag(self.to_torch(split_weight_bias=split_weight_bias))
+ 
+diff --git a/nngeometry/object/pspace/pspace.py b/nngeometry/object/pspace/pspace.py
+index 086e708..ebe76bd 100644
+--- a/nngeometry/object/pspace/pspace.py
++++ b/nngeometry/object/pspace/pspace.py
+@@ -1,7 +1,7 @@
+ import math
+ import warnings
+ from abc import ABC, abstractmethod
+-from collections import defaultdict
++from functools import partial
+ 
+ import torch
+ 
+@@ -10,7 +10,6 @@ from nngeometry.layercollection import (
+     Conv1dLayer,
+     Conv2dLayer,
+     EmbeddingLayer,
+-    LayerCollection,
+     LinearLayer,
+ )
+ from nngeometry.object.map import PFMap, PFMapAdjoint, PFMapDense
+@@ -193,13 +192,6 @@ class PMatAbstract(ABC):
+         """
+         raise NotImplementedError
+ 
+-    def inverse(self, regul=1e-8, **kwargs):
+-        if hasattr(self, "inv"):
+-            warnings.warn("""Use inv() instead""", DeprecationWarning, stacklevel=2)
+-            return self.inv(regul, **kwargs)
+-        else:
+-            raise NotImplementedError
+-
+     def size(self, dim=None):
+         """
+         Size of the matrix as a tuple, regardless of the actual size in memory.
+@@ -514,6 +506,7 @@ class PMatBlockDiag(PMatAbstract):
+         **kwargs,
+     ):
+         self._check_data_examples(data, examples)
++        self._operation_callbacks = ()
+ 
+         self.layer_collection = layer_collection
+         self.generator = generator
+@@ -537,13 +530,25 @@ class PMatBlockDiag(PMatAbstract):
+             from_backend=from_backend,
+             **kwargs,
+         )
+-        self._register_operation_hooks()
++        if PBlockEKFAC in block_types.values():
++            self._register_ekfac()
++
++    def _register_ekfac(self):
++        self.update_diag = partial(PBlockEKFAC.update_diag, self)
++        self._operation_callbacks = ("_check_diag_updated",)
++
++    def __getstate__(self):
++        state = super().__getstate__()
++        state.pop("update_diag", None)
++        state["_kfac_coefficients"] = getattr(self, "_kfac_coefficients", False)
++        return state
+ 
+-    def _register_operation_hooks(self):
++    def __setstate__(self, state_dict):
++        super().__setstate__(state_dict)
++        self._operation_callbacks = ()
+         if any(isinstance(block, PBlockEKFAC) for block in self.data.values()):
+-            self._operation_callbacks = ("_check_diag_updated",)
+-        else:
+-            self._operation_callbacks = ()
++            self._kfac_coefficients = state_dict.get("_kfac_coefficients", False)
++            self._register_ekfac()
+ 
+     def _operation_hooks(self):
+         for callback in self._operation_callbacks:
+@@ -582,42 +587,6 @@ class PMatBlockDiag(PMatAbstract):
+             for layer_id, block in data.items()
+         }
+ 
+-    @classmethod
+-    def from_mapping(
+-        cls,
+-        layer_collection,
+-        generator,
+-        default_representation,
+-        map_layers_to,
+-        data=None,
+-        examples=None,
+-        **kwargs,
+-    ):
+-        layer_collections = defaultdict(LayerCollection)
+-        for layer_id, layer in layer_collection.layers.items():
+-            representation = map_layers_to.get(type(layer), default_representation)
+-            layer_collections[representation].add_layer(layer_id, layer)
+-
+-        blocks = {}
+-        for representation, sub_layer_collection in layer_collections.items():
+-            sub_data = (
+-                None
+-                if data is None
+-                else {
+-                    layer_id: data[layer_id] for layer_id in sub_layer_collection.layers
+-                }
+-            )
+-            sub_matrix = representation(
+-                layer_collection=sub_layer_collection,
+-                generator=generator,
+-                data=sub_data,
+-                examples=examples,
+-                **kwargs,
+-            )
+-            blocks.update(sub_matrix.data)
+-
+-        return cls(layer_collection=layer_collection, generator=generator, data=blocks)
+-
+     def trace(self):
+         self._operation_hooks()
+         return sum(block.trace() for block in self.data.values())
+@@ -626,9 +595,7 @@ class PMatBlockDiag(PMatAbstract):
+         return next(iter(self.data.values())).get_device()
+ 
+     def get_block_torch(self, layer_id, split_weight_bias=True):
+-        return self.data[layer_id].to_torch(
+-            split_weight_bias=split_weight_bias
+-        )
++        return self.data[layer_id].to_torch(split_weight_bias=split_weight_bias)
+ 
+     def to_torch(self, split_weight_bias=True):
+         self._operation_hooks()
+@@ -842,36 +809,6 @@ class PMatBlockDiag(PMatAbstract):
+                 UserWarning,
+             )
+ 
+-    def update_diag(self, examples):
+-        layer_ids = getattr(self, "_ekfac_layer_ids", set())
+-        if not layer_ids:
+-            raise AttributeError("No EKFAC blocks need updating")
+-        layer_collection = LayerCollection()
+-        for layer_id in layer_ids:
+-            layer_collection.add_layer(layer_id, self.layer_collection.layers[layer_id])
+-        evecs = {layer_id: self.data[layer_id].evecs for layer_id in layer_ids}
+-        diags = self.generator.get_kfe_diag(
+-            evecs, examples, layer_collection=layer_collection
+-        )
+-        for layer_id in layer_ids:
+-            self.data[layer_id] = PBlockEKFAC(
+-                (evecs[layer_id], diags[layer_id]),
+-                layer=self.layer_collection.layers[layer_id],
+-            )
+-        self._kfac_coefficients = False
+-
+-    def __getstate__(self):
+-        state = super().__getstate__()
+-        state["_ekfac_layer_ids"] = getattr(self, "_ekfac_layer_ids", set())
+-        state["_kfac_coefficients"] = getattr(self, "_kfac_coefficients", False)
+-        return state
+-
+-    def __setstate__(self, state_dict):
+-        super().__setstate__(state_dict)
+-        self._ekfac_layer_ids = state_dict.get("_ekfac_layer_ids", set())
+-        self._kfac_coefficients = state_dict.get("_kfac_coefficients", False)
+-        self._register_operation_hooks()
+-
+ 
+ class PMatKFAC(PMatBlockDiag):
+     """
+@@ -913,7 +850,7 @@ class PMatKFAC(PMatBlockDiag):
+     def update_kpsvd(self, examples):
+         """Update the Kronecker factors by one KPSVD iteration."""
+         self.data = self.generator.get_one_iter_kpsvd(
+-            {layer_id: tuple(block) for layer_id, block in self.data.items()},
++            {layer_id: (block.a, block.g) for layer_id, block in self.data.items()},
+             examples,
+             layer_collection=self.layer_collection,
+         )
+@@ -957,7 +894,6 @@ class PMatEKFAC(PMatBlockDiag):
+                 layer_id: (evecs[layer_id], diags[layer_id])
+                 for layer_id in layer_collection.layers
+             }
+-        self._ekfac_layer_ids = ekfac_layer_ids
+         self._kfac_coefficients = bool(ekfac_layer_ids) and (
+             data is None
+             or any(
+@@ -1323,7 +1259,6 @@ class PMatEKFACBlockDiag(PMatBlockDiag):
+             block_types=block_types,
+             **kwargs,
+         )
+-        self._ekfac_layer_ids = ekfac_layer_ids
+ 
+ 
+ class PMatEye(PMatAbstract):
+diff --git a/tests/test_pickle.py b/tests/test_pickle.py
+index 72c3a02..1795409 100644
+--- a/tests/test_pickle.py
++++ b/tests/test_pickle.py
+@@ -62,6 +62,10 @@ def test_PMat_pickle():
+         with open("/tmp/PMat.pkl", "rb") as f:
+             PMat_pkl = pkl.load(f)
+ 
++        if repr is PMatBlockDiag:
++            assert not hasattr(PMat_pkl, "update_diag")
++            assert not hasattr(PMat_pkl, "_kfac_coefficients")
++
+         check_tensors(PMat.to_torch(), PMat_pkl.to_torch())
+ 
+ 
+@@ -93,6 +97,9 @@ def test_PMat_pickle_EKFAC():
+         with open("/tmp/PMat2.pkl", "rb") as f:
+             PMat2_pkl = pkl.load(f)
+ 
++        assert callable(PMat_pkl.update_diag)
++        assert callable(PMat2_pkl.update_diag)
++
+         with pytest.raises(AttributeError):
+             PMat_pkl.update_diag(loader)
+ 
+diff --git a/tests/test_pmatmixed.py b/tests/test_pmatmixed.py
+index 73cd3a6..0223aa7 100644
+--- a/tests/test_pmatmixed.py
++++ b/tests/test_pmatmixed.py
+@@ -37,7 +37,10 @@ def test_pmatmixed_ekfac_uses_single_loader_pass():
+ def test_pmatmixed_ekfac_operation_hook_checks_diag_update():
+     loader, lc, _, model, function = get_conv_bn_task()
+     generator = TorchHooksJacobianBackend(model=model, function=function)
+-    matrix = PMatEKFACBlockDiag(layer_collection=lc, generator=generator, examples=loader)
++    matrix = PMatEKFACBlockDiag(
++        layer_collection=lc, generator=generator, examples=loader
++    )
++    assert callable(matrix.update_diag)
+ 
+     with pytest.warns(UserWarning, match=r"call \.update_diag"):
+         matrix.trace()
+@@ -48,6 +51,14 @@ def test_pmatmixed_ekfac_operation_hook_checks_diag_update():
+         matrix.trace()
+ 
+ 
++def test_blockdiag_without_ekfac_has_no_update_diag():
++    loader, lc, _, model, function = get_conv_bn_task()
++    generator = TorchHooksJacobianBackend(model=model, function=function)
++    matrix = PMatBlockDiag(layer_collection=lc, generator=generator, examples=loader)
++
++    assert not hasattr(matrix, "update_diag")
++
++
+ def test_pmatmixed_ekfac():
+     for get_task in [get_conv_bn_task]:
+         for i in range(2):
+diff --git a/tests/test_torch_hooks.py b/tests/test_torch_hooks.py
+index 52221af..8c93fca 100644
+--- a/tests/test_torch_hooks.py
++++ b/tests/test_torch_hooks.py
+@@ -485,7 +485,9 @@ def test_jacobian_pdense():
+             dw = random_pvector(layer_collection=lc, device=device)
+ 
+             # Test get_diag
+-            check_tensors(torch.diag(PMat_dense.to_torch()), PMat_dense.get_diag())
++            torch.testing.assert_close(
++                torch.diag(PMat_dense.to_torch()), PMat_dense.get_diag()
++            )
+ 
+             # Test frobenius
+             frob_PMat = PMat_dense.norm()
+@@ -517,10 +519,18 @@ def test_jacobian_pdense():
+                 layer_collection=lc, vector_repr=Mv_torch + regul * dw.to_torch()
+             )
+             dw_solve = PMat_dense.solve(Mv_regul, regul=regul)
+-            check_tensors(
++            torch.testing.assert_close(
++                dw.to_torch(),
++                dw_solve.to_torch(),
++            )
++
++            PMat_dense.compute_eigendecomposition()
++            dw_solve = PMat_dense.solve(
++                Mv_regul, regul=regul, solve="eigendecomposition"
++            )
++            torch.testing.assert_close(
+                 dw.to_torch(),
+                 dw_solve.to_torch(),
+-                eps=5e-3,
+             )
+ 
+             # Test solve with jacobian
+@@ -539,17 +549,20 @@ def test_jacobian_pdense():
+             )
+             J_back = PMat_dense.solve(jaco, regul=regul)
+ 
+-            check_tensors(
++            torch.testing.assert_close(
+                 stacked_v,
+                 J_back.to_torch(),
++                atol=1e-3,
++                rtol=1e-3,
+             )
+ 
+             # Test inv
+             PMat_inv = PMat_dense.inv(regul=regul)
+-            check_tensors(
++            torch.testing.assert_close(
+                 dw.to_torch(),
+                 PMat_inv.mv(PMat_dense.mv(dw) + regul * dw).to_torch(),
+-                eps=5e-3,
++                atol=1e-3,
++                rtol=1e-3,
+             )
+ 
+             # Test add, sub, rmul
+@@ -563,15 +576,15 @@ def test_jacobian_pdense():
+                 generator=generator, examples=loader, layer_collection=lc
+             )
+ 
+-            check_tensors(
++            torch.testing.assert_close(
+                 PMat_dense.to_torch() + PMat_dense2.to_torch(),
+                 (PMat_dense + PMat_dense2).to_torch(),
+             )
+-            check_tensors(
++            torch.testing.assert_close(
+                 PMat_dense.to_torch() - PMat_dense2.to_torch(),
+                 (PMat_dense - PMat_dense2).to_torch(),
+             )
+-            check_tensors(
++            torch.testing.assert_close(
+                 1.23 * PMat_dense.to_torch(),
+                 (1.23 * PMat_dense).to_torch(),
+             )
