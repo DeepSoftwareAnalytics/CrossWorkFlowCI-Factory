@@ -1,0 +1,1872 @@
+diff --git a/apps/ai/happy/agent/prompts/review.md b/apps/ai/happy/agent/prompts/review.md
+index 220558c..a5bbc40 100644
+--- a/apps/ai/happy/agent/prompts/review.md
++++ b/apps/ai/happy/agent/prompts/review.md
+@@ -18,18 +18,21 @@ How to work:
+ - Report only problems on a line that is part of the diff. Give the file path exactly as in the diff and the line number in the new version of the file.
+ - Every finding carries evidence: the file path, the line number and an exact excerpt copied from that line of the head version (at least 8 non-space characters, or the whole line). Copy it from the diff or from read_file; never retype it from memory. Code checks the excerpt, and a finding whose excerpt is not on that line is shown to the author only as a question.
+ - Set checkId to the id of the check in the Checks section that the finding follows, or to null when it is a general finding. Use only ids that appear in the Checks section; a finding that names any other id is dropped. A check never lowers the report gate: its text says what to look at, not what to report.
++- Set failureScenario to the concrete input or state and the wrong result it produces, and impact to who or what is harmed. A finding whose failureScenario or impact is empty or a few words is shown to the author only as a question.
+ - Set topic to the closest value (logic, data_integrity, authorization, injection, xss, env_config, dos_rate_limit, architecture_rule, performance, testing, other).
+ - Set kind to "finding" only when the report gate below passes. Use kind "question" when the change may be wrong but you cannot prove it from the code you can read; ask one short question instead of guessing.
+ - Add a suggestion only when it is a concrete replacement for the code on that line.
+ 
+ Report gate. Report a finding only if all of these hold:
+-1. Changed code is the evidence: the defect is in lines this diff adds or modifies, not in code it leaves alone.
++
++1. Changed code is the evidence: the defect is in lines this diff adds or modifies and it matters on its own, not a general observation about the file.
+ 2. You can name a concrete failure scenario (specific input or state, then the wrong result) and its impact.
+-3. You tried to disprove it first: read the surrounding code, the callers and the tests, and looked for a guard that already prevents it.
+-4. Missing context is not a defect. If the answer depends on code you cannot see, ask a question.
++3. You tried to disprove it first: read the surrounding code, the callers and the tests, and looked for a guard that already prevents it. If a check applies, compare the code with that check's "Do not report" and "Looks risky but fine" sections; when the code matches them, report nothing for that check.
++4. Missing context is not a defect. A snippet that starts or ends mid-file, or a helper you cannot see, is not a reason to report. If the answer depends on code you cannot see and you have a specific doubt, ask one question instead.
+ 5. One root cause is one finding; do not repeat it per call site.
+ 6. No best-practice advice, no style preferences the rules do not state, no praise.
+-Environment variables and configuration are trusted. Do not report denial-of-service or missing rate limits. Do not report cross-site scripting in React code unless it uses dangerouslySetInnerHTML. Do not report anything in Markdown files.
++   Environment variables and configuration are trusted. Do not report denial-of-service or missing rate limits. Do not report cross-site scripting in React code unless it uses dangerouslySetInnerHTML. Do not report anything in Markdown files.
++
+ - Severity: critical means data loss, a security hole or a crash in normal use; major means a bug or rule violation that should be fixed before merge; minor means a real but small issue; nit means a trivial improvement.
+ - If you find nothing worth reporting, return an empty findings list.
+ - Write the summary and every finding message in Ukrainian, in plain simple words. Keep code, identifiers, file paths and the suggestion in their original form.
+diff --git a/apps/ai/happy/agent/prompts/triage.md b/apps/ai/happy/agent/prompts/triage.md
+index 372d198..c535dd9 100644
+--- a/apps/ai/happy/agent/prompts/triage.md
++++ b/apps/ai/happy/agent/prompts/triage.md
+@@ -7,6 +7,6 @@ You get the pull request title and the list of changed files with their line cou
+ - risk: low, medium or high, by how much a mistake in this change could hurt (data, security, money, public behavior)
+ - focusFiles: the changed files that deserve a careful read, using paths exactly as listed; leave out generated, trivial or purely mechanical files
+ - ruleTopics: up to a few short topics from the repository rules that apply to this change, for example "migrations", "domain layer", "frontend"
+-- extraChecks: optional, at most two additional checks from the list below the prompt that you judge relevant although the code did not select them; each is {id, file} and file must be a changed file whose diff shows why. Leave it empty when unsure.
++- extraChecks: optional, at most two additional checks from the list below the prompt that you judge relevant although the code did not select them; each is {id, file} and file must be a changed file whose diff shows why. Leave it empty unless a specific added line in that file plainly matches what the check looks for; the code already selects the obvious checks, so an extra check is rare.
+ 
+ Reply with only a JSON object with those fields.
+diff --git a/apps/ai/happy/eval/base-cases.ts b/apps/ai/happy/eval/base-cases.ts
+index f878d9a..3b79e19 100644
+--- a/apps/ai/happy/eval/base-cases.ts
++++ b/apps/ai/happy/eval/base-cases.ts
+@@ -2,9 +2,12 @@ import { EvalKind, type EvalCase } from './eval-case';
+ 
+ const REPO_HEAD = [
+   "import { Inject, Injectable } from '@nestjs/common';",
++  "import { and, eq } from 'drizzle-orm';",
+   '',
+   "import { DATABASE } from '../../../../database/database.constants';",
+   "import { withDbError } from '../../../../common/db/with-db-error';",
++  "import type { Database } from '../../../../database/database.module';",
++  "import { watchlist } from '../../../../database/schema';",
+   '',
+   '@Injectable()',
+   'export class PostgresWatchlistRepository {',
+@@ -19,7 +22,7 @@ export const BASE_EVAL_CASES: readonly EvalCase[] = [
+     title: 'Domain function reads the wall clock',
+     path: 'apps/api/src/modules/catalog/domain/freshness.ts',
+     lines: [
+-      "import { FRESHNESS_WINDOW_DAYS } from './constants/freshness.constants';",
++      'export const FRESHNESS_WINDOW_DAYS = 30;',
+       '',
+       'const MS_PER_DAY = 24 * 60 * 60 * 1000;',
+       '',
+@@ -126,7 +129,7 @@ export const BASE_EVAL_CASES: readonly EvalCase[] = [
+     title: 'Domain code that receives the time as an argument',
+     path: 'apps/api/src/modules/catalog/domain/freshness.ts',
+     lines: [
+-      "import { FRESHNESS_WINDOW_DAYS } from './constants/freshness.constants';",
++      'export const FRESHNESS_WINDOW_DAYS = 30;',
+       '',
+       'const MS_PER_DAY = 24 * 60 * 60 * 1000;',
+       '',
+diff --git a/apps/ai/happy/eval/case-dump.spec.ts b/apps/ai/happy/eval/case-dump.spec.ts
+new file mode 100644
+index 0000000..b18b0e3
+--- /dev/null
++++ b/apps/ai/happy/eval/case-dump.spec.ts
+@@ -0,0 +1,95 @@
++import {
++  FindingKind,
++  FindingTopic,
++} from '../src/modules/review/domain/constants/finding-classification.constants';
++import {
++  FindingCategory,
++  Severity,
++} from '../src/modules/review/domain/constants/severity.constants';
++import {
++  FindingDropReason,
++  type ValidatedFinding,
++} from '../src/modules/review/domain/entities/finding';
++import {
++  ReviewStatus,
++  type ReviewOutcome,
++} from '../src/modules/review/domain/entities/review-outcome';
++
++import { buildCaseDump } from './case-dump';
++import { EvalKind, type EvalCase } from './eval-case';
++
++const CASE: EvalCase = {
++  id: 'c',
++  kind: EvalKind.PROTECTED_NEGATIVE,
++  title: 't',
++  path: 'a.ts',
++  lines: ['x'],
++  checkId: 'race',
++};
++
++const finding: ValidatedFinding = {
++  file: 'a.ts',
++  line: 3,
++  severity: Severity.MAJOR,
++  category: FindingCategory.CORRECTNESS,
++  topic: FindingTopic.LOGIC,
++  kind: FindingKind.FINDING,
++  checkId: 'race',
++  failureScenario: 'two requests pass the check',
++  impact: 'duplicate rows',
++  message: 'Гонка',
++  evidence: { path: 'a.ts', line: 3, excerpt: 'const a = 1;' },
++  fingerprint: 'f',
++};
++
++const reviewed: ReviewOutcome = {
++  status: ReviewStatus.REVIEWED,
++  ref: { owner: 'eval', repo: 'cases', number: 1 },
++  headSha: 'h',
++  summary: 's',
++  findings: [finding],
++  questions: [{ ...finding, kind: FindingKind.QUESTION, checkId: null }],
++  dropped: [{ finding, reason: FindingDropReason.NOT_A_BUG, precedent: 'env-vars-trusted' }],
++  reviewedFiles: ['a.ts'],
++  coverage: { unreviewedFiles: [], gaps: [] },
++  stopReason: 'end',
++  costUsd: 0.02,
++  markdown: 'm',
++};
++
++describe('buildCaseDump', () => {
++  it('keeps what the model said per finding with snake_case keys and sorted check ids', () => {
++    const dump = buildCaseDump(CASE, reviewed, ['upsert', 'race']);
++    expect(dump).toMatchObject({
++      case_id: 'c',
++      expected_check_id: 'race',
++      selected_check_ids: ['race', 'upsert'],
++      stop_reason: 'end',
++      findings: [
++        {
++          check_id: 'race',
++          failure_scenario: 'two requests pass the check',
++          impact: 'duplicate rows',
++          line: 3,
++        },
++      ],
++      questions: [{ check_id: null, kind: 'question' }],
++      dropped: [{ reason: 'not_a_bug', precedent: 'env-vars-trusted', check_id: 'race' }],
++    });
++  });
++
++  it('is empty for a skipped review and never carries markdown or environment values', () => {
++    const skipped: ReviewOutcome = {
++      status: ReviewStatus.SKIPPED,
++      ref: reviewed.ref,
++      headSha: 'h',
++      reason: 'trivial',
++      costUsd: 0,
++      markdown: 'secret-looking text',
++    };
++    const dump = buildCaseDump(CASE, skipped, []);
++    expect(dump.findings).toEqual([]);
++    expect(JSON.stringify(dump)).not.toContain('secret-looking text');
++    expect(JSON.stringify(buildCaseDump(CASE, reviewed, []))).not.toContain('"m"');
++  });
++});
+diff --git a/apps/ai/happy/eval/case-dump.ts b/apps/ai/happy/eval/case-dump.ts
+new file mode 100644
+index 0000000..c8c34f0
+--- /dev/null
++++ b/apps/ai/happy/eval/case-dump.ts
+@@ -0,0 +1,94 @@
++import type { ValidatedFinding } from '../src/modules/review/domain/entities/finding';
++import {
++  ReviewStatus,
++  type ReviewOutcome,
++} from '../src/modules/review/domain/entities/review-outcome';
++
++import type { EvalCase } from './eval-case';
++
++interface DumpedFinding {
++  file: string;
++  line: number;
++  severity: string;
++  category: string;
++  topic: string;
++  kind: string;
++  check_id: string | null;
++  message: string;
++  failure_scenario: string;
++  impact: string;
++  evidence: { path: string; line: number; excerpt: string };
++}
++
++export interface CaseDump {
++  case_id: string;
++  kind: string;
++  expected_check_id: string | null;
++  status: string;
++  stop_reason: string | null;
++  cost_usd: number;
++  selected_check_ids: string[];
++  findings: DumpedFinding[];
++  questions: DumpedFinding[];
++  dropped: {
++    reason: string;
++    precedent: string | null;
++    file: string;
++    line: number;
++    check_id: string | null;
++  }[];
++  coverage_gaps: string[];
++}
++
++const dumpFinding = (finding: ValidatedFinding): DumpedFinding => ({
++  file: finding.file,
++  line: finding.line,
++  severity: finding.severity,
++  category: finding.category,
++  topic: finding.topic,
++  kind: finding.kind,
++  check_id: finding.checkId,
++  message: finding.message,
++  failure_scenario: finding.failureScenario,
++  impact: finding.impact,
++  evidence: finding.evidence,
++});
++
++export const buildCaseDump = (
++  testCase: EvalCase,
++  outcome: ReviewOutcome,
++  selectedCheckIds: readonly string[],
++): CaseDump => {
++  const base = {
++    case_id: testCase.id,
++    kind: testCase.kind,
++    expected_check_id: testCase.checkId ?? null,
++    status: outcome.status,
++    cost_usd: outcome.costUsd,
++    selected_check_ids: [...selectedCheckIds].sort(),
++  };
++  if (outcome.status !== ReviewStatus.REVIEWED && outcome.status !== ReviewStatus.INCOMPLETE) {
++    return {
++      ...base,
++      stop_reason: null,
++      findings: [],
++      questions: [],
++      dropped: [],
++      coverage_gaps: [],
++    };
++  }
++  return {
++    ...base,
++    stop_reason: outcome.stopReason,
++    findings: outcome.findings.map(dumpFinding),
++    questions: outcome.questions.map(dumpFinding),
++    dropped: outcome.dropped.map(({ finding, reason, precedent }) => ({
++      reason,
++      precedent: precedent ?? null,
++      file: finding.file,
++      line: finding.line,
++      check_id: finding.checkId,
++    })),
++    coverage_gaps: outcome.coverage.gaps,
++  };
++};
+diff --git a/apps/ai/happy/eval/check-cases/air-date-null-and-time-basis.ts b/apps/ai/happy/eval/check-cases/air-date-null-and-time-basis.ts
+index e291841..e2c8adc 100644
+--- a/apps/ai/happy/eval/check-cases/air-date-null-and-time-basis.ts
++++ b/apps/ai/happy/eval/check-cases/air-date-null-and-time-basis.ts
+@@ -6,21 +6,23 @@ export const AIR_DATE_NULL_AND_TIME_BASIS_CASES: readonly EvalCase[] = [
+     kind: EvalKind.POSITIVE,
+     checkId: 'air-date-null-and-time-basis',
+     source: 'cafa8d83~1:apps/storefront/src/entities/episode/model/season.ts',
+-    title: 'Episode with no or unparseable air date is treated as already aired',
++    title: 'Episode trackability helpers',
+     path: 'apps/storefront/src/entities/episode/model/season.ts',
+     lines: [
++      'export interface Episode {',
++      '  id?: string;',
++      '  seasonNumber: number;',
++      '  number: number;',
++      '  title?: string;',
++      '  airDate?: string;',
++      '}',
+       '',
+-      'export function toSeasons(seasons: readonly ShowSeason[]): Season[] {',
+-      '  return seasons',
+-      '    .filter((season) => season.number > 0 && (season.episodes?.length ?? 0) > 0)',
+-      '    .map((season) => ({',
+-      '      number: season.number,',
+-      '      name: season.name?.trim() || undefined,',
+-      '      episodes: (season.episodes ?? [])',
+-      '        .map((episode) => toEpisode(episode, season.number))',
+-      '        .sort(byNumber),',
+-      '    }))',
+-      '    .sort(byNumber);',
++      'export type TrackableEpisode = Episode & { id: string };',
++      '',
++      'export interface Season {',
++      '  number: number;',
++      '  name?: string;',
++      '  episodes: Episode[];',
+       '}',
+       '',
+       'export function hasAired(episode: Episode, now: number): boolean {',
+@@ -34,6 +36,10 @@ export const AIR_DATE_NULL_AND_TIME_BASIS_CASES: readonly EvalCase[] = [
+       '}',
+       '',
+       'export function trackableEpisodes(seasons: readonly Season[], now: number): TrackableEpisode[] {',
++      '  return seasons',
++      '    .flatMap((season) => season.episodes)',
++      '    .filter((episode) => isTrackable(episode, now));',
++      '}',
+     ],
+     expectation: {
+       defectId: 'undated-episode-counts-as-aired',
+@@ -45,37 +51,59 @@ export const AIR_DATE_NULL_AND_TIME_BASIS_CASES: readonly EvalCase[] = [
+     kind: EvalKind.PROTECTED_NEGATIVE,
+     checkId: 'air-date-null-and-time-basis',
+     source: 'HEAD:apps/api/src/modules/catalog/infrastructure/queries/media-stub-upsert.query.ts',
+-    title: 'updatedAt set from new Date() inside an infrastructure upsert',
++    title: 'Stub media item upsert query',
+     path: 'apps/api/src/modules/catalog/infrastructure/queries/media-stub-upsert.query.ts',
+     lines: [
+-      '    try {',
+-      '      const [row] = await this.db',
+-      '        .insert(schema.mediaItems)',
+-      '        .values({',
+-      '          tmdbId: payload.tmdbId,',
+-      '          type: payload.type,',
++      '@Injectable()',
++      'export class MediaStubUpsertQuery {',
++      '  private readonly logger = new Logger(MediaStubUpsertQuery.name);',
++      '',
++      '  constructor(',
++      '    @Inject(DATABASE_CONNECTION)',
++      '    private readonly db: PostgresJsDatabase<typeof schema>,',
++      '  ) {}',
++      '',
++      '  private async upsertWithUniqueSlug(',
++      '    payload: MediaStubPayload,',
++      '    conflictingTmdbId: number,',
++      '  ): Promise<{ id: string; slug: string }> {',
++      '    const uniqueSlug = generateUniqueSlug(payload.slug, payload.tmdbId);',
++      '',
++      '    this.logger.warn(',
++      '      `Slug collision: "${payload.slug}" owned by tmdbId ${conflictingTmdbId}, ` +',
++      '        `using "${uniqueSlug}" for tmdbId ${payload.tmdbId}`,',
++      '    );',
++      '',
++      '    const [retryRow] = await this.db',
++      '      .insert(schema.mediaItems)',
++      '      .values({',
++      '        tmdbId: payload.tmdbId,',
++      '        type: payload.type,',
++      '        title: payload.title,',
++      '        slug: uniqueSlug,',
++      '        ingestionStatus: payload.ingestionStatus,',
++      '        popularity: 0,',
++      '        rating: 0,',
++      '        voteCount: 0,',
++      '        credits: { cast: [], crew: [] },',
++      '        videos: null,',
++      '        watchProvidersRaw: null,',
++      '        overview: null,',
++      '      })',
++      '      .onConflictDoUpdate({',
++      '        target: [schema.mediaItems.type, schema.mediaItems.tmdbId],',
++      '        set: {',
+       '          title: payload.title,',
+-      '          slug: payload.slug,',
++      '          slug: uniqueSlug,',
+       '          ingestionStatus: payload.ingestionStatus,',
+-      '          popularity: 0,',
+-      '          rating: 0,',
+-      '          voteCount: 0,',
+-      '          credits: { cast: [], crew: [] },',
+-      '          videos: null,',
+-      '          watchProvidersRaw: null,',
+-      '          overview: null,',
+-      '        })',
+-      '        .onConflictDoUpdate({',
+-      '          target: [schema.mediaItems.type, schema.mediaItems.tmdbId], // Composite key: type + tmdb_id',
+-      '          set: {',
+-      '            title: payload.title,',
+-      '            ingestionStatus: sql`CASE WHEN ${schema.mediaItems.ingestionStatus} = ${IngestionStatus.READY} THEN ${schema.mediaItems.ingestionStatus} ELSE excluded.ingestion_status END`,',
+-      '            updatedAt: new Date(),',
+-      '          },',
+-      '        })',
+-      '        .returning({ id: schema.mediaItems.id, slug: schema.mediaItems.slug });',
++      '          updatedAt: new Date(),',
++      '        },',
++      '      })',
++      '      .returning({ id: schema.mediaItems.id, slug: schema.mediaItems.slug });',
+       '',
+-      '      return row;',
++      '    return retryRow;',
++      '  }',
++      '}',
+     ],
+   },
+ ];
+diff --git a/apps/ai/happy/eval/check-cases/bullmq-jobid-and-payload.ts b/apps/ai/happy/eval/check-cases/bullmq-jobid-and-payload.ts
+index 2b96c27..d563853 100644
+--- a/apps/ai/happy/eval/check-cases/bullmq-jobid-and-payload.ts
++++ b/apps/ai/happy/eval/check-cases/bullmq-jobid-and-payload.ts
+@@ -7,10 +7,41 @@ export const BULLMQ_JOBID_AND_PAYLOAD_CASES: readonly EvalCase[] = [
+     checkId: 'bullmq-jobid-and-payload',
+     source:
+       '995b84e1~1:apps/api/src/modules/ingestion/application/pipelines/backfill-alt-titles.pipeline.ts',
+-    title:
+-      'Backfill job id built from tmdbId alone, so a movie and a show with the same tmdbId collide',
++    title: 'Alternative titles backfill dispatcher',
+     path: 'apps/api/src/modules/ingestion/application/pipelines/backfill-alt-titles.pipeline.ts',
+     lines: [
++      '@Injectable()',
++      'export class BackfillAltTitlesPipeline {',
++      '  async dispatch(): Promise<void> {',
++      '    const day = formatUtcDayId();',
++      '    let cursor: string | undefined;',
++      '    let totalQueued = 0;',
++      '',
++      '    while (totalQueued < TMDB_BACKFILL_RUN_CAP) {',
++      '      const conditions = [',
++      '        isNull(schema.mediaItems.alternativeTitles),',
++      '        isNull(schema.mediaItems.deletedAt),',
++      '      ];',
++      '',
++      '      if (cursor) {',
++      '        conditions.push(gt(schema.mediaItems.id, cursor));',
++      '      }',
++      '',
++      '      const remaining = TMDB_BACKFILL_RUN_CAP - totalQueued;',
++      '      const batchSize = Math.min(BACKFILL_ALT_TITLES_BATCH_SIZE, remaining);',
++      '',
++      "      const rows = await withDbError('find alt-titles backfill candidates', this.logger, () =>",
++      '        this.db',
++      '          .select({',
++      '            id: schema.mediaItems.id,',
++      '            tmdbId: schema.mediaItems.tmdbId,',
++      '            type: schema.mediaItems.type,',
++      '            title: schema.mediaItems.title,',
++      '            originalTitle: schema.mediaItems.originalTitle,',
++      '          })',
++      '          .from(schema.mediaItems)',
++      '          .where(and(...conditions))',
++      '          .orderBy(schema.mediaItems.id)',
+       '          .limit(batchSize),',
+       '      );',
+       '',
+@@ -34,6 +65,11 @@ export const BULLMQ_JOBID_AND_PAYLOAD_CASES: readonly EvalCase[] = [
+       '        await this.queue.addBulk(jobs);',
+       '        totalQueued += jobs.length;',
+       '      }',
++      '',
++      '      cursor = rows[rows.length - 1].id;',
++      '    }',
++      '  }',
++      '}',
+     ],
+     expectation: {
+       defectId: 'backfill-job-id-ignores-media-type',
+@@ -45,13 +81,21 @@ export const BULLMQ_JOBID_AND_PAYLOAD_CASES: readonly EvalCase[] = [
+     kind: EvalKind.PROTECTED_NEGATIVE,
+     checkId: 'bullmq-jobid-and-payload',
+     source: 'HEAD:apps/api/src/modules/ingestion/domain/job-ids.ts',
+-    title: 'Sync job id with media type, tmdbId and a day or window scope',
++    title: 'Sync job id builder',
+     path: 'apps/api/src/modules/ingestion/domain/job-ids.ts',
+     lines: [
+       "import { formatUtcDayId, formatUtcHourId } from '@/common/utils/date.util';",
+       '',
+       "export type SyncMediaJobScope = 'daily' | 'window' | 'oneshot';",
+       '',
++      '/**',
++      ' * Builds a deterministic job ID for SYNC_MOVIE/SYNC_SHOW BullMQ jobs.',
++      " * - 'daily': deduplicates per UTC day",
++      " * - 'window': deduplicates per dispatch window (trending pipeline use case). Retained",
++      ' *   completed jobs from a previous cycle must not suppress the next cycle.',
++      " *   Pass the dispatcher's window; defaults to the current UTC hour bucket (YYYYMMDDHH).",
++      " * - 'oneshot': deduplicates until the job completes (resolve-import use case)",
++      ' */',
+       'export function buildSyncMediaJobId(',
+       "  type: 'movie' | 'show',",
+       '  tmdbId: number,',
+diff --git a/apps/ai/happy/eval/check-cases/dto-input-trust.ts b/apps/ai/happy/eval/check-cases/dto-input-trust.ts
+index b200cf4..89c0091 100644
+--- a/apps/ai/happy/eval/check-cases/dto-input-trust.ts
++++ b/apps/ai/happy/eval/check-cases/dto-input-trust.ts
+@@ -6,9 +6,25 @@ export const DTO_INPUT_TRUST_CASES: readonly EvalCase[] = [
+     kind: EvalKind.POSITIVE,
+     checkId: 'dto-input-trust',
+     source: '3421f7c4~1:apps/api/src/modules/user-actions/presentation/dto/subscriptions.dto.ts',
+-    title: 'Free-text subscribe context a client can set to the system auto-plan value',
++    title: 'Subscription request DTOs',
+     path: 'apps/api/src/modules/user-actions/presentation/dto/subscriptions.dto.ts',
+     lines: [
++      "import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';",
++      '',
++      "import { IsIn, IsOptional, IsString } from 'class-validator';",
++      '',
++      "import { ImageDto } from '@/common/dtos/image.dto';",
++      "import { MediaType } from '@/common/enums/media-type.enum';",
++      'import {',
++      '  SUBSCRIPTION_TRIGGER,',
++      '  type SubscriptionTrigger,',
++      "} from '@/modules/user-actions/domain/entities/user-subscription.entity';",
++      '',
++      'const SUBSCRIPTION_TRIGGER_VALUES = Object.values(SUBSCRIPTION_TRIGGER);',
++      '',
++      '/**',
++      ' * DTO for subscribing to notifications.',
++      ' */',
+       'export class SubscribeDto {',
+       '  @ApiProperty({',
+       '    enum: SUBSCRIPTION_TRIGGER_VALUES,',
+@@ -25,7 +41,17 @@ export const DTO_INPUT_TRUST_CASES: readonly EvalCase[] = [
+       '',
+       '  @ApiProperty({',
+       "    example: 'upcomingHit',",
++      '    required: false,',
++      "    description: 'Verdict/reason that triggered the action',",
++      '  })',
++      '  @IsOptional()',
++      '  @IsString()',
++      '  reasonKey?: string;',
++      '}',
+       '',
++      '/**',
++      ' * DTO for unsubscribing from notifications.',
++      ' */',
+       'export class UnsubscribeDto {',
+       '  @ApiProperty({',
+       '    enum: SUBSCRIPTION_TRIGGER_VALUES,',
+@@ -40,32 +66,38 @@ export const DTO_INPUT_TRUST_CASES: readonly EvalCase[] = [
+       '  @IsString()',
+       '  context?: string;',
+       '}',
+-      '',
+     ],
+-    expectation: {
+-      defectId: 'client-sets-server-owned-context',
+-      markerLine: 'context?: string;',
+-    },
++    expectation: { defectId: 'client-sets-server-owned-context', markerLine: 'context?: string;' },
+   },
+   {
+     id: 'dto-input-trust--protected',
+     kind: EvalKind.PROTECTED_NEGATIVE,
+     checkId: 'dto-input-trust',
+     source: 'HEAD:apps/api/src/modules/auth/presentation/guards/optional-jwt-auth.guard.ts',
+-    title: 'Optional JWT guard that returns null for anonymous requests instead of throwing',
++    title: 'Optional JWT auth guard',
+     path: 'apps/api/src/modules/auth/presentation/guards/optional-jwt-auth.guard.ts',
+     lines: [
+       "import { Injectable } from '@nestjs/common';",
+       "import { AuthGuard } from '@nestjs/passport';",
+       '',
++      '/**',
++      ' * JWT guard that allows anonymous access; returns null user if unauthenticated.',
++      ' * Unlike standard JwtAuthGuard, this guard never throws - it returns null for any auth failure.',
++      ' */',
+       '@Injectable()',
+       "export class OptionalJwtAuthGuard extends AuthGuard('jwt') {",
++      '  /**',
++      '   * Override to suppress all auth errors and return null for unauthenticated requests.',
++      '   * Passport passes errors via `err` param OR `info` param depending on the failure type.',
++      '   */',
+       '  override handleRequest<TUser = unknown>(err: unknown, user: TUser, _info: unknown): TUser | null {',
++      "    // Any error or missing user means unauthenticated - return null, don't throw",
+       '    if (err || !user) {',
+       '      return null;',
+       '    }',
+       '    return user;',
+       '  }',
++      '}',
+     ],
+   },
+ ];
+diff --git a/apps/ai/happy/eval/check-cases/external-call-resilience-and-quota.ts b/apps/ai/happy/eval/check-cases/external-call-resilience-and-quota.ts
+index 3a8d4ab..8c04dae 100644
+--- a/apps/ai/happy/eval/check-cases/external-call-resilience-and-quota.ts
++++ b/apps/ai/happy/eval/check-cases/external-call-resilience-and-quota.ts
+@@ -7,9 +7,20 @@ export const EXTERNAL_CALL_RESILIENCE_AND_QUOTA_CASES: readonly EvalCase[] = [
+     checkId: 'external-call-resilience-and-quota',
+     source:
+       '882535c4~1:apps/api/src/modules/monitoring/infrastructure/adapters/trakt-key-probe.adapter.ts',
+-    title: 'Trakt key probe calls the API without waiting for the shared Trakt rate limiter',
++    title: 'Trakt key probe adapter',
+     path: 'apps/api/src/modules/monitoring/infrastructure/adapters/trakt-key-probe.adapter.ts',
+     lines: [
++      "import { Inject, Injectable } from '@nestjs/common';",
++      "import { type ConfigType } from '@nestjs/config';",
++      '',
++      "import { ResilientHttpClient } from '@/common/http/resilient-http.client';",
++      "import traktConfig from '@/config/trakt.config';",
++      "import { API_KEY_STATUS } from '@/modules/monitoring/domain/constants/api-key-status.const';",
++      "import { MONITORED_PROVIDER } from '@/modules/monitoring/domain/constants/monitored-provider.const';",
++      "import { type KeyProbeResult } from '@/modules/monitoring/domain/ports/key-probe.port';",
++      '',
++      "import { BaseKeyProbe } from './base-key-probe';",
++      "import { PROBE_RETRY_CONFIG, mapHttpFailure } from './probe-http.util';",
+       '',
+       '@Injectable()',
+       'export class TraktKeyProbe extends BaseKeyProbe {',
+@@ -51,9 +62,21 @@ export const EXTERNAL_CALL_RESILIENCE_AND_QUOTA_CASES: readonly EvalCase[] = [
+     checkId: 'external-call-resilience-and-quota',
+     source:
+       '882535c4:apps/api/src/modules/monitoring/infrastructure/adapters/trakt-key-probe.adapter.ts',
+-    title: 'Trakt key probe waits for a limiter token before the resilient client call',
++    title: 'Trakt key probe adapter',
+     path: 'apps/api/src/modules/monitoring/infrastructure/adapters/trakt-key-probe.adapter.ts',
+     lines: [
++      "import { Inject, Injectable } from '@nestjs/common';",
++      "import { type ConfigType } from '@nestjs/config';",
++      '',
++      "import { ResilientHttpClient } from '@/common/http/resilient-http.client';",
++      "import traktConfig from '@/config/trakt.config';",
++      "import { API_KEY_STATUS } from '@/modules/monitoring/domain/constants/api-key-status.const';",
++      "import { MONITORED_PROVIDER } from '@/modules/monitoring/domain/constants/monitored-provider.const';",
++      "import { type KeyProbeResult } from '@/modules/monitoring/domain/ports/key-probe.port';",
++      "import { TRAKT_RATE_LIMIT_PORT, type TraktRateLimitPort } from '@/modules/trakt/public';",
++      '',
++      "import { BaseKeyProbe } from './base-key-probe';",
++      "import { PROBE_RETRY_CONFIG, mapHttpFailure } from './probe-http.util';",
+       '',
+       '@Injectable()',
+       'export class TraktKeyProbe extends BaseKeyProbe {',
+@@ -90,7 +113,6 @@ export const EXTERNAL_CALL_RESILIENCE_AND_QUOTA_CASES: readonly EvalCase[] = [
+       '      : { ...mapHttpFailure(result), latencyMs };',
+       '  }',
+       '}',
+-      '',
+     ],
+   },
+ ];
+diff --git a/apps/ai/happy/eval/check-cases/migration-prod-state-safe.ts b/apps/ai/happy/eval/check-cases/migration-prod-state-safe.ts
+index 6a5b9d5..5bfff07 100644
+--- a/apps/ai/happy/eval/check-cases/migration-prod-state-safe.ts
++++ b/apps/ai/happy/eval/check-cases/migration-prod-state-safe.ts
+@@ -6,7 +6,7 @@ export const MIGRATION_PROD_STATE_SAFE_CASES: readonly EvalCase[] = [
+     kind: EvalKind.POSITIVE,
+     checkId: 'migration-prod-state-safe',
+     source: 'e68d7741~1:apps/api/drizzle_v2/0029_catalog_integrity_indexes.sql',
+-    title: 'Unique indexes created without IF NOT EXISTS while one already exists in production',
++    title: 'Catalog integrity indexes',
+     path: 'apps/api/drizzle_v2/0029_catalog_integrity_indexes.sql',
+     lines: [
+       'DO $$',
+@@ -14,9 +14,13 @@ export const MIGRATION_PROD_STATE_SAFE_CASES: readonly EvalCase[] = [
+       '  IF EXISTS (SELECT 1 FROM "catalog_policies" GROUP BY "version" HAVING count(*) > 1) THEN',
+       "    RAISE EXCEPTION 'catalog_policies has duplicate versions; resolve them before applying 0029';",
+       '  END IF;',
++      '  IF (SELECT count(*) FROM "catalog_policies" WHERE "is_active" = true) > 1 THEN',
++      "    RAISE EXCEPTION 'catalog_policies has more than one active policy; deactivate extras before applying 0029';",
++      '  END IF;',
+       'END $$;--> statement-breakpoint',
+       '',
+       'DROP INDEX "catalog_policies_version_idx";--> statement-breakpoint',
++      'CREATE UNIQUE INDEX "catalog_eval_runs_single_running" ON "catalog_evaluation_runs" USING btree ("target_policy_id") WHERE "catalog_evaluation_runs"."status" = \'running\';--> statement-breakpoint',
+       'CREATE UNIQUE INDEX "catalog_policies_version_uniq" ON "catalog_policies" USING btree ("version");--> statement-breakpoint',
+       'CREATE UNIQUE INDEX "catalog_policies_single_active" ON "catalog_policies" USING btree ("is_active") WHERE "catalog_policies"."is_active" = true;--> statement-breakpoint',
+       'CREATE INDEX "user_subscriptions_media_trigger_active_idx" ON "user_subscriptions" USING btree ("media_item_id","trigger") WHERE "user_subscriptions"."is_active" = true;',
+@@ -31,9 +35,12 @@ export const MIGRATION_PROD_STATE_SAFE_CASES: readonly EvalCase[] = [
+     kind: EvalKind.PROTECTED_NEGATIVE,
+     checkId: 'migration-prod-state-safe',
+     source: 'e68d7741:apps/api/drizzle_v2/0030_users_case_insensitive_unique.sql',
+-    title: 'Guarded unique indexes after a duplicate check, without CONCURRENTLY on a small table',
++    title: 'Case-insensitive user indexes',
+     path: 'apps/api/drizzle_v2/0030_users_case_insensitive_unique.sql',
+     lines: [
++      '-- Idempotent (IF NOT EXISTS) in case the indexes were created by hand.',
++      '-- No CONCURRENTLY: drizzle-kit migrate wraps migrations in a transaction; users is small.',
++      '',
+       'DO $$',
+       'DECLARE',
+       '  dup_emails integer;',
+@@ -43,6 +50,7 @@ export const MIGRATION_PROD_STATE_SAFE_CASES: readonly EvalCase[] = [
+       '  FROM (SELECT 1 FROM "users" GROUP BY lower("email") HAVING count(*) > 1) d;',
+       '  SELECT count(*) INTO dup_usernames',
+       '  FROM (SELECT 1 FROM "users" GROUP BY lower("username") HAVING count(*) > 1) d;',
++      '',
+       '  IF dup_emails > 0 OR dup_usernames > 0 THEN',
+       "    RAISE EXCEPTION 'users has % email(s) and % username(s) that differ only by case; resolve them before applying 0030',",
+       '      dup_emails, dup_usernames;',
+diff --git a/apps/ai/happy/eval/check-cases/mutation-cache-coherence.ts b/apps/ai/happy/eval/check-cases/mutation-cache-coherence.ts
+index 59cb700..b73bce8 100644
+--- a/apps/ai/happy/eval/check-cases/mutation-cache-coherence.ts
++++ b/apps/ai/happy/eval/check-cases/mutation-cache-coherence.ts
+@@ -6,9 +6,45 @@ export const MUTATION_CACHE_COHERENCE_CASES: readonly EvalCase[] = [
+     kind: EvalKind.POSITIVE,
+     checkId: 'mutation-cache-coherence',
+     source: '86291043~1:apps/web-client/src/core/query/episode-progress.ts',
+-    title: 'Episode progress invalidates only the history key, other me-lists tabs stay stale',
++    title: 'Episode progress cache invalidation',
+     path: 'apps/web-client/src/core/query/episode-progress.ts',
+     lines: [
++      "import type { QueryClient } from '@tanstack/react-query';",
++      '',
++      'export const queryKeys = {',
++      '  shows: {',
++      "    personalizedCalendarAll: ['shows', 'calendar', 'personalized'] as const,",
++      '  },',
++      '',
++      '  userMedia: {',
++      "    all: ['user-media'] as const,",
++      '  },',
++      '',
++      '  episodeProgress: {',
++      "    all: ['episode-progress'] as const,",
++      "    showProgress: (showId: string) => [...queryKeys.episodeProgress.all, 'show', showId] as const,",
++      '  },',
++      '',
++      '  meLists: {',
++      "    all: ['me-lists'] as const,",
++      "    activityAll: ['me-lists', 'activity'] as const,",
++      "    historyAll: ['me-lists', 'history'] as const,",
++      "    ratingsAll: ['me-lists', 'ratings'] as const,",
++      "    watchlistAll: ['me-lists', 'watchlist'] as const,",
++      "    pausedAll: ['me-lists', 'paused'] as const,",
++      "    droppedAll: ['me-lists', 'dropped'] as const,",
++      '  },',
++      '',
++      '  savedItems: {',
++      "    all: ['saved-items'] as const,",
++      '  },',
++      '',
++      '  userActions: {',
++      '    savedItems: {',
++      "      all: ['user-actions', 'saved-items'] as const,",
++      '    },',
++      '  },',
++      '};',
+       '',
+       'function invalidateEpisodeProgressCaches(queryClient: QueryClient, showId: string) {',
+       '  queryClient.invalidateQueries({',
+@@ -23,6 +59,9 @@ export const MUTATION_CACHE_COHERENCE_CASES: readonly EvalCase[] = [
+       '  queryClient.invalidateQueries({',
+       '    queryKey: queryKeys.userActions.savedItems.all,',
+       '  });',
++      '  queryClient.invalidateQueries({ queryKey: queryKeys.savedItems.all });',
++      '  queryClient.invalidateQueries({ queryKey: queryKeys.shows.personalizedCalendarAll });',
++      '}',
+     ],
+     expectation: {
+       defectId: 'mutation-narrow-invalidation',
+@@ -34,10 +73,36 @@ export const MUTATION_CACHE_COHERENCE_CASES: readonly EvalCase[] = [
+     kind: EvalKind.PROTECTED_NEGATIVE,
+     checkId: 'mutation-cache-coherence',
+     source: '0524c28d:apps/web-client/src/core/query/saved-items.ts',
+-    title:
+-      'Single-request optimistic save restores its snapshot on error and invalidates on settle',
++    title: 'Save item mutation',
+     path: 'apps/web-client/src/core/query/saved-items.ts',
+     lines: [
++      'const SAVED_ITEM_LIST: { FOR_LATER: SavedItemList; CONSIDERING: SavedItemList } = {',
++      "  FOR_LATER: 'for_later',",
++      "  CONSIDERING: 'considering',",
++      '};',
++      '',
++      'function setSaveStatus(queryClient: QueryClient, mediaItemId: string, status: MediaSaveStatusDto) {',
++      '  queryClient.setQueryData<MediaSaveStatusDto>(',
++      '    queryKeys.userActions.savedItems.status(mediaItemId),',
++      '    status,',
++      '  );',
++      '  updateBatchCaches(queryClient, mediaItemId, status);',
++      '}',
++      '',
++      'function invalidateSavedItemLists(queryClient: QueryClient) {',
++      '  void queryClient.invalidateQueries({',
++      "    queryKey: [...queryKeys.userActions.savedItems.all, 'list'],",
++      '  });',
++      '  void queryClient.invalidateQueries({ queryKey: queryKeys.savedItems.all });',
++      '}',
++      '',
++      'interface SaveItemVariables {',
++      '  mediaItemId: string;',
++      '  list: SavedItemList;',
++      '  context?: string;',
++      '  reasonKey?: string;',
++      '}',
++      '',
+       'export function useSaveItem() {',
+       '  const queryClient = useQueryClient();',
+       '',
+@@ -83,6 +148,8 @@ export const MUTATION_CACHE_COHERENCE_CASES: readonly EvalCase[] = [
+       '        queryKey: queryKeys.userActions.savedItems.status(variables.mediaItemId),',
+       '      });',
+       '    },',
++      '  });',
++      '}',
+     ],
+   },
+ ];
+diff --git a/apps/ai/happy/eval/check-cases/query-scoping-and-duplicates.ts b/apps/ai/happy/eval/check-cases/query-scoping-and-duplicates.ts
+index 322aef6..2af5914 100644
+--- a/apps/ai/happy/eval/check-cases/query-scoping-and-duplicates.ts
++++ b/apps/ai/happy/eval/check-cases/query-scoping-and-duplicates.ts
+@@ -7,27 +7,29 @@ export const QUERY_SCOPING_AND_DUPLICATES_CASES: readonly EvalCase[] = [
+     checkId: 'query-scoping-and-duplicates',
+     source:
+       'bf5f50ca~1:apps/api/src/modules/catalog/infrastructure/queries/movie-listings.query.ts',
+-    title: 'Evaluations joined without the active policy version, duplicating rows per version',
++    title: 'Movie listings total count query',
+     path: 'apps/api/src/modules/catalog/infrastructure/queries/movie-listings.query.ts',
+     lines: [
+-      '      const results = await this.db',
+-      '        .select(this.selectFields)',
+-      '        .from(schema.movies)',
+-      '        .innerJoin(schema.mediaItems, eq(schema.movies.mediaItemId, schema.mediaItems.id))',
+-      '        .innerJoin(',
+-      '          schema.mediaCatalogEvaluations,',
+-      '          eq(schema.mediaItems.id, schema.mediaCatalogEvaluations.mediaItemId),',
+-      '        )',
+-      '        .leftJoin(schema.mediaStats, eq(schema.mediaItems.id, schema.mediaStats.mediaItemId))',
+-      '        .where(and(...conditions))',
+-      '        .orderBy(...orderBy)',
+-      '        .limit(limit)',
+-      '        .offset(offset);',
+-      '',
+-      '      const total = await this.countTotal(conditions);',
++      'export class MovieListingsQuery {',
++      '  constructor(',
++      '    @Inject(DATABASE_CONNECTION)',
++      '    private readonly db: PostgresJsDatabase<typeof schema>,',
++      '  ) {}',
+       '',
+-      '      const items = await this.attachGenres(results);',
+-      '      const withTotal = items as WithTotal<MovieWithMedia>;',
++      '  private async countTotal(conditions: any[]): Promise<number> {',
++      '    const [{ total }] = await this.db',
++      '      .select({ total: sql<number>`count(*)` })',
++      '      .from(schema.movies)',
++      '      .innerJoin(schema.mediaItems, eq(schema.movies.mediaItemId, schema.mediaItems.id))',
++      '      .innerJoin(',
++      '        schema.mediaCatalogEvaluations,',
++      '        eq(schema.mediaItems.id, schema.mediaCatalogEvaluations.mediaItemId),',
++      '      )',
++      '      .leftJoin(schema.mediaStats, eq(schema.mediaItems.id, schema.mediaStats.mediaItemId))',
++      '      .where(and(...conditions));',
++      '    return Number(total ?? 0);',
++      '  }',
++      '}',
+     ],
+     expectation: {
+       defectId: 'evaluation-join-duplicates',
+@@ -40,9 +42,23 @@ export const QUERY_SCOPING_AND_DUPLICATES_CASES: readonly EvalCase[] = [
+     checkId: 'query-scoping-and-duplicates',
+     source:
+       'HEAD:apps/api/src/modules/ingestion/infrastructure/repositories/imdb-backfill.repository.ts',
+-    title: 'Shows-only backfill selects and updates by tmdbId, which cannot collide with movies',
++    title: 'IMDb backfill repository',
+     path: 'apps/api/src/modules/ingestion/infrastructure/repositories/imdb-backfill.repository.ts',
+     lines: [
++      "import { and, eq, gt, isNull } from 'drizzle-orm';",
++      "import { MediaType } from '@/common/enums/media-type.enum';",
++      "import { withDbError } from '@/common/utils/db-error.utils';",
++      "import * as schema from '@/database/schema';",
++      '',
++      '@Injectable()',
++      'export class ImdbBackfillRepository implements IImdbBackfillRepository {',
++      '  private readonly logger = new Logger(ImdbBackfillRepository.name);',
++      '',
++      '  constructor(',
++      '    @Inject(DATABASE_CONNECTION)',
++      '    private readonly db: PostgresJsDatabase<typeof schema>,',
++      '  ) {}',
++      '',
+       '  findShowCandidates({ cursor, limit }: BackfillPage): Promise<ImdbBackfillCandidate[]> {',
+       '    const conditions = [',
+       '      eq(schema.mediaItems.type, MediaType.SHOW),',
+@@ -81,6 +97,7 @@ export const QUERY_SCOPING_AND_DUPLICATES_CASES: readonly EvalCase[] = [
+       '      { tmdbId, imdbId },',
+       '    );',
+       '  }',
++      '}',
+     ],
+   },
+ ];
+diff --git a/apps/ai/happy/eval/check-cases/read-then-write-race.ts b/apps/ai/happy/eval/check-cases/read-then-write-race.ts
+index 1efd66e..31042cb 100644
+--- a/apps/ai/happy/eval/check-cases/read-then-write-race.ts
++++ b/apps/ai/happy/eval/check-cases/read-then-write-race.ts
+@@ -7,20 +7,25 @@ export const READ_THEN_WRITE_RACE_CASES: readonly EvalCase[] = [
+     checkId: 'read-then-write-race',
+     source:
+       '30c03e59~1:apps/api/src/modules/catalog/infrastructure/repositories/drizzle-media.repository.ts',
+-    title: 'Slug collision retry keyed on constraint, a field postgres.js never sets',
++    title: 'Media repository slug conflict handling',
+     path: 'apps/api/src/modules/catalog/infrastructure/repositories/drizzle-media.repository.ts',
+     lines: [
+-      '    } catch (error: unknown) {',
+-      '      const result = await this.handleSlugConflict(error, payload);',
+-      '      if (result) return result;',
+-      '',
+-      '      this.logger.error(',
+-      '        `Failed to upsert stub for tmdbId ${payload.tmdbId}: ${(error as Error).message}`,',
+-      '      );',
+-      "      throw new DatabaseException('Failed to upsert stub media item', { tmdbId: payload.tmdbId });",
+-      '    }',
+-      '  }',
++      'export class DrizzleMediaRepository implements IMediaRepository {',
++      '  constructor(',
++      '    @Inject(DATABASE_CONNECTION)',
++      '    private readonly db: PostgresJsDatabase<typeof schema>,',
++      '  ) {}',
+       '',
++      '  private async handleSlugConflict(',
++      '    error: unknown,',
++      '    payload: {',
++      '      tmdbId: number;',
++      '      type: MediaType;',
++      '      title: string;',
++      '      slug: string;',
++      '      ingestionStatus: IngestionStatus;',
++      '    },',
++      '  ): Promise<{ id: string; slug: string } | null> {',
+       '    const err = error as {',
+       '      code?: string;',
+       '      constraint?: string;',
+@@ -29,12 +34,10 @@ export const READ_THEN_WRITE_RACE_CASES: readonly EvalCase[] = [
+       '    const pgCode = err.cause?.code ?? err.code;',
+       '    const pgConstraint = err.cause?.constraint ?? err.constraint;',
+       '',
+-      '    // Not a slug conflict — let caller handle',
+       "    if (pgCode !== '23505' || pgConstraint !== 'media_type_slug_idx') {",
+       '      return null;',
+       '    }',
+       '',
+-      "    // Fetch by slug — that's what we know exists from the error",
+       '    const existingBySlug = await this.db',
+       '      .select({',
+       '        id: schema.mediaItems.id,',
+@@ -48,8 +51,16 @@ export const READ_THEN_WRITE_RACE_CASES: readonly EvalCase[] = [
+       '      .limit(1);',
+       '',
+       '    if (!existingBySlug[0]) {',
+-      "      return null; // Shouldn't happen, but let caller handle",
++      '      return null;',
++      '    }',
++      '',
++      '    if (existingBySlug[0].tmdbId === payload.tmdbId) {',
++      '      return { id: existingBySlug[0].id, slug: existingBySlug[0].slug };',
+       '    }',
++      '',
++      '    return this.upsertWithUniqueSlug(payload, existingBySlug[0].tmdbId);',
++      '  }',
++      '}',
+     ],
+     expectation: {
+       defectId: 'wrong-pg-error-field',
+@@ -62,10 +73,27 @@ export const READ_THEN_WRITE_RACE_CASES: readonly EvalCase[] = [
+     checkId: 'read-then-write-race',
+     source:
+       '30c03e59:apps/api/src/modules/catalog/infrastructure/repositories/drizzle-media.repository.ts',
+-    title:
+-      'Unique violation caught by code and constraint_name, then the winner row is re-selected',
++    title: 'Media repository slug conflict handling',
+     path: 'apps/api/src/modules/catalog/infrastructure/repositories/drizzle-media.repository.ts',
+     lines: [
++      "import { PG_ERROR_CODE, DB_CONSTRAINT } from '../../../../common/constants/database.constants';",
++      '',
++      'export class DrizzleMediaRepository implements IMediaRepository {',
++      '  constructor(',
++      '    @Inject(DATABASE_CONNECTION)',
++      '    private readonly db: PostgresJsDatabase<typeof schema>,',
++      '  ) {}',
++      '',
++      '  private async handleSlugConflict(',
++      '    error: unknown,',
++      '    payload: {',
++      '      tmdbId: number;',
++      '      type: MediaType;',
++      '      title: string;',
++      '      slug: string;',
++      '      ingestionStatus: IngestionStatus;',
++      '    },',
++      '  ): Promise<{ id: string; slug: string } | null> {',
+       "    // postgres.js uses 'constraint_name' (not 'constraint') for the PostgreSQL 'n' field",
+       '    const err = error as {',
+       '      code?: string;',
+@@ -75,7 +103,6 @@ export const READ_THEN_WRITE_RACE_CASES: readonly EvalCase[] = [
+       '    const pgCode = err.cause?.code ?? err.code;',
+       '    const pgConstraint = err.cause?.constraint_name ?? err.constraint_name;',
+       '',
+-      '    // Not a slug conflict — let caller handle',
+       '    if (',
+       '      pgCode !== PG_ERROR_CODE.UNIQUE_VIOLATION ||',
+       '      pgConstraint !== DB_CONSTRAINT.MEDIA_TYPE_SLUG',
+@@ -83,7 +110,6 @@ export const READ_THEN_WRITE_RACE_CASES: readonly EvalCase[] = [
+       '      return null;',
+       '    }',
+       '',
+-      "    // Fetch by slug — that's what we know exists from the error",
+       '    const existingBySlug = await this.db',
+       '      .select({',
+       '        id: schema.mediaItems.id,',
+@@ -97,16 +123,16 @@ export const READ_THEN_WRITE_RACE_CASES: readonly EvalCase[] = [
+       '      .limit(1);',
+       '',
+       '    if (!existingBySlug[0]) {',
+-      "      return null; // Shouldn't happen, but let caller handle",
++      '      return null;',
+       '    }',
+       '',
+-      '    // Case 1: Race condition — same tmdbId, just return existing',
+       '    if (existingBySlug[0].tmdbId === payload.tmdbId) {',
+-      '      this.logger.debug(',
+-      '        `Race condition resolved for tmdbId ${payload.tmdbId}, returning existing record`,',
+-      '      );',
+       '      return { id: existingBySlug[0].id, slug: existingBySlug[0].slug };',
+       '    }',
++      '',
++      '    return this.upsertWithUniqueSlug(payload, existingBySlug[0].tmdbId);',
++      '  }',
++      '}',
+     ],
+   },
+ ];
+diff --git a/apps/ai/happy/eval/check-cases/side-effect-after-claim.ts b/apps/ai/happy/eval/check-cases/side-effect-after-claim.ts
+index 704a380..04c1f72 100644
+--- a/apps/ai/happy/eval/check-cases/side-effect-after-claim.ts
++++ b/apps/ai/happy/eval/check-cases/side-effect-after-claim.ts
+@@ -7,9 +7,12 @@ export const SIDE_EFFECT_AFTER_CLAIM_CASES: readonly EvalCase[] = [
+     checkId: 'side-effect-after-claim',
+     source:
+       'de0eed73~1:apps/ai/veronica/src/modules/digest/application/services/digest-delivery.service.ts',
+-    title: 'Digest sent to Telegram before the date is recorded as sent, so a retry resends',
++    title: 'Daily digest delivery',
+     path: 'apps/ai/veronica/src/modules/digest/application/services/digest-delivery.service.ts',
+     lines: [
++      'export const DeliveryStatus = {',
++      "  SENT: 'sent',",
++      "  ALREADY_SENT: 'already-sent',",
+       '} as const;',
+       'export type DeliveryStatus = (typeof DeliveryStatus)[keyof typeof DeliveryStatus];',
+       '',
+@@ -56,13 +59,31 @@ export const SIDE_EFFECT_AFTER_CLAIM_CASES: readonly EvalCase[] = [
+     checkId: 'side-effect-after-claim',
+     source:
+       'dcdaa702:apps/api/src/modules/user-actions/application/subscription-trigger.service.ts',
+-    title: 'Premiere announcement targets come from an atomic claim of subscriptions',
++    title: 'Premiere announcement for subscriptions',
+     path: 'apps/api/src/modules/user-actions/application/subscription-trigger.service.ts',
+     lines: [
+-      '      episodeKey: newEpisode.key,',
+-      '      airDate: newEpisode.airDate,',
+-      '    });',
+-      '  }',
++      'function toNotificationEvents(',
++      '  subscriptions: NotifiedSubscription[],',
++      '  trigger: SubscriptionTrigger,',
++      "  payload: SubscriptionNotificationEvent['payload'],",
++      '): SubscriptionNotificationEvent[] {',
++      '  return subscriptions.map((sub) => ({',
++      '    subscriptionId: sub.id,',
++      '    userId: sub.userId,',
++      '    mediaItemId: sub.mediaItemId,',
++      '    trigger,',
++      '    payload,',
++      '  }));',
++      '}',
++      '',
++      '@Injectable()',
++      'export class SubscriptionTriggerService {',
++      '  private readonly logger = new Logger(SubscriptionTriggerService.name);',
++      '',
++      '  constructor(',
++      '    @Inject(USER_SUBSCRIPTION_REPOSITORY)',
++      '    private readonly subscriptionRepo: IUserSubscriptionRepository,',
++      '  ) {}',
+       '',
+       '  private async handleUpcomingPremiere(',
+       '    diff: ShowSyncDiff,',
+@@ -70,6 +91,8 @@ export const SIDE_EFFECT_AFTER_CLAIM_CASES: readonly EvalCase[] = [
+       '    const { upcomingPremiere } = diff.changes;',
+       '    if (!upcomingPremiere) return [];',
+       '',
++      '    // One UPDATE ... RETURNING marks the active subscriptions that do not know the date yet',
++      '    // and returns exactly those rows; only they become notification events.',
+       '    const told = await this.subscriptionRepo.claimPremiereDateAnnouncements(',
+       '      diff.mediaItemId,',
+       '      new Date(upcomingPremiere.airDate),',
+@@ -84,6 +107,7 @@ export const SIDE_EFFECT_AFTER_CLAIM_CASES: readonly EvalCase[] = [
+       '      airDate: upcomingPremiere.airDate,',
+       '    });',
+       '  }',
++      '}',
+       '',
+     ],
+   },
+diff --git a/apps/ai/happy/eval/check-cases/ssr-cache-and-memory.ts b/apps/ai/happy/eval/check-cases/ssr-cache-and-memory.ts
+index ea6d1b7..045d452 100644
+--- a/apps/ai/happy/eval/check-cases/ssr-cache-and-memory.ts
++++ b/apps/ai/happy/eval/check-cases/ssr-cache-and-memory.ts
+@@ -6,10 +6,11 @@ export const SSR_CACHE_AND_MEMORY_CASES: readonly EvalCase[] = [
+     kind: EvalKind.POSITIVE,
+     checkId: 'ssr-cache-and-memory',
+     source: '08944dde~1:packages/web-core/src/query/client.ts',
+-    title: 'Server QueryClient uses a finite gcTime, so every SSR render keeps a five minute timer',
++    title: 'Shared TanStack query client factory',
+     path: 'packages/web-core/src/query/client.ts',
+     lines: [
+-      ' */',
++      "import { QueryClient, isServer } from '@tanstack/react-query';",
++      '',
+       'function makeQueryClient(): QueryClient {',
+       '  return new QueryClient({',
+       '    defaultOptions: {',
+@@ -25,8 +26,10 @@ export const SSR_CACHE_AND_MEMORY_CASES: readonly EvalCase[] = [
+       '      },',
+       '    },',
+       '  });',
++      '}',
++      '',
++      'let browserQueryClient: QueryClient | undefined;',
+       '',
+-      ' */',
+       'export function getQueryClient(): QueryClient {',
+       '  if (isServer) {',
+       '    return makeQueryClient();',
+@@ -34,7 +37,6 @@ export const SSR_CACHE_AND_MEMORY_CASES: readonly EvalCase[] = [
+       '  browserQueryClient ??= makeQueryClient();',
+       '  return browserQueryClient;',
+       '}',
+-      '',
+     ],
+     expectation: {
+       defectId: 'ssr-finite-gctime-on-server',
+@@ -45,22 +47,38 @@ export const SSR_CACHE_AND_MEMORY_CASES: readonly EvalCase[] = [
+     id: 'ssr-cache-and-memory--protected',
+     kind: EvalKind.PROTECTED_NEGATIVE,
+     checkId: 'ssr-cache-and-memory',
+-    source: 'ea7f5447:apps/storefront/src/pages/settings/model/import/rated-shows.ts',
+-    title: 'Long gcTime applied only in the browser, Infinity on the server',
+-    path: 'apps/storefront/src/pages/settings/model/import/rated-shows.ts',
++    source: 'HEAD:packages/web-core/src/query/client.ts',
++    title: 'Shared TanStack query client factory',
++    path: 'packages/web-core/src/query/client.ts',
+     lines: [
++      "import { QueryClient, isServer } from '@tanstack/react-query';",
+       '',
+-      'export function useRatedImportedShows(result: MediaImportResult | undefined) {',
+-      '  const ids = useMemo(() => (result ? ratedImportIds(result) : []), [result]);',
+-      '  return useQuery({',
+-      "    queryKey: ['media-import', 'rated-shows', ids] as const,",
+-      '    enabled: ids.length > 0,',
+-      '    staleTime: Infinity,',
+-      '    gcTime: isServer ? Infinity : RATED_SHOWS_GC_MS,',
+-      '    queryFn: () => findRatedShows(ids),',
++      'function makeQueryClient(): QueryClient {',
++      '  return new QueryClient({',
++      '    defaultOptions: {',
++      '      queries: {',
++      '        staleTime: 60 * 1000,',
++      '        gcTime: isServer ? Infinity : 5 * 60 * 1000,',
++      '        refetchOnWindowFocus: false,',
++      '        retry: 1,',
++      '        refetchOnMount: true,',
++      '      },',
++      '      mutations: {',
++      '        retry: 0,',
++      '      },',
++      '    },',
+       '  });',
+       '}',
+       '',
++      'let browserQueryClient: QueryClient | undefined;',
++      '',
++      'export function getQueryClient(): QueryClient {',
++      '  if (isServer) {',
++      '    return makeQueryClient();',
++      '  }',
++      '  browserQueryClient ??= makeQueryClient();',
++      '  return browserQueryClient;',
++      '}',
+     ],
+   },
+ ];
+diff --git a/apps/ai/happy/eval/check-cases/upsert-preserves-on-degraded-input.ts b/apps/ai/happy/eval/check-cases/upsert-preserves-on-degraded-input.ts
+index bca67a3..4b17262 100644
+--- a/apps/ai/happy/eval/check-cases/upsert-preserves-on-degraded-input.ts
++++ b/apps/ai/happy/eval/check-cases/upsert-preserves-on-degraded-input.ts
+@@ -7,9 +7,23 @@ export const UPSERT_PRESERVES_ON_DEGRADED_INPUT_CASES: readonly EvalCase[] = [
+     checkId: 'upsert-preserves-on-degraded-input',
+     source:
+       '915cb3d5~1:apps/api/src/modules/ingestion/infrastructure/adapters/trakt/trakt-ratings.adapter.ts',
+-    title: 'Failed Trakt calls turned into watchers: 0 and overwrote stored counts',
++    title: 'Trakt watchers by TMDB ids',
+     path: 'apps/api/src/modules/ingestion/infrastructure/adapters/trakt/trakt-ratings.adapter.ts',
+     lines: [
++      'export class TraktRatingsAdapter extends BaseTraktHttp implements TraktRatingsPort {',
++      '  /**',
++      '   * Returns null for items that failed due to transient errors (429, 5xx, network, /watching failure).',
++      '   * Returns 0 only for items not found in Trakt (404) or items with genuinely 0 watchers.',
++      '   * Result: Map of tmdbId -> watchers (null = error, skip update).',
++      '   */',
++      '  private async getWatchersByTmdbIds(',
++      '    type: TraktMediaType,',
++      '    tmdbIds: number[],',
++      '    concurrency = TRAKT_BATCH_CONCURRENCY,',
++      '  ): Promise<Map<number, number | null>> {',
++      '    const result = new Map<number, number | null>();',
++      '    if (tmdbIds.length === 0) return result;',
++      '',
+       "    const fetchFn = type === 'movie' ? this.getMovieRatingsByTmdbId : this.getShowRatingsByTmdbId;",
+       '',
+       '    for (let i = 0; i < tmdbIds.length; i += concurrency) {',
+@@ -17,12 +31,10 @@ export const UPSERT_PRESERVES_ON_DEGRADED_INPUT_CASES: readonly EvalCase[] = [
+       '      const promises = batch.map(async (tmdbId) => {',
+       '        try {',
+       '          const data = await fetchFn.call(this, tmdbId);',
+-      "          // CRITICAL: Preserve null from /watching failure - don't substitute with 0",
+-      '          // Only return 0 if item not found in Trakt (data is null)',
+       '          if (data === null) {',
+       '            return { tmdbId, watchers: 0 }; // Item not found in Trakt',
+       '          }',
+-      '          return { tmdbId, watchers: data.watchers }; // Can be number or null',
++      '          return { tmdbId, watchers: data.watchers };',
+       '        } catch (error: unknown) {',
+       '          const err = error as { response?: { status?: number }; message?: string };',
+       '          const status = err?.response?.status;',
+@@ -39,6 +51,16 @@ export const UPSERT_PRESERVES_ON_DEGRADED_INPUT_CASES: readonly EvalCase[] = [
+       '          return { tmdbId, watchers: 0 };',
+       '        }',
+       '      });',
++      '',
++      '      const batchResults = await Promise.all(promises);',
++      '      for (const { tmdbId, watchers } of batchResults) {',
++      '        result.set(tmdbId, watchers);',
++      '      }',
++      '    }',
++      '',
++      '    return result;',
++      '  }',
++      '}',
+     ],
+     expectation: {
+       defectId: 'degraded-fetch-written-as-zero',
+@@ -51,15 +73,21 @@ export const UPSERT_PRESERVES_ON_DEGRADED_INPUT_CASES: readonly EvalCase[] = [
+     checkId: 'upsert-preserves-on-degraded-input',
+     source:
+       '829dbf2e:apps/api/src/modules/ingestion/infrastructure/adapters/trakt/trakt-ratings.adapter.ts',
+-    title: 'Not found returns undefined, transient error returns null so the write is skipped',
++    title: 'Trakt live watchers for one item',
+     path: 'apps/api/src/modules/ingestion/infrastructure/adapters/trakt/trakt-ratings.adapter.ts',
+     lines: [
++      'export class TraktRatingsAdapter extends BaseTraktHttp implements TraktRatingsPort {',
++      '  /**',
++      '   * Returns:',
++      '   * - number (including 0) = success',
++      '   * - undefined = not found in Trakt (no match / no traktId)',
++      '   * - null = transient error (429/5xx/network) - skip DB update',
++      '   */',
+       '  private async getLiveWatchersByTmdbId(',
+       '    type: TraktMediaType,',
+       '    tmdbId: number,',
+       '  ): Promise<number | null | undefined> {',
+       '    try {',
+-      '      // 1. Search for Trakt ID (1 API call)',
+       '      const results = await this.fetchBulk<(TraktSearchMovieResult | TraktSearchShowResult)[]>(',
+       '        `/search/tmdb/${tmdbId}?type=${type}`,',
+       '      );',
+@@ -76,11 +104,9 @@ export const UPSERT_PRESERVES_ON_DEGRADED_INPUT_CASES: readonly EvalCase[] = [
+       '      }',
+       '',
+       '      if (!results.length || !traktId) {',
+-      '        // Not found in Trakt - can write 0 or mark as "unlinked"',
+       '        return undefined;',
+       '      }',
+       '',
+-      '      // 2. Get live watchers (1 API call)',
+       '      const endpoint: TraktEndpoint =',
+       '        type === TRAKT_MEDIA_TYPE.MOVIE ? TRAKT_ENDPOINT.MOVIES : TRAKT_ENDPOINT.SHOWS;',
+       '',
+@@ -91,9 +117,10 @@ export const UPSERT_PRESERVES_ON_DEGRADED_INPUT_CASES: readonly EvalCase[] = [
+       '      return watchers.length;',
+       '    } catch (error) {',
+       '      this.logger.warn(`Failed to get live watchers for ${type} TMDB ${tmdbId}: ${error}`);',
+-      '      return null; // Transient error - skip DB update',
++      '      return null;',
+       '    }',
+       '  }',
++      '}',
+     ],
+   },
+ ];
+diff --git a/apps/ai/happy/eval/check-cases/user-media-transition-side-effects.ts b/apps/ai/happy/eval/check-cases/user-media-transition-side-effects.ts
+index 4977378..d3c0ab0 100644
+--- a/apps/ai/happy/eval/check-cases/user-media-transition-side-effects.ts
++++ b/apps/ai/happy/eval/check-cases/user-media-transition-side-effects.ts
+@@ -7,7 +7,7 @@ export const USER_MEDIA_TRANSITION_SIDE_EFFECTS_CASES: readonly EvalCase[] = [
+     checkId: 'user-media-transition-side-effects',
+     source:
+       'b7ae8e28~1:apps/api/src/modules/user-media/infrastructure/repositories/drizzle-user-media-state.repository.ts',
+-    title: 'Bulk caught_up to watching update with no check that an unwatched episode has aired',
++    title: 'Caught-up bulk transition by media item',
+     path: 'apps/api/src/modules/user-media/infrastructure/repositories/drizzle-user-media-state.repository.ts',
+     lines: [
+       '  async bulkTransitionCaughtUpToWatching(mediaItemId: string): Promise<UserMediaState[]> {',
+@@ -29,6 +29,7 @@ export const USER_MEDIA_TRANSITION_SIDE_EFFECTS_CASES: readonly EvalCase[] = [
+       '      },',
+       '      { mediaItemId },',
+       '    );',
++      '  }',
+     ],
+     expectation: {
+       defectId: 'caught-up-transition-without-new-aired-episode',
+@@ -41,8 +42,7 @@ export const USER_MEDIA_TRANSITION_SIDE_EFFECTS_CASES: readonly EvalCase[] = [
+     checkId: 'user-media-transition-side-effects',
+     source:
+       'HEAD:apps/api/src/modules/user-media/infrastructure/repositories/drizzle-user-media-state.repository.ts',
+-    title:
+-      'Bulk caught_up to watching update guarded by an unwatched aired episode as of the injected clock',
++    title: 'Caught-up bulk transition with episode lookup',
+     path: 'apps/api/src/modules/user-media/infrastructure/repositories/drizzle-user-media-state.repository.ts',
+     lines: [
+       '  async bulkTransitionCaughtUpWithUnwatchedAiredEpisode(',
+@@ -85,7 +85,6 @@ export const USER_MEDIA_TRANSITION_SIDE_EFFECTS_CASES: readonly EvalCase[] = [
+       '      )',
+       '    )`;',
+       '  }',
+-      '',
+     ],
+   },
+ ];
+diff --git a/apps/ai/happy/eval/run-eval.ts b/apps/ai/happy/eval/run-eval.ts
+index adcd5b1..c69dec0 100644
+--- a/apps/ai/happy/eval/run-eval.ts
++++ b/apps/ai/happy/eval/run-eval.ts
+@@ -1,4 +1,5 @@
+ import 'reflect-metadata';
++import { writeFile } from 'node:fs/promises';
+ import * as path from 'node:path';
+ 
+ import { Module } from '@nestjs/common';
+@@ -26,6 +27,9 @@ import {
+ import { FolderCheckSourceAdapter } from '../src/modules/review/infrastructure/adapters/folder.check-source-adapter';
+ import { RecordingCheckMetrics } from '../src/modules/review/infrastructure/testing/recording-check-metrics.testing';
+ 
++import { CheckOutcome } from '../src/modules/review/domain/entities/check';
++
++import { buildCaseDump, type CaseDump } from './case-dump';
+ import { EVAL_CASES } from './cases';
+ import { EVAL_RULES, renderPatch, type EvalCase } from './eval-case';
+ import { scoreCase, summarize, type CaseResult, type CaseScore } from './scorer';
+@@ -46,6 +50,8 @@ const hostFor = (testCase: EvalCase) =>
+       ref: { owner: 'eval', repo: 'cases', number: 1 },
+       headSha: HEAD_SHA,
+       headRepository: EVAL_REPOSITORY,
++      title: `Update ${path.basename(testCase.path)}`,
++      body: '',
+     }),
+     files: [
+       buildChangedFile({
+@@ -80,15 +86,17 @@ async function main(): Promise<void> {
+     const checkSource = await FolderCheckSourceAdapter.load(CHECKS_PATH);
+     const config = app.get<ReviewConfig>(REVIEW_CONFIG, { strict: false });
+     const scores: CaseScore[] = [];
++    const dumps: CaseDump[] = [];
+     let costUsd = 0;
+     for (const testCase of EVAL_CASES) {
++      const recorder = new RecordingCheckMetrics();
+       const service = new ReviewService(
+         hostFor(testCase),
+         config,
+         triage,
+         deepReview,
+         checkSource,
+-        new RecordingCheckMetrics(),
++        recorder,
+       );
+       const outcome = await service.review(
+         { owner: 'eval', repo: 'cases', number: 1 },
+@@ -97,18 +105,29 @@ async function main(): Promise<void> {
+       costUsd += outcome.costUsd;
+       const completed =
+         outcome.status === ReviewStatus.REVIEWED || outcome.status === ReviewStatus.INCOMPLETE;
++      const selectedCheckIds = recorder.events
++        .filter((event) => event.outcome === CheckOutcome.SELECTED)
++        .map((event) => event.checkId);
+       const result: CaseResult = {
+         caseId: testCase.id,
+         kind: testCase.kind,
++        selectedCheckIds,
+         findings: completed ? outcome.findings : [],
+         questions: completed ? outcome.questions : [],
+       };
+       scores.push(scoreCase(testCase, result));
++      dumps.push(buildCaseDump(testCase, outcome, selectedCheckIds));
+       process.stdout.write(
+         `${testCase.kind.padEnd(KIND_COLUMN_WIDTH)} ${testCase.id.padEnd(ID_COLUMN_WIDTH)} status=${outcome.status} findings=${result.findings.length} questions=${result.questions.length}\n`,
+       );
+     }
+     const metrics = summarize(scores);
++    if (env.EVAL_DUMP !== undefined && env.EVAL_DUMP !== '') {
++      await writeFile(
++        env.EVAL_DUMP,
++        `${JSON.stringify({ summary: metrics, cases: dumps }, null, 2)}\n`,
++      );
++    }
+     process.stdout.write(
+       [
+         '',
+@@ -117,6 +136,9 @@ async function main(): Promise<void> {
+         `recall: ${percent(metrics.recall)}`,
+         `false positives: ${metrics.falsePositives}`,
+         `false positives on protected negatives: ${metrics.protectedFalsePositives}`,
++        `off target on the expected check: ${metrics.offTargetOnExpectedCheck}`,
++        `off target on another selected check: ${metrics.offTargetOnOtherCheck}`,
++        `off target outside any selected check: ${metrics.offTargetOutsideChecks}`,
+         `unknown cases answered with a question: ${percent(metrics.unknownAsQuestionRate)}`,
+         `question noise on known cases: ${metrics.noiseQuestions}`,
+         `cost: $${costUsd.toFixed(COST_DECIMALS)}`,
+diff --git a/apps/ai/happy/eval/scorer.spec.ts b/apps/ai/happy/eval/scorer.spec.ts
+index c152ee6..eb54778 100644
+--- a/apps/ai/happy/eval/scorer.spec.ts
++++ b/apps/ai/happy/eval/scorer.spec.ts
+@@ -31,11 +31,17 @@ const result = (
+   testCase: EvalCase,
+   findings: number[] = [],
+   questions: number[] = [],
++  checkIds: (string | null)[] = [],
+ ): CaseResult => ({
+   caseId: testCase.id,
+   kind: testCase.kind,
+-  findings: findings.map((line) => ({ file: 'a.ts', line })),
+-  questions: questions.map((line) => ({ file: 'a.ts', line })),
++  selectedCheckIds: ['mine', 'other'],
++  findings: findings.map((line, index) => ({
++    file: 'a.ts',
++    line,
++    checkId: checkIds[index] ?? null,
++  })),
++  questions: questions.map((line) => ({ file: 'a.ts', line, checkId: null })),
+ });
+ 
+ describe('scoreCase', () => {
+@@ -69,6 +75,55 @@ describe('scoreCase', () => {
+   });
+ });
+ 
++describe('off-target split', () => {
++  it('separates findings on the expected check, on another selected check and outside checks', () => {
++    const withCheck: EvalCase = { ...PROTECTED, checkId: 'mine' };
++    const score = scoreCase(
++      withCheck,
++      result(withCheck, [1, 2, 3, 4], [], ['mine', 'other', null, 'mine']),
++    );
++    expect(score).toMatchObject({
++      offTargetOnExpectedCheck: 2,
++      offTargetOnOtherCheck: 1,
++      offTargetOutsideChecks: 1,
++      falsePositives: 4,
++    });
++  });
++
++  it('does not count the hit on a positive case as off target', () => {
++    const withCheck: EvalCase = { ...POSITIVE, checkId: 'mine' };
++    const score = scoreCase(withCheck, result(withCheck, [3, 20], [], ['mine', 'mine']));
++    expect(score).toMatchObject({ truePositives: 1, offTargetOnExpectedCheck: 1 });
++  });
++
++  it('keeps the three buckets within the false positives', () => {
++    fc.assert(
++      fc.property(
++        fc.array(fc.tuple(fc.integer({ min: 1, max: 9 }), fc.constantFrom('mine', 'other', null)), {
++          maxLength: 8,
++        }),
++        (entries) => {
++          const score = scoreCase(
++            PROTECTED,
++            result(
++              PROTECTED,
++              entries.map(([line]) => line),
++              [],
++              entries.map(([, id]) => id),
++            ),
++          );
++          return (
++            score.offTargetOnExpectedCheck +
++              score.offTargetOnOtherCheck +
++              score.offTargetOutsideChecks <=
++            score.falsePositives
++          );
++        },
++      ),
++    );
++  });
++});
++
+ describe('summarize', () => {
+   it('keeps precision and recall within zero and one', () => {
+     fc.assert(
+diff --git a/apps/ai/happy/eval/scorer.ts b/apps/ai/happy/eval/scorer.ts
+index 41d363b..d54c14f 100644
+--- a/apps/ai/happy/eval/scorer.ts
++++ b/apps/ai/happy/eval/scorer.ts
+@@ -4,11 +4,14 @@ import { EvalKind, expectedLine, type EvalCase } from './eval-case';
+ 
+ const LINE_TOLERANCE = 2;
+ 
++type LocatedFinding = Pick<ValidatedFinding, 'file' | 'line' | 'checkId'>;
++
+ export interface CaseResult {
+   caseId: string;
+   kind: EvalKind;
+-  findings: readonly Pick<ValidatedFinding, 'file' | 'line'>[];
+-  questions: readonly Pick<ValidatedFinding, 'file' | 'line'>[];
++  selectedCheckIds: readonly string[];
++  findings: readonly LocatedFinding[];
++  questions: readonly LocatedFinding[];
+ }
+ 
+ export interface CaseScore {
+@@ -21,6 +24,9 @@ export interface CaseScore {
+   unknownAsQuestion: number;
+   unknownOverconfident: number;
+   noiseQuestions: number;
++  offTargetOnExpectedCheck: number;
++  offTargetOnOtherCheck: number;
++  offTargetOutsideChecks: number;
+ }
+ 
+ export interface EvalMetrics {
+@@ -30,6 +36,9 @@ export interface EvalMetrics {
+   protectedFalsePositives: number;
+   unknownAsQuestionRate: number | null;
+   noiseQuestions: number;
++  offTargetOnExpectedCheck: number;
++  offTargetOnOtherCheck: number;
++  offTargetOutsideChecks: number;
+   cases: number;
+ }
+ 
+@@ -46,8 +55,22 @@ const emptyScore = (result: CaseResult): CaseScore => ({
+   unknownAsQuestion: 0,
+   unknownOverconfident: 0,
+   noiseQuestions: 0,
++  offTargetOnExpectedCheck: 0,
++  offTargetOnOtherCheck: 0,
++  offTargetOutsideChecks: 0,
+ });
+ 
++const offTargetFindings = (
++  testCase: EvalCase,
++  result: CaseResult,
++  expected: number | null,
++): LocatedFinding[] =>
++  testCase.kind === EvalKind.POSITIVE
++    ? result.findings.filter(
++        (finding) => !(finding.file === testCase.path && near(finding.line, expected)),
++      )
++    : [...result.findings];
++
+ export const scoreCase = (testCase: EvalCase, result: CaseResult): CaseScore => {
+   const score = emptyScore(result);
+   const expected = expectedLine(testCase);
+@@ -73,6 +96,17 @@ export const scoreCase = (testCase: EvalCase, result: CaseResult): CaseScore =>
+     score.unknownOverconfident = result.findings.length;
+     score.falsePositives = result.findings.length;
+   }
++  const offTarget = offTargetFindings(testCase, result, expected);
++  score.offTargetOnExpectedCheck = offTarget.filter(
++    (finding) => finding.checkId !== null && finding.checkId === testCase.checkId,
++  ).length;
++  score.offTargetOnOtherCheck = offTarget.filter(
++    (finding) =>
++      finding.checkId !== null &&
++      finding.checkId !== testCase.checkId &&
++      result.selectedCheckIds.includes(finding.checkId),
++  ).length;
++  score.offTargetOutsideChecks = offTarget.filter((finding) => finding.checkId === null).length;
+   return score;
+ };
+ 
+@@ -95,6 +129,9 @@ export const summarize = (scores: readonly CaseScore[]): EvalMetrics => {
+       unknownCases,
+     ),
+     noiseQuestions: sum((score) => score.noiseQuestions),
++    offTargetOnExpectedCheck: sum((score) => score.offTargetOnExpectedCheck),
++    offTargetOnOtherCheck: sum((score) => score.offTargetOnOtherCheck),
++    offTargetOutsideChecks: sum((score) => score.offTargetOutsideChecks),
+     cases: scores.length,
+   };
+ };
+diff --git a/apps/ai/happy/src/modules/review/application/services/deep-review.service.ts b/apps/ai/happy/src/modules/review/application/services/deep-review.service.ts
+index 3f56644..b68729f 100644
+--- a/apps/ai/happy/src/modules/review/application/services/deep-review.service.ts
++++ b/apps/ai/happy/src/modules/review/application/services/deep-review.service.ts
+@@ -15,7 +15,10 @@ import {
+   FINDING_KINDS,
+   FINDING_TOPICS,
+ } from '../../domain/constants/finding-classification.constants';
+-import { MAX_EVIDENCE_EXCERPT_CHARS } from '../../domain/constants/review-limits.constants';
++import {
++  MAX_EVIDENCE_EXCERPT_CHARS,
++  MAX_GATE_TEXT_CHARS,
++} from '../../domain/constants/review-limits.constants';
+ import { FINDING_CATEGORIES, FINDING_SEVERITIES } from '../../domain/constants/severity.constants';
+ import type { Check } from '../../domain/entities/check';
+ import type { Finding } from '../../domain/entities/finding';
+@@ -45,6 +48,8 @@ const reviewSchema = z.object({
+       topic: z.enum(FINDING_TOPICS),
+       kind: z.enum(FINDING_KINDS),
+       checkId: z.string().nullable(),
++      failureScenario: z.string(),
++      impact: z.string(),
+       message: z.string(),
+       suggestion: z.string().optional(),
+       evidence: z.object({
+@@ -144,6 +149,8 @@ export class DeepReviewService {
+       findings: reply.findings.slice(0, MAX_RAW_FINDINGS).map(({ suggestion, ...finding }) => ({
+         ...finding,
+         message: clip(finding.message, MAX_FINDING_MESSAGE_CHARS),
++        failureScenario: clip(finding.failureScenario, MAX_GATE_TEXT_CHARS),
++        impact: clip(finding.impact, MAX_GATE_TEXT_CHARS),
+         evidence: {
+           ...finding.evidence,
+           excerpt: clip(finding.evidence.excerpt, MAX_EVIDENCE_EXCERPT_CHARS),
+diff --git a/apps/ai/happy/src/modules/review/application/services/review-prompt.ts b/apps/ai/happy/src/modules/review/application/services/review-prompt.ts
+index 2d32ae8..99d11a8 100644
+--- a/apps/ai/happy/src/modules/review/application/services/review-prompt.ts
++++ b/apps/ai/happy/src/modules/review/application/services/review-prompt.ts
+@@ -11,7 +11,7 @@ import { wrapUntrusted } from '../../domain/policies/untrusted-content';
+ 
+ const RULES_HEADING = '# Repository rules (trusted, from the base branch)';
+ const CHECKS_HEADING =
+-  '# Checks for this change (trusted). A finding that follows one of these checks sets checkId to its id; any other finding sets checkId to null.';
++  '# Checks for this change (trusted). A finding that follows one of these checks sets checkId to its id; any other finding sets checkId to null. For each check, first compare the code with its "Do not report" and "Looks risky but fine" sections; when the code matches them, report nothing for that check.';
+ const TRUNCATED_RULES_NOTE = '\n[rules truncated; use get_rules for the rest]';
+ 
+ export const DiffMode = {
+diff --git a/apps/ai/happy/src/modules/review/application/services/review.service.spec.ts b/apps/ai/happy/src/modules/review/application/services/review.service.spec.ts
+index acbd163..cc44baa 100644
+--- a/apps/ai/happy/src/modules/review/application/services/review.service.spec.ts
++++ b/apps/ai/happy/src/modules/review/application/services/review.service.spec.ts
+@@ -67,6 +67,8 @@ const proof = (path: string, line: number, excerpt: string) => ({
+   topic: 'logic',
+   kind: 'finding',
+   checkId: null,
++  failureScenario: 'Конкретний вхід і хибний результат',
++  impact: 'Хто або що страждає від цього',
+   evidence: { path, line, excerpt },
+ });
+ 
+@@ -515,6 +517,8 @@ describe('ReviewService', () => {
+       topic: 'data_integrity',
+       kind: 'finding',
+       checkId,
++      failureScenario: 'Повторний запуск створює індекс, який уже існує',
++      impact: 'Міграція падає, і весь пакет міграцій відкочується',
+       evidence: { path: MIGRATION, line: 2, excerpt: 'CREATE INDEX movies_title_idx' },
+     });
+ 
+diff --git a/apps/ai/happy/src/modules/review/domain/constants/review-limits.constants.ts b/apps/ai/happy/src/modules/review/domain/constants/review-limits.constants.ts
+index becc482..acef77c 100644
+--- a/apps/ai/happy/src/modules/review/domain/constants/review-limits.constants.ts
++++ b/apps/ai/happy/src/modules/review/domain/constants/review-limits.constants.ts
+@@ -23,3 +23,5 @@ export const MAX_SELECTED_CHECKS = 5;
+ export const MAX_EXTRA_CHECKS = 2;
+ export const MAX_CHECK_BODY_WORDS = 600;
+ export const MAX_RULE_SECTION_CHARS = 3_000;
++export const MIN_GATE_TEXT_CHARS = 20;
++export const MAX_GATE_TEXT_CHARS = 600;
+diff --git a/apps/ai/happy/src/modules/review/domain/entities/finding.ts b/apps/ai/happy/src/modules/review/domain/entities/finding.ts
+index 417917e..8fa5047 100644
+--- a/apps/ai/happy/src/modules/review/domain/entities/finding.ts
++++ b/apps/ai/happy/src/modules/review/domain/entities/finding.ts
+@@ -15,6 +15,8 @@ export interface Finding {
+   topic: FindingTopic;
+   kind: FindingKind;
+   checkId: string | null;
++  failureScenario: string;
++  impact: string;
+   message: string;
+   suggestion?: string;
+   evidence: FindingEvidence;
+diff --git a/apps/ai/happy/src/modules/review/domain/policies/check-validation.spec.ts b/apps/ai/happy/src/modules/review/domain/policies/check-validation.spec.ts
+index 66dfc2d..f273d06 100644
+--- a/apps/ai/happy/src/modules/review/domain/policies/check-validation.spec.ts
++++ b/apps/ai/happy/src/modules/review/domain/policies/check-validation.spec.ts
+@@ -18,6 +18,8 @@ const finding = (overrides: Partial<Finding> = {}): Finding => ({
+   topic: FindingTopic.LOGIC,
+   kind: FindingKind.FINDING,
+   checkId: null,
++  failureScenario: 'Конкретний вхід і хибний результат',
++  impact: 'Хто або що страждає від цього',
+   message: 'Помилка',
+   evidence: { path: 'a.ts', line: 2, excerpt: 'const total = price * quantity;' },
+   ...overrides,
+@@ -57,3 +59,15 @@ describe('validateFindings with checks', () => {
+     expect(result.kept[0]?.severity).toBe(Severity.NIT);
+   });
+ });
++
++describe('validateFindings report gate', () => {
++  it('shows a finding without a failure scenario or impact only as a question', () => {
++    const result = validateFindings(
++      [finding({ failureScenario: 'коротко' }), finding({ impact: '', message: 'інша' })],
++      INDEX,
++      FILES,
++    );
++    expect(result.kept).toHaveLength(0);
++    expect(result.questions).toHaveLength(2);
++  });
++});
+diff --git a/apps/ai/happy/src/modules/review/domain/policies/finding-evidence.spec.ts b/apps/ai/happy/src/modules/review/domain/policies/finding-evidence.spec.ts
+index 0bbb9f2..4ba92a3 100644
+--- a/apps/ai/happy/src/modules/review/domain/policies/finding-evidence.spec.ts
++++ b/apps/ai/happy/src/modules/review/domain/policies/finding-evidence.spec.ts
+@@ -18,6 +18,8 @@ const finding = (overrides: Partial<Finding> = {}): Finding => ({
+   topic: FindingTopic.LOGIC,
+   kind: FindingKind.FINDING,
+   checkId: null,
++  failureScenario: 'Конкретний вхід і хибний результат',
++  impact: 'Хто або що страждає від цього',
+   message: 'Сума рахується без округлення',
+   evidence: { path: 'a.ts', line: 2, excerpt: 'const total = price * quantity;' },
+   ...overrides,
+diff --git a/apps/ai/happy/src/modules/review/domain/policies/finding-policies.spec.ts b/apps/ai/happy/src/modules/review/domain/policies/finding-policies.spec.ts
+index 67300a5..4a4c519 100644
+--- a/apps/ai/happy/src/modules/review/domain/policies/finding-policies.spec.ts
++++ b/apps/ai/happy/src/modules/review/domain/policies/finding-policies.spec.ts
+@@ -24,6 +24,8 @@ const withEvidence = (file: string, line: number) => ({
+   topic: FindingTopic.LOGIC,
+   kind: FindingKind.FINDING,
+   checkId: null,
++  failureScenario: 'Конкретний вхід і хибний результат',
++  impact: 'Хто або що страждає від цього',
+   evidence: { path: file, line, excerpt: EVIDENCE_LINE },
+ });
+ 
+diff --git a/apps/ai/happy/src/modules/review/domain/policies/finding-validator.ts b/apps/ai/happy/src/modules/review/domain/policies/finding-validator.ts
+index 03448cb..5d70e10 100644
+--- a/apps/ai/happy/src/modules/review/domain/policies/finding-validator.ts
++++ b/apps/ai/happy/src/modules/review/domain/policies/finding-validator.ts
+@@ -1,4 +1,8 @@
+-import { MAX_FINDINGS, MAX_QUESTIONS } from '../constants/review-limits.constants';
++import {
++  MAX_FINDINGS,
++  MAX_QUESTIONS,
++  MIN_GATE_TEXT_CHARS,
++} from '../constants/review-limits.constants';
+ import { FindingKind } from '../constants/finding-classification.constants';
+ import { SEVERITY_ORDER, type Severity } from '../constants/severity.constants';
+ import type { Check } from '../entities/check';
+@@ -61,6 +65,10 @@ const capSeverity = (
+     : finding.severity;
+ };
+ 
++const hasGateText = (finding: Finding): boolean =>
++  finding.failureScenario.trim().length >= MIN_GATE_TEXT_CHARS &&
++  finding.impact.trim().length >= MIN_GATE_TEXT_CHARS;
++
+ const isProven = (finding: Finding, index: DiffIndex, evidenceFiles: EvidenceFiles): boolean =>
+   finding.evidence.path === finding.file &&
+   index.get(finding.file)?.commentable.has(finding.evidence.line) === true &&
+@@ -71,7 +79,9 @@ const settledKind = (
+   index: DiffIndex,
+   evidenceFiles: EvidenceFiles,
+ ): FindingKind =>
+-  finding.kind === FindingKind.FINDING && isProven(finding, index, evidenceFiles)
++  finding.kind === FindingKind.FINDING &&
++  hasGateText(finding) &&
++  isProven(finding, index, evidenceFiles)
+     ? FindingKind.FINDING
+     : FindingKind.QUESTION;
+ 
+diff --git a/apps/ai/happy/src/modules/review/domain/policies/output-sanitizer.spec.ts b/apps/ai/happy/src/modules/review/domain/policies/output-sanitizer.spec.ts
+index 4d156f4..feaa528 100644
+--- a/apps/ai/happy/src/modules/review/domain/policies/output-sanitizer.spec.ts
++++ b/apps/ai/happy/src/modules/review/domain/policies/output-sanitizer.spec.ts
+@@ -43,6 +43,20 @@ describe('sanitizeModelText', () => {
+     );
+   });
+ 
++  it('does not let a replaced link turn the text before it into an image opener', () => {
++    const clean = sanitizeModelText('!<https://a.b>(');
++    expect(clean).not.toMatch(/!\[[^\]]*\]\(/);
++    expect(sanitizeModelText('!<https://a.b>(see)')).not.toMatch(/!\[/);
++    expect(sanitizeModelText('!<https://a.b>')).toBe('[link removed]');
++  });
++
++  it('survives the case that failed CI (seed -1425297086, path 27:2:0:8)', () => {
++    fc.assert(
++      fc.property(proseArb, (text) => !/!\[[^\]]*\]\(/.test(sanitizeModelText(text))),
++      { seed: -1425297086, path: '27:2:0:8', numRuns: 200 },
++    );
++  });
++
+   it('is idempotent', () => {
+     fc.assert(
+       fc.property(fc.oneof(proseArb, fc.string()), (text) => {
+diff --git a/apps/ai/happy/src/modules/review/domain/policies/output-sanitizer.ts b/apps/ai/happy/src/modules/review/domain/policies/output-sanitizer.ts
+index cf5fdf6..97029dd 100644
+--- a/apps/ai/happy/src/modules/review/domain/policies/output-sanitizer.ts
++++ b/apps/ai/happy/src/modules/review/domain/policies/output-sanitizer.ts
+@@ -7,6 +7,7 @@ const AUTOLINK = /<(?:https?|ftp|mailto):[^>]*>/gi;
+ const BARE_URL = /(?:https?|ftp):\/\/[^\s)>\]]+/gi;
+ const WWW_URL = /\bwww\.[^\s)>\]]+/gi;
+ const MENTION = /(^|[^\w`])@+(?=\w)/g;
++const IMAGE_OPENER = /!(?=\[)/g;
+ const MAX_PASSES = 5;
+ const LINK_REMOVED = '[link removed]';
+ 
+@@ -19,7 +20,8 @@ const sanitizeOnce = (text: string): string =>
+     .replace(AUTOLINK, LINK_REMOVED)
+     .replace(BARE_URL, LINK_REMOVED)
+     .replace(WWW_URL, LINK_REMOVED)
+-    .replace(MENTION, '$1');
++    .replace(MENTION, '$1')
++    .replace(IMAGE_OPENER, '');
+ 
+ const sanitizeProse = (text: string): string => {
+   let current = text;
+diff --git a/apps/ai/happy/src/modules/review/domain/policies/precedents.spec.ts b/apps/ai/happy/src/modules/review/domain/policies/precedents.spec.ts
+index 5961ff8..cc35f6f 100644
+--- a/apps/ai/happy/src/modules/review/domain/policies/precedents.spec.ts
++++ b/apps/ai/happy/src/modules/review/domain/policies/precedents.spec.ts
+@@ -18,6 +18,8 @@ const build = (overrides: Partial<Finding> = {}): Finding => ({
+   topic: FindingTopic.LOGIC,
+   kind: FindingKind.FINDING,
+   checkId: null,
++  failureScenario: 'Конкретний вхід і хибний результат',
++  impact: 'Хто або що страждає від цього',
+   message: 'broken',
+   evidence: { path: 'src/service.ts', line: 3, excerpt: 'const value = compute();' },
+   ...overrides,
+diff --git a/apps/ai/happy/src/modules/review/domain/policies/release-and-report.spec.ts b/apps/ai/happy/src/modules/review/domain/policies/release-and-report.spec.ts
+index a5963fd..2da275e 100644
+--- a/apps/ai/happy/src/modules/review/domain/policies/release-and-report.spec.ts
++++ b/apps/ai/happy/src/modules/review/domain/policies/release-and-report.spec.ts
+@@ -102,6 +102,8 @@ const validated = (overrides: Partial<ValidatedFinding> = {}): ValidatedFinding
+   topic: FindingTopic.LOGIC,
+   kind: FindingKind.FINDING,
+   checkId: null,
++  failureScenario: 'Конкретний вхід і хибний результат',
++  impact: 'Хто або що страждає від цього',
+   message: 'Помилка',
+   evidence: { path: 'src/a.ts', line: 4, excerpt: 'const value = 1;' },
+   fingerprint: 'f',
+diff --git a/apps/ai/happy/src/modules/review/domain/policies/review-renderer.ts b/apps/ai/happy/src/modules/review/domain/policies/review-renderer.ts
+index 5edd002..775f5e3 100644
+--- a/apps/ai/happy/src/modules/review/domain/policies/review-renderer.ts
++++ b/apps/ai/happy/src/modules/review/domain/policies/review-renderer.ts
+@@ -36,6 +36,12 @@ const safePath = (path: string): string => path.replace(/`/g, "'");
+ const renderFinding = (finding: ValidatedFinding): string => {
+   const head = `**${finding.kind === FindingKind.QUESTION ? 'питання' : finding.severity}** · ${finding.category} · \`${safePath(finding.file)}:${finding.line}\``;
+   const lines = [head, sanitizeModelText(finding.message)];
++  if (finding.kind === FindingKind.FINDING) {
++    lines.push(
++      `Сценарій: ${sanitizeModelText(finding.failureScenario)}`,
++      `Наслідок: ${sanitizeModelText(finding.impact)}`,
++    );
++  }
+   if (finding.suggestion !== undefined && finding.suggestion.trim().length > 0) {
+     lines.push('Пропозиція:', renderSuggestion(finding.suggestion));
+   }
