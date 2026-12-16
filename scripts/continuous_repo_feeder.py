@@ -33,7 +33,7 @@ FEEDER_STATE_P = STATE_205 / "repo_feeder_cursor.json"
 MIN_ZERO_COV = 2200
 MIN_ZERO_COV_205 = 2600
 MIN_GE80_ZERO_COV = 1200
-POLL_SEC = 15
+POLL_SEC = 4
 
 STAR_BUCKETS = [
     "475..499", "450..474", "425..449", "400..424", "380..399", "360..379", "340..359",
@@ -253,14 +253,16 @@ def _ge50_199_deep_orthogonal_queries(pushed_cutoff: str) -> list[tuple[str, str
         ("Ruby", "size:100..280000"),
         ("PHP", "size:100..280000"),
     ]
-    # 1) Exact 1-star x language sweep (zero 1000-item truncation!)
-    for pg, od in ((1, "desc"), (2, "desc"), (3, "desc"), (4, "desc"), (5, "desc"), (1, "asc"), (2, "asc")):
-        for s in range(199, 49, -1):
+    # 1) Exact 1-star x language sweep starting at 50..99* (where 10-star slices truncated >80% of repos!) then 100..199*,
+    #    sweeping BOTH asc (unseen older-within-90d pushes!) and desc pages 1..6!
+    star_order = list(range(50, 100)) + list(range(100, 200))
+    for pg, od in ((1, "asc"), (1, "desc"), (2, "asc"), (2, "desc"), (3, "desc"), (3, "asc"), (4, "desc"), (5, "desc"), (6, "desc")):
+        for s in star_order:
             for lg, sz_q in exact_langs:
                 q = f'language:"{lg}" stars:{s}..{s} {sz_q} fork:false archived:false is:public pushed:>={pushed_cutoff}'
                 queries.append((q, "updated", od, pg))
 
-    # 2) 6-day pushed subwindows across 0..90d for 50..199* across all 14 fast languages
+    # 2) 6-day pushed subwindows across 0..90d (starting from weeks 2..15 that page 1..5 of 90d missed!) for 50..199*
     today = datetime.now(timezone.utc).date()
     pushed_windows: list[str] = []
     end_d = today
@@ -269,6 +271,8 @@ def _ge50_199_deep_orthogonal_queries(pushed_cutoff: str) -> list[tuple[str, str
         start_d = max(floor_d, end_d - timedelta(days=5))
         pushed_windows.append(f"pushed:{start_d.isoformat()}..{end_d.isoformat()}")
         end_d = start_d - timedelta(days=1)
+    # Put weeks 2..15 ahead of week 1 so we immediately hit repos outside recent top-500!
+    pushed_windows = pushed_windows[2:] + pushed_windows[:2]
     sub_langs = exact_langs + [
         ("Elixir", "size:100..250000"),
         ("Vue", "size:100..250000"),
@@ -278,9 +282,9 @@ def _ge50_199_deep_orthogonal_queries(pushed_cutoff: str) -> list[tuple[str, str
         ("Shell", "size:100..250000"),
         ("Lua", "size:100..250000"),
     ]
-    for pg in (1, 2, 3, 4):
+    for pg in (1, 2, 3, 4, 5):
         for pw in pushed_windows:
-            for st in ("140..199", "100..139", "70..99", "50..69"):
+            for st in ("50..64", "65..82", "83..99", "100..139", "140..199"):
                 for lg, sz_q in sub_langs:
                     q = f'language:"{lg}" stars:{st} {sz_q} fork:false archived:false is:public {pw}'
                     queries.append((q, "updated", "desc", pg))
@@ -397,7 +401,7 @@ def usable_tokens(tokens: list[str]) -> list[str]:
             d = gh_get("https://api.github.com/rate_limit", t)
             c_rem = int(d["resources"]["core"]["remaining"])
             s_rem = int(d["resources"]["search"]["remaining"])
-            if c_rem > 300 and s_rem > 3:
+            if c_rem > 300 and s_rem > 6:
                 return t
         except Exception:
             pass
@@ -559,8 +563,9 @@ def run_cycle(*, force: bool = False) -> None:
     fstate = json.loads(FEEDER_STATE_P.read_text()) if FEEDER_STATE_P.is_file() else {"q_cursor": 0}
     q_cur = int(fstate.get("q_cursor") or 0) % len(ALL_QUERIES)
     max_pg: dict[str, int] = dict(fstate.get("max_pg") or {})
-    # Tilt Search API batch upward (up to 40 queries across 27 tokens, <=2 queries/token) when 205 needs extra Shard-0 repos!
-    target_q = min(len(toks) * 2, 42) if rem205 < MIN_ZERO_COV_205 else min(len(toks), 27)
+    # Use up to 5 Search API calls/token (out of 30/min budget across 27 tokens = 108 queries/batch) when either shard is below floor!
+    need_fast = (rem205 < MIN_ZERO_COV_205) or (rem236 < MIN_ZERO_COV)
+    target_q = min(len(toks) * 4, 108) if need_fast else min(len(toks), 27)
     batch_size = max(1, target_q)
     batch: list[tuple[str, str, str, int]] = []
     scanned_steps = 0
@@ -596,7 +601,7 @@ def run_cycle(*, force: bool = False) -> None:
     s1_items: list[tuple[str, dict]] = []
     seen = set(cov_seen)
     ok_cnt = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=9) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
         for q_tuple, (ok, items) in zip(batch, ex.map(fetch_one, enumerate(batch))):
             if ok:
                 ok_cnt += 1
