@@ -1,0 +1,638 @@
+diff --git a/integrations/python/README.md b/integrations/python/README.md
+index b599e1a..6472c32 100644
+--- a/integrations/python/README.md
++++ b/integrations/python/README.md
+@@ -579,21 +579,6 @@ Session mode (`STT(session_stream=True)`, native relay STT, streaming):
+ - The connection is billed for every second it is open, not only speech.
+ - Limit: a final the provider sends for a turn's audio after the commit's
+   answer joins the next turn.
+-
+-The provider's own end of turn (`STT(session_stream=True, stt_turns=True)`):
+-
+-- Asks the Router for `speech.ended` (`session.configure` `turn_events`).
+-  When `session.ready` grants it (`turn_events: true`), the provider's
+-  verdict ends the turn: the finals before it form the turn, then
+-  `END_OF_SPEECH` at the provider's `audio_end_ms`. A VAD end of speech
+-  then commits nothing. This is what LiveKit's `turn_detection="stt"`
+-  needs.
+-- When the Router does not grant it for the route, turns end at the VAD as
+-  in session mode.
+-- A `speech.ended` the Router did not grant fails the stream.
+-- With `AgentSession.bind_session`, the framework's commit still waits for
+-  the local VAD to hear no speech, so the turn commits at the later of the
+-  provider's end of turn and the VAD's.
+ - The last part of each provider final carries the whole text as
+   `canonical_text`.
+ - `stt.MultiSpeakerAdapter` and a single-model `stt.FallbackAdapter` may
+diff --git a/integrations/python/speko_gateway/_livekit_bridge.py b/integrations/python/speko_gateway/_livekit_bridge.py
+index 4e33366..d63d5e4 100644
+--- a/integrations/python/speko_gateway/_livekit_bridge.py
++++ b/integrations/python/speko_gateway/_livekit_bridge.py
+@@ -70,12 +70,9 @@ class LiveKitSTTBridge:
+         stt_options: dict[str, Any] | None = None,
+         auto_reconnect: bool | None = None,
+         on_continuation: Callable[[CanonicalEvent], None] | None = None,
+-        turn_events: bool = False,
+     ) -> None:
+         self._client = client
+         self._on_continuation = on_continuation
+-        # Ask the relay for the provider's own end of turn (speech.ended).
+-        self._turn_events = turn_events
+         self._language = language
+         self._model = model
+         self._provider = provider
+@@ -91,8 +88,6 @@ class LiveKitSTTBridge:
+         }
+         if self._stt_options:
+             request["stt"] = self._stt_options
+-        if self._turn_events:
+-            request["turn_events"] = True
+         # Only a RelaySpeechClient takes the flag; other clients keep their
+         # own signature.
+         reconnect = (
+@@ -268,11 +263,6 @@ class LiveKitSTTStream:
+         """True when the relay echoes each commit's id on the final that answers it."""
+         return self._session.metadata.get("commit_ids") is True
+ 
+-    @property
+-    def turn_events(self) -> bool:
+-        """True when the relay granted the provider's own end of turn (speech.ended)."""
+-        return self._session.metadata.get("turn_events") is True
+-
+     @property
+     def session_id(self) -> str:
+         """Gateway session identifier, exposed for profiler leg attachment."""
+diff --git a/integrations/python/speko_gateway/_livekit_native_stt.py b/integrations/python/speko_gateway/_livekit_native_stt.py
+index 59eaef0..3e774b5 100644
+--- a/integrations/python/speko_gateway/_livekit_native_stt.py
++++ b/integrations/python/speko_gateway/_livekit_native_stt.py
+@@ -178,7 +178,6 @@ class NativeSpeechStream(stt.RecognizeStream):
+         reconsider_turn: Callable[[], None] = lambda: None,
+         drop_final: Callable[..., bool | Awaitable[bool]] | None = None,
+         session_stream: bool = False,
+-        stt_turns: bool = False,
+     ) -> None:
+         super().__init__(
+             stt=stt_instance, conn_options=conn_options, sample_rate=sample_rate
+@@ -260,10 +259,8 @@ class NativeSpeechStream(stt.RecognizeStream):
+         self._final_batches: dict[str, NativeFinalBatch] = {}
+         self._fatal: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+         # Session mode: one relay request for the stream's life. A VAD end commits instead of ending the request,
+-        # and the turn forms from the commit's answer; with stt_turns and the relay's grant, the provider's own
+-        # speech.ended forms it instead.
++        # and the turn forms from the commit's answer.
+         self._session_stream = session_stream
+-        self._stt_turns = stt_turns
+         # The outstanding input.commit: `_commit_answer` resolves when the final that answers it (its last part)
+         # arrives, `_commit_published` once the receiver has published that turn, in wire order; `_commit_end`
+         # is that turn's end.
+@@ -271,13 +268,14 @@ class NativeSpeechStream(stt.RecognizeStream):
+         self._commit_published: asyncio.Future[None] | None = None
+         self._commit_end: int | None = None
+         # Whether the framework was told START_OF_SPEECH with no END_OF_SPEECH since: every turn closes one.
+-        # `_speech_generation` counts the intervals opened; `_start_deferred`: an interim's START waits for the
+-        # framework to accept the turn before it. `_publishing`: the receiver is publishing a turn (awaiting
+-        # drop_final), time that no relay deadline counts.
++        # `_speech_generation` counts the intervals opened. `_publishing`: the receiver is publishing a turn
++        # (awaiting drop_final), time that no relay deadline counts.
+         self._speech_open = False
+         self._speech_generation = 0
+-        self._start_deferred = False
+         self._publishing = 0
++        # Monotonic seconds the receiver spent publishing turns, closed spans, and the open span's start.
++        self._published_seconds = 0.0
++        self._publish_started: float | None = None
+ 
+     def push_frame(self, frame: rtc.AudioFrame) -> None:
+         self._check_input_not_ended()
+@@ -746,11 +744,6 @@ class NativeSpeechStream(stt.RecognizeStream):
+                     retryable=False,
+                 )
+             previous_end, self._last_speech_end = self._last_speech_end, speech_end
+-            if self._provider_turns():
+-                # The provider's own speech.ended ends this turn (_provider_turn_end), not the local VAD. The local
+-                # end may be what a deferred framework commit waits for.
+-                self._reconsider_turn()
+-                return
+             await self._finish_turn(speech_end)
+             if self._dropped_all:
+                 # Nothing of this request joined the turn: the turn still ends where its own words did.
+@@ -824,22 +817,13 @@ class NativeSpeechStream(stt.RecognizeStream):
+                         # connection timeout bounds; publication then waits on the app's drop_final deadline only.
+                         published = self._commit_published
+                         answer.set_result(None)
+-                        self._publishing += 1
++                        self._publish_enter()
+                         try:
+                             await self._emit_turn(self._commit_end, continues=True)
+                         finally:
+-                            self._publishing -= 1
++                            self._publish_exit()
+                         if published is not None and not published.done():
+                             published.set_result(None)
+-                elif event.type == "speech.ended":
+-                    if self._provider_turns() and stream is self._gateway_stream:
+-                        # Formed here, in event order: the finals that came before it are this turn's, and none
+-                        # that come after it are.
+-                        self._publishing += 1
+-                        try:
+-                            await self._provider_turn_end(event)
+-                        finally:
+-                            self._publishing -= 1
+                 elif event.type == "session.closed":
+                     self._terminal.set_result(None)
+                 elif event.type == "transcript.delta":
+@@ -855,13 +839,6 @@ class NativeSpeechStream(stt.RecognizeStream):
+                     self._last_interim = event
+                     if event.text.strip():
+                         self._request_interims.add(" ".join(event.text.split()))
+-                        if self._provider_turns() and not self._speech_open:
+-                            # New words after a provider-ended turn: the framework hears speech before their
+-                            # interim, but only once it accepted that turn, or the START would cancel its commit.
+-                            if self._turn_commit is not None and not self._turn_commit.done():
+-                                self._start_deferred = True
+-                            else:
+-                                self._open_speech()
+                     self._emit(event, stt.SpeechEventType.INTERIM_TRANSCRIPT)
+                 elif event.type == "session.reconnecting":
+                     # The dropped session's interim text is void: clear it.
+@@ -934,9 +911,6 @@ class NativeSpeechStream(stt.RecognizeStream):
+             self._turn_commit.set_result(None)
+             self._commit_mark = None
+             self._promotable = set()
+-            if self._start_deferred:
+-                self._start_deferred = False
+-                self._open_speech()
+ 
+     def _is_turn(self, transcript: str) -> bool:
+         """`transcript` is the pending turn: its text, or its text with one promoted interim of a dropped
+@@ -1015,10 +989,15 @@ class NativeSpeechStream(stt.RecognizeStream):
+         # A recovery already under way on entry earns its extra period too.
+         was_recovering = getattr(stream, "recovering", False) is True
+         waited = {receiver} if terminal is None else {receiver, terminal}
++        loop = asyncio.get_running_loop()
++        # Time the receiver spends publishing a turn waits on drop_final's own deadline, not on the relay: it
++        # extends this period by exactly that much.
++        period_start, credit_start = loop.time(), self._publish_credit()
+         while True:
++            deadline = period_start + self._conn_options.timeout + (self._publish_credit() - credit_start)
+             done, _ = await asyncio.wait(
+                 waited,
+-                timeout=self._conn_options.timeout,
++                timeout=max(0.05 if self._publishing else 0.0, deadline - loop.time()),
+                 return_when=asyncio.FIRST_COMPLETED,
+             )
+             if terminal is not None and terminal.done():
+@@ -1026,41 +1005,40 @@ class NativeSpeechStream(stt.RecognizeStream):
+             if receiver in done:
+                 receiver.result()
+                 return
++            if self._publishing or loop.time() < period_start + self._conn_options.timeout + (
++                self._publish_credit() - credit_start
++            ):
++                continue
+             reconnects = counts["session.reconnecting"] if counts is not None else 0
+             recovering = getattr(stream, "recovering", False) is True
+-            if self._publishing:
+-                # The receiver is publishing a turn and waits on drop_final's own deadline, not on the relay.
+-                continue
+             if not (recovering or was_recovering or reconnects != seen):
+                 raise asyncio.TimeoutError
+             seen, was_recovering = reconnects, recovering
++            period_start, credit_start = loop.time(), self._publish_credit()
+ 
+     def _open_speech(self) -> None:
+-        self._start_deferred = False
+         if not self._speech_open:
+             self._speech_open = True
+             self._speech_generation += 1
+             self._event_ch.send_nowait(stt.SpeechEvent(type=stt.SpeechEventType.START_OF_SPEECH))
+ 
+-    def _provider_turns(self) -> bool:
+-        """The provider's own end of turn ends turns: asked for (stt_turns) and granted by the relay."""
+-        stream = self._gateway_stream
+-        return self._stt_turns and stream is not None and getattr(stream, "turn_events", False) is True
++    def _publish_credit(self) -> float:
++        """Seconds the receiver has spent publishing turns so far, the open span included."""
++        started = self._publish_started
++        return self._published_seconds + (
++            asyncio.get_running_loop().time() - started if started is not None else 0.0
++        )
+ 
+-    async def _provider_turn_end(self, event: LiveKitSpeechEvent) -> None:
+-        """The relay's speech.ended, in wire order up to the terminal frame (a close forms only what is left after
+-        it): the finals since the last turn form one. With none, an open speech interval still ends."""
+-        if not (self._finals or self._open_parts or self._speech_open):
+-            return
+-        speech_end = None
+-        end = event.end_time
+-        if end is not None and math.isfinite(end) and end >= 0:
+-            # The provider's time is on the request's timeline; never past the audio actually sent.
+-            speech_end = min(
+-                self._request_start_sample + round(end * self._sample_rate), self._processed_samples
+-            )
+-        await self._emit_turn(speech_end, continues=True)
+-        self._reconsider_turn()
++    def _publish_enter(self) -> None:
++        if self._publishing == 0:
++            self._publish_started = asyncio.get_running_loop().time()
++        self._publishing += 1
++
++    def _publish_exit(self) -> None:
++        self._publishing -= 1
++        if self._publishing == 0 and self._publish_started is not None:
++            self._published_seconds += asyncio.get_running_loop().time() - self._publish_started
++            self._publish_started = None
+ 
+     async def _commit(self, stream: LiveKitSTTStream, receiver: asyncio.Task[None], speech_end: int | None) -> None:
+         """Session mode at a VAD end: commit the audio so far and wait until the receiver has published the turn
+@@ -1140,7 +1118,8 @@ class NativeSpeechStream(stt.RecognizeStream):
+             # A commit's empty answer only correlates the turn; left last, it would hide the words before it from
+             # the canonical reconciliation that reads the batch's last member.
+             self._finals = [event for event in self._finals if event.text or event.canonical_text]
+-        elif self._session_stream and not (open_before and self._speech_generation == generation_before):
++        owns_open = open_before and self._speech_generation == generation_before
++        if self._session_stream and not owns_open and not any(event.text.strip() for event in self._finals):
+             # No words (an empty answer, or every final dropped) and no speech interval of this turn's open: nothing
+             # to tell the framework. No END_OF_SPEECH without its START, and none for an interval opened since.
+             if continues:
+@@ -1150,9 +1129,13 @@ class NativeSpeechStream(stt.RecognizeStream):
+                 self._request_interims = set()
+             return
+         # The VAD opened a new interval while this turn's words were filtered: they join it, and its END is its own.
+-        reopened = self._session_stream and not open_before and self._speech_generation != generation_before
++        reopened = (
++            self._session_stream
++            and not open_before
++            and self._speech_generation != generation_before
++        )
+         if self._session_stream and self._finals and not reopened:
+-            # A provider turn inside a speech interval the framework already saw close opens a new one.
++            # Words for a speech interval the framework already saw close open a new one.
+             self._open_speech()
+         if self._wait_for_turn_commit:
+             # Some SDK versions retain this stream across Agent handoffs.
+diff --git a/integrations/python/speko_gateway/livekit.py b/integrations/python/speko_gateway/livekit.py
+index f6030e9..241f648 100644
+--- a/integrations/python/speko_gateway/livekit.py
++++ b/integrations/python/speko_gateway/livekit.py
+@@ -229,7 +229,6 @@ class STT(stt.STT):
+         agent_text: bool | None = None,
+         drop_final: Callable[..., bool | Awaitable[bool]] | None = None,
+         session_stream: bool = False,
+-        stt_turns: bool = False,
+     ) -> None:
+         # session_stream (native relay STT, streaming only): one relay request
+         # for the stream's life, opened at the first speech, instead of one per
+@@ -237,10 +236,6 @@ class STT(stt.STT):
+         # a VAD end of speech sends input.commit and the turn forms from that
+         # commit's answer. Speaker labels keep one scope for the request. Needs
+         # auto_reconnect=False: a dropped request is not replayed.
+-        # stt_turns (needs session_stream): the provider's own end of turn
+-        # (the relay's speech.ended) ends the turn instead of the VAD, for
+-        # LiveKit's turn_detection="stt". When the relay does not grant it for
+-        # the route, turns end at the VAD as with session_stream alone.
+         # drop_final (native relay STT, streaming only): called as
+         # drop_final(text, final=True) when each provider final arrives, and
+         # applied when its request ends, before the turn is formed. True drops
+@@ -266,14 +261,11 @@ class STT(stt.STT):
+             raise ValueError(
+                 "Native relay STT requires a local turn_vad for speech boundaries"
+             )
+-        if (session_stream or stt_turns) and not isinstance(client, RelaySpeechClient):
+-            raise ValueError("session_stream and stt_turns need the native relay (RelaySpeechClient)")
+-        if stt_turns and not session_stream:
+-            raise ValueError("stt_turns needs session_stream=True")
++        if session_stream and not isinstance(client, RelaySpeechClient):
++            raise ValueError("session_stream needs the native relay (RelaySpeechClient)")
+         if session_stream and auto_reconnect is not False:
+             raise ValueError("session_stream needs auto_reconnect=False: a session-long request is never replayed")
+         self._session_stream = session_stream
+-        self._stt_turns = stt_turns
+         self._turn_vad = turn_vad if isinstance(client, RelaySpeechClient) else None
+         self._native_failed = False
+         # Options are declared here and enforced at session create: a provider
+@@ -733,7 +725,6 @@ class STT(stt.STT):
+             stt_options=self._stt_options,
+             auto_reconnect=self._auto_reconnect,
+             on_continuation=self._on_continuation,
+-            turn_events=self._stt_turns and not recognize,
+         )
+         if isinstance(self._client, RelaySpeechClient):
+             def prepare_native_turn() -> None:
+@@ -759,7 +750,6 @@ class STT(stt.STT):
+                 drop_final=None if recognize else self._drop_final,
+                 input_timeline=native_input_timeline(self._native_input_binding) if not recognize and not manual_turns else None,
+                 session_stream=self._session_stream and not recognize,
+-                stt_turns=self._stt_turns and not recognize,
+             )
+         else:
+             bind_local_transcript(self)
+diff --git a/integrations/python/tests/test_livekit.py b/integrations/python/tests/test_livekit.py
+index f4d3981..fced821 100644
+--- a/integrations/python/tests/test_livekit.py
++++ b/integrations/python/tests/test_livekit.py
+@@ -1934,7 +1934,7 @@ async def test_native_turn_waits_after_a_recovery_that_ends_before_the_first_tim
+     from speko_gateway._livekit_native_stt import NativeSpeechStream
+ 
+     stream = SimpleNamespace(recovering=True, continuation_counts=Counter())
+-    owner = SimpleNamespace(_conn_options=SimpleNamespace(timeout=0.1))
++    owner = SimpleNamespace(_conn_options=SimpleNamespace(timeout=0.1), _publishing=0, _publish_credit=lambda: 0.0)
+ 
+     async def receive() -> None:
+         await asyncio.sleep(0.03)
+diff --git a/integrations/python/tests/test_native_session_stream.py b/integrations/python/tests/test_native_session_stream.py
+index 4d5b439..c93189e 100644
+--- a/integrations/python/tests/test_native_session_stream.py
++++ b/integrations/python/tests/test_native_session_stream.py
+@@ -1,5 +1,4 @@
+-"""Native relay STT in session mode: one relay request for the stream, turns from commits or from the
+-provider's own end of turn (speech.ended)."""
++"""Native relay STT in session mode: one relay request for the stream, turns from commits."""
+ 
+ from __future__ import annotations
+ 
+@@ -81,7 +80,7 @@ async def push(stream, source, frame):
+     source.processed(frame)
+ 
+ 
+-def session_stt(client, source, *, stt_turns=False):
++def session_stt(client, source):
+     return STT(
+         client,
+         provider="soniox",
+@@ -90,7 +89,6 @@ def session_stt(client, source, *, stt_turns=False):
+         turn_vad=source,
+         auto_reconnect=False,
+         session_stream=True,
+-        stt_turns=stt_turns,
+     )
+ 
+ 
+@@ -169,99 +167,6 @@ async def test_session_stream_keeps_one_request_and_forms_each_turn_from_its_com
+     assert sum(sent) == 3 * 320 * 2
+ 
+ 
+-async def test_stt_turns_end_the_turn_at_the_providers_speech_ended_not_the_vad():
+-    source = ControlledVAD()
+-    configures, controls = [], []
+-    heard = asyncio.Event()
+-
+-    async def handle(request):
+-        ws = web.WebSocketResponse()
+-        await ws.prepare(request)
+-        configures.append(await ws.receive_json())
+-        await ws.send_json(ready(turn_events=True))
+-        async for message in ws:
+-            if message.type is aiohttp.WSMsgType.BINARY:
+-                if not heard.is_set():
+-                    heard.set()
+-                    await ws.send_json({"type": "transcript.final", "text": "hello there"})
+-                    await ws.send_json({"type": "speech.ended", "audio_end_ms": 400, "received_ms": 500})
+-                continue
+-            control = json.loads(message.data)
+-            controls.append(control["type"])
+-            if control["type"] == "input.commit":
+-                await ws.send_json({"type": "transcript.final", "text": "", "commit_id": control["commit_id"]})
+-            elif control["type"] == "session.close":
+-                await ws.send_json({"type": "session.closed", "usage": {}})
+-                await ws.close()
+-        return ws
+-
+-    async with peer(handle) as origin:
+-        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
+-        model = session_stt(client, source, stt_turns=True)
+-        stream = model.stream(manual_turns=True)
+-        try:
+-            await push(stream, source, audio(8000))
+-            source.emit(vad.VADEventType.START_OF_SPEECH)
+-            assert (await next_event(stream)).type is stt.SpeechEventType.START_OF_SPEECH
+-            # The provider ends the turn while the local VAD still hears speech.
+-            final, end = await next_event(stream), await next_event(stream)
+-            assert (final.type, final.alternatives[0].text) == (stt.SpeechEventType.FINAL_TRANSCRIPT, "hello there")
+-            assert end.type is stt.SpeechEventType.END_OF_SPEECH
+-            assert end.alternatives[0].end_time == pytest.approx(0.4, abs=0.001)
+-
+-            # The VAD's own end of speech forms no second turn and commits nothing.
+-            source.emit(vad.VADEventType.END_OF_SPEECH)
+-            stream.end_input()
+-            assert [event async for event in stream] == []
+-        finally:
+-            await stream.aclose()
+-            await model.aclose()
+-            await client.aclose()
+-    assert configures[0]["turn_events"] is True
+-    # No commit at the VAD's end of speech; only the close finalizes what is left.
+-    assert controls == ["input.commit", "session.close"]
+-
+-
+-async def test_stt_turns_without_the_relays_grant_end_turns_at_the_vad():
+-    source = ControlledVAD()
+-
+-    async def handle(request):
+-        ws = web.WebSocketResponse()
+-        await ws.prepare(request)
+-        await ws.receive_json()
+-        await ws.send_json(ready())
+-        answers = iter(["hello"])
+-        async for message in ws:
+-            if message.type is aiohttp.WSMsgType.BINARY:
+-                continue
+-            control = json.loads(message.data)
+-            if control["type"] == "input.commit":
+-                await ws.send_json({"type": "transcript.final", "text": next(answers, ""), "commit_id": control["commit_id"]})
+-            elif control["type"] == "session.close":
+-                await ws.send_json({"type": "session.closed", "usage": {}})
+-                await ws.close()
+-        return ws
+-
+-    async with peer(handle) as origin:
+-        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
+-        model = session_stt(client, source, stt_turns=True)
+-        stream = model.stream(manual_turns=True)
+-        try:
+-            await push(stream, source, audio(320))
+-            source.emit(vad.VADEventType.START_OF_SPEECH)
+-            assert (await next_event(stream)).type is stt.SpeechEventType.START_OF_SPEECH
+-            source.emit(vad.VADEventType.END_OF_SPEECH)
+-            final, end = await next_event(stream), await next_event(stream)
+-            assert final.alternatives[0].text == "hello"
+-            assert end.type is stt.SpeechEventType.END_OF_SPEECH
+-            stream.end_input()
+-            assert [event async for event in stream] == []
+-        finally:
+-            await stream.aclose()
+-            await model.aclose()
+-            await client.aclose()
+-
+-
+ async def test_speech_ended_the_relay_did_not_grant_fails_the_session():
+     source = ControlledVAD()
+ 
+@@ -297,7 +202,6 @@ async def test_speech_ended_the_relay_did_not_grant_fails_the_session():
+     [
+         ({"session_stream": True}, "auto_reconnect=False"),
+         ({"session_stream": True, "auto_reconnect": True}, "auto_reconnect=False"),
+-        ({"stt_turns": True, "auto_reconnect": False}, "stt_turns needs session_stream"),
+     ],
+ )
+ async def test_session_options_are_refused_before_any_request(options, message):
+@@ -367,112 +271,6 @@ async def test_a_final_after_the_commits_answer_joins_the_next_turn():
+     ]
+ 
+ 
+-async def test_two_provider_turns_in_one_vad_interval_each_open_and_close_speech():
+-    source = ControlledVAD()
+-    sent = asyncio.Event()
+-
+-    async def handle(request):
+-        ws = web.WebSocketResponse()
+-        await ws.prepare(request)
+-        await ws.receive_json()
+-        await ws.send_json(ready(turn_events=True))
+-        async for message in ws:
+-            if message.type is aiohttp.WSMsgType.BINARY:
+-                if not sent.is_set():
+-                    sent.set()
+-                    await ws.send_json({"type": "transcript.final", "text": "one"})
+-                    await ws.send_json({"type": "speech.ended", "audio_end_ms": 200})
+-                    await ws.send_json({"type": "transcript.final", "text": "two"})
+-                    await ws.send_json({"type": "speech.ended", "audio_end_ms": 400})
+-                continue
+-            control = json.loads(message.data)
+-            if control["type"] == "input.commit":
+-                await ws.send_json({"type": "transcript.final", "text": "", "commit_id": control["commit_id"]})
+-            elif control["type"] == "session.close":
+-                await ws.send_json({"type": "session.closed", "usage": {}})
+-                await ws.close()
+-        return ws
+-
+-    async with peer(handle) as origin:
+-        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
+-        model = session_stt(client, source, stt_turns=True)
+-        stream = model.stream(manual_turns=True)
+-        try:
+-            await push(stream, source, audio(8000))
+-            source.emit(vad.VADEventType.START_OF_SPEECH)
+-            events = [await next_event(stream) for _ in range(6)]
+-            source.emit(vad.VADEventType.END_OF_SPEECH)
+-            stream.end_input()
+-            assert [event async for event in stream] == []
+-        finally:
+-            await stream.aclose()
+-            await model.aclose()
+-            await client.aclose()
+-    S = stt.SpeechEventType
+-    assert [e.type for e in events] == [
+-        S.START_OF_SPEECH, S.FINAL_TRANSCRIPT, S.END_OF_SPEECH, S.START_OF_SPEECH, S.FINAL_TRANSCRIPT, S.END_OF_SPEECH
+-    ]
+-    assert [events[2].alternatives[0].end_time, events[5].alternatives[0].end_time] == [
+-        pytest.approx(0.2, abs=0.001), pytest.approx(0.4, abs=0.001)
+-    ]
+-
+-
+-async def test_an_interim_after_a_provider_turn_opens_speech_and_an_empty_close_adds_no_turn():
+-    source = ControlledVAD()
+-    sent = asyncio.Event()
+-
+-    async def handle(request):
+-        ws = web.WebSocketResponse()
+-        await ws.prepare(request)
+-        await ws.receive_json()
+-        await ws.send_json(ready(turn_events=True))
+-        async for message in ws:
+-            if message.type is aiohttp.WSMsgType.BINARY:
+-                if not sent.is_set():
+-                    sent.set()
+-                    await ws.send_json({"type": "transcript.final", "text": "one"})
+-                    await ws.send_json({"type": "speech.ended", "audio_end_ms": 200})
+-                    await ws.send_json({"type": "transcript.delta", "text": "tw"})
+-                    await ws.send_json({"type": "transcript.final", "text": "two"})
+-                    await ws.send_json({"type": "speech.ended", "audio_end_ms": 400})
+-                continue
+-            control = json.loads(message.data)
+-            if control["type"] == "input.commit":
+-                # The closing commit's empty answer, then a provider end with nothing new before the terminal frame.
+-                await ws.send_json({"type": "transcript.final", "text": "", "commit_id": control["commit_id"]})
+-                await ws.send_json({"type": "speech.ended", "audio_end_ms": 450})
+-            elif control["type"] == "session.close":
+-                await ws.send_json({"type": "session.closed", "usage": {}})
+-                await ws.close()
+-        return ws
+-
+-    async with peer(handle) as origin:
+-        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
+-        model = session_stt(client, source, stt_turns=True)
+-        stream = model.stream(manual_turns=True)
+-        try:
+-            await push(stream, source, audio(8000))
+-            source.emit(vad.VADEventType.START_OF_SPEECH)
+-            events = [await next_event(stream) for _ in range(7)]
+-            source.emit(vad.VADEventType.END_OF_SPEECH)
+-            stream.end_input()
+-            assert [event async for event in stream] == []
+-        finally:
+-            await stream.aclose()
+-            await model.aclose()
+-            await client.aclose()
+-    S = stt.SpeechEventType
+-    assert [e.type for e in events] == [
+-        S.START_OF_SPEECH,
+-        S.FINAL_TRANSCRIPT,
+-        S.END_OF_SPEECH,
+-        S.START_OF_SPEECH,
+-        S.INTERIM_TRANSCRIPT,
+-        S.FINAL_TRANSCRIPT,
+-        S.END_OF_SPEECH,
+-    ]
+-
+-
+ async def test_a_late_interim_in_vad_commit_mode_does_not_reopen_speech():
+     source = ControlledVAD()
+ 
+diff --git a/integrations/python/tests/test_relay_speech.py b/integrations/python/tests/test_relay_speech.py
+index 83c3a9d..e16ccfe 100644
+--- a/integrations/python/tests/test_relay_speech.py
++++ b/integrations/python/tests/test_relay_speech.py
+@@ -692,3 +692,41 @@ async def test_plain_stt_session_matches_a_commits_answer_by_the_id_it_sent(comm
+     assert finals == [{"text": "own"}, {"text": "foreign"}, {"text": "answer", **answered}]
+     logged = [record.getMessage().split(" ms")[0].rstrip("0123456789") for record in caplog.records]
+     assert logged == ["relay speech final ", "relay speech closed "][0 if commit_ids else 1 :]
++
++
++async def test_turn_events_are_asked_for_and_pass_only_when_granted():
++    configures = []
++
++    async def handle(request):
++        ws = web.WebSocketResponse()
++        await ws.prepare(request)
++        configures.append(await ws.receive_json())
++        await ws.send_json({
++            "type": "session.ready", "request_id": "request-fixture", "commit_ids": True, "turn_events": True,
++            "route": {"provider": "fixture", "model": "fixture-model", "region": "fixture-region"},
++        })
++        async for message in ws:
++            control = json.loads(message.data)
++            if control["type"] == "session.close":
++                await ws.send_json({"type": "speech.ended", "audio_end_ms": 400, "received_ms": 500})
++                await ws.send_json({"type": "session.closed", "usage": {}})
++                await ws.close()
++        return ws
++
++    cfg = config()
++    cfg = SessionConfig(kind=cfg.kind, execution=cfg.execution, request={**cfg.request, "turn_events": True}, media=cfg.media)
++    async with server(handle) as origin:
++        client = RelaySpeechClient(api_key="sk_speko_agent_fixture", session_id=str(uuid.uuid4()), base_url=origin)
++        try:
++            with pytest.raises(ValueError, match="turn_events needs auto_reconnect=False"):
++                await client.open(cfg, auto_reconnect=True)
++            session = await client.open(cfg, auto_reconnect=False)
++            assert session.metadata["turn_events"] is True
++            await session.finish()
++            events = [event async for event in session.events()]
++        finally:
++            await client.aclose()
++    assert configures[0]["turn_events"] is True
++    assert [(event.type, event.data) for event in events if event.type == "speech.ended"] == [
++        ("speech.ended", {"audio_end_ms": 400, "received_ms": 500})
++    ]
