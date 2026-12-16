@@ -1,0 +1,249 @@
+diff --git a/integrations/python/speko_gateway/_clean_close.py b/integrations/python/speko_gateway/_clean_close.py
+index e8cf890..17d9996 100644
+--- a/integrations/python/speko_gateway/_clean_close.py
++++ b/integrations/python/speko_gateway/_clean_close.py
+@@ -49,12 +49,16 @@ async def drain_to_terminal(
+     close. False on the bound or a socket that failed under the read."""
+     loop = asyncio.get_running_loop()
+     deadline = loop.time() + timeout
++    messages = websocket.__aiter__()
+     while True:
+         remaining = deadline - loop.time()
+         if remaining <= 0:
+             return False
+         try:
+-            message = await asyncio.wait_for(websocket.receive(), remaining)
++            message = await asyncio.wait_for(messages.__anext__(), remaining)
++        except StopAsyncIteration:
++            # aiohttp ends the iteration at the relay's close.
++            return True
+         except _TIMEOUTS:
+             return False
+         except (aiohttp.ClientError, ConnectionError, RuntimeError):
+diff --git a/integrations/python/speko_gateway/_relay_continuation.py b/integrations/python/speko_gateway/_relay_continuation.py
+index 0525d81..3455180 100644
+--- a/integrations/python/speko_gateway/_relay_continuation.py
++++ b/integrations/python/speko_gateway/_relay_continuation.py
+@@ -60,6 +60,7 @@ from __future__ import annotations
+ import asyncio
+ import json
+ import re
++import sys
+ import time
+ import uuid
+ from collections import deque
+@@ -727,7 +728,8 @@ class ContinuingSpeechSession:
+         raise ValueError("Text commit requires TTS")
+ 
+     async def cancel(self) -> None:
+-        await self.aclose()
++        # An abort, as on the plain session: no session.close.
++        await self.abandon()
+ 
+     async def finish(self) -> None:
+         async with self._lock:
+@@ -760,19 +762,28 @@ class ContinuingSpeechSession:
+         session.close on the live session and wait, up to the close bound, for
+         the relay's terminal frame before closing the socket. Trailing frames
+         (a final, speech.ended) are read and dropped."""
+-        await self._close(clean=True)
++        await self._end(clean=True)
+ 
+     async def abandon(self) -> None:
+         """Close at once, with no session.close: for a stream this client no
+         longer owns (a takeover's seal)."""
+-        await self._close(clean=False)
++        await self._end(clean=False)
+ 
+-    async def _close(self, *, clean: bool) -> None:
++    async def _end(self, *, clean: bool) -> None:
++        # One settle for every closer (the first decides clean or abandon);
++        # then each closes, as before, with the socket close bounded.
+         if self._close_task is None:
+-            self._close_task = asyncio.ensure_future(self._closing(clean))
++            self._close_task = asyncio.ensure_future(self._settle(clean))
+         await asyncio.shield(self._close_task)
++        self._closed = True
++        self._input.set()
++        if self._dialing is not None:
++            self._dialing.cancel()
++        if self._drainer is not None:
++            self._drainer.cancel()
++        await self._close_socket(self._ws)
+ 
+-    async def _closing(self, clean: bool) -> None:
++    async def _settle(self, clean: bool) -> None:
+         started = time.monotonic()
+         outcome = "closed" if self._terminal else "abandoned"
+         if (
+@@ -783,6 +794,7 @@ class ContinuingSpeechSession:
+             and self._live
+             and not self._recovering
+             and self._fatal is None
++            and not getattr(self._ws, "closed", False)
+         ):
+             try:
+                 async with self._lock:
+@@ -796,18 +808,15 @@ class ContinuingSpeechSession:
+                     else:
+                         ended = await drain_to_terminal(self._ws, self._close_timeout)
+                     outcome = "closed" if ended else "abandoned"
+-            except (GatewayError, aiohttp.ClientError, ConnectionError, RuntimeError, *_TIMEOUTS):
++            except (
++                GatewayError,
++                aiohttp.ClientError,
++                ConnectionError,
++                RuntimeError,
++                *_TIMEOUTS,
++            ):
+                 outcome = "abandoned"
+-        self._closed = True
+-        self._input.set()
+-        if self._dialing is not None:
+-            self._dialing.cancel()
+-        if self._drainer is not None:
+-            self._drainer.cancel()
+-        try:
+-            await self._close_socket(self._ws)
+-        finally:
+-            log_close(self.metadata, "stt", started, outcome)
++        log_close(self.metadata, "stt", started, outcome)
+ 
+     # Events ---------------------------------------------------------------
+ 
+@@ -917,7 +926,13 @@ class ContinuingSpeechSession:
+             # Before the close: a close already waiting on this reader returns.
+             self._receiving = False
+             self._reader_done.set()
+-            await self.aclose()
++            # A reader its consumer stopped leaves the close to the stream's
++            # owner, which decides clean (aclose, a hang-up) or abort (abandon,
++            # cancel). A stream that failed is not closed cleanly: the relay or
++            # the protocol already ended it. One that ended closes as before.
++            error = sys.exc_info()[1]
++            if not isinstance(error, (asyncio.CancelledError, GeneratorExit)):
++                await (self.abandon() if error is not None else self.aclose())
+ 
+     async def _next_message(self, messages: Any) -> aiohttp.WSMessage | None:
+         """The next message; None once a write on this socket timed out and
+diff --git a/integrations/python/speko_gateway/relay_speech.py b/integrations/python/speko_gateway/relay_speech.py
+index 233af35..574b7ea 100644
+--- a/integrations/python/speko_gateway/relay_speech.py
++++ b/integrations/python/speko_gateway/relay_speech.py
+@@ -12,6 +12,7 @@ import ipaddress
+ import json
+ import logging
+ import re
++import sys
+ import time
+ import uuid
+ import weakref
+@@ -625,7 +626,7 @@ class RelaySpeechSession:
+         if self._kind == "stt":
+             # Native STT has no cancel control. Disconnect aborts that stream;
+             # its durable receipt and settlement lifecycle remains on the relay.
+-            await self.aclose()
++            await self.abandon()
+             return
+         await self._send({"type": "input.cancel"})
+ 
+@@ -636,22 +637,32 @@ class RelaySpeechSession:
+         """End the stream cleanly: unless the caller already finished it,
+         send session.close and wait, up to the close bound, for the relay's
+         terminal frame before closing the socket (_clean_close.py)."""
+-        await self._close(clean=True)
++        await self._end(clean=True)
+ 
+     async def abandon(self) -> None:
+         """Close the socket at once, with no session.close: for a stream this
+         client no longer owns (a takeover's seal)."""
+-        await self._close(clean=False)
++        await self._end(clean=False)
+ 
+-    async def _close(self, *, clean: bool) -> None:
++    async def _end(self, *, clean: bool) -> None:
++        # One settle for every closer (the first decides clean or abandon);
++        # then each closes the socket itself, which aiohttp makes idempotent.
+         if self._close_task is None:
+-            self._close_task = asyncio.ensure_future(self._closing(clean))
++            self._close_task = asyncio.ensure_future(self._settle(clean))
+         await asyncio.shield(self._close_task)
++        self._closed = True
++        await self._websocket.close()
+ 
+-    async def _closing(self, clean: bool) -> None:
++    async def _settle(self, clean: bool) -> None:
+         started = time.monotonic()
+         outcome = "closed" if self._terminal else "abandoned"
+-        if clean and not self._terminal and not self._finishing and not self._closed:
++        if (
++            clean
++            and not self._terminal
++            and not self._finishing
++            and not self._closed
++            and not getattr(self._websocket, "closed", False)
++        ):
+             try:
+                 await self._send({"type": "session.close"})
+                 if self._receiving:
+@@ -659,15 +670,13 @@ class RelaySpeechSession:
+                     await wait_for_terminal(self._ended, self._close_timeout)
+                     ended = self._terminal
+                 else:
+-                    ended = await drain_to_terminal(self._websocket, self._close_timeout)
++                    ended = await drain_to_terminal(
++                        self._websocket, self._close_timeout
++                    )
+                 outcome = "closed" if ended else "abandoned"
+             except (GatewayError, aiohttp.ClientError, ConnectionError, RuntimeError):
+                 outcome = "abandoned"
+-        self._closed = True
+-        try:
+-            await self._websocket.close()
+-        finally:
+-            log_close(self.metadata, self._kind, started, outcome)
++        log_close(self.metadata, self._kind, started, outcome)
+ 
+     async def events(self) -> AsyncIterator[CanonicalEvent]:
+         if self._reading:
+@@ -746,4 +755,10 @@ class RelaySpeechSession:
+             # Before the close: a close already waiting on this reader returns.
+             self._receiving = False
+             self._ended.set()
+-            await self.aclose()
++            # A reader its consumer stopped leaves the close to the stream's
++            # owner, which decides clean (aclose, a hang-up) or abort (abandon,
++            # cancel). A stream that failed is not closed cleanly: the relay or
++            # the protocol already ended it. One that ended closes as before.
++            error = sys.exc_info()[1]
++            if not isinstance(error, (asyncio.CancelledError, GeneratorExit)):
++                await (self.abandon() if error is not None else self.aclose())
+diff --git a/integrations/python/tests/test_clean_close.py b/integrations/python/tests/test_clean_close.py
+index 7934d22..890b5bb 100644
+--- a/integrations/python/tests/test_clean_close.py
++++ b/integrations/python/tests/test_clean_close.py
+@@ -50,12 +50,13 @@ class Relay:
+                 continue
+             control = json.loads(message.data)["type"]
+             self.controls.append(control)
+-            if control == "session.close" and self.mode == "answer":
++            if control == "session.close" and self.mode in ("answer", "final_only"):
+                 await asyncio.sleep(0.05)
+                 await ws.send_json(
+                     {"type": "transcript.final", "text": "trailing words"}
+                 )
+-                await ws.send_json({"type": "speech.ended"})
++                if self.mode == "answer":
++                    await ws.send_json({"type": "speech.ended"})
+                 await ws.send_json(
+                     {"type": "session.closed", "usage": {"duration_ms": 100}}
+                 )
+@@ -191,7 +192,7 @@ async def test_a_close_under_a_running_reader_waits_for_its_terminal_frame(caplo
+     caplog.set_level(logging.INFO, logger="speko_gateway.close")
+     for encoding in ("pcm_s16le", "opus"):
+         caplog.clear()
+-        fake = Relay()
++        fake = Relay(mode="final_only")
+         events: list[str] = []
+         async with relay(fake) as origin:
+             client = RelaySpeechClient(
