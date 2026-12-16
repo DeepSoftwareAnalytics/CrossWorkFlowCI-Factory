@@ -957,7 +957,10 @@ def record_review(row, review):
     key = pair_key(row)
     with path.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        reviews = json.loads(path.read_bytes()) if path.exists() else {}
+        try:
+            reviews = json.loads(path.read_bytes()) if (path.is_file() and path.stat().st_size > 0) else {}
+        except json.JSONDecodeError:
+            reviews = {}
         old = reviews.get(key)
         if old is not None and old != review and old.get("decision") not in ("needs_evidence", "simple"):
             raise ValueError(f"Existing decision requires reconciliation for {key}")
@@ -2462,7 +2465,10 @@ def collect(*, publish=True):
         ),
     )
     review_path = store / "difficulty-reviews.json"
-    reviews = json.loads(review_path.read_bytes()) if review_path.is_file() else {}
+    try:
+        reviews = json.loads(review_path.read_bytes()) if (review_path.is_file() and review_path.stat().st_size > 0) else {}
+    except json.JSONDecodeError:
+        reviews = {}
     queues = {
         name: []
         for name in (
