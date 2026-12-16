@@ -1,0 +1,224 @@
+diff --git a/src/entities/table.rs b/src/entities/table.rs
+index 6614e27..257dda7 100644
+--- a/src/entities/table.rs
++++ b/src/entities/table.rs
+@@ -1126,26 +1126,26 @@ impl TableCell {
+                 if p.contains(P::BACKGROUND_COLOR) && !style.fill_enabled {
+                     style.background_color = Color::ByBlock;
+                 }
+-                for (color_bit, weight_bit, edge, border) in [
+-                    (0x40, 0x400, CellEdgeFlags::TOP, &mut style.top_border),
+-                    (0x80, 0x800, CellEdgeFlags::RIGHT, &mut style.right_border),
+-                    (
+-                        0x100,
+-                        0x1000,
+-                        CellEdgeFlags::BOTTOM,
+-                        &mut style.bottom_border,
+-                    ),
+-                    (0x200, 0x2000, CellEdgeFlags::LEFT, &mut style.left_border),
+-                ] {
+-                    if own.override_flags & color_bit != 0 {
+-                        border.override_flags |= BorderPropertyFlags::COLOR;
+-                    }
+-                    if own.override_flags & weight_bit != 0 {
+-                        border.override_flags |=
+-                            BorderPropertyFlags::LINE_WEIGHT | BorderPropertyFlags::INVISIBILITY;
+-                    }
+-                    if own.override_flags & (color_bit | weight_bit) != 0 {
+-                        style.applied_border_edges |= edge;
++                // Each edge's colour, line weight and visibility have their
++                // own legacy bits (0x40, 0x400, 0x4000, shifted by the edge).
++                for (i, (edge, border)) in [
++                    (CellEdgeFlags::TOP, &mut style.top_border),
++                    (CellEdgeFlags::RIGHT, &mut style.right_border),
++                    (CellEdgeFlags::BOTTOM, &mut style.bottom_border),
++                    (CellEdgeFlags::LEFT, &mut style.left_border),
++                ]
++                .into_iter()
++                .enumerate()
++                {
++                    for (bit, property) in [
++                        (0x40 << i, BorderPropertyFlags::COLOR),
++                        (0x400 << i, BorderPropertyFlags::LINE_WEIGHT),
++                        (0x4000 << i, BorderPropertyFlags::INVISIBILITY),
++                    ] {
++                        if own.override_flags & bit != 0 {
++                            border.override_flags |= property;
++                            style.applied_border_edges |= edge;
++                        }
+                     }
+                 }
+                 style.override_flags = (p & !CONTENT).bits() as i32;
+@@ -2966,10 +2966,14 @@ pub fn cell_override_bit(code: i32) -> Option<i32> {
+         65 => 0x80,
+         66 => 0x100,
+         68 => 0x200,
+-        279 | 289 => 0x400,
+-        275 | 285 => 0x800,
+-        276 | 286 => 0x1000,
+-        278 | 288 => 0x2000,
++        279 => 0x400,
++        275 => 0x800,
++        276 => 0x1000,
++        278 => 0x2000,
++        289 => 0x4000,
++        285 => 0x8000,
++        286 => 0x10000,
++        288 => 0x20000,
+         _ => return None,
+     })
+ }
+diff --git a/src/io/dwg/dwg_stream_readers/object_reader/entities.rs b/src/io/dwg/dwg_stream_readers/object_reader/entities.rs
+index 213f03e..9e42134 100644
+--- a/src/io/dwg/dwg_stream_readers/object_reader/entities.rs
++++ b/src/io/dwg/dwg_stream_readers/object_reader/entities.rs
+@@ -3918,9 +3918,8 @@ fn read_table_cell_data(
+         _ => {}
+     }
+ 
+-    // Per-cell style override block (each conditional gated on the override
+-    // flags; the grid line-weight bit gates both the weight and the visibility
+-    // read, mirroring the source exactly to stay byte-aligned).
++    // Per-cell style override block: each field is present only when its bit
++    // is set in the override flags.
+     if reader.read_bit() {
+         let flags = reader.read_bit_long();
+         let mut style = CellStyle::new();
+@@ -3948,20 +3947,28 @@ fn read_table_cell_data(
+         if flags & 0x20 != 0 {
+             style.text_height = reader.read_bit_double();
+         }
+-        // Per edge: colour, line weight, visibility.
+-        for (color_bit, lw_bit, border) in [
+-            (0x40, 0x400, &mut style.top_border),
+-            (0x80, 0x800, &mut style.right_border),
+-            (0x100, 0x1000, &mut style.bottom_border),
+-            (0x200, 0x2000, &mut style.left_border),
+-        ] {
+-            if flags & color_bit != 0 {
++        // Per edge (top, right, bottom, left): colour, line weight and
++        // visibility, each under its own bit. A virtual edge (the adjacent
++        // cell holds the shared edge) has no data, whatever its bits say.
++        for (edge, border) in [
++            &mut style.top_border,
++            &mut style.right_border,
++            &mut style.bottom_border,
++            &mut style.left_border,
++        ]
++        .into_iter()
++        .enumerate()
++        {
++            if cell.virtual_edge & (1 << edge) != 0 {
++                continue;
++            }
++            if flags & (0x40 << edge) != 0 {
+                 border.color = reader.read_cm_true_color();
+             }
+-            if flags & lw_bit != 0 {
++            if flags & (0x400 << edge) != 0 {
+                 border.line_weight = crate::types::LineWeight::from_value(reader.read_bit_short());
+             }
+-            if flags & lw_bit != 0 {
++            if flags & (0x4000 << edge) != 0 {
+                 border.invisible = reader.read_bit_short() == 0;
+             }
+         }
+diff --git a/src/io/dwg/dwg_stream_writers/object_writer/entities.rs b/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
+index d86e142..756f34a 100644
+--- a/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
++++ b/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
+@@ -3760,7 +3760,19 @@ impl<'a> DwgObjectWriter<'a> {
+             CellType::Text => 1,
+         };
+         self.writer.write_bit_short(cell_type);
+-        self.writer.write_byte(cell.edge_flags);
++        // ODA reads an edge's override data (colour 0x40, line weight 0x400,
++        // visibility 0x4000, shifted by the edge) only when the edge is set
++        // here.
++        let override_flags = cell
++            .style
++            .as_ref()
++            .map_or(0, |style| style.legacy_override_flags());
++        let edges_with_data = (0..4)
++            .filter(|edge| {
++                cell.virtual_edge & (1 << edge) == 0 && override_flags & (0x4440 << edge) != 0
++            })
++            .fold(0u8, |edges, edge| edges | (1 << edge));
++        self.writer.write_byte(cell.edge_flags | edges_with_data);
+         self.writer.write_bit(cell.merged != 0);
+         self.writer.write_bit(cell.auto_fit);
+         self.writer.write_bit_long(cell.merge_width);
+@@ -3827,17 +3839,27 @@ impl<'a> DwgObjectWriter<'a> {
+             if flags & 0x20 != 0 {
+                 self.writer.write_bit_double(style.text_height);
+             }
+-            for (color_bit, lw_bit, border) in [
+-                (0x40, 0x400, &style.top_border),
+-                (0x80, 0x800, &style.right_border),
+-                (0x100, 0x1000, &style.bottom_border),
+-                (0x200, 0x2000, &style.left_border),
+-            ] {
+-                if flags & color_bit != 0 {
++            // Per edge (top, right, bottom, left): colour, line weight and
++            // visibility, each under its own bit; none for a virtual edge.
++            for (edge, border) in [
++                &style.top_border,
++                &style.right_border,
++                &style.bottom_border,
++                &style.left_border,
++            ]
++            .into_iter()
++            .enumerate()
++            {
++                if cell.virtual_edge & (1 << edge) != 0 {
++                    continue;
++                }
++                if flags & (0x40 << edge) != 0 {
+                     self.writer.write_cm_true_color(&border.color);
+                 }
+-                if flags & lw_bit != 0 {
++                if flags & (0x400 << edge) != 0 {
+                     self.writer.write_bit_short(border.line_weight.as_i16());
++                }
++                if flags & (0x4000 << edge) != 0 {
+                     self.writer.write_bit_short((!border.invisible) as i16);
+                 }
+             }
+diff --git a/src/io/dxf/writer/section_writer.rs b/src/io/dxf/writer/section_writer.rs
+index 04c2344..3a9ed11 100644
+--- a/src/io/dxf/writer/section_writer.rs
++++ b/src/io/dxf/writer/section_writer.rs
+@@ -11964,18 +11964,25 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+             if f & 0x20 != 0 {
+                 self.writer.write_double(140, style.text_height)?;
+             }
+-            for (color_bit, lw_bit, (color_code, weight_code, visibility_code), border) in [
+-                (0x40, 0x400, (69, 279, 289), &style.top_border),
+-                (0x80, 0x800, (65, 275, 285), &style.right_border),
+-                (0x100, 0x1000, (66, 276, 286), &style.bottom_border),
+-                (0x200, 0x2000, (68, 278, 288), &style.left_border),
+-            ] {
+-                if f & color_bit != 0 {
++            // Each edge's colour, line weight and visibility have their own
++            // legacy bits (0x40, 0x400, 0x4000, shifted by the edge).
++            for (i, ((color_code, weight_code, visibility_code), border)) in [
++                ((69, 279, 289), &style.top_border),
++                ((65, 275, 285), &style.right_border),
++                ((66, 276, 286), &style.bottom_border),
++                ((68, 278, 288), &style.left_border),
++            ]
++            .into_iter()
++            .enumerate()
++            {
++                if f & (0x40 << i) != 0 {
+                     self.write_table_cell_color(color_code, border.color)?;
+                 }
+-                if f & lw_bit != 0 {
++                if f & (0x400 << i) != 0 {
+                     self.writer
+                         .write_i16(weight_code, border.line_weight.value())?;
++                }
++                if f & (0x4000 << i) != 0 {
+                     self.writer.write_bool(visibility_code, !border.invisible)?;
+                 }
+             }
