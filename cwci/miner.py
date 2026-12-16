@@ -3076,33 +3076,39 @@ def schedule(progress, now, polling):
 
     def _enqueue_fast15(repos_list, chunks=range(6), refresh_sec=fast_refresh_sec):
         chunk_set = set(chunks)
-        for offset in range(6):
-            for repo in repos_list:
-                if not core.repo_in_shard(repo):
-                    continue
-                rcf = repo.casefold()
-                if rcf in queued_repos or rcf in flaky_blocked or rcf in EXCLUDE_REPOS:
-                    continue
-                chunk_idx = _repo_first_active_chunk(repo) + offset
-                if chunk_idx not in chunk_set:
-                    continue
-                tag = f"fast15-{chunk_idx}"
-                eff_refresh = refresh_sec if offset == 0 else max(refresh_sec, 7 * 86400)
-                cov_path = HARVEST_STORE / "coverage" / (repo.replace("/", "__", 1) + ".json")
-                cov = read(cov_path, {})
-                if cov.get("policy") == COVERAGE_POLICY and cov.get("workflows") == 0:
-                    continue
-                slug = repo.replace("/", "__", 1)
-                mark_path = HARVEST_STORE / "windows" / (slug + f"-{tag}.json")
-                mark = read(mark_path, {})
-                if mark.get("retry", 0) <= now and (
-                        not mark.get("done")
-                        or mark.get("policy") != COVERAGE_POLICY
-                        or now - mark_path.stat().st_mtime >= eff_refresh):
-                    prioritized_jobs.append(("window", repo, tag))
-                    queued_repos.add(rcf)
-                if len(prioritized_jobs) >= WORKERS * 6:
-                    return
+        # Pass 1: Strictly prioritize NEVER-SCANNED 15-day slices (offsets 0..5 = full 90 days) BEFORE
+        # spending worker slots re-polling already-done chunk-0 slices after 4h refresh!
+        for allow_refresh in (False, True):
+            for offset in range(6):
+                if allow_refresh and offset > 0:
+                    break
+                for repo in repos_list:
+                    if not core.repo_in_shard(repo):
+                        continue
+                    rcf = repo.casefold()
+                    if rcf in queued_repos or rcf in flaky_blocked or rcf in EXCLUDE_REPOS:
+                        continue
+                    chunk_idx = _repo_first_active_chunk(repo) + offset
+                    if chunk_idx not in chunk_set:
+                        continue
+                    tag = f"fast15-{chunk_idx}"
+                    eff_refresh = refresh_sec if offset == 0 else max(refresh_sec, 7 * 86400)
+                    cov_path = HARVEST_STORE / "coverage" / (repo.replace("/", "__", 1) + ".json")
+                    cov = read(cov_path, {})
+                    if cov.get("policy") == COVERAGE_POLICY and cov.get("workflows") == 0:
+                        continue
+                    slug = repo.replace("/", "__", 1)
+                    mark_path = HARVEST_STORE / "windows" / (slug + f"-{tag}.json")
+                    mark = read(mark_path, {})
+                    if mark.get("retry", 0) > now:
+                        continue
+                    needs_first_scan = (not mark.get("done")) or (mark.get("policy") != COVERAGE_POLICY)
+                    needs_refresh = allow_refresh and (not needs_first_scan) and (now - mark_path.stat().st_mtime >= eff_refresh)
+                    if needs_first_scan or needs_refresh:
+                        prioritized_jobs.append(("window", repo, tag))
+                        queued_repos.add(rcf)
+                    if len(prioritized_jobs) >= WORKERS * 6:
+                        return
 
     def _repo_cached_lang(rname: str) -> str:
         mp = CACHE / (hashlib.sha256(rname.encode()).hexdigest() + ".json")
