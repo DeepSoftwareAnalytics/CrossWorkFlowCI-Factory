@@ -1,0 +1,382 @@
+diff --git a/capacity_test.go b/capacity_test.go
+index eb274a2..6b53f37 100644
+--- a/capacity_test.go
++++ b/capacity_test.go
+@@ -64,9 +64,10 @@ func TestHighCapacityPrototypeRouting(t *testing.T) {
+ 		if m.cFast == nil {
+ 			continue
+ 		}
+-		var sims, pp, mp [64]float32
++		var sims [64]float32
++		var pp, mp [64]float64
+ 		var winners [64]int32
+-		_, _, _, mask := m.cFast.runCFusedInfer(v[:], sims[:len(m.Classes)], winners[:len(m.Classes)], pp[:len(m.Classes)], mp[:len(m.Classes)], true)
++		_, _, _, mask := m.cFast.runCFusedInfer(v[:], sims[:len(m.Classes)], winners[:len(m.Classes)], pp[:len(m.Classes)], mp[:len(m.Classes)], true, false)
+ 		var u PVec2x
+ 		TierUnitInto(u[:], v[:])
+ 		var qnorm float64
+@@ -216,9 +217,10 @@ func TestSphereMaskRoutingAndTies(t *testing.T) {
+ 			da += float64(v*m.FeatureWeights[k]) * float64(v)
+ 		}
+ 		n := len(m.Classes)
+-		sim, pp, mp := make([]float32, n), make([]float32, n), make([]float32, n)
++		sim := make([]float32, n)
++		pp, mp := make([]float64, n), make([]float64, n)
+ 		win := make([]int32, n)
+-		_, _, _, gotMask := m.cFast.runCFusedInfer(x[:], sim, win, pp, mp, true)
++		_, _, _, gotMask := m.cFast.runCFusedInfer(x[:], sim, win, pp, mp, true, false)
+ 		if gotMask != mask || win[0] != 0 {
+ 			t.Fatalf("mask %d got mask %d and tied winner %d", mask, gotMask, win[0])
+ 		}
+diff --git a/lexical.go b/lexical.go
+index a51e441..72ae744 100644
+--- a/lexical.go
++++ b/lexical.go
+@@ -84,10 +84,21 @@ func (q *quantizedLexical) ProjectResidualLogits(raw []byte, logits []float32) {
+ 	}
+ }
+ 
++// Convert the pure-Go head buffers in place before applying the lexical residual.
++func (m *Model) fuseLogits(raw []float32, payload []byte, maxSim float32, proto, out []float64, neuralClasses int) float32 {
++	for c, p := range proto {
++		proto[c] = math.Log(math.Max(1e-30, p))
++	}
++	for c, p := range out[:neuralClasses] {
++		out[c] = math.Log(math.Max(1e-30, p))
++	}
++	return m.fuseLogProbabilities(raw, payload, maxSim, proto, out, neuralClasses)
++}
++
+ // The log normalizers of the two heads are class-independent. Interpolating
+ // log posterior scores followed by one normalization therefore interpolates
+ // the temperature-scaled logits. Untrained incremental classes use prototypes.
+-func (m *Model) fuseLogits(raw []float32, payload []byte, maxSim float32, proto, out []float64, neuralClasses int) float32 {
++func (m *Model) fuseLogProbabilities(raw []float32, payload []byte, maxSim float32, logProto, out []float64, neuralClasses int) float32 {
+ 	gate, gain := m.lexicalGate(raw, maxSim)
+ 	prefixScale := float32(1)
+ 	if m.dampLexical && len(raw) == DimPVec {
+@@ -124,11 +135,10 @@ func (m *Model) fuseLogits(raw []float32, payload []byte, maxSim float32, proto,
+ 			residual[c] = v * prefixScale
+ 		}
+ 	}
+-	high := math.Inf(-1)
+-	for c, p := range proto {
+-		v := math.Log(math.Max(1e-30, p))
++	high := -math.MaxFloat64
++	for c, v := range logProto {
+ 		if c < neuralClasses && m.Classes[c].TrainedMLP {
+-			v = (1-gate)*v + gate*(math.Log(math.Max(1e-30, out[c]))+float64(residual[c]))
++			v = (1-gate)*v + gate*(out[c]+float64(residual[c]))
+ 		}
+ 		out[c] = v
+ 		high = math.Max(high, v)
+diff --git a/model.go b/model.go
+index ee03a97..bfbde39 100644
+--- a/model.go
++++ b/model.go
+@@ -1676,30 +1676,21 @@ func (m *Model) predictPosterior(rawIn []float32, payload []byte, withExplain, a
+ 	// Single-CGO-call C99 -O3 fused fast path (0 heap allocations!)
+ 	if allowCFast && hasCFastNN && m.cFast != nil && numC <= 64 {
+ 		var sBest32 [64]int32
+-		var sPProb32 [64]float32
+-		var sMProb32 [64]float32
+ 		mlpOut := 0
+ 		if hasV3 {
+ 			mlpOut = minInt(m.DeepV3.OutClasses, numC)
+ 		} else if hasV2 {
+ 			mlpOut = minInt(m.MLP.OutClasses, numC)
+ 		}
+-		var mSlice []float32
+-		if mlpOut > 0 {
+-			mSlice = sMProb32[:mlpOut]
+-		}
++		logarithmic := useLogitFusion && hasV3
+ 		maxSim, maxProtoClass, metricMaxSim, _ = m.cFast.runCFusedInfer(
+-			raw, protoSim, sBest32[:numC], sPProb32[:numC], mSlice, vectorOnly,
++			raw, protoSim, sBest32[:numC], protoProb, finalScore[:mlpOut], vectorOnly, logarithmic,
+ 		)
+-		for c := 0; c < numC; c++ {
++		for c := range bestProtoIdx {
+ 			bestProtoIdx[c] = int(sBest32[c])
+-			protoProb[c] = float64(sPProb32[c])
+ 		}
+-		if useLogitFusion && hasV3 {
+-			for c := 0; c < mlpOut; c++ {
+-				finalScore[c] = float64(sMProb32[c])
+-			}
+-			lexicalAttack = m.fuseLogits(raw, payload, maxSim, protoProb, finalScore, mlpOut)
++		if logarithmic {
++			lexicalAttack = m.fuseLogProbabilities(raw, payload, maxSim, protoProb, finalScore, mlpOut)
+ 			if maxProtoClass >= 0 && maxProtoClass < numC && !(maxProtoClass < mlpOut && m.Classes[maxProtoClass].TrainedMLP) && protoSim[maxProtoClass] >= 0.78 {
+ 				if inc := float64(protoSim[maxProtoClass]); inc > finalScore[maxProtoClass] {
+ 					tot := 1.0 + (inc - finalScore[maxProtoClass])
+@@ -1714,7 +1705,7 @@ func (m *Model) predictPosterior(rawIn []float32, payload []byte, withExplain, a
+ 			var total float64
+ 			for c := 0; c < numC; c++ {
+ 				if c < mlpOut && m.Classes[c].TrainedMLP {
+-					finalScore[c] = neuralWeight*float64(sMProb32[c]) + protoW*protoProb[c]
++					finalScore[c] = neuralWeight*finalScore[c] + protoW*protoProb[c]
+ 				} else {
+ 					inc := protoProb[c]
+ 					if c == maxProtoClass && protoSim[c] >= 0.78 {
+diff --git a/nn_fast.c b/nn_fast.c
+index 1c2b079..9528ea8 100644
+--- a/nn_fast.c
++++ b/nn_fast.c
+@@ -336,18 +336,22 @@ SV_ALWAYS_INLINE float sv_positive_gain(const sv_infer_ctx_t* ctx, float prim, f
+     return gain * sv_prefix_scale(ctx, prim);
+ }
+ 
++typedef enum { SV_FULL_VERDICT, SV_FAST_VERDICT, SV_HEADS_ONLY } sv_infer_mode;
++
+ SV_ALWAYS_INLINE int sv_finalize_verdict(const float* raw, const sv_infer_ctx_t* __restrict__ ctx,
+                                          const float* __restrict__ outProtoSim,
+                                          const float* __restrict__ outProtoProb,
+                                          const float* __restrict__ outMLPProb, float maxSim,
+                                          int32_t maxProtoClass, float metricMaxSim, int32_t activeMask,
+                                          sv_infer_out_t* __restrict__ outMeta, const float* residual,
+-                                         uint64_t omitted, const float* highProb) {
++                                         uint64_t omitted, const float* highProb, sv_infer_mode mode) {
+     outMeta->lexicalAttack = 0;
+     outMeta->maxSim = maxSim;
+     outMeta->maxProtoClass = maxProtoClass;
+     outMeta->metricMaxSim = metricMaxSim;
+     outMeta->activeMask = activeMask;
++    if (mode == SV_HEADS_ONLY)
++        return 1;
+ 
+     const int32_t numC = ctx->numC;
+     const int32_t mlpOut = (ctx->headMode >= 2 && ctx->mlpOut > 0) ? ctx->mlpOut : 0;
+@@ -1907,7 +1911,7 @@ SV_ALWAYS_INLINE void sv_predict_fused_impl(const sv_infer_ctx_t* __restrict__ c
+                                             int32_t* __restrict__ outBestProto,
+                                             float* __restrict__ outProtoProb, float* __restrict__ outMLPProb,
+                                             sv_infer_out_t* __restrict__ outMeta, const float* residual,
+-                                            int verdictOnly) {
++                                            sv_infer_mode mode) {
+     const int32_t D = ctx->D;
+     const int32_t numC = ctx->numC;
+     const int32_t totalP = ctx->totalProtos;
+@@ -2015,7 +2019,7 @@ retry_route:
+     int32_t maxProtoClass = 0;
+     if (ctx->routeRadius && activeMask > 0 && da >= 1e-12) {
+         sv_proto_routed(ctx, nzIdx, nzVal, nz, activeMask, (float)(1.0 / sqrt(da)), outProtoSim, outBestProto,
+-                        &maxSim, &maxProtoClass, rawIn, verdictOnly && ctx->mlpOut == ctx->numC ? outMLPProb : NULL,
++                        &maxSim, &maxProtoClass, rawIn, mode == SV_FAST_VERDICT && ctx->mlpOut == ctx->numC ? outMLPProb : NULL,
+                         residual, &omitted, tailUpper);
+     } else if (totalP > 0 && totalP <= 1024 && activeMask > 0 && da >= 1e-12) {
+         memset(dots, 0, (size_t)totalP * sizeof(float));
+@@ -2070,14 +2074,14 @@ retry_route:
+         // The maximal class has unnormalized exp(0)==1. Equal reciprocals
+         // certify identical rounded probabilities for every retained class.
+         if (highProb[maxProtoClass] <= 0.0f) {
+-            verdictOnly = 0;
++            mode = SV_FULL_VERDICT;
+             goto retry_route;
+         }
+     }
+     if (!sv_finalize_verdict(rawIn, ctx, outProtoSim, outProtoProb, outMLPProb, maxSim, maxProtoClass,
+                              metricMaxSim, activeMask, outMeta, residual, omitted,
+-                             omitted ? highProb : NULL)) {
+-        verdictOnly = 0;
++                             omitted ? highProb : NULL, mode)) {
++        mode = SV_FULL_VERDICT;
+         goto retry_route;
+     }
+ }
+@@ -2086,9 +2090,9 @@ static void sv_predict_fused_scalar(const sv_infer_ctx_t* __restrict__ ctx, cons
+                                     float* __restrict__ outProtoSim, int32_t* __restrict__ outBestProto,
+                                     float* __restrict__ outProtoProb, float* __restrict__ outMLPProb,
+                                     sv_infer_out_t* __restrict__ outMeta, const float* residual,
+-                                    int verdictOnly) {
++                                    sv_infer_mode mode) {
+     sv_predict_fused_impl(ctx, rawIn, outProtoSim, outBestProto, outProtoProb, outMLPProb, outMeta, residual,
+-                          verdictOnly);
++                          mode);
+ }
+ 
+ #if SV_HAVE_X86_RUNTIME_AVX2
+@@ -2605,7 +2609,7 @@ sv_predict_fused_avx2_work(const sv_infer_ctx_t* __restrict__ ctx, const float*
+                            float* __restrict__ dots, float* __restrict__ outProtoSim,
+                            int32_t* __restrict__ outBestProto, float* __restrict__ outProtoProb,
+                            float* __restrict__ outMLPProb, sv_infer_out_t* __restrict__ outMeta,
+-                           const float* residual, int verdictOnly) {
++                           const float* residual, sv_infer_mode mode) {
+     const int32_t D = ctx->D;
+     const int32_t numC = ctx->numC;
+     const int32_t totalP = ctx->totalProtos;
+@@ -2704,7 +2708,7 @@ retry_route:
+     int32_t maxProtoClass = 0;
+     if (ctx->routeRadius && activeMask > 0 && da >= 1e-12) {
+         sv_proto_routed(ctx, nzIdx, nzVal, nz, activeMask, (float)(1.0 / sqrt(da)), outProtoSim, outBestProto,
+-                        &maxSim, &maxProtoClass, rawIn, verdictOnly && ctx->mlpOut == ctx->numC ? outMLPProb : NULL,
++                        &maxSim, &maxProtoClass, rawIn, mode == SV_FAST_VERDICT && ctx->mlpOut == ctx->numC ? outMLPProb : NULL,
+                         residual, &omitted, tailUpper);
+     } else if (totalP > 0 && totalP <= 1024 && activeMask > 0 && da >= 1e-12) {
+         const float* __restrict__ pColT = ctx->protoColT;
+@@ -2825,14 +2829,14 @@ retry_route:
+         // The maximal class has unnormalized exp(0)==1. Equal reciprocals
+         // certify identical rounded probabilities for every retained class.
+         if (highProb[maxProtoClass] <= 0.0f) {
+-            verdictOnly = 0;
++            mode = SV_FULL_VERDICT;
+             goto retry_route;
+         }
+     }
+     if (!sv_finalize_verdict(rawIn, ctx, outProtoSim, outProtoProb, outMLPProb, maxSim, maxProtoClass,
+                              metricMaxSim, activeMask, outMeta, residual, omitted,
+-                             omitted ? highProb : NULL)) {
+-        verdictOnly = 0;
++                             omitted ? highProb : NULL, mode)) {
++        mode = SV_FULL_VERDICT;
+         goto retry_route;
+     }
+ }
+@@ -2851,29 +2855,44 @@ void sv_predict_fused(
+     if (sv_cpu_has_avx2_fma()) {
+         float dots[1024];
+         sv_predict_fused_avx2_work(ctx, rawIn, dots, outProtoSim, outBestProto, outProtoProb, outMLPProb,
+-                                   outMeta, NULL, 0);
++                                   outMeta, NULL, SV_FULL_VERDICT);
+         return;
+     }
+ #endif
+     sv_predict_fused_scalar(ctx, rawIn, outProtoSim, outBestProto, outProtoProb, outMLPProb, outMeta, NULL,
+-                            0);
++                            SV_FULL_VERDICT);
+ }
+ 
+ static void sv_forward_scratch(const sv_infer_ctx_t* ctx, sv_infer_scratch_t* sc, const float* residual,
+-                               int verdictOnly) {
++                               sv_infer_mode mode) {
+ #if SV_HAVE_X86_RUNTIME_AVX2
+     if (sv_cpu_has_avx2_fma()) {
+         sv_predict_fused_avx2_work(ctx, sc->rawIn, sc->dots, sc->outProtoSim, sc->outBestProto,
+-                                   sc->outProtoProb, sc->outMLPProb, &sc->outMeta, residual, verdictOnly);
++                                   sc->outProtoProb, sc->outMLPProb, &sc->outMeta, residual, mode);
+         return;
+     }
+ #endif
+     sv_predict_fused_scalar(ctx, sc->rawIn, sc->outProtoSim, sc->outBestProto, sc->outProtoProb,
+-                            sc->outMLPProb, &sc->outMeta, residual, verdictOnly);
++                            sc->outMLPProb, &sc->outMeta, residual, mode);
+ }
+ 
+ void sv_predict_fused_scratch(const sv_infer_ctx_t* ctx, sv_infer_scratch_t* sc) {
+-    sv_forward_scratch(ctx, sc, NULL, 0);
++    sv_forward_scratch(ctx, sc, NULL, SV_FULL_VERDICT);
++}
++
++void sv_predict_heads_scratch(const sv_infer_ctx_t* ctx, sv_infer_scratch_t* sc, int logarithmic) {
++    sv_forward_scratch(ctx, sc, NULL, SV_HEADS_ONLY);
++    if (logarithmic) {
++        // Full inference retains double precision for the caller's residuals and vetoes.
++        for (int c = 0; c < ctx->numC; c++) {
++            double p = sc->outProtoProb[c];
++            sc->logProtoProb[c] = log(p < 1e-30 ? 1e-30 : p);
++        }
++        for (int c = 0; c < ctx->mlpOut; c++) {
++            double p = sc->outMLPProb[c];
++            sc->logMLPProb[c] = log(p < 1e-30 ? 1e-30 : p);
++        }
++    }
+ }
+ 
+ // A zero primitive score alone cannot certify a benign classification. Only
+@@ -2884,7 +2903,7 @@ void sv_predict_verdict_scratch(const sv_infer_ctx_t* ctx, sv_infer_scratch_t* s
+     if (length && ctx->lexicalWeights) {
+         float residual[64] = {0};
+         sv_lexical_project(ctx, payload, length, residual);
+-        sv_forward_scratch(ctx, sc, residual, 1);
++        sv_forward_scratch(ctx, sc, residual, SV_FAST_VERDICT);
+         return;
+     }
+     size_t bytes = (size_t)ctx->D * sizeof(float);
+@@ -2893,7 +2912,7 @@ void sv_predict_verdict_scratch(const sv_infer_ctx_t* ctx, sv_infer_scratch_t* s
+         sc->outMeta = sc->benignVerdict;
+         return;
+     }
+-    sv_forward_scratch(ctx, sc, NULL, 1);
++    sv_forward_scratch(ctx, sc, NULL, SV_FAST_VERDICT);
+     int winner = sc->outMeta.winIdx;
+     if (ctx->spaceKind != 1 || ctx->classIsAttack[winner])
+         return;
+diff --git a/nn_fast.go b/nn_fast.go
+index 83b32a0..87d9d0a 100644
+--- a/nn_fast.go
++++ b/nn_fast.go
+@@ -599,8 +599,7 @@ func (cm *cFastModel) runCFusedInfer(
+ 	raw []float32,
+ 	protoSim []float32,
+ 	bestProto []int32,
+-	protoProb []float32,
+-	mlpProb []float32, vectorOnly bool,
++	protoProb, mlpProb []float64, vectorOnly, logarithmic bool,
+ ) (maxSim float32, maxProtoClass int, metricMaxSim float32, activeMask int) {
+ 	buf := cInferBufPool.Get().(*cInferBuf)
+ 	sc := buf.sc
+@@ -612,14 +611,25 @@ func (cm *cFastModel) runCFusedInfer(
+ 	if vectorOnly {
+ 		ctx = cm.vectorCtx
+ 	}
+-	C.sv_predict_fused_scratch(ctx, sc)
++	var wantLogs C.int
++	if logarithmic {
++		wantLogs = 1
++	}
++	C.sv_predict_heads_scratch(ctx, sc, wantLogs)
+ 
+ 	numC := len(protoSim)
+ 	copy(protoSim, unsafe.Slice((*float32)(unsafe.Pointer(&sc.outProtoSim[0])), numC))
+ 	copy(bestProto, unsafe.Slice((*int32)(unsafe.Pointer(&sc.outBestProto[0])), numC))
+-	copy(protoProb, unsafe.Slice((*float32)(unsafe.Pointer(&sc.outProtoProb[0])), numC))
+-	if len(mlpProb) > 0 {
+-		copy(mlpProb, unsafe.Slice((*float32)(unsafe.Pointer(&sc.outMLPProb[0])), len(mlpProb)))
++	if logarithmic {
++		copy(protoProb, unsafe.Slice((*float64)(unsafe.Pointer(&sc.logProtoProb[0])), numC))
++		copy(mlpProb, unsafe.Slice((*float64)(unsafe.Pointer(&sc.logMLPProb[0])), len(mlpProb)))
++	} else {
++		for c := range protoProb {
++			protoProb[c] = float64(sc.outProtoProb[c])
++		}
++		for c := range mlpProb {
++			mlpProb[c] = float64(sc.outMLPProb[c])
++		}
+ 	}
+ 	maxSim = float32(sc.outMeta.maxSim)
+ 	maxProtoClass = int(sc.outMeta.maxProtoClass)
+diff --git a/nn_fast.h b/nn_fast.h
+index d04e47a..e5b6de8 100644
+--- a/nn_fast.h
++++ b/nn_fast.h
+@@ -123,6 +123,7 @@ typedef struct {
+     uint64_t benignGeneration;
+     float benignInput[256];
+     sv_infer_out_t benignVerdict;
++    double logProtoProb[64], logMLPProb[64];
+ } sv_infer_scratch_t;
+ 
+ void sv_nn_init_cpu(void);
+@@ -142,6 +143,9 @@ void sv_predict_fused_scratch(
+     sv_infer_scratch_t* sc
+ );
+ 
++// Return exhaustive head outputs for the caller's fusion and allowlist policy.
++void sv_predict_heads_scratch(const sv_infer_ctx_t* ctx, sv_infer_scratch_t* sc, int logarithmic);
++
+ void sv_predict_verdict_scratch(const sv_infer_ctx_t* ctx, sv_infer_scratch_t* sc,
+                                 const uint8_t* payload, size_t length);
+ 
+diff --git a/nn_fast_nocgo.go b/nn_fast_nocgo.go
+index 8e9a2d1..0b3e110 100644
+--- a/nn_fast_nocgo.go
++++ b/nn_fast_nocgo.go
+@@ -35,8 +35,7 @@ func (cm *cFastModel) runCFusedInfer(
+ 	_ []float32,
+ 	_ []float32,
+ 	_ []int32,
+-	_ []float32,
+-	_ []float32, _ bool,
++	_, _ []float64, _, _ bool,
+ ) (float32, int, float32, int) {
+ 	return 0, 0, -1, 0
+ }
