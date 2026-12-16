@@ -1,0 +1,2272 @@
+diff --git a/.fallowrc.json b/.fallowrc.json
+new file mode 100644
+index 0000000..be5ecad
+--- /dev/null
++++ b/.fallowrc.json
+@@ -0,0 +1,41 @@
++{
++  "$schema": "https://raw.githubusercontent.com/fallow-rs/fallow/main/schema.json",
++
++  // Real roots: the published factory entry, the maintenance scripts run from
++  // package.json "scripts", and the test tree (tests are the main consumer of
++  // the src exports).
++  "entry": ["index.ts", "scripts/*.mjs", "tests/**/*.ts"],
++
++  // src/pi-base is a vendored copy of upstream pi-base (see AGENTS.md):
++  // never report dead code inside it.
++  "ignoreFindings": ["src/pi-base/**"],
++
++  // Raise the dead-code bar: an export its own file still references is
++  // internal, not dead, until nothing points at it at all.
++  "ignoreExportsUsedInFile": true,
++
++  // pnpm override pinning a transitive tool version; no source imports it.
++  "ignoreDependencyOverrides": [{ "package": "js-yaml", "source": "pnpm-workspace.yaml" }],
++
++  // Duplication: only copy-paste worth refactoring — 15+ lines, appearing 3+
++  // times. Pair-only clones below that bar are reported nowhere.
++  "duplicates": { "minLines": 15, "minOccurrences": 3 },
++
++  "health": {
++    // CRAP only means something with coverage data; estimated coverage made
++    // every medium function trip the 30.0 default, so gate complexity on
++    // cyclomatic/cognitive instead.
++    "maxCrap": 0,
++    // Established codebase: report hotspots, not the pre-existing backlog.
++    "maxCyclomatic": 30,
++    "maxCognitive": 30,
++    "ignore": ["src/pi-base/**"],
++    "thresholdOverrides": [
++      {
++        "files": ["tests/**/*.ts"],
++        "maxUnitSize": 500,
++        "reason": "describe()/it() suites are whole-file closures; the 60-LOC unit-size bar reports every block."
++      }
++    ]
++  }
++}
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index bfb301d..fa805d4 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -46,4 +46,6 @@ jobs:
+           format: compact
+           comment: true
+           review-comments: true
++          max-comments: 10
++          summary-scope: diff
+           sarif: false
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index b0eb0e0..d94fd4b 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,7 +1,12 @@
+ ## [Unreleased]
+ 
++### Changed
++
++- **The fallow PR audit now posts a fraction of its old comments.** A new `.fallowrc.json` raises the reporting bars for this codebase: vendored `src/pi-base/**` is excluded from dead code and the health score, an export its own file still uses no longer counts as dead (`ignoreExportsUsedInFile`), duplication only reports 15+ line clones seen 3+ times, complexity is gated on cyclomatic/cognitive 30 with CRAP off (meaningless without coverage data), test suites get a 500-LOC unit-size ceiling, and the `js-yaml` pnpm override is exempt. Project-wide findings drop from 93 dead-code / 152 duplication / 202 complexity to 22 / 9 / 45, and this branch's own audit report goes from 15 findings to 2. The `fallow-audit` job additionally caps inline review comments at 10 (`max-comments`) and applies the diff filter to project-level findings in the sticky summary (`summary-scope: diff`).
++
+ ### Fixed
+ 
++- **`typebox` is a runtime dependency now, not a devDependency.** `tsup` marks `typebox` external, so `dist/index.js` imports it at load time while `pi-coding-agent` only supplies it transitively — a strict pnpm install could not resolve it, which is exactly what fallow's `dev-dependency-in-production` finding reported.
+ - **`/blackhole` on a branch Pi considers ineligible now reports nothing-to-compact instead of failing.** Pi's `AgentSession.compact()` runs `prepareCompaction()` _before_ it emits `session_before_compact`, so a branch whose entries after the last boundary fit inside `keepRecentTokens` is refused by the host before any blackhole hook can run. The refusal surfaced twice — as Pi's error card (`reason: "manual"` always renders `Compaction failed: …`) and again as `Compaction failed: Nothing to compact (session too small)` from the command's `onError`, whose benign set covered only `Compaction cancelled` and `Already compacted`. The 0.5.4 eligibility fix gated the auto-compaction trigger but not this call site. The command now asks the host's own question via the new `getCompactionIneligibility()` before it mutates anything: an ineligible branch reports `blackhole: nothing to compact yet — Pi's keep-recent budget still covers this branch` (or `already compacted — …`) as information and returns, and the check sits above the pending-observational-memory flush so a refusal no longer appends entries, clears the pending buffer, and announces a flush that never compacted. `onError` keeps the same messages as a backstop for the case where our probe and the host still disagree.
+ - **The eligibility probe now resolves compaction settings with the session model.** `isCompactionEligible` called `settingsManager.getCompactionSettings()` with no argument, while Pi calls `getCompactionSettings(model)`; Pi resolves `compaction.modelOverrides["<provider>/<id>"]` for `keepRecentTokens` and `reserveTokens` only when handed the model, so the probe was asking a different question than the host — with a per-model override configured it could report a branch eligible that `compact()` then refuses (or the reverse). All four call sites now pass `ctx.model`.
+ - **A cancelled `/blackhole` no longer adds a second, vaguer toast.** The own-cut guard already names the specific reason (`blackhole: Nothing to compact (no live messages)`, or the `tailBehavior` hint) before returning `{ cancel: true }`, and Pi renders `Compaction cancelled` itself for manual aborts; the command's `onError` was adding a third message on top of those.
+@@ -13,6 +18,11 @@
+ - **A provider body no longer cools a model because the worker framed it as an error.** `isDeterministicError` only accepts a bare 4xx code alongside an error signal word, but the `<worker> API error: ` framing supplied that word on every message the observer, reflector and dropper emit — so a status-shaped token anywhere in a provider body (`processed 401 rows`) counted as a real status and cooled the session model for the default hour. The framing is stripped before the signal-word check, the three workers build their messages from one prefix shared by the throw path and the kept-close path so the two cannot drift, and the reflector's kept-close debug entry now classifies the same framed message it would throw. ([#137](https://github.com/k0valik/pi-blackhole/pull/137))
+ - **The kept-close toast no longer claims a cooldown that was not recorded.** A session model whose resolved config carries no provider/id never reaches the cooldown file (`recordDeterministicError` keys it on both), yet the warning still said `model cooled down; details in cooldown log`. It now reports only what was written (`deterministic error; no cooldown recorded`), alongside the existing `cooldownHours: 0` branch, which the observer and reflector stages share through one helper. ([#137](https://github.com/k0valik/pi-blackhole/pull/137))
+ - **Token counts no longer read as retryable provider statuses.** The numeric alternatives in `RETRYABLE_ERROR_RE` matched as substrings, so `1500 tokens`, `5000 rows`, or `14290` classified retryable on the `retryable:`/`cooldownWorthy:` debug axis. The codes (`429`, `500`, `502`–`504`) are now word-boundary anchored; standalone codes and real phrasing (`429 Too Many Requests`, `HTTP 503`) still match. Nothing branches on this axis today (candidate cooldowns are recorded unconditionally), so the change is log-precision only.
++- **An inverted compaction band resolves to its ceiling.** `compactThresholdTokens` computed `max(1, floor, min(shape, ceiling))`, so a floor above the ceiling silently discarded `compactAfterMaxTokens`: the "Never compact later than" label was untrue and auto-compaction could wait until the 2,000,000-token floor instead. The clamp is now `clamp(shape(window), floor, ceiling)` exactly as documented, with the ceiling winning the contradiction.
++- **The settings modal shows the threshold shape actually in effect.** With no `compactAfterBy` on disk but a pinned `compactAfterTokens`/`compactAfterRatio`/`compactReserveTokens`, the selector rendered as `preset` — and `preset` is authoritative in the resolver, so saving wrote a shape that ignored the pinned value. The modal and `/blackhole-memory` now resolve the selector through `effectiveShapeSelector`, the same legacy precedence (tokens > percent > reserve > preset) the trigger uses, and the percent preview runs through `windowPercent` so a stored fraction is shown as the percent it acts as.
++- **Threshold env vars now mean the same thing as the config file.** `PI_BLACKHOLE_COMPACT_AFTER_RATIO` had its own `(0, 1]` conversion, so `=1` selected 100% where a file value of `1` means 1%; it now uses `windowPercent` like the loader and resolver. The runtime also forced the threshold shape whenever the var was merely present, so `= ""` or `=abc` pinned `compactAfterBy` to a shape no override had written — the shape is only forced when the override actually parses. An unrecognized `compactAfterBy`, and an explicit `preset` sitting beside a value key the resolver never reads, now warn once instead of taking over silently.
++- **The settings modal budgets its help block from the wrapped text.** `estimateDescriptionRows` reserved a fixed two rows per help block while `renderFieldDesc` emits a blank line plus every row `wrapLine` produces, so the long floor/ceiling descriptions under-reserved by 3–4 rows and `frame()` truncated the tail — including the always-on `key:` legend the budget exists to protect. The estimator and the renderer now share `fieldDescriptionText` and wrap the same strings at the same width.
++- **Session-start hardening from review:** the migration's `notify` sink is fail-soft (a stale ctx drops the toast instead of aborting the migration), the `too_few_live_messages` advice no longer tells a default-config user to pick the option they already have, and `stageOutcome` is typed as `ConsolidationPhase | "unknown"` so a stage rename is a compile error rather than a silently wrong label in six notifications.
+ 
+ ---
+ 
+@@ -29,11 +39,11 @@
+ - **The config surface was rebuilt around outcomes, and several redundant or dead keys were folded away.** Every settings-modal label and description now names the user outcome (notes/insights/pruning, "Take notes every", "Prune memory when") instead of the internal worker, grouped into six sections, with a two-line help contract (what the knob does + what your current value means) and a `key:` legend under each focused field. JSON keys are unchanged; the full mapping is in `docs/CONFIG.md#label--key-mapping`.
+ - **`compactionEngine` was folded into `compaction`.** `"blackhole"` becomes `"automatic"`, `"pi-default"` becomes `"off"`; `"auto"` is still accepted as an alias. The env var `PI_BLACKHOLE_COMPACTION_ENGINE` is removed.
+ - **The auto-compaction threshold is now one shape plus an optional floor/ceiling band.** `compactAfterBy` (`preset`/`percent`/`tokens`/`reserve`) selects the shape, its value key (`compactAfterPreset`/`compactAfterRatio`/`compactAfterTokens`/`compactReserveTokens`) supplies the number, and the new `compactAfterMinTokens`/`compactAfterMaxTokens` clamp the result: `effective = clamp(shape(window), min, max)`. `compactAfterRatio` is now a **percent** in `(0, 100]` (it was a fraction). This resolves the 256k-vs-1M tension without a per-model override — e.g. `{ "compactAfterBy": "percent", "compactAfterRatio": 46, "compactAfterMaxTokens": 180000 }` gives ~120k on a 256k window and 180k on a 1M window.
+-- **Redundant memory keys were merged, and two dead keys were removed.** `dropperPoolFullnessThreshold` merged into `dropperPressureThreshold` (`max(oldPressure, oldFullness)`; the new-data floor is derived from the pressure, `clamp(0.15 × P, 0.02, 0.10)`), `dropperInputMaxTokens` merged into `reflectorInputMaxTokens`, and `observationsPoolTargetTokens` / `observerPreambleMaxTokens` (which had no effect) were deleted.
++- **Redundant memory keys were merged, and two dead keys were removed.** `dropperPoolFullnessThreshold` merged into `dropperPressureThreshold` (`max(oldPressure, oldFullness)`, which is now **both** the pressure trigger and the new-data floor — there is no second fraction any more), `dropperInputMaxTokens` merged into `reflectorInputMaxTokens`, and `observationsPoolTargetTokens` / `observerPreambleMaxTokens` (which had no effect) were deleted.
+ - **Existing config files are migrated on disk.** A two-phase, verified migration rewrites the global and project configs at startup: it backs up once, writes and verifies the new keys, then deletes the consumed legacy keys, preserving unknown keys and continuing in memory on read-only filesystems. See `docs/MIGRATION-GUIDE.md`.
+ - **A fresh install scaffolds a small curated starter file** instead of the full defaults; absent keys are still filled from the built-in defaults at read time.
+ 
+-> **Deferred:** decoupling the pruner cadence from `reflectAfterTokens` (plan-09 §3.6). The dropper merge above ships without it — removing the `reflectAfterTokens` gate from the pruner's new-data path is a real cadence change and needs its own observation window. **Accepted divergence:** the dropper merge is exact for the default posture (`P = 0.70` reproduces the old `0.10` floor); a custom floor paired with a custom pressure is now derived from the pressure and smoothed, not preserved exactly.
++> **Deferred:** decoupling the pruner cadence from `reflectAfterTokens` (plan-09 §3.6). The dropper merge above ships without it — removing the `reflectAfterTokens` gate from the pruner's new-data path is a real cadence change and needs its own observation window. **Breaking, one bar:** one number cannot encode two independent fractions, so a configured floor that sat _below_ the pressure now starts at the pressure instead (the new-data path becomes eligible later, never earlier). Migration can only defer pruning, never make it more aggressive; a floor at or above the pressure is preserved exactly.
+ 
+ ### Removed
+ 
+@@ -48,9 +58,9 @@
+ - **Global and project `/blackhole settings` saves now persist `providerIdleTimeoutMs`.** The key was missing from the default key set the settings modal iterates for those scopes, so edits were silently dropped; session saves already wrote the full config and were unaffected. The setting now round-trips through save and reload at every scope while still inheriting Pi's global provider timeout when unset.
+ - **The config migration can no longer make a config worse than leaving it alone.** The `.bak` is now re-read and verified before any write (and the remove-only path takes one too), an unrecognized value skips only that key and notifies via the UI instead of aborting the whole file, a `0` value is read as the documented "not set" sentinel, and `configVersion` is both the gate and the success stamp — a partial migration is never stamped, so it retries and re-warns. The temp+rename writer preserves the file's permissions and never leaks a temp file.
+ - **A legacy `compactAfterRatio` fraction can no longer be read as a sub-1% percent.** A fraction (`0.65` = 65%) that escaped the on-disk migration — a read-only file, the settings modal, or a skipped value — used to be divided by 100 a second time, collapsing the threshold to under 1% of the window and compacting on nearly every turn; the loader and resolver now scale it once (`windowPercent`) and warn.
+-- **The dropper's new-data floor is derived from the surviving pressure** (`clamp(0.15 × P, 0.02, 0.10)`) instead of a flat `0.10`, so a lowered `dropperPressureThreshold` no longer waits longer than it used to before pruning.
++- **The dropper has one fullness bar instead of two.** The new-data path used to sit behind its own floor (`dropperPoolFullnessThreshold`, default `0.10`) while the pressure path fired at `max(P, F)`; the floor is now the surviving `dropperPressureThreshold` itself, so lowering that one knob lowers both bars together and `/blackhole-memory` prints a single `prunes at ≥X% pool` line. `1` still disables the pressure path and now also makes the new-data path wait until the pool is full.
+ - **The settings modal no longer truncates the focused field's help copy**, and its `visibleWhen` conditions resolve from the active tab's rows only — a duplicate key in another tab (global/project) could hide the conditional threshold rows.
+-- **The cross-scope compaction shape is re-derived from the merged value keys.** A project-layer reserve could previously stamp `compactAfterBy: "reserve"` and silently outrank a global `compactAfterTokens` pin. A project-layer `passive` now also arms the falsy `PI_BLACKHOLE_PASSIVE` undo, and a stale `PI_BLACKHOLE_COMPACTION_ENGINE=pi-default` still keeps blackhole out (with a warning).
++- **The project-layer compaction shape selector overrides the global selector.** Each layer derives `compactAfterBy` from its own value keys and the merged config does not re-derive it across layers, so a project-layer `compactReserveTokens` can outrank a global `compactAfterTokens` pin. A project-layer `passive` now also arms the falsy `PI_BLACKHOLE_PASSIVE` undo, and a stale `PI_BLACKHOLE_COMPACTION_ENGINE=pi-default` still keeps blackhole out (with a warning).
+ - **`example-config.json` lists the whole config surface.** The file advertises `_all_settings_in_one_file` but had drifted: `showPreCompactionMessage`, `recallResponseMaxChars`, `compactAfterTokens`/`compactAfterRatio`/`compactReserveTokens`, `fullFoldAlways`, `statusBar`, `showWorkerNotifications`, and `dropperPoolFullnessThreshold` were all missing, so a reader had no reference for them beyond `docs/CONFIG.md`. Every key is now present with its DEFAULTS value, `_notes` and the env-override list cover the additions, and `cacheRetention` stays deliberately unset (documented in `_notes`) because pinning `short` downgrades a host whose effective cache setting is longer. A new `tests/example-config-completeness.test.ts` compares the file against `DEFAULTS`, so a future key cannot land without a reference here.
+ 
+ ---
+diff --git a/docs/CONFIG.md b/docs/CONFIG.md
+index 240e7f8..12dba5d 100644
+--- a/docs/CONFIG.md
++++ b/docs/CONFIG.md
+@@ -302,7 +302,7 @@ switching models mid-session (`/model`) takes effect on the next check.
+ Examples on common windows at `46`:
+ 
+ ```text
+-128k model → ~59k   256k model → ~118k   1M model → ~482k
++128k model → ~60k   256k model → ~121k   1M model → ~482k
+ ```
+ 
+ > **Upgrade note.** The key was a fraction (0.46) in earlier releases; it is now
+@@ -497,24 +497,25 @@ Max conversation tokens sent to the note-taker per reading pass.
+ 
+ ### `dropperPressureThreshold` *(Prune memory when)*
+ 
+-Fraction of `observationsPoolMaxTokens` at which low-value notes are pruned.
+-The new-data floor is derived from this value
+-(`dropperNewDataFloor(P) = clamp(0.15 × P, 0.02, 0.10)`); `1.0` disables
+-pressure-driven pruning.
++Fraction of `observationsPoolMaxTokens` at which the pruner runs. This one
++number is both bars: the pressure path fires at it, and the new-data path is
++never eligible below it. `1.0` disables pressure-driven pruning and leaves the
++new-data path waiting until the pool is full.
+ 
+ > **Upgrade note.** `dropperPoolFullnessThreshold` was merged into this key
+-> (0.6.0); migration sets `max(oldPressure, oldFullness)`. The old independent
+-> new-data floor is now derived from the pressure — the default `0.70`
+-> reproduces the old `0.10`, and a custom pressure scales the floor with it.
++> (0.6.0); migration sets `dropperPressureThreshold = max(oldPressure,
++> oldFullness)`. There is no second floor any more, so a floor that sat below
++> the pressure now starts at the pressure — migration can only defer pruning,
++> never make it more aggressive.
+ 
+ | Type | Default | Range |
+ | --- | --- | --- |
+ | number | 0.70 | (0, 1] |
+ 
+-- **0.70** (default): pressure-driven pruning runs when note memory reaches 70% of the budget
++- **0.70** (default): pruning runs when note memory reaches 70% of the budget
+ - **Higher** (e.g. 0.90): waits until memory is fuller before pruning
+ - **Lower** (e.g. 0.50): prunes more eagerly
+-- **1.0**: disables pressure-driven pruning — the pruner only runs when new notes/insights exist and the pool clears 10%
++- **1.0**: no pressure-driven pruning — the pruner only runs once the pool is full
+ 
+ ### `agentMaxTurns`
+ 
+diff --git a/docs/MIGRATION-GUIDE.md b/docs/MIGRATION-GUIDE.md
+index fd2dde4..1e752f8 100644
+--- a/docs/MIGRATION-GUIDE.md
++++ b/docs/MIGRATION-GUIDE.md
+@@ -21,7 +21,7 @@ what moved, what was removed, and how the automatic migration works.
+ | `compactAfterRatio: 0.46` (a fraction)   | `compactAfterRatio: 46` (a percent) + `compactAfterBy: "percent"` |
+ | `compactAfterTokens: 120000`                | unchanged + `compactAfterBy: "tokens"`                   |
+ | `compactReserveTokens: 32768`               | unchanged + `compactAfterBy: "reserve"`                  |
+-| `dropperPoolFullnessThreshold` + `dropperPressureThreshold` | one `dropperPressureThreshold = max(...)` |
++| `dropperPoolFullnessThreshold` + `dropperPressureThreshold` | one `dropperPressureThreshold = max(...)`; it is both the trigger and the new-data floor |
+ | `dropperInputMaxTokens` + `reflectorInputMaxTokens` | one `reflectorInputMaxTokens`                  |
+ | `observationsPoolTargetTokens`              | removed (it had no effect)                               |
+ | `observerPreambleMaxTokens`                 | removed (the 30% of the reading batch is now a constant) |
+@@ -41,8 +41,11 @@ The per-file algorithm is **two-phase and verified**:
+ 
+ 1. Read and parse the file. Invalid JSON or a non-object is left untouched
+    (a warning is printed; the file is never rewritten).
+-2. If the file already carries a `"configVersion"` stamp, it is left alone —
+-   the version is the gate, so a migrated file is never rewritten.
++2. If the file already carries a `"configVersion"` stamp **and no consumed
++   legacy keys remain**, it is left alone — the version is the gate, so a fully
++   migrated file is never rewritten. A stamped file that still has consumed keys
++   is a crash window (phase 1 landed, phase 2 did not): it is *not* skipped, it
++   takes the remove-only path below and gets the leftovers deleted.
+ 3. Project the migration in memory. A `0` value is the documented "not set"
+    sentinel (never an error). A genuinely unrecognized value is **skipped**: its
+    key is left untouched and reported through a warning notification, while the
+@@ -85,19 +88,20 @@ Consequences worth knowing:
+ | `dropperPoolFullnessThreshold` | Merged into `dropperPressureThreshold` (see below). | `dropperPressureThreshold`. |
+ | `dropperInputMaxTokens` | Merged into `reflectorInputMaxTokens`. | `reflectorInputMaxTokens`. |
+ 
+-### Dropper merge — one residual divergence
++### Dropper merge — one bar
+ 
+-`dropperPressureThreshold` (UI: **Prune memory when**) survives. Migration sets
+-`dropperPressureThreshold = max(oldPressure, oldFullness)`. The old independent
+-new-data floor is replaced by a value **derived from the surviving pressure**:
+-`dropperNewDataFloor(P) = clamp(0.15 × P, 0.02, 0.10)`.
++`dropperPressureThreshold` (UI: **Prune memory when**) survives and becomes the
++only fullness fraction: it is the pressure trigger **and** the floor below which
++the new-data path never runs. Migration sets
++`dropperPressureThreshold = max(oldPressure, oldFullness)` — the exact trigger
++the old code applied.
+ 
+-This is **exact** for the default posture — `P = 0.70` reproduces the old `0.10`
+-floor — and if you had a custom floor above `0.10` at the default pressure, the
+-derived floor is close to it. It only differs for a config that paired a custom
+-floor with a custom pressure (the two were independent before, and one number
+-cannot encode two). No single-knob formulation preserves both exactly; this is
+-the one accepted divergence, and it is smoothed rather than stepped.
++One number cannot encode two independent fractions, so a floor that sat
++**below** the pressure now starts at the pressure instead: the new-data path
++becomes eligible later, never earlier. A floor at or above the pressure (a
++raised floor with the default pressure, for instance) is preserved exactly.
++Migration can only defer pruning — it never makes pruning more aggressive than
++it was.
+ 
+ ### Input-budget merge
+ 
+diff --git a/docs/observational-memory.md b/docs/observational-memory.md
+index 969c0c7..49c5569 100644
+--- a/docs/observational-memory.md
++++ b/docs/observational-memory.md
+@@ -194,7 +194,7 @@ The consolidation pipeline runs Observer → Reflector → Dropper on `agent_sta
+ 
+ - **Observer due**: Tokens since last observation coverage ≥ `observeAfterTokens`
+ - **Reflector due**: Tokens since last reflection coverage ≥ `reflectAfterTokens` AND new observations exist
+-- **Dropper due**: Pool fullness ≥ `dropperPressureThreshold × observationsPoolMaxTokens` OR (new data exists AND pool fullness ≥ the derived new-data floor, `dropperNewDataFloor(P) = clamp(0.15 × P, 0.02, 0.10)`)
++- **Dropper due**: Pool fullness ≥ `dropperPressureThreshold × observationsPoolMaxTokens` on the pressure path, or on the new-data path when new data exists AND the pool is at or above the same `dropperPressureThreshold` (one bar serves both — plan-11 §4)
+ 
+ In manual mode (`compaction: "manual"`), the branch has no OM markers — pending state provides pool fullness and new-data visibility.
+ 
+diff --git a/example-config.json b/example-config.json
+index b74bbf0..d7c1e3d 100644
+--- a/example-config.json
++++ b/example-config.json
+@@ -2,7 +2,9 @@
+   "_comment": "blackhole unified configuration v3 — ~/.pi/agent/pi-blackhole/pi-blackhole-config.json",
+   "_all_settings_in_one_file": true,
+   "_new_keys": "compaction, compactionSummaryMode, tailBehavior, compactAfterBy — v3 config surface",
+-  "_renamed": "v2 example → example-config-old.json (migration fixture); this file is the post-reorg surface",
++  "_renamed": "The pre-reorg (v2) example is a repo-only migration fixture; for the old→new key mapping see docs/MIGRATION-GUIDE.md. This file is the post-reorg surface.",
++  "configVersion": 1,
++  "_comment_configVersion": "The config-migration stamp (plan-10), stated so a fresh copy carries the current schema version. The migration still normalizes the 0 'not set' placeholders below — that cleanup is driven by the keys, not by the stamp.",
+ 
+   "compaction": "automatic",
+   "_comment_compaction": "automatic | manual | off. 'automatic' triggers on threshold, 'manual' only on /blackhole, 'off' leaves compaction to Pi. compactionEngine was folded in (v3): 'blackhole' → 'automatic', 'pi-default' → 'off'; 'auto' is still accepted as an alias.",
+@@ -10,7 +12,6 @@
+   "tailBehavior": "minimal",
+   "showPreCompactionMessage": true,
+   "midRunCompaction": "off",
+-  "showPreCompactionMessage": true,
+ 
+   "_comment_threshold": "Auto-compaction = one shape (compactAfterBy) clamped to an optional floor/ceiling band. effective = clamp(shape(window), compactAfterMinTokens, compactAfterMaxTokens).",
+   "compactAfterBy": "preset",
+@@ -46,7 +47,7 @@
+   "_comment_reflectorInputMaxTokens": "Largest memory snapshot an insight-building or pruning job reads (shared). dropperInputMaxTokens was merged into this key in v3.",
+   "observerChunkMaxTokens": 40000,
+   "dropperPressureThreshold": 0.7,
+-  "_comment_dropperPressureThreshold": "Prune memory when note memory is this fraction full. dropperPoolFullnessThreshold was merged into this key in v3 (new-data floor is the constant 0.10). 1 disables pressure-driven pruning.",
++  "_comment_dropperPressureThreshold": "Prune memory when note memory is this fraction full. This one number is both bars: the pressure trigger and the floor below which the new-data path never runs. dropperPoolFullnessThreshold was merged into this key in v3 (max of the two old values). 1 disables pressure-driven pruning and makes the new-data path wait until the pool is full.",
+   "observeAfterTokens": 15000,
+   "reflectAfterTokens": 25000,
+   "agentMaxTurns": 16,
+@@ -54,6 +55,8 @@
+   "workerAttemptTimeoutMs": 0,
+ 
+   "memory": true,
++  "fullFoldAlways": true,
++  "_comment_fullFoldAlways": "Keep notes and insights gathered early in a session through its first compaction. false = the first compaction starts memory from scratch.",
+   "sessionFallback": true,
+   "statusBar": true,
+   "showWorkerNotifications": true,
+@@ -153,7 +156,7 @@
+     "  observationsPoolMaxTokens / reflectionsPoolMaxTokens — rendered-line caps including IDs and separators; headings/footer extra; source history retained",
+     "  append rebase — pressure plus useful saving at existing compactions; cadence unchanged",
+     "  sessionFallback (true|false) — if false, skip session model as last-resort fallback",
+-    "  dropperPressureThreshold (0-1, default 0.70) — fraction of the note-memory budget where pruning fires without new data (1 disables)",
++    "  dropperPressureThreshold (0-1, default 0.70) — the one fullness bar: pressure trigger and new-data floor (1 = only when the pool is full)",
+     "  providerIdleTimeoutMs (ms, 0=disabled, unset=inherit pi default) — body-idle timeout for background provider streams",
+     "  workerAttemptTimeoutMs (ms, 0/unset=disabled, max 2147483647) — hard elapsed deadline per worker/model attempt",
+     "  cacheRetention (none|short|long, unset=inherit pi's effective setting) — prompt-cache retention for the worker streams",
+diff --git a/index.ts b/index.ts
+index ffe2534..dbaf3e2 100644
+--- a/index.ts
++++ b/index.ts
+@@ -61,7 +61,11 @@ export default async (pi: ExtensionAPI) => {
+       try {
+         const cwd = typeof ctx?.cwd === "string" && ctx.cwd.length > 0 ? ctx.cwd : process.cwd();
+         const notify = (message: string, level?: "info" | "warning") => {
+-          if (ctx?.hasUI) ctx.ui?.notify?.(message, level);
++          try {
++            if (ctx?.hasUI) ctx.ui?.notify?.(message, level);
++          } catch {
++            /* stale ctx — drop the toast, never the migration */
++          }
+         };
+         const results = await migrateConfigFiles(cwd, { notify });
+         const outcome = results.some((r) => r.persisted)
+diff --git a/llms.txt b/llms.txt
+index 06936c5..94cb36b 100644
+--- a/llms.txt
++++ b/llms.txt
+@@ -154,7 +154,7 @@ If user picks Off, ask separately whether they also want to disable memory (`mem
+ Worker characteristics:
+ - **Observer** — most frequent runner (every `observeAfterTokens` tokens). Reads conversation chunk (newest-first up to `observerChunkMaxTokens`) and extracts timestamped observations via an agent loop. Needs speed and structured extraction. A model with `thinking: "low"` helps it produce better structured output. Does NOT need deep reasoning.
+ - **Reflector** — runs less often. Takes new observations and existing reflection summaries (compacted to ~15% of `reflectorInputMaxTokens`) and synthesizes durable reflections. Benefits from stronger reasoning (`thinking: "low"` or `"medium"`).
+-- **Dropper** — runs when the observation pool exceeds `observationsPoolMaxTokens` or at `dropperPressureThreshold` pressure. Prunes low-value observations while keeping reflections. Needs judgment — similar capability to reflector, but can use `thinking: "off"` since it's mainly prioritization.
++- **Dropper** — runs once the observation pool reaches `dropperPressureThreshold` of `observationsPoolMaxTokens` (70% by default); the same bar gates the new-data path. Prunes low-value observations while keeping reflections. Needs judgment — similar capability to reflector, but can use `thinking: "off"` since it's mainly prioritization.
+ 
+ Each model entry supports these fields (parsed by `parseModel()` in `unified-config.ts`):
+ 
+@@ -242,12 +242,12 @@ Both `/blackhole` and auto-triggered default to `"minimal"`. Set explicitly to `
+ 
+ > One more thing: who should handle the actual compaction?
+ >
+-> - **Blackhole engine (default):** pi-blackhole generates a structured summary with sections (goals, files changed, preferences, etc.) AND injects your durable memories. Everything in one compact block. This is the full experience.
+-> - **Pi default engine:** Pi writes its own free-form summary. pi-blackhole only activates when you type `/blackhole`. Useful if you prefer Pi's summarization style and only want blackhole for the memory features.
++> - **Automatic compaction (`compaction: "automatic"`, default):** pi-blackhole generates a structured summary with sections (goals, files changed, preferences, etc.) AND injects your durable memories. Everything in one compact block. This is the full experience.
++> - **Off (`compaction: "off"`):** Pi writes its own free-form summary. pi-blackhole only activates when you type `/blackhole`. Useful if you prefer Pi's summarization style and only want blackhole for the memory features.
+ >
+-> This only matters if you chose Auto mode. In Manual or Off mode, it doesn't change anything — Pi handles `/compact` and blackhole handles `/blackhole` regardless.
++> This only matters if you chose `automatic`. In `manual` or `off` mode, it doesn't change anything — Pi handles `/compact` and blackhole handles `/blackhole` regardless.
+ >
+-> Blackhole engine (full structured + memories) or Pi default (free-form)?
++> Automatic compaction (full structured + memories) or off (Pi's free-form summary)?
+ 
+ ---
+ 
+@@ -306,7 +306,7 @@ Based on interview answers, build the config object. Write it to:
+   "providerIdleTimeoutMs": 0,          // body-idle timeout between provider response chunks (0/unset = disabled/inherit)
+   "workerAttemptTimeoutMs": 0,         // hard deadline per model attempt (0/unset = disabled, max 2147483647)
+   "reflectorInputMaxTokens": 80000,    // largest memory snapshot an insight/prune job reads (shared)
+-  "dropperPressureThreshold": 0.70,    // pool reaches 70% of observationsPoolMaxTokens → dropper fires without new data (1 disables)
++  "dropperPressureThreshold": 0.70,    // one bar: pressure trigger AND new-data floor (1 = only when the pool is full)
+   // "cacheRetention": "long",     // optional worker prompt cache: "none" | "short" | "long" (omit = inherit pi's effective setting)
+   "agentMaxTurns": 16                  // max agent-loop turns per worker per run
+ }
+@@ -458,7 +458,7 @@ If the user has an old config from pi-vcc or pi-observational-memory, it's auto-
+ | `passive: true` | `compaction: "off"` + `memory: false` |
+ | `compactAfterRatio: 0.46` | `compactAfterRatio: 46` + `compactAfterBy: "percent"` |
+ | `compactAfterTokens` / `compactReserveTokens` | same + `compactAfterBy: "tokens"` / `"reserve"` |
+-| `dropperPoolFullnessThreshold` | merged into `dropperPressureThreshold` (`max`) |
++| `dropperPoolFullnessThreshold` | merged into `dropperPressureThreshold` (`max`) — that key is now both bars |
+ | `dropperInputMaxTokens` | merged into `reflectorInputMaxTokens` |
+ | `observationsPoolTargetTokens`, `observerPreambleMaxTokens` | removed (no effect / derived) |
+ 
+diff --git a/package.json b/package.json
+index 35d3eac..69b7cad 100644
+--- a/package.json
++++ b/package.json
+@@ -52,6 +52,9 @@
+     "fmt:check": "oxfmt . --check",
+     "verify": "pnpm check && pnpm test"
+   },
++  "dependencies": {
++    "typebox": "1.3.34"
++  },
+   "devDependencies": {
+     "@earendil-works/pi-agent-core": "0.87.1",
+     "@earendil-works/pi-ai": "0.87.1",
+@@ -62,7 +65,6 @@
+     "oxlint": "1.85.0",
+     "simple-git-hooks": "^2.14.0",
+     "tsup": "^8.5.1",
+-    "typebox": "1.3.34",
+     "typescript": "6.0.3",
+     "vitest": "5.0.1"
+   },
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 5ec4555..8941963 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -11,6 +11,10 @@ overrides:
+ importers:
+ 
+   .:
++    dependencies:
++      typebox:
++        specifier: 1.3.34
++        version: 1.3.34
+     devDependencies:
+       '@earendil-works/pi-agent-core':
+         specifier: 0.87.1
+@@ -39,9 +43,6 @@ importers:
+       tsup:
+         specifier: ^8.5.1
+         version: 8.5.1(jiti@2.7.0)(postcss@8.5.28)(typescript@6.0.3)(yaml@2.9.1)
+-      typebox:
+-        specifier: 1.3.34
+-        version: 1.3.34
+       typescript:
+         specifier: 6.0.3
+         version: 6.0.3
+diff --git a/src/changelog/migration-notice.ts b/src/changelog/migration-notice.ts
+index 408cbaf..7ee0d45 100644
+--- a/src/changelog/migration-notice.ts
++++ b/src/changelog/migration-notice.ts
+@@ -6,27 +6,42 @@
+  * once that the surface changed, and separately whether their config was
+  * migrated — so a read-only install (or a clean file) is still informed.
+  *
+- * Gated by the RUNNING PACKAGE VERSION (via `getPackageVersion()`, same
+- * precedence as the changelog viewer — works for npm installs, git installs,
+- * and jiti/direct-ts alike) equal to `MIGRATION_NOTICE_VERSION`. Bumping the
+- * package version past it self-noops this module; no flag file is ever written,
+- * so read-only filesystems are unaffected.
++ * Two gates, both required:
++ *  1. **Version** — the running package version (via `getPackageVersion()`,
++ *     same precedence as the changelog viewer) must be at least
++ *     `MIGRATION_NOTICE_VERSION`. Comparing numerically (`0.6.0` <= `0.6.1`
++ *     <= `0.7.0`, with a prerelease suffix ignored) instead of by string
++ *     equality means a patch bump or an `-rc` of the release that ships the
++ *     migration still fires, while a release cut at a lower version does not.
++ *  2. **Stamp** — a small file in the config directory records that the notice
++ *     was shown, so "exactly once" means once per *install*, not once per pi
++ *     process. Writing it is best-effort: on a read-only filesystem the write
++ *     fails silently and the process-level guard below is the only gate, so
++ *     read-only installs degrade to once-per-session instead of never.
+  *
+- * Release step: set `MIGRATION_NOTICE_VERSION` to the version that ships the
+- * config migration (and the CHANGELOG section for it). Until then this module
+- * is inert.
++ * Release step: set `MIGRATION_NOTICE_VERSION` to the earliest version that
++ * ships the config migration (and the CHANGELOG section for it). Until a build
++ * at or past that version runs, this module is inert.
+  */
+ 
++import { existsSync, writeFileSync } from "node:fs";
++import { dirname, join } from "node:path";
++import { configPath } from "../core/unified-config.js";
+ import { getPackageVersion } from "./changelog.js";
+ 
+-/** The package version whose release carries the config migration. */
++/** The earliest package version whose release carries the config migration. */
+ export const MIGRATION_NOTICE_VERSION = "0.6.0";
+ 
+ /** What the on-disk migration actually did this session. */
+ export type MigrationOutcome = "migrated" | "none" | "blocked";
+ 
++/**
++ * Neutral on purpose: it is emitted for every outcome, including a fresh
++ * install where nothing was rewritten, so it must never claim the *user's*
++ * configuration was upgraded. The outcome line below carries that.
++ */
+ const UPGRADE_MESSAGE =
+-  "pi-blackhole: your configuration was upgraded to the new surface — the compaction engine is now " +
++  "pi-blackhole: the configuration surface changed — the compaction engine is now " +
+   "part of `compaction`, the auto-compaction threshold is a shape plus an optional floor/ceiling, " +
+   "and redundant memory knobs were merged. Review your settings: /blackhole settings. " +
+   "Upgrade guide: docs/MIGRATION-GUIDE.md. Details: /blackhole changelog.";
+@@ -50,16 +65,58 @@ export interface MigrationNoticeDeps {
+   version?: string;
+   /** Override the notify sink (tests). Default: ctx.ui.notify. */
+   notify?: (message: string, level: string) => void;
++  /** Override the stamp file location (tests). Default: next to the config. */
++  stampPath?: string;
+ }
+ 
+ let notifiedThisProcess = false;
+ 
++/** Numeric `major.minor.patch` compare; a prerelease suffix is ignored. */
++function versionAtLeast(version: string, atLeast: string): boolean {
++  const parse = (v: string): [number, number, number] | undefined => {
++    const m = /^(\d+)\.(\d+)\.(\d+)/.exec(v.trim());
++    return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : undefined;
++  };
++  const running = parse(version);
++  const floor = parse(atLeast);
++  if (!running || !floor) return false;
++  for (let i = 0; i < 3; i++) {
++    if (running[i] !== floor[i]) return running[i] > floor[i];
++  }
++  return true;
++}
++
++/** Where "this notice was already shown" is recorded, next to the config. */
++function stampPath(override?: string): string {
++  return override ?? join(dirname(configPath()), "pi-blackhole-migration-notice.json");
++}
++
++function stampExists(path: string): boolean {
++  try {
++    return existsSync(path);
++  } catch {
++    return false;
++  }
++}
++
++function writeStamp(path: string): void {
++  try {
++    writeFileSync(path, `${JSON.stringify({ shownAt: new Date().toISOString() })}\n`, {
++      flag: "w",
++    });
++  } catch {
++    /* read-only filesystem — the once-per-process guard still applies */
++  }
++}
++
+ /**
+- * Show the config-migration notice at most once per pi process when the running
+- * package version is exactly `MIGRATION_NOTICE_VERSION`. Emits two
+- * notifications: the upgrade notice, then the outcome. Returns true when a
+- * notification was attempted. The guard is set even if the sink throws — a
+- * stale extension context must never cause a retry nag.
++ * Show the config-migration notice at most once per install when the running
++ * package version is at least `MIGRATION_NOTICE_VERSION`. Emits two
++ * notifications: the surface-change notice, then the outcome. Returns true when
++ * a notification was attempted. The process guard is set before the first send —
++ * a stale extension context must never cause a retry nag — but each send has its
++ * own try/catch, so one throwing sink cannot swallow the outcome line (the only
++ * notice a blocked install gets).
+  */
+ export function maybeNotifyConfigMigration(
+   ctx: MigrationNoticeCtx | undefined,
+@@ -68,19 +125,26 @@ export function maybeNotifyConfigMigration(
+ ): boolean {
+   if (notifiedThisProcess) return false;
+   const version = deps.version ?? getPackageVersion();
+-  if (version !== MIGRATION_NOTICE_VERSION) return false;
++  if (!version || !versionAtLeast(version, MIGRATION_NOTICE_VERSION)) return false;
+   if (!ctx?.hasUI) return false;
+ 
+   const notify = deps.notify ?? ctx.ui?.notify?.bind(ctx.ui);
+   if (typeof notify !== "function") return false;
+ 
++  const stamp = stampPath(deps.stampPath);
++  if (stampExists(stamp)) return false;
++
+   notifiedThisProcess = true;
+-  try {
+-    notify(UPGRADE_MESSAGE, "info");
+-    notify(OUTCOME_MESSAGE[outcome], "info");
+-  } catch {
+-    // Stale extension context — harmless; the guard stays set.
+-  }
++  writeStamp(stamp);
++  const send = (message: string): void => {
++    try {
++      notify(message, "info");
++    } catch {
++      // Stale extension context — harmless; the guard stays set.
++    }
++  };
++  send(UPGRADE_MESSAGE);
++  send(OUTCOME_MESSAGE[outcome] ?? OUTCOME_MESSAGE.none);
+   return true;
+ }
+ 
+diff --git a/src/commands/memory.ts b/src/commands/memory.ts
+index 19e6969..b3164e8 100644
+--- a/src/commands/memory.ts
++++ b/src/commands/memory.ts
+@@ -10,6 +10,7 @@ import {
+   BUILTIN_PRESETS,
+   autoCompactThreshold,
+   effectivePresets,
++  effectiveShapeSelector,
+   presetRatioForWindow,
+   sessionContextWindow,
+   type CompactThresholdConfig,
+@@ -33,12 +34,12 @@ import {
+   type Projection,
+ } from "../om/ledger/index.js";
+ import { readPendingState } from "../om/pending.js";
+-import { dropperNewDataFloor } from "../om/consolidation.js";
+ import {
+   isFixedTokenThreshold,
+   isManualMode,
+   isReserveTokens,
+   isWindowPercent,
++  windowPercent,
+ } from "../core/unified-config.js";
+ 
+ function firstArg(args: unknown): string | undefined {
+@@ -55,9 +56,10 @@ function pct(current: number, total: number): number {
+   return total > 0 ? Math.round((current / total) * 100) : 0;
+ }
+ 
+-function pressureHint(config: { dropperPressureThreshold: number }): string {
+-  if (config.dropperPressureThreshold >= 1) return "pressure off";
+-  return `pressure at ≥${Math.round(config.dropperPressureThreshold * 100)}% pool`;
++/** One bar for both dropper paths (plan-11 §4): pressure == new-data floor. */
++function pruneBarHint(config: { dropperPressureThreshold: number }): string {
++  if (config.dropperPressureThreshold >= 1) return "prunes only when the pool is full";
++  return `prunes at ≥${Math.round(config.dropperPressureThreshold * 100)}% pool`;
+ }
+ 
+ /**
+@@ -67,36 +69,18 @@ function pressureHint(config: { dropperPressureThreshold: number }): string {
+  * fallback, so display and trigger cannot disagree.
+  */
+ function compactThresholdSuffix(cfg: CompactThresholdConfig, window: number): string {
+-  // Validity (not mere presence) decides the tier — mirrors compactThresholdTokens
+-  // so display and trigger cannot disagree, even for unnormalized configs.
+-  const tokens = isFixedTokenThreshold(cfg.compactAfterTokens);
+-  const percent = isWindowPercent(cfg.compactAfterRatio);
+-  const reserve = isReserveTokens(cfg.compactReserveTokens);
+-  const shape = cfg.compactAfterBy;
+-  const effective =
+-    shape === "tokens" && tokens
+-      ? "tokens"
+-      : shape === "percent" && percent
+-        ? "percent"
+-        : shape === "reserve" && reserve
+-          ? "reserve"
+-          : shape === "preset"
+-            ? "preset"
+-            : tokens
+-              ? "tokens"
+-              : percent
+-                ? "percent"
+-                : reserve
+-                  ? "reserve"
+-                  : "preset";
++  // Validity (not mere presence) decides the tier — the same resolver the
++  // trigger uses, so display and trigger cannot disagree, even for
++  // unnormalized configs.
++  const effective = effectiveShapeSelector(cfg);
+ 
+   let suffix: string;
+   if (effective === "tokens") {
+     suffix = ""; // explicit fixed token threshold
+-  } else if (effective === "percent" && percent) {
+-    suffix = ` · ${Math.round(cfg.compactAfterRatio as number)}% of ${window.toLocaleString()}-token window`;
+-  } else if (effective === "reserve" && reserve) {
+-    suffix = ` · keeps ${(cfg.compactReserveTokens as number).toLocaleString()} headroom in ${window.toLocaleString()}-token window`;
++  } else if (effective === "percent" && isWindowPercent(cfg.compactAfterRatio)) {
++    suffix = ` · ${Math.round(windowPercent(cfg.compactAfterRatio))}% of ${window.toLocaleString()}-token window`;
++  } else if (effective === "reserve" && isReserveTokens(cfg.compactReserveTokens)) {
++    suffix = ` · keeps ${cfg.compactReserveTokens.toLocaleString()} headroom in ${window.toLocaleString()}-token window`;
+   } else {
+     // Preset curve (incl. the out-of-box default preset): describe the effective
+     // ratio at this window, resolved by the same pure functions as the trigger.
+@@ -260,7 +244,7 @@ export function registerMemoryCommand(pi: ExtensionAPI, runtime: Runtime): void
+         "New conversation since the last memory update. A run starts once it passes the threshold.",
+         `Notes:          ~${obsProgress.toLocaleString()} tokens (triggers at ${runtime.config.observeAfterTokens.toLocaleString()})`,
+         `Insights:       ~${reflectionProgress.toLocaleString()} tokens (triggers at ${runtime.config.reflectAfterTokens.toLocaleString()})`,
+-        `Pruning:        pool ${pct(poolTokens, runtime.config.observationsPoolMaxTokens)}% — eligible at ≥${Math.round(dropperNewDataFloor(runtime.config.dropperPressureThreshold) * 100)}% with new data; ${pressureHint(runtime.config)} (${dropProgress.toLocaleString()}/${runtime.config.reflectAfterTokens.toLocaleString()} new tokens)`,
++        `Pruning:        pool ${pct(poolTokens, runtime.config.observationsPoolMaxTokens)}% — ${pruneBarHint(runtime.config)} (${dropProgress.toLocaleString()}/${runtime.config.reflectAfterTokens.toLocaleString()} new tokens)`,
+         `Compaction:     ~${compactionProgress.toLocaleString()} tokens` +
+           (isManualMode(runtime.config)
+             ? " [manual]"
+diff --git a/src/commands/pi-vcc.ts b/src/commands/pi-vcc.ts
+index df2cc58..b0e9772 100644
+--- a/src/commands/pi-vcc.ts
++++ b/src/commands/pi-vcc.ts
+@@ -249,7 +249,7 @@ export const registerPiVccCommand = (pi: ExtensionAPI, runtime: Runtime) => {
+             // returning { cancel: true }, and Pi renders "Compaction cancelled"
+             // itself for manual aborts. A second toast adds nothing.
+           } else {
+-            ctx.ui.notify(`Compaction failed: ${message}`, "error");
++            ctx.ui.notify(`blackhole: compaction failed — ${message}`, "error");
+           }
+         },
+       });
+diff --git a/src/core/config-env.ts b/src/core/config-env.ts
+index dba7ff9..f3e6155 100644
+--- a/src/core/config-env.ts
++++ b/src/core/config-env.ts
+@@ -11,6 +11,7 @@
+  */
+ import type { CacheRetention } from "@earendil-works/pi-ai";
+ import { readBooleanEnv, readPositiveIntEnv } from "../pi-base/config.js";
++import { windowPercent } from "./config-validators.js";
+ 
+ export interface EnvParser {
+   /** Env var name */
+@@ -131,14 +132,16 @@ export const DECLARATIVE_ENV_OVERRIDES: Record<string, EnvOverride> = {
+   },
+   // Percent in (0, 100] — window-derived threshold ratio (issue #60). Also
+   // accepts the pre-plan fraction form (0, 1] and converts it to a percent,
+-  // since env vars are never migrated.
++  // since env vars are never migrated. windowPercent is the same conversion
++  // the file loader and the resolver apply, so `=0.5` and `=1` mean here what
++  // they mean in pi-blackhole-config.json.
+   compactAfterRatio: {
+     var: "PI_BLACKHOLE_COMPACT_AFTER_RATIO",
+     parse: (raw: string) => {
+       const n = Number.parseFloat(raw);
+       if (!Number.isFinite(n) || n <= 0) return undefined;
+-      if (n <= 1) return Math.round(n * 100);
+-      return n <= 100 ? n : undefined;
++      const pct = windowPercent(n);
++      return pct <= 100 ? pct : undefined;
+     },
+   },
+   // Positive integer — window headroom reserve (issue #60)
+@@ -246,3 +249,21 @@ export const DECLARATIVE_ENV_OVERRIDES: Record<string, EnvOverride> = {
+     parse: (raw: string) => normalizeCacheRetention(raw),
+   },
+ };
++
++/**
++ * True when the declarative env map would actually write `key` from the
++ * current environment — the same three conditions `applyEnvOverrides` uses:
++ * the var is set, is non-empty after trim, and parses to a defined value.
++ *
++ * The runtime used `process.env.X !== undefined` to pick which threshold
++ * shape an env var selects, so `PI_BLACKHOLE_COMPACT_AFTER_TOKENS=""` or
++ * `=abc` selected a shape no override had applied. `current` is not consulted
++ * (the threshold parsers read the raw string only).
++ */
++export function envOverrideApplies(key: string): boolean {
++  const spec = DECLARATIVE_ENV_OVERRIDES[key];
++  if (spec === undefined || typeof spec === "string") return false;
++  const raw = process.env[spec.var]?.trim();
++  if (!raw) return false;
++  return spec.parse(raw, undefined) !== undefined;
++}
+diff --git a/src/core/config-migration/index.ts b/src/core/config-migration/index.ts
+index 8174d48..4f61d6a 100644
+--- a/src/core/config-migration/index.ts
++++ b/src/core/config-migration/index.ts
+@@ -5,18 +5,5 @@
+  * by the runtime loader. `runner.ts` owns the atomic, two-phase, verified
+  * on-disk rewrite.
+  */
+-export {
+-  CONFIG_VERSION,
+-  STEPS,
+-  applyConfigMigrations,
+-  foldCompaction,
+-  projectConfig,
+-} from "./steps.js";
+-export type {
+-  ConfigMigration,
+-  MigrationResult,
+-  MigrationWarning,
+-  ProjectionResult,
+-} from "./steps.js";
++export { CONFIG_VERSION, applyConfigMigrations, projectConfig } from "./steps.js";
+ export { atomicWrite, migrateConfigFile, migrateConfigFiles } from "./runner.js";
+-export type { MigrateFileDeps, MigrateFileResult } from "./runner.js";
+diff --git a/src/core/config-migration/runner.ts b/src/core/config-migration/runner.ts
+index 66c8863..5a89099 100644
+--- a/src/core/config-migration/runner.ts
++++ b/src/core/config-migration/runner.ts
+@@ -25,19 +25,21 @@
+  * returns the in-memory projection so the current load still behaves migrated.
+  */
+ 
++import { createHash } from "node:crypto";
+ import { existsSync } from "node:fs";
+ import {
+   chmod,
+-  copyFile,
++  lstat,
+   mkdir,
+   open,
+   readFile,
++  realpath,
+   rename,
+   stat,
+   unlink,
+   writeFile,
+ } from "node:fs/promises";
+-import { basename, dirname, join } from "node:path";
++import { basename, dirname, join, resolve } from "node:path";
+ import { configPath } from "../unified-config.js";
+ import { CONFIG_VERSION, type MigrationWarning, projectConfig } from "./steps.js";
+ 
+@@ -81,19 +83,34 @@ export interface MigrateFileResult {
+  * fsync, rename over the target. The temp inherits the target's permission bits
+  * so migration cannot widen a restricted config. On any failure the original
+  * file stays intact and the temp is removed.
++ *
++ * Two durability details the two-phase design rests on:
++ *  - a symlinked config is written *through* (realpath first) so the link is
++ *    preserved and the file it points at is the one that gets migrated —
++ *    every other writer in this codebase (`saveUnifiedConfig`) writes through
++ *    symlinks too;
++ *  - the directory entry created by `rename` is fsynced afterwards, so a crash
++ *    cannot roll the rename back behind the runner's back.
+  */
+ export async function atomicWrite(path: string, text: string): Promise<void> {
+-  const dir = dirname(path);
+-  const tmp = join(dir, `.${basename(path)}.tmp-${process.pid}-${Date.now()}`);
++  let target = path;
++  try {
++    target = await realpath(path);
++  } catch {
++    /* target does not exist yet — write at the given path */
++  }
++  const dir = dirname(target);
++  const tmp = join(dir, `.${basename(target)}.tmp-${process.pid}-${Date.now()}`);
+   await mkdir(dir, { recursive: true });
+   let mode: number | undefined;
+   try {
+-    mode = (await stat(path)).mode & 0o777;
++    mode = (await stat(target)).mode & 0o777;
+   } catch {
+     /* target does not exist yet — use the process default */
+   }
+   try {
+-    await writeFile(tmp, text, "utf-8");
++    // `wx` never follows a pre-planted symlink at the temp path.
++    await writeFile(tmp, text, { encoding: "utf-8", flag: "wx" });
+     if (mode !== undefined) {
+       try {
+         await chmod(tmp, mode);
+@@ -111,7 +128,8 @@ export async function atomicWrite(path: string, text: string): Promise<void> {
+     } catch {
+       /* fsync is best-effort */
+     }
+-    await rename(tmp, path);
++    await rename(tmp, target);
++    await syncDir(dir);
+   } catch (error) {
+     try {
+       await unlink(tmp);
+@@ -122,6 +140,20 @@ export async function atomicWrite(path: string, text: string): Promise<void> {
+   }
+ }
+ 
++/** Best-effort directory fsync so a completed rename survives a crash. */
++async function syncDir(dir: string): Promise<void> {
++  try {
++    const dh = await open(dir, "r");
++    try {
++      await dh.sync();
++    } finally {
++      await dh.close();
++    }
++  } catch {
++    /* fsync of a directory is best-effort (and unsupported on some platforms) */
++  }
++}
++
+ /**
+  * One-time `.bak` before the first write. Write-once: an existing *restorable*
+  * backup is the pristine pre-migration snapshot and is never clobbered by a
+@@ -130,9 +162,17 @@ export async function atomicWrite(path: string, text: string): Promise<void> {
+  * silently disabled by a corrupt residue. When it has to be created, it is
+  * verified byte-identical to the original, and a failure abandons the migration
+  * before any write.
++ *
++ * Created with `wx` so it never follows — and therefore never overwrites
++ * through — a symlink planted at the backup path, and so two concurrent
++ * migrations cannot clobber each other's snapshot.
++ *
++ * @param dest Backup path. Defaults to `<path>.bak`; callers pass an explicit
++ * destination when the default would land somewhere the user does not want
++ * extra files (e.g. inside a git working tree).
+  */
+-async function defaultBackup(path: string): Promise<void> {
+-  const bak = `${path}.bak`;
++async function defaultBackup(path: string, dest?: string): Promise<void> {
++  const bak = dest ?? `${path}.bak`;
+   try {
+     const existing = await readFile(bak, "utf-8");
+     if (isRestorable(existing)) return; // write-once — keep the original snapshot
+@@ -140,7 +180,27 @@ async function defaultBackup(path: string): Promise<void> {
+     /* no backup yet */
+   }
+   const original = await readFile(path, "utf-8");
+-  await copyFile(path, bak);
++  // A non-restorable residue (crash leftover) may be replaced, but never
++  // *through* a symlink planted at the backup path: unlinking only ever removes
++  // the link itself, never its target, and the `wx` write below refuses to
++  // follow one either. Abort before any write if the path is linked.
++  try {
++    const st = await lstat(bak);
++    if (st.isSymbolicLink()) {
++      throw new Error(`backup path ${bak} is a symlink — refusing to write through it`);
++    }
++    await unlink(bak);
++  } catch (error) {
++    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
++  }
++  await mkdir(dirname(bak), { recursive: true });
++  try {
++    await writeFile(bak, original, { encoding: "utf-8", flag: "wx" });
++  } catch (error) {
++    // EEXIST: a concurrent writer got there first — the byte-identical check
++    // below decides whether that snapshot is acceptable.
++    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
++  }
+   const written = await readFile(bak, "utf-8");
+   if (written !== original) {
+     throw new Error("backup verification failed");
+@@ -197,6 +257,27 @@ function warningMessage(path: string, warnings: MigrationWarning[]): string {
+   );
+ }
+ 
++/**
++ * Re-read the file and confirm the destructive half of the migration landed:
++ * every consumed key is gone and the stamp (when there is one) is present.
++ */
++async function phase2Verified(
++  readText: (p: string) => Promise<string>,
++  path: string,
++  consumed: readonly string[],
++  stamp: number | undefined,
++): Promise<boolean> {
++  try {
++    const after: unknown = JSON.parse(await readText(path));
++    if (!isRecord(after)) return false;
++    if (consumed.some((k) => k in after)) return false;
++    if (stamp !== undefined && after.configVersion !== stamp) return false;
++    return true;
++  } catch {
++    return false;
++  }
++}
++
+ // ── Per-file runner ──────────────────────────────────────────────────────────
+ 
+ /**
+@@ -228,8 +309,12 @@ export async function migrateConfigFile(
+   let rawText: string;
+   try {
+     rawText = await readText(path);
+-  } catch {
+-    return base;
++  } catch (error) {
++    // An unreadable file (EACCES/EIO) is not the same as a missing one: the
++    // loader will fall back to defaults, so say so instead of staying silent.
++    warn(`blackhole: could not read ${path} (${String(error)})`);
++    notify?.(`blackhole: could not read ${path} — running on defaults.`, "warning");
++    return { ...base, error: String(error) };
+   }
+ 
+   let raw: unknown;
+@@ -237,10 +322,12 @@ export async function migrateConfigFile(
+     raw = JSON.parse(rawText);
+   } catch {
+     warn(`blackhole: config migration skipped — ${path} is not valid JSON`);
++    notify?.(`blackhole: could not read ${path} (invalid JSON) — running on defaults.`, "warning");
+     return { ...base, error: "invalid JSON" };
+   }
+   if (!isRecord(raw)) {
+     warn(`blackhole: config migration skipped — ${path} is not a JSON object`);
++    notify?.(`blackhole: ${path} is not a config object — running on defaults.`, "warning");
+     return { ...base, error: "not an object" };
+   }
+ 
+@@ -304,32 +391,54 @@ export async function migrateConfigFile(
+   if (!proj.valueChanged) {
+     try {
+       await write(path, serialize(phase2));
++    } catch (error) {
++      const suffix = isReadOnlyError(error) ? "read-only filesystem" : String(error);
++      warn(`blackhole: could not migrate ${path} (${suffix})`);
++      notify?.(
++        `blackhole: could not write your config (${suffix}); migrated in memory only.`,
++        "warning",
++      );
+       return {
+         ...base,
+         changed: true,
+-        persisted: true,
+         applied: proj.applied,
+         messages: proj.messages,
+         warnings: proj.warnings,
+-        config: phase2,
++        config: proj.config,
++        error: String(error),
+       };
+-    } catch (error) {
+-      const suffix = isReadOnlyError(error) ? "read-only filesystem" : String(error);
+-      warn(`blackhole: could not migrate ${path} (${suffix})`);
++    }
++    // The destructive write gets the same re-read verification as phase 1: this
++    // is the step that actually deletes data, so `persisted` must not be
++    // claimed before the keys are known to be gone.
++    if (!(await phase2Verified(readText, path, proj.consumedToDelete, stamp))) {
++      warn(
++        `blackhole: config migration verification failed for ${path}; keeping the old keys (will retry next load)`,
++      );
+       notify?.(
+-        `blackhole: could not write your config (${suffix}); migrated in memory only.`,
++        "blackhole: could not finish writing your config; it will retry next session.",
+         "warning",
+       );
+       return {
+         ...base,
+         changed: true,
++        persisted: false,
+         applied: proj.applied,
+         messages: proj.messages,
+         warnings: proj.warnings,
+         config: proj.config,
+-        error: String(error),
++        error: "verification failed",
+       };
+     }
++    return {
++      ...base,
++      changed: true,
++      persisted: true,
++      applied: proj.applied,
++      messages: proj.messages,
++      warnings: proj.warnings,
++      config: phase2,
++    };
+   }
+ 
+   // PHASE 1 — write the new keys, keep the old ones.
+@@ -355,12 +464,14 @@ export async function migrateConfigFile(
+     };
+   }
+ 
+-  // VERIFY — every changed key must be readable back before we delete anything.
+-  const changedKeys = Object.keys(phase1).filter((k) => !deepEqual(phase1[k], raw[k]));
++  // VERIFY — the whole document must read back byte-for-structure identical to
++  // what we wrote. Comparing the whole file (not just the changed keys) is what
++  // detects a concurrent writer between our read and our write; only then is it
++  // safe to delete the consumed keys.
+   let verified = false;
+   try {
+-    const reRead = JSON.parse(await readText(path));
+-    verified = isRecord(reRead) && changedKeys.every((k) => deepEqual(reRead[k], phase1[k]));
++    const reRead: unknown = JSON.parse(await readText(path));
++    verified = isRecord(reRead) && deepEqual(reRead, phase1);
+   } catch {
+     verified = false;
+   }
+@@ -371,7 +482,9 @@ export async function migrateConfigFile(
+     return {
+       ...base,
+       changed: true,
+-      persisted: true,
++      // Phase 2 never ran: the consumed keys are still on disk, so this is not
++      // a completed migration and must not be reported as one.
++      persisted: false,
+       applied: proj.applied,
+       messages: proj.messages,
+       warnings: proj.warnings,
+@@ -410,6 +523,25 @@ export async function migrateConfigFile(
+       error: String(error),
+     };
+   }
++  if (!(await phase2Verified(readText, path, proj.consumedToDelete, stamp))) {
++    warn(
++      `blackhole: config migration verification failed for ${path}; keeping the old keys (will retry next load)`,
++    );
++    notify?.(
++      "blackhole: could not finish writing your config; it will retry next session.",
++      "warning",
++    );
++    return {
++      ...base,
++      changed: true,
++      persisted: false,
++      applied: proj.applied,
++      messages: proj.messages,
++      warnings: proj.warnings,
++      config: proj.config,
++      error: "verification failed",
++    };
++  }
+ 
+   return {
+     ...base,
+@@ -426,16 +558,36 @@ export async function migrateConfigFile(
+ 
+ /**
+  * Migrate the global and project-local config files independently (plan-10 §6).
+- * A tracked project config is the user's problem (plan-10 §8.5).
++ * A tracked project config is the user's problem (plan-10 §8.5) — but its
++ * backup is not written into their working tree: a `.pi/*.bak` next to their
++ * source is untracked noise that `git add -A` would commit. Project backups
++ * land in the global config directory under a per-project name instead, so the
++ * verified-backup gate still applies without touching the repo.
+  */
+ export async function migrateConfigFiles(
+   cwd: string,
+   deps: MigrateFileDeps = {},
+ ): Promise<MigrateFileResult[]> {
+-  const paths = [...new Set([configPath(), join(cwd, ".pi", CONFIG_FILE)])];
++  const globalPath = configPath();
++  const projectPath = join(cwd, ".pi", CONFIG_FILE);
++  const paths = [...new Set([globalPath, projectPath])];
+   const results: MigrateFileResult[] = [];
+   for (const p of paths) {
+-    results.push(await migrateConfigFile(p, deps));
++    const fileDeps =
++      p === projectPath && deps.backup === undefined
++        ? { ...deps, backup: (path: string) => defaultBackup(path, projectBackupPath(cwd)) }
++        : deps;
++    results.push(await migrateConfigFile(p, fileDeps));
+   }
+   return results;
+ }
++
++/**
++ * Where a project config's `.bak` goes: the global config directory, keyed by
++ * a stable hash of the project path so each project keeps its own write-once
++ * snapshot and two projects never share (or clobber) one.
++ */
++function projectBackupPath(cwd: string): string {
++  const hash = createHash("sha256").update(resolve(cwd)).digest("hex").slice(0, 12);
++  return join(dirname(configPath()), `${CONFIG_FILE}.project-${hash}.bak`);
++}
+diff --git a/src/core/config-migration/steps.ts b/src/core/config-migration/steps.ts
+index b7e727d..5d8b9cb 100644
+--- a/src/core/config-migration/steps.ts
++++ b/src/core/config-migration/steps.ts
+@@ -19,6 +19,7 @@
+  */
+ 
+ import {
++  isAnyCompactionValue,
+   isCompactAfterBy,
+   isCompactionValue,
+   isFixedTokenThreshold,
+@@ -184,7 +185,12 @@ const legacyModes: ConfigMigration = {
+     }
+ 
+     let changed = false;
+-    if (raw.compaction === undefined) {
++    // Gate on *validity*, not presence: an unrecognized `compaction` value must
++    // not suppress the legacy fold (or the `passive` key would be deleted in
++    // phase 2 without ever writing the `compaction: "off"` / `memory: false`
++    // that expresses it). compactionEngineFold has already warned about the
++    // bad value, so overwriting it here loses nothing the user was not told.
++    if (!isAnyCompactionValue(raw.compaction)) {
+       if (valid.passive && raw.passive === true) {
+         raw.compaction = "off";
+         raw.memory = false;
+@@ -222,7 +228,13 @@ const legacyModes: ConfigMigration = {
+  */
+ const thresholdArray: ConfigMigration = {
+   id: "threshold-array",
+-  consumes: ["compactAfterTokens", "compactAfterRatio", "compactReserveTokens"],
++  consumes: [
++    "compactAfterTokens",
++    "compactAfterRatio",
++    "compactReserveTokens",
++    "compactAfterMinTokens",
++    "compactAfterMaxTokens",
++  ],
+   produces: ["compactAfterBy", "compactAfterRatio", "compactAfterTokens", "compactReserveTokens"],
+   message: "auto-compaction threshold shape recorded (compactAfterBy); ratio converted to percent",
+   apply(raw) {
+@@ -283,6 +295,12 @@ const thresholdArray: ConfigMigration = {
+ 
+     let changed = converted;
+ 
++    // Band bounds use the same `0` "not set" sentinel as the value knobs, so
++    // they are cleaned up by the same rule — one sentinel, one behaviour.
++    for (const k of ["compactAfterMinTokens", "compactAfterMaxTokens"] as const) {
++      dropIfZero(raw[k], k, del);
++    }
++
+     let shape: "tokens" | "percent" | "reserve" | undefined;
+     if (tokenPin !== undefined) shape = "tokens";
+     else if (ratioValid) shape = "percent";
+@@ -298,8 +316,11 @@ const thresholdArray: ConfigMigration = {
+ 
+ /**
+  * Merge the two dropper fractions into one knob. `dropperPressureThreshold`
+- * survives; the new-data floor is derived from it at runtime (plan-11 §4), so
+- * the survivor is `max(oldPressure, oldFullness)`.
++ * survives and is now the bar for *both* paths (plan-11 §4), so the survivor
++ * is `max(oldPressure, oldFullness)` — the exact trigger the old code used.
++ * When the old fullness sat below the pressure, the new-data path therefore
++ * starts at the pressure instead: migration can only defer pruning, never make
++ * it more aggressive than before.
+  */
+ const dropperFractionMerge: ConfigMigration = {
+   id: "dropper-fraction-merge",
+@@ -333,9 +354,13 @@ const dropperFractionMerge: ConfigMigration = {
+       return { changed: false, delete: del, warnings: warning.warnings };
+     }
+     const base = typeof pressure === "number" && pressure > 0 ? pressure : 0.7;
+-    raw.dropperPressureThreshold = Math.max(base, fullness);
++    const merged = Math.max(base, fullness);
++    // Only a real value change forces the two-phase path — a pure key deletion
++    // (merged === pressure) is handled by the remove-only path.
++    const changed = merged !== pressure;
++    if (changed) raw.dropperPressureThreshold = merged;
+     del.push("dropperPoolFullnessThreshold");
+-    return { changed: true, delete: del, warnings: warning.warnings };
++    return { changed, delete: del, warnings: warning.warnings };
+   },
+ };
+ 
+@@ -394,7 +419,7 @@ const deadKnobs: ConfigMigration = {
+ };
+ 
+ /** Ordered steps. Order matters: the engine fold must precede legacy modes. */
+-export const STEPS: readonly ConfigMigration[] = [
++const STEPS: readonly ConfigMigration[] = [
+   compactionEngineFold,
+   legacyModes,
+   thresholdArray,
+diff --git a/src/core/config-validators.ts b/src/core/config-validators.ts
+index 010be7e..526ddfa 100644
+--- a/src/core/config-validators.ts
++++ b/src/core/config-validators.ts
+@@ -55,7 +55,7 @@ export function isReserveTokens(v: unknown): v is number {
+ }
+ 
+ /** Shape selector for the auto-compaction threshold (plan-09 §3.2). */
+-export const COMPACT_AFTER_BY_VALUES = ["preset", "percent", "tokens", "reserve"] as const;
++const COMPACT_AFTER_BY_VALUES = ["preset", "percent", "tokens", "reserve"] as const;
+ export type CompactAfterBy = (typeof COMPACT_AFTER_BY_VALUES)[number];
+ export function isCompactAfterBy(v: unknown): v is CompactAfterBy {
+   return typeof v === "string" && (COMPACT_AFTER_BY_VALUES as readonly string[]).includes(v);
+@@ -72,8 +72,7 @@ export function isUnsetZero(v: unknown): boolean {
+ }
+ 
+ /** The single `compaction` enum (plan-09 §3.1). `auto` is the legacy alias. */
+-export const COMPACTION_VALUES = ["automatic", "manual", "off"] as const;
+-export const LEGACY_COMPACTION_VALUES = ["auto"] as const;
++const COMPACTION_VALUES = ["automatic", "manual", "off"] as const;
+ export function isCompactionValue(v: unknown): v is "automatic" | "manual" | "off" {
+   return typeof v === "string" && (COMPACTION_VALUES as readonly string[]).includes(v);
+ }
+diff --git a/src/core/unified-config.ts b/src/core/unified-config.ts
+index adb703b..b5c5c04 100644
+--- a/src/core/unified-config.ts
++++ b/src/core/unified-config.ts
+@@ -11,6 +11,7 @@ import {
+   applyEnvOverrides,
+   CACHE_RETENTION_VALUES,
+   DECLARATIVE_ENV_OVERRIDES,
++  envOverrideApplies,
+   MAX_TIMER_DELAY_MS,
+   normalizeCacheRetention,
+ } from "./config-env.js";
+@@ -214,12 +215,12 @@ export interface UnifiedConfig {
+    *  rolling window cap. plan-09 §3.5 merged the former
+    *  dropperInputMaxTokens into this one — both read the same memory pool. */
+   reflectorInputMaxTokens: number;
+-  /** Fraction of observationsPoolMaxTokens that triggers pressure-driven
+-   *  dropping without new data. A value of 1 disables pressure.
+-   *  Default 0.70 (70%). Must be in range (0, 1]. The former
+-   *  dropperPoolFullnessThreshold was merged into this (plan-09 §3.3); the
+-   *  new-data path derives its floor from this value (dropperNewDataFloor,
+-   *  plan-11 §4). */
++  /** Fraction of observationsPoolMaxTokens that gates the dropper: both the
++   *  pressure path and the new-data path use it (one bar — plan-11 §4). A
++   *  value of 1 disables pressure and makes the new-data path wait until the
++   *  pool is full. Default 0.70 (70%). Must be in range (0, 1]. The former
++   *  dropperPoolFullnessThreshold was merged into this (plan-09 §3.3), stored
++   *  as max(oldPressure, oldFullness). */
+   dropperPressureThreshold: number;
+   /** Max source entries tokens sent to observer per chunk. */
+   observerChunkMaxTokens: number;
+@@ -344,15 +345,11 @@ import {
+ } from "./config-validators.js";
+ 
+ export {
+-  COMPACT_AFTER_BY_VALUES,
+-  isCompactAfterBy,
+   isFixedTokenThreshold,
+   isReserveTokens,
+   isWindowPercent,
+-  legacyFractionToPercent,
+   windowPercent,
+ } from "./config-validators.js";
+-export type { CompactAfterBy } from "./config-validators.js";
+ 
+ /** Warn once per process when a legacy fraction is auto-scaled. */
+ let warnedLegacyRatioFraction = false;
+@@ -365,6 +362,27 @@ function warnLegacyRatioFraction(): void {
+   );
+ }
+ 
++let warnedUnknownCompactAfterBy = false;
++function warnUnknownCompactAfterBy(value: unknown): void {
++  if (warnedUnknownCompactAfterBy) return;
++  warnedUnknownCompactAfterBy = true;
++  console.warn(
++    `blackhole: unrecognized compactAfterBy ${JSON.stringify(value)} ignored; ` +
++      `expected preset | percent | tokens | reserve (falling back to the file's value keys).`,
++  );
++}
++
++let warnedPresetShadowsValues = false;
++function warnPresetShadowsValues(): void {
++  if (warnedPresetShadowsValues) return;
++  warnedPresetShadowsValues = true;
++  console.warn(
++    "blackhole: compactAfterBy=preset pins the preset curve, so compactAfterTokens, " +
++      "compactAfterRatio and compactReserveTokens are ignored. Drop the selector to let the " +
++      "value keys decide, or drop the value keys you meant to use.",
++  );
++}
++
+ // ── Parsing helpers ──────────────────────────────────────────────────────────
+ 
+ const THINKING_LEVELS: readonly string[] = [
+@@ -501,6 +519,9 @@ function parsePresetDefinitions(v: unknown): Record<string, PresetAnchorDef[]> |
+  */
+ export function normalizeThresholdKnobs(rec: Record<string, unknown>): void {
+   if (!isCompactAfterBy(rec.compactAfterBy)) {
++    // A present-but-unrecognized selector would otherwise be dropped without a
++    // trace, leaving the reader with no idea why the value keys took over.
++    if (rec.compactAfterBy !== undefined) warnUnknownCompactAfterBy(rec.compactAfterBy);
+     delete rec.compactAfterBy;
+   }
+   const tokens = rec.compactAfterTokens;
+@@ -522,6 +543,17 @@ export function normalizeThresholdKnobs(rec: Record<string, unknown>): void {
+   if (!isReserveTokens(rec.compactReserveTokens)) {
+     delete rec.compactReserveTokens;
+   }
++  // An explicit selector is authoritative: a value coexisting with an explicit
++  // preset is never consulted (see shapeThreshold), so say so once instead of
++  // letting the setting read as ignored-but-working.
++  if (
++    rec.compactAfterBy === "preset" &&
++    (isFixedTokenThreshold(rec.compactAfterTokens) ||
++      isWindowPercent(rec.compactAfterRatio) ||
++      isReserveTokens(rec.compactReserveTokens))
++  ) {
++    warnPresetShadowsValues();
++  }
+   if (!isFixedTokenThreshold(rec.compactAfterMinTokens)) {
+     delete rec.compactAfterMinTokens;
+   }
+@@ -914,12 +946,15 @@ export function loadUnifiedConfig(cwd: string, onWarn?: WarnFn): UnifiedConfig {
+   );
+ 
+   // An explicit threshold env var selects its shape, so it keeps winning over
+-  // a migrated file's compactAfterBy (env vars are never migrated).
+-  if (process.env.PI_BLACKHOLE_COMPACT_AFTER_TOKENS !== undefined) {
++  // a migrated file's compactAfterBy (env vars are never migrated). Gated on
++  // the override actually applying, not merely on the var being present: an
++  // empty or unparsable value would otherwise select a shape no override
++  // wrote, silently taking precedence over the file's own selector.
++  if (envOverrideApplies("compactAfterTokens")) {
+     withEnv.compactAfterBy = "tokens";
+-  } else if (process.env.PI_BLACKHOLE_COMPACT_AFTER_RATIO !== undefined) {
++  } else if (envOverrideApplies("compactAfterRatio")) {
+     withEnv.compactAfterBy = "percent";
+-  } else if (process.env.PI_BLACKHOLE_COMPACT_RESERVE_TOKENS !== undefined) {
++  } else if (envOverrideApplies("compactReserveTokens")) {
+     withEnv.compactAfterBy = "reserve";
+   }
+ 
+diff --git a/src/hooks/before-compact.ts b/src/hooks/before-compact.ts
+index e1d1e27..4725608 100644
+--- a/src/hooks/before-compact.ts
++++ b/src/hooks/before-compact.ts
+@@ -295,7 +295,7 @@ export function buildOwnCut(
+ const REASON_MESSAGES: Record<OwnCutCancelReason, string> = {
+   no_live_messages: "blackhole: nothing to compact",
+   too_few_live_messages:
+-    "blackhole: too few messages to compact — Pi keeps a larger recent window; choose a smaller 'Recent messages kept visible' to force it",
++    "blackhole: too few messages to compact — fewer than 3 live messages remain, or Pi's kept window leaves too little for blackhole to cut; deferring to Pi's own compaction",
+ };
+ 
+ export const registerBeforeCompactHook = (pi: ExtensionAPI, omRuntime: Runtime) => {
+diff --git a/src/om/consolidation.ts b/src/om/consolidation.ts
+index 980cab6..faccbc5 100644
+--- a/src/om/consolidation.ts
++++ b/src/om/consolidation.ts
+@@ -186,32 +186,20 @@ function pendingObservationsCreatedAfter(
+   return newObs;
+ }
+ 
+-/**
+- * Minimum pool fullness before the dropper may run on the new-data path,
+- * derived from the single surviving pressure knob (plan-11 §4).
+- *
+- * The old surface had two fractions: `dropperPoolFullnessThreshold` (a floor on
+- * both paths) and `dropperPressureThreshold` (the no-new-data trigger). They
+- * merged into one knob, so the floor is now derived from it: `clamp(0.15 × P,
+- * 0.02, 0.10)`. The default pressure (0.70) reproduces the old 0.10 floor
+- * exactly; lowering the pressure lowers the floor proportionally, so "prune
+- * earlier" stays coherent across the whole knob.
+- */
+-export function dropperNewDataFloor(pressureThreshold: number): number {
+-  const p = Number.isFinite(pressureThreshold) ? pressureThreshold : 0.7;
+-  return Math.min(0.1, Math.max(0.02, 0.15 * p));
+-}
+-
+ /**
+  * Pressure gate for the dropper: the pool is full enough that it should be
+  * pruned even though no new observation or reflection data has arrived.
+  *
++ * This fraction is also the floor on the new-data path (plan-11 §4): one
++ * number, both bars. `dropperPoolFullnessThreshold` was merged into it, and
++ * migration stores `max(oldPressure, oldFullness)` — the exact trigger the old
++ * code applied here — so there is no second fraction and no derived floor.
++ * A threshold of `1.0` disables this path (and makes the new-data path wait
++ * until the pool is full); a non-positive pool max disables it too.
++ *
+  * The basis is `observationsPoolMaxTokens` — the same maximum the footer
+  * P gauge and `/blackhole-memory` divide by — not `reflectorInputMaxTokens`,
+- * which only sizes reflector/dropper prompts. A threshold of `1.0` (the
+- * documented "off" value), or a non-positive pool max, disables pressure
+- * entirely; the ordinary new-data trigger (gated by dropperNewDataFloor)
+- * is unaffected.
++ * which only sizes reflector/dropper prompts.
+  */
+ function dropperPressureReached(config: Runtime["config"], poolTokens: number): boolean {
+   const poolMax = config.observationsPoolMaxTokens;
+@@ -325,8 +313,8 @@ export function anyStageDue(entries: Entry[], runtime: Runtime, pending?: Pendin
+               ? poolTokens / config.observationsPoolMaxTokens
+               : 0;
+ 
+-          // Must have at least the derived new-data floor to consider dropper
+-          if (fullnessVsPool < dropperNewDataFloor(config.dropperPressureThreshold)) return false;
++          // One bar for both paths: this is the pressure fraction itself.
++          if (fullnessVsPool < config.dropperPressureThreshold) return false;
+ 
+           // Pressure check: pool ≥ pressure fraction of observationsPoolMaxTokens
+           // — and not for a pool the dropper has already evaluated and left
+@@ -1631,7 +1619,7 @@ async function runDropperStage(
+             observations: newObservations,
+             existingObservationsSummary: existingObservationsSummary || undefined,
+             budgetTokens: runtime.config.observationsPoolMaxTokens,
+-            skipFullness: dropperNewDataFloor(runtime.config.dropperPressureThreshold),
++            skipFullness: runtime.config.dropperPressureThreshold,
+             maxTurns: runtime.config.agentMaxTurns,
+             thinkingLevel: stageThinkingLevel(runtime, "dropper", stageModelForThinking),
+             providerIdleTimeoutMs: runtime.config.providerIdleTimeoutMs,
+diff --git a/src/om/ledger/progress.ts b/src/om/ledger/progress.ts
+index e695180..5352a0d 100644
+--- a/src/om/ledger/progress.ts
++++ b/src/om/ledger/progress.ts
+@@ -206,8 +206,8 @@ export function livePoolObservations(entries: Entry[], pending?: PendingOMState)
+ 
+ /**
+  * Canonical observation-pool measurement shared by the dropper trigger — the
+- * derived `dropperNewDataFloor(pressure)` gate and the `dropperPressureThreshold`
+- * pressure basis — and the user-facing pool displays (`/blackhole-memory`,
++ * `dropperPressureThreshold` bar, which gates both the pressure and the
++ * new-data path — and the user-facing pool displays (`/blackhole-memory`,
+  * the footer P gauge). All of them sum the same `livePoolObservations` set, so
+  * no surface can drift onto a different token basis or dedup rule.
+  *
+diff --git a/src/om/model-budget.ts b/src/om/model-budget.ts
+index 9d8684e..c26262b 100644
+--- a/src/om/model-budget.ts
++++ b/src/om/model-budget.ts
+@@ -135,10 +135,34 @@ function shapeThreshold(cfg: CompactThresholdConfig, contextWindow: number): num
+   return presetThreshold(cfg, contextWindow);
+ }
+ 
++/**
++ * The shape `shapeThreshold` will actually consult: the explicit selector
++ * when it names a shape whose value is valid, otherwise the legacy precedence
++ * (tokens > percent > reserve > preset) that an unset selector resolves to.
++ *
++ * Display code (the settings modal, the `/blackhole-memory` threshold line)
++ * shows this instead of the raw `compactAfterBy`, so an unset selector reads
++ * as the shape already in effect instead of as "preset" — which would
++ * otherwise be written back on save and silently discard a pinned value.
++ */
++export function effectiveShapeSelector(
++  cfg: CompactThresholdConfig,
++): "preset" | "percent" | "tokens" | "reserve" {
++  const shape = cfg.compactAfterBy;
++  if (shape === "preset") return "preset";
++  if (shape === "tokens" && isFixedTokenThreshold(cfg.compactAfterTokens)) return "tokens";
++  if (shape === "percent" && isWindowPercent(cfg.compactAfterRatio)) return "percent";
++  if (shape === "reserve" && isReserveTokens(cfg.compactReserveTokens)) return "reserve";
++  if (isFixedTokenThreshold(cfg.compactAfterTokens)) return "tokens";
++  if (isWindowPercent(cfg.compactAfterRatio)) return "percent";
++  if (isReserveTokens(cfg.compactReserveTokens)) return "reserve";
++  return "preset";
++}
++
+ /**
+  * Resolve the effective auto-compaction threshold.
+  *
+- * `effective = max(1, compactAfterMinTokens, min(shape(window), compactAfterMaxTokens))`
++ * `effective = max(1, min(max(shape(window), compactAfterMinTokens), compactAfterMaxTokens))`
+  *
+  * The shape is chosen by `compactAfterBy` (preset | percent | tokens |
+  * reserve); when unset, the legacy precedence applies (tokens > percent >
+@@ -146,6 +170,10 @@ function shapeThreshold(cfg: CompactThresholdConfig, contextWindow: number): num
+  * shape: the floor protects against a model downgrade when a percent shape is
+  * pinned, the ceiling pins an absolute operating point on a huge window.
+  *
++ * An inverted band (floor above ceiling) resolves to the ceiling: a clamp
++ * takes its second argument only when it fits the bounds, so "never later
++ * than" keeps its meaning instead of the floor silently discarding it.
++ *
+  * Always returns a positive integer ≥ 1 — never undefined (an undefined
+  * threshold would invert the trigger gate and compact on every event).
+  */
+@@ -155,7 +183,7 @@ export function compactThresholdTokens(cfg: CompactThresholdConfig, contextWindo
+   const max = isFixedTokenThreshold(cfg.compactAfterMaxTokens)
+     ? cfg.compactAfterMaxTokens
+     : Number.POSITIVE_INFINITY;
+-  return Math.max(1, min, Math.min(base, max));
++  return Math.max(1, Math.min(Math.max(base, min), max));
+ }
+ 
+ /**
+diff --git a/src/om/runtime.ts b/src/om/runtime.ts
+index 3203c7a..73fc809 100644
+--- a/src/om/runtime.ts
++++ b/src/om/runtime.ts
+@@ -51,7 +51,7 @@ export type ConsolidationPhase = "observer" | "reflector" | "dropper";
+  * User-facing name for a memory pipeline stage, so notifications state the
+  * user outcome rather than the internal worker name (plan-09 §4.7).
+  */
+-export function stageOutcome(stage: string): string {
++export function stageOutcome(stage: ConsolidationPhase | "unknown"): string {
+   if (stage === "observer") return "note-taking";
+   if (stage === "reflector") return "insight-building";
+   if (stage === "dropper") return "pruning";
+diff --git a/src/pi-base/blackhole-settings.ts b/src/pi-base/blackhole-settings.ts
+index 5a84b49..e45d9fa 100644
+--- a/src/pi-base/blackhole-settings.ts
++++ b/src/pi-base/blackhole-settings.ts
+@@ -25,8 +25,9 @@ import {
+   normalizeCacheRetention,
+   normalizeThresholdKnobs,
+   type UnifiedConfig,
++  windowPercent,
+ } from "../core/unified-config.js";
+-import { effectivePresets } from "../om/model-budget.js";
++import { effectivePresets, effectiveShapeSelector } from "../om/model-budget.js";
+ import { openChangelogView } from "../changelog/changelog.js";
+ 
+ const CONFIG_FILENAME = "pi-blackhole-config.json";
+@@ -155,7 +156,10 @@ export const config = new ConfigManager<UnifiedConfig>({
+       label: "Auto-compact when",
+       description:
+         "How the auto-compaction point is chosen. A preset adapts to each model's context window; percent, fixed, and reserve are simple overrides.",
+-      value: cfg.compactAfterBy ?? "preset",
++      // Show the shape in effect, not the raw selector: with no selector on
++      // disk this used to read "preset" and be written back on save, silently
++      // discarding a pinned compactAfterTokens/Ratio/Reserve value.
++      value: effectiveShapeSelector(cfg),
+       options: ["preset", "percent", "tokens", "reserve"],
+       optionLabels: {
+         preset: "preset",
+@@ -185,8 +189,12 @@ export const config = new ConfigManager<UnifiedConfig>({
+       depth: 1,
+       visibleWhen: (v) => v.get("compactAfterBy") === "percent",
+       valueDescription: (v) => {
+-        const n = Number(v);
+-        if (!Number.isFinite(n) || n <= 0) return "Not set — pick a percentage to use this shape.";
++        const raw = Number(v);
++        if (!Number.isFinite(raw) || raw <= 0)
++          return "Not set — pick a percentage to use this shape.";
++        // Same conversion the loader and resolver apply, so a stored pre-plan
++        // fraction (0, 1] is previewed as the percent it will act as.
++        const n = windowPercent(raw);
+         const small = Math.round((256_000 * n) / 100);
+         const big = Math.round((1_000_000 * n) / 100);
+         return `At ${n}% — a 256k-token model compacts near ${fmtTokens(small)} tokens; a 1M model near ${fmtTokens(big)} unless a ceiling is set.`;
+diff --git a/src/pi-base/settings/render.ts b/src/pi-base/settings/render.ts
+index 674349d..6c5c5c3 100644
+--- a/src/pi-base/settings/render.ts
++++ b/src/pi-base/settings/render.ts
+@@ -304,7 +304,7 @@ export function renderBody(
+ 
+   const visibleListRows = Math.max(
+     3,
+-    innerRows - lines.length - 2 - estimateDescriptionRows(state),
++    innerRows - lines.length - 2 - estimateDescriptionRows(state, width),
+   );
+   clampSelection(state, visibleListRows);
+ 
+@@ -359,14 +359,14 @@ function valueDescriptionText(field: Field, value: unknown): string | undefined
+   return undefined;
+ }
+ 
+-export function renderFieldDesc(
+-  state: BodyState,
+-  lines: string[],
+-  width: number,
+-  focused: InternalRow,
+-): void {
+-  let desc = focused.field.description ?? "";
+-  const field = focused.field;
++/**
++ * The static description block renderFieldDesc emits: the field description,
++ * the disabled note, and the number range/values suffix, all folded into one
++ * paragraph. Shared with estimateDescriptionRows so the layout budget is the
++ * text the renderer actually wraps rather than a per-block guess.
++ */
++function fieldDescriptionText(field: Field): string {
++  let desc = field.description ?? "";
+   if (field.disabled) {
+     const disabledNote = "This setting is currently disabled.";
+     desc = desc ? `${desc} (${disabledNote})` : disabledNote;
+@@ -390,7 +390,17 @@ export function renderFieldDesc(
+       desc = desc ? `${desc} ${suffix}` : suffix;
+     }
+   }
++  return desc;
++}
+ 
++export function renderFieldDesc(
++  state: BodyState,
++  lines: string[],
++  width: number,
++  focused: InternalRow,
++): void {
++  const field = focused.field;
++  const desc = fieldDescriptionText(field);
+   if (desc) {
+     lines.push("");
+     for (const line of wrapLine(desc, Math.max(1, width - 4))) {
+@@ -435,25 +445,27 @@ export function renderFieldDesc(
+   }
+ }
+ 
+-/** Tiny heuristic so renderBody knows roughly how much room the
+- *  description block will eat. Every block renderFieldDesc emits starts with a
+- *  blank line, so count each present block as two rows; over-reserving only
+- *  shrinks the list, whereas under-reserving truncates the help copy. */
+-export function estimateDescriptionRows(state: BodyState): number {
++/** The exact height renderFieldDesc is about to add at this width: every
++ *  block is a blank line plus its wrapped text, plus the always-on key
++ *  legend. Wrapping the same strings the renderer wraps (wrapLine is
++ *  ANSI-aware, so the themed and plain forms count identically) keeps the
++ *  budget honest — the old two-rows-per-block guess ran short on long help
++ *  copy, and frame() then truncated the key legend the budget existed for. */
++export function estimateDescriptionRows(state: BodyState, width: number): number {
+   const focused = focusedRow(state);
+   if (!focused) return 0;
+   const field = focused.field;
++  const wrapWidth = Math.max(1, width - 4);
+   let rows = 0;
+-  if (field.description || field.disabled) rows += 2;
+-  if (valueDescriptionText(field, focused.value)) rows += 2;
+-  if (field.valueDescription?.(focused.value)) rows += 2;
+-  if (validateFieldValue(field, focused.value)) rows += 2;
+-  if (field.type === "number") {
+-    if (typeof field.min === "number" || typeof field.max === "number" || field.integer) {
+-      rows += 1;
+-    }
+-  }
++  const block = (text: string | undefined): void => {
++    if (!text) return;
++    rows += 1 + wrapLine(text, wrapWidth).length;
++  };
++  block(fieldDescriptionText(field));
++  block(valueDescriptionText(field, focused.value));
++  block(field.valueDescription?.(focused.value));
++  block(validateFieldValue(field, focused.value));
+   // Key legend is always rendered for data fields (see renderFieldDesc).
+-  if (field.type !== "section") rows += 1;
++  if (field.key && field.type !== "section") rows += 1;
+   return rows;
+ }
+diff --git a/src/pi-base/settings/ux-enhancements.test.ts b/src/pi-base/settings/ux-enhancements.test.ts
+index c214777..fad3cc7 100644
+--- a/src/pi-base/settings/ux-enhancements.test.ts
++++ b/src/pi-base/settings/ux-enhancements.test.ts
+@@ -411,7 +411,40 @@ describe("UX Enhancements - Submenus and Hints", () => {
+     };
+     const lines: string[] = [];
+     renderFieldDesc(state, lines, 80, row);
+-    expect(estimateDescriptionRows(state)).toBeGreaterThanOrEqual(lines.length);
++    expect(estimateDescriptionRows(state, 80)).toBeGreaterThanOrEqual(lines.length);
++  });
++
++  it("reserves the wrapped height of long help copy, not two rows per block", () => {
++    // The floor/ceiling knobs ship ~200-character descriptions plus a dynamic
++    // value line. A fixed two-row budget per block under-reserved by several
++    // rows, and frame() then truncated the key legend the budget was for.
++    const row: any = {
++      field: {
++        key: "compactAfterMinTokens",
++        label: "Never compact below",
++        type: "number",
++        min: 0,
++        max: 2_000_000,
++        step: 1_000,
++        description:
++          "Never let the conversation grow past this many tokens before compacting, whatever the percentage or preset says. Useful on very large windows where a percentage would wait far too long.",
++        valueDescription: (v: unknown) =>
++          `At ${v} — never compacts before ${v} tokens, even on a smaller model.`,
++      },
++      value: 200_000,
++    };
++    const state: any = {
++      rows: [row],
++      cachedVisibleIndices: [0],
++      fieldSelected: 0,
++      args: { theme: mockTheme },
++    };
++    const lines: string[] = [];
++    renderFieldDesc(state, lines, 80, row);
++    // The block really is taller than the old budget: 1 blank + ~3 wrapped
++    // description rows + 1 blank + value line + key legend.
++    expect(lines.length).toBeGreaterThan(6);
++    expect(estimateDescriptionRows(state, 80)).toBeGreaterThanOrEqual(lines.length);
+   });
+ 
+   it("modelRenderer submenu formats zero-match empty state and includes ctrl+w hint when filter is active", () => {
+diff --git a/tests/config.test.ts b/tests/config.test.ts
+index 9a024b3..d60ab2d 100644
+--- a/tests/config.test.ts
++++ b/tests/config.test.ts
+@@ -811,6 +811,31 @@ describe("Declarative env overrides apply at runtime", () => {
+     expect(config.compactAfterTokens).toBeUndefined();
+   });
+ 
++  it("a bare 1 in the ratio env var means 1%, exactly like the file", async () => {
++    // The env parser converted (0, 1] by a different rule than windowPercent,
++    // so `=1` selected 100% here and 1% in pi-blackhole-config.json.
++    process.env.PI_BLACKHOLE_COMPACT_AFTER_RATIO = "1";
++    const { loadUnifiedConfig } = await import("../src/core/unified-config.js");
++    writeConfig({});
++    const config = loadUnifiedConfig(testDir);
++    expect(config.compactAfterRatio).toBe(1);
++    expect(config.compactAfterBy).toBe("percent");
++  });
++
++  it("an unparsable threshold env var selects no shape", async () => {
++    // Presence alone used to force the shape, so an empty (or invalid) value
++    // pinned compactAfterBy to a shape no override had actually written.
++    process.env.PI_BLACKHOLE_COMPACT_AFTER_TOKENS = "";
++    const { loadUnifiedConfig } = await import("../src/core/unified-config.js");
++    writeConfig({ compactAfterRatio: 65 });
++    const config = loadUnifiedConfig(testDir);
++    expect(config.compactAfterTokens).toBeUndefined();
++    // The migration records "percent" from the file's own value keys; an empty
++    // env var used to overwrite that with "tokens".
++    expect(config.compactAfterBy).toBe("percent");
++    expect(config.compactAfterRatio).toBe(65);
++  });
++
+   it("env compactAfterPreset engages a preset selection", async () => {
+     process.env.PI_BLACKHOLE_COMPACT_AFTER_PRESET = "balanced";
+     const { loadUnifiedConfig } = await import("../src/core/unified-config.js");
+diff --git a/tests/consolidation.test.ts b/tests/consolidation.test.ts
+index e508c36..94dda0b 100644
+--- a/tests/consolidation.test.ts
++++ b/tests/consolidation.test.ts
+@@ -205,17 +205,19 @@ describe("anyStageDue with cursors", () => {
+     expect(anyStageDue(entries, runtime, undefined)).toBe(false);
+   });
+ 
+-  test("dropper due via the new-data path once the pool clears the constant floor", async () => {
++  test("dropper due via the new-data path once the pool clears the bar", async () => {
+     const { Runtime } = await import("../src/om/runtime.js");
+     const { anyStageDue } = await import("../src/om/consolidation.js");
+     const runtime = new Runtime();
+     runtime.config.observeAfterTokens = 100000;
+     runtime.config.reflectAfterTokens = 5;
+-    runtime.config.observationsPoolMaxTokens = 10_000;
+-    runtime.config.dropperPressureThreshold = 0.7;
+-    runtime.config.reflectorInputMaxTokens = 10_000; // pressure needs 7,000 — pool only has 1,400
++    // Pressure off (1) → only the new-data path can fire, and the bar it has to
++    // clear is that same 1.0, so the pool has to be full.
++    runtime.config.observationsPoolMaxTokens = 1_400;
++    runtime.config.dropperPressureThreshold = 1;
++    runtime.config.reflectorInputMaxTokens = 10_000;
+     // No dropper cursor → token condition is rawTokensSinceDropCoverage ≥ 5 (msg-1 ≈ 50 tokens).
+-    // Pool: 2 obs × 700 = 1,400 / 10,000 = 14% ≥ the constant 10% floor → dropper due.
++    // Pool: 2 obs × 700 = 1,400 / 1,400 = 100% ≥ the bar → dropper due.
+     // Reflector is silenced by advancing its cursor past all entries.
+     const entries = [
+       {
+@@ -257,7 +259,7 @@ describe("anyStageDue with cursors", () => {
+     expect(anyStageDue(entries, runtime, undefined)).toBe(true);
+   });
+ 
+-  test("dropper NOT due when pool fullness is below the constant floor", async () => {
++  test("dropper NOT due when pool fullness is below the bar", async () => {
+     const { Runtime } = await import("../src/om/runtime.js");
+     const { anyStageDue } = await import("../src/om/consolidation.js");
+     const runtime = new Runtime();
+@@ -422,7 +424,7 @@ describe("anyStageDue with pending state (manual mode)", () => {
+     runtime.config.observeAfterTokens = 100000;
+     runtime.config.reflectAfterTokens = 100000;
+     runtime.config.observationsPoolMaxTokens = 1000;
+-    runtime.config.dropperPressureThreshold = 0.99;
++    runtime.config.dropperPressureThreshold = 0.1;
+     runtime.config.reflectorInputMaxTokens = 1000;
+     // Branch has conversation entries (normal manual mode), no OM markers.
+     const entries = [
+@@ -445,9 +447,8 @@ describe("anyStageDue with pending state (manual mode)", () => {
+         },
+       ],
+     };
+-    // No cursors → rawTokensSinceDropCoverage on entries with conversation
+-    // → some tokens > 0.  Pool from pending: 125/1000 = 12.5% > 10%.
+-    // Both gates pass → dropper due.
++    // No cursors → the pending batches are the new-data source. Pool from
++    // pending: 125/1000 = 12.5% ≥ the 10% bar → dropper due.
+     expect(anyStageDue(entries, runtime, pending)).toBe(true);
+   });
+ 
+diff --git a/tests/example-config-completeness.test.ts b/tests/example-config-completeness.test.ts
+index 6f059b6..a20332e 100644
+--- a/tests/example-config-completeness.test.ts
++++ b/tests/example-config-completeness.test.ts
+@@ -46,8 +46,21 @@ const ZERO_MEANS_UNSET: ReadonlySet<string> = new Set([
+   "compactAfterTokens",
+   "compactAfterRatio",
+   "compactReserveTokens",
++  "compactAfterMinTokens",
++  "compactAfterMaxTokens",
+ ]);
+ 
++/**
++ * Keys the example states explicitly while DEFAULTS deliberately leaves them
++ * `undefined`. `compactAfterBy` is the out-of-box selector: DEFAULTS keeps it
++ * unset so a file written before the selector existed still gets the legacy
++ * precedence, while the scaffold (and this example) states the effective shape
++ * so a fresh install is self-describing — see `SCAFFOLD_DEFAULTS`.
++ */
++const FILE_STATES_EXPLICITLY: Readonly<Record<string, unknown>> = {
++  compactAfterBy: "preset",
++};
++
+ describe("example-config.json completeness", () => {
+   it("lists every DEFAULTS key except the deliberately-unset ones", () => {
+     const present = new Set(Object.keys(readExampleConfig()).filter((key) => !key.startsWith("_")));
+@@ -61,7 +74,11 @@ describe("example-config.json completeness", () => {
+     for (const [key, value] of Object.entries(DEFAULTS)) {
+       const inFile = example[key];
+       if (inFile === undefined) continue;
+-      const expected = ZERO_MEANS_UNSET.has(key) ? 0 : value;
++      const expected = ZERO_MEANS_UNSET.has(key)
++        ? 0
++        : key in FILE_STATES_EXPLICITLY
++          ? FILE_STATES_EXPLICITLY[key]
++          : value;
+       if (!isDeepStrictEqual(inFile, expected)) {
+         drift.push(
+           `${key}: file has ${JSON.stringify(inFile)}, DEFAULTS has ${JSON.stringify(expected)}`,
+diff --git a/tests/memory-command.test.ts b/tests/memory-command.test.ts
+index 3a7c725..a7a2880 100644
+--- a/tests/memory-command.test.ts
++++ b/tests/memory-command.test.ts
+@@ -201,7 +201,7 @@ describe("/blackhole-memory command", () => {
+     expect(msg).toContain("Notes:");
+     expect(msg).toContain("Insights:");
+     expect(msg).toContain("Pruning:");
+-    expect(msg).toContain("eligible at ≥10% with new data; pressure at ≥70% pool");
++    expect(msg).toContain("prunes at ≥70% pool");
+     expect(msg).toContain("Compaction:");
+     expect(msg).toContain("Note memory:");
+     expect(msg).toContain("Insight memory:");
+diff --git a/tests/migration-notice.test.ts b/tests/migration-notice.test.ts
+index 23245e9..cabec69 100644
+--- a/tests/migration-notice.test.ts
++++ b/tests/migration-notice.test.ts
+@@ -1,3 +1,6 @@
++import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
+ import { afterEach, beforeEach, describe, expect, test } from "vitest";
+ 
+ import {
+@@ -8,21 +11,31 @@ import {
+ import { getPackageVersion } from "../src/changelog/changelog.js";
+ 
+ describe("maybeNotifyConfigMigration", () => {
++  let stampDir: string;
++  let stampPath: string;
++
+   beforeEach(() => {
+     resetMigrationNoticeForTests();
++    // Isolated stamp: never touch the real ~/.pi/agent/pi-blackhole one.
++    stampDir = mkdtempSync(join(tmpdir(), "pi-blackhole-notice-"));
++    stampPath = join(stampDir, "stamp.json");
+   });
+ 
+   afterEach(() => {
+     resetMigrationNoticeForTests();
++    rmSync(stampDir, { recursive: true, force: true });
+   });
+ 
+-  const deps = { version: MIGRATION_NOTICE_VERSION };
+   const uiCtx = { hasUI: true, ui: { notify: (_m: string, _l?: string) => {} } };
+   type Call = { message: string; level: string };
+ 
++  function baseDeps() {
++    return { version: MIGRATION_NOTICE_VERSION, stampPath };
++  }
++
+   function recorder(calls: Call[]) {
+     return {
+-      ...deps,
++      ...baseDeps(),
+       notify: (message: string, level: string) => calls.push({ message, level }),
+     };
+   }
+@@ -64,10 +77,28 @@ describe("maybeNotifyConfigMigration", () => {
+     expect(calls).toHaveLength(2);
+   });
+ 
++  test("records the stamp file so the next process stays silent", () => {
++    const calls: Call[] = [];
++    expect(maybeNotifyConfigMigration(uiCtx, "migrated", recorder(calls))).toBe(true);
++    expect(maybeNotifyConfigMigration(uiCtx, "migrated", recorder(calls))).toBe(false);
++    expect(calls).toHaveLength(2);
++    // T3: the stamp is written on show, so a fresh process has a real record.
++    expect(existsSync(stampPath)).toBe(true);
++    expect(JSON.parse(readFileSync(stampPath, "utf-8")).shownAt).toMatch(/^\d{4}-/);
++  });
++
++  test("silent when the stamp is already present (once per install)", () => {
++    writeFileSync(stampPath, JSON.stringify({ shownAt: "2026-01-01T00:00:00.000Z" }));
++    const calls: Call[] = [];
++    expect(maybeNotifyConfigMigration(uiCtx, "migrated", recorder(calls))).toBe(false);
++    expect(calls).toHaveLength(0);
++  });
++
+   test("silent when the running version differs from the notice version", () => {
+     const calls: Call[] = [];
+     expect(
+       maybeNotifyConfigMigration(uiCtx, "migrated", {
++        ...baseDeps(),
+         version: "0.0.1",
+         notify: (message, level) => calls.push({ message, level }),
+       }),
+@@ -75,17 +106,50 @@ describe("maybeNotifyConfigMigration", () => {
+     expect(calls).toHaveLength(0);
+   });
+ 
+-  test("falls back to the running package version when no override is given", () => {
+-    const running = getPackageVersion();
+-    const shouldNotify = running === MIGRATION_NOTICE_VERSION;
++  test("fires when the running version is past the notice version", () => {
++    const calls: Call[] = [];
++    expect(
++      maybeNotifyConfigMigration(uiCtx, "migrated", {
++        ...baseDeps(),
++        version: "0.6.1",
++        notify: (message, level) => calls.push({ message, level }),
++      }),
++    ).toBe(true);
++    expect(calls).toHaveLength(2);
++  });
++
++  test("ignores a prerelease suffix when comparing versions", () => {
+     const calls: Call[] = [];
+     expect(
+-      maybeNotifyConfigMigration(uiCtx, "none", {
+-        version: undefined,
++      maybeNotifyConfigMigration(uiCtx, "migrated", {
++        ...baseDeps(),
++        version: "0.7.0-rc.1",
+         notify: (message, level) => calls.push({ message, level }),
+       }),
+-    ).toBe(shouldNotify);
+-    expect(calls).toHaveLength(shouldNotify ? 2 : 0);
++    ).toBe(true);
++    expect(calls).toHaveLength(2);
++  });
++
++  test("falls back to the running package version when no override is given", () => {
++    // Delegation check: implicit and explicit versions must take the same gate.
++    const running = getPackageVersion();
++    const explicitCalls: Call[] = [];
++    const explicit = maybeNotifyConfigMigration(uiCtx, "none", {
++      version: running,
++      stampPath,
++      notify: (message, level) => explicitCalls.push({ message, level }),
++    });
++
++    resetMigrationNoticeForTests();
++    const fallbackCalls: Call[] = [];
++    const fallback = maybeNotifyConfigMigration(uiCtx, "none", {
++      version: undefined,
++      stampPath: join(stampDir, "stamp2.json"),
++      notify: (message, level) => fallbackCalls.push({ message, level }),
++    });
++
++    expect(fallback).toBe(explicit);
++    expect(fallbackCalls).toHaveLength(explicitCalls.length);
+   });
+ 
+   test("silent without UI", () => {
+@@ -106,7 +170,7 @@ describe("maybeNotifyConfigMigration", () => {
+   test("a throwing ui.notify is swallowed and the guard is still set", () => {
+     expect(() =>
+       maybeNotifyConfigMigration(uiCtx, "migrated", {
+-        ...deps,
++        ...baseDeps(),
+         notify: () => {
+           throw new Error("stale extension context");
+         },
+@@ -115,7 +179,7 @@ describe("maybeNotifyConfigMigration", () => {
+     // Guard set despite the throw — no retry nag in the same process.
+     expect(
+       maybeNotifyConfigMigration(uiCtx, "migrated", {
+-        ...deps,
++        ...baseDeps(),
+         notify: () => {
+           throw new Error("should not be reached");
+         },
+diff --git a/tests/model-budget.test.ts b/tests/model-budget.test.ts
+index 7d4d853..f1d9291 100644
+--- a/tests/model-budget.test.ts
++++ b/tests/model-budget.test.ts
+@@ -10,6 +10,7 @@ import {
+   compactThresholdTokens,
+   effectiveContextWindow,
+   effectivePresets,
++  effectiveShapeSelector,
+   presetRatioForWindow,
+   sessionContextWindow,
+ } from "../src/om/model-budget.js";
+@@ -301,7 +302,7 @@ describe("compactThresholdTokens — shape + band (plan-09 §3.2)", () => {
+     expect(compactThresholdTokens(cfg, 1_048_576)).toBe(180_000);
+   });
+ 
+-  it("floor wins when it exceeds the ceiling", () => {
++  it("an inverted band resolves to the ceiling, so the ceiling label holds", () => {
+     expect(
+       compactThresholdTokens(
+         {
+@@ -312,7 +313,7 @@ describe("compactThresholdTokens — shape + band (plan-09 §3.2)", () => {
+         },
+         1_000_000,
+       ),
+-    ).toBe(200_000);
++    ).toBe(150_000);
+   });
+ 
+   it.each([
+@@ -572,3 +573,30 @@ describe("sessionContextWindow", () => {
+     expect(sessionContextWindow(undefined, config as any)).toBe(128_000);
+   });
+ });
++
++describe("effectiveShapeSelector", () => {
++  it.each([
++    [
++      "an explicit selector with a usable value",
++      { compactAfterBy: "percent", compactAfterRatio: 65 },
++      "percent",
++    ],
++    ["an explicit preset", { compactAfterBy: "preset" }, "preset"],
++    [
++      "an explicit preset beside a pinned value (the selector wins)",
++      { compactAfterBy: "preset", compactAfterTokens: 40_000 },
++      "preset",
++    ],
++    [
++      "an explicit shape whose value is missing/invalid (legacy precedence)",
++      { compactAfterBy: "tokens", compactAfterTokens: 0, compactAfterRatio: 65 },
++      "percent",
++    ],
++    ["an unset selector with a fixed token threshold", { compactAfterTokens: 40_000 }, "tokens"],
++    ["an unset selector with a percent", { compactAfterRatio: 65 }, "percent"],
++    ["an unset selector with a reserve", { compactReserveTokens: 32_768 }, "reserve"],
++    ["an unset selector with no value keys", {}, "preset"],
++  ])("resolves %s to %s", (_label, cfg, expected) => {
++    expect(effectiveShapeSelector(cfg as Record<string, never>)).toBe(expected);
++  });
++});
+diff --git a/tests/pool-consistency.test.ts b/tests/pool-consistency.test.ts
+index 184ac9b..c967600 100644
+--- a/tests/pool-consistency.test.ts
++++ b/tests/pool-consistency.test.ts
+@@ -20,7 +20,7 @@ vi.mock("@earendil-works/pi-coding-agent", async (importOriginal) => {
+ });
+ 
+ import { foldLedger, observationPoolTokens, type Entry } from "../src/om/ledger/index.js";
+-import { anyStageDue, dropperNewDataFloor } from "../src/om/consolidation.js";
++import { anyStageDue } from "../src/om/consolidation.js";
+ import { Runtime } from "../src/om/runtime.js";
+ import {
+   clearPendingState,
+@@ -335,66 +335,63 @@ describe("dropper pool pressure", () => {
+   });
+ });
+ 
+-describe("dropper new-data floor (plan-09 §3.3 / plan-11 §4)", () => {
++describe("dropper one-bar gate (plan-09 §3.3 / plan-11 §4)", () => {
+   // Pool is 1,400 tokens; observationsPoolMaxTokens moves the fullness fraction.
+-  function floorRuntime(poolMax: number): Runtime {
++  // One number is both the pressure trigger and the new-data floor, so the old
++  // two-fraction floor is gone: a pool that used to clear the old 0.10 floor
++  // now has to clear the pressure line itself.
++  function barRuntime(poolMax: number, pressure = 0.7): Runtime {
+     return triggerRuntime({
+       reflectAfterTokens: 1,
+       reflectorInputMaxTokens: 1_000_000,
+       observationsPoolMaxTokens: poolMax,
+-      dropperPressureThreshold: 1, // disable pressure to isolate the new-data path
++      dropperPressureThreshold: pressure,
+     });
+   }
+ 
+-  it.each([
+-    ["9% (below the floor)", 15_556, false],
+-    ["10% (at the floor)", 14_000, true],
+-    ["11% (above the floor)", 12_727, true],
+-    ["50% (well above)", 2_800, true],
+-  ])("new data with %s pool fullness → due=%s", (_name, poolMax, expected) => {
++  function dueAt(poolMax: number, pressure?: number): boolean {
+     const entries = asEntries(observationBranch());
+-    const runtime = floorRuntime(poolMax);
++    const runtime = barRuntime(poolMax, pressure);
+     // Silence the reflector so the dropper short-circuit does not fire it.
+     runtime.advanceCursor("reflector", lastId(entries), "skipped");
+     // No dropper cursor → the new-data path uses tokens since last drop coverage.
+-    expect(anyStageDue(entries, runtime, undefined)).toBe(expected);
++    return anyStageDue(entries, runtime, undefined);
++  }
++
++  it.each([
++    ["10% (the old two-fraction floor, below the bar)", 14_000, false],
++    ["50% (well above the old floor, below the bar)", 2_800, false],
++    ["69% (just below the bar)", 2_029, false],
++    ["70% (at the bar)", 2_000, true],
++    ["100% (pool full)", 1_400, true],
++  ])("new data with %s pool fullness → due=%s", (_name, poolMax, expected) => {
++    expect(dueAt(poolMax)).toBe(expected);
++  });
++
++  it("a threshold of 1 holds a half-full pool idle", () => {
++    expect(dueAt(POOL_MAX, 1)).toBe(false);
++  });
++
++  it("a threshold of 1 still runs once the pool is full", () => {
++    expect(dueAt(1_400, 1)).toBe(true);
+   });
+ 
+-  it("a threshold of 1 disables pressure but leaves the new-data path intact", () => {
++  it("the new-data path stops once the dropper cursor has caught up", () => {
+     const entries = asEntries(observationBranch());
+-    const runtime = floorRuntime(POOL_MAX);
++    // Full pool with pressure off → only the new-data path can fire.
++    const runtime = barRuntime(1_400, 1);
+     runtime.advanceCursor("reflector", lastId(entries), "skipped");
+-    expect(anyStageDue(entries, runtime, undefined)).toBe(true);
+     runtime.advanceCursor("dropper", lastId(entries), "skipped");
+     expect(anyStageDue(entries, runtime, undefined)).toBe(false);
+   });
+-});
+ 
+-describe("dropper derived new-data floor (plan-11 §4)", () => {
+-  it.each([
+-    [0.01, 0.02],
+-    [0.2, 0.03],
+-    [0.4, 0.06],
+-    [0.5, 0.075],
+-    [0.7, 0.1],
+-    [1, 0.1],
+-    [Number.NaN, 0.1],
+-  ])("pressure %s → floor %s", (pressure, expected) => {
+-    expect(dropperNewDataFloor(pressure)).toBeCloseTo(expected, 10);
++  it("lowering the pressure lowers the bar, so pruning starts earlier", () => {
++    // 25% fullness: above a bar lowered to 20%.
++    expect(dueAt(5_600, 0.2)).toBe(true);
+   });
+ 
+-  it("a lowered pressure lowers the floor, so new-data pruning can start earlier", () => {
+-    // 5% pool fullness: below the old 0.10 constant floor, above the derived
+-    // floor for pressure 0.2 (0.03). The pressure path (20%) is not reached.
+-    const runtime = triggerRuntime({
+-      reflectAfterTokens: 1,
+-      reflectorInputMaxTokens: 1_000_000,
+-      observationsPoolMaxTokens: 28_000,
+-      dropperPressureThreshold: 0.2,
+-    });
+-    const entries = asEntries(observationBranch());
+-    runtime.advanceCursor("reflector", lastId(entries), "skipped");
+-    expect(anyStageDue(entries, runtime, undefined)).toBe(true);
++  it("leaves the same 25% pool idle at the default 70% bar", () => {
++    expect(dueAt(5_600)).toBe(false);
+   });
+ });
+ 
+diff --git a/tests/session-start-resilience.test.ts b/tests/session-start-resilience.test.ts
+index 1ae9287..21f89f3 100644
+--- a/tests/session-start-resilience.test.ts
++++ b/tests/session-start-resilience.test.ts
+@@ -50,24 +50,22 @@ describe("session_start migration + notice resilience", () => {
+     expect(handler).toMatch(/\}\s*catch\s*\{/);
+   });
+ 
+-  test("ctx access inside the deferred body is disposal-guarded or try/caught", () => {
++  test("ctx access inside the deferred body is null-guarded", () => {
+     const handler = sessionStartHandler();
+-    // Either an explicit liveness check, an async IIFE with try/catch, or a
+-    // `.catch()` on the chain.
+-    const guarded =
+-      /ctx\?\./.test(handler) ||
+-      /\bif\s*\(\s*disposed\b/.test(handler) ||
+-      /try\s*\{/.test(handler) ||
+-      /\.catch\(/.test(handler);
+-    expect(guarded).toBe(true);
++    // The specific guard the handler relies on. A disjunction with /try\s*\{/
++    // could never fail here — test 1 already requires that — so it would pin
++    // nothing.
++    expect(handler, "ctx must be reached through optional chaining").toMatch(/ctx\?\./);
+   });
+ 
+-  test("no bare `void import(...).then(...)` without a catch anywhere in index.ts", () => {
++  test("every deferred dynamic import in index.ts carries a catch", () => {
+     const src = source();
+-    // Find every `void import(` ... capture to the end of its statement chain.
+-    const re = /void\s+import\([^)]*\)/g;
++    // Find every deferred `import(` ... capture the rest of its statement chain.
++    const re = /(void\s+|await\s+)import\([^)]*\)/g;
++    let checked = 0;
+     let m: RegExpExecArray | null;
+     while ((m = re.exec(src)) !== null) {
++      checked++;
+       // Look ahead for the terminating `;` or `);` of the chain.
+       const rest = src.slice(m.index, m.index + 800);
+       const chainEnd = rest.indexOf("\n  });");
+@@ -77,5 +75,11 @@ describe("session_start migration + notice resilience", () => {
+         /\.catch\(/,
+       );
+     }
++    // The pattern drifts whenever the deferred import changes shape; without
++    // this the loop would silently match nothing and pass.
++    expect(
++      checked,
++      "no deferred import matched — the pattern no longer sees index.ts",
++    ).toBeGreaterThan(0);
+   });
+ });
+diff --git a/tests/threshold-knob-warnings.test.ts b/tests/threshold-knob-warnings.test.ts
+new file mode 100644
+index 0000000..a25c815
+--- /dev/null
++++ b/tests/threshold-knob-warnings.test.ts
+@@ -0,0 +1,56 @@
++/**
++ * normalizeThresholdKnobs warnings (plan-11 §2): a threshold key is deleted
++ * rather than rejected, so every silent deletion that changes which shape wins
++ * has to say so out loud at least once per process.
++ *
++ * Fresh module registry per file, so the once-flags are still false when the
++ * first test asserts "warns about nothing".
++ */
++import { describe, it, expect, vi } from "vitest";
++import { normalizeThresholdKnobs } from "../src/core/unified-config.js";
++
++describe("normalizeThresholdKnobs warnings", () => {
++  it("a valid selector with its own value key warns about nothing", () => {
++    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
++    try {
++      const rec: Record<string, unknown> = { compactAfterBy: "percent", compactAfterRatio: 65 };
++      normalizeThresholdKnobs(rec);
++      expect(rec.compactAfterBy).toBe("percent");
++      expect(rec.compactAfterRatio).toBe(65);
++      expect(warn).not.toHaveBeenCalled();
++    } finally {
++      warn.mockRestore();
++    }
++  });
++
++  it("an unrecognized selector is dropped and named in a warning", () => {
++    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
++    try {
++      const rec: Record<string, unknown> = { compactAfterBy: "window", compactAfterRatio: 65 };
++      normalizeThresholdKnobs(rec);
++      expect(rec.compactAfterBy).toBeUndefined();
++      // The value keys take over silently otherwise.
++      expect(warn.mock.calls.flat().join("\n")).toContain("unrecognized compactAfterBy");
++      expect(warn.mock.calls.flat().join("\n")).toContain('"window"');
++    } finally {
++      warn.mockRestore();
++    }
++  });
++
++  it("an explicit preset beside a pinned value key warns that it is ignored", () => {
++    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
++    try {
++      const rec: Record<string, unknown> = {
++        compactAfterBy: "preset",
++        compactAfterTokens: 40_000,
++      };
++      normalizeThresholdKnobs(rec);
++      // The selector is authoritative: shapeThreshold never reads the value.
++      expect(rec.compactAfterBy).toBe("preset");
++      expect(rec.compactAfterTokens).toBe(40_000);
++      expect(warn.mock.calls.flat().join("\n")).toContain("compactAfterBy=preset");
++    } finally {
++      warn.mockRestore();
++    }
++  });
++});
