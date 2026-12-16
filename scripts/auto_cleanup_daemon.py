@@ -198,6 +198,12 @@ def run_cycle() -> None:
                     hold_p.unlink(missing_ok=True)
         except Exception:
             pass
+    # Self-heal cwci/gha-verifier:v1 tag from cwci-keepalive-gha-verifier if untagged externally
+    if subprocess.run(["docker", "image", "inspect", "cwci/gha-verifier:v1"], capture_output=True, timeout=15).returncode != 0:
+        kp = subprocess.run(["docker", "inspect", "cwci-keepalive-gha-verifier", "--format", "{{.Image}}"], capture_output=True, text=True, timeout=15)
+        if kp.returncode == 0 and kp.stdout.strip():
+            subprocess.run(["docker", "tag", kp.stdout.strip(), "cwci/gha-verifier:v1"], capture_output=True, timeout=15)
+
     before_disk = free_gb(DISK_PATH)
     before_root = free_gb("/")
     before_shm = free_gb("/dev/shm")
