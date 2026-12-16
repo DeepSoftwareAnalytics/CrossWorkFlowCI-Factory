@@ -1,0 +1,315 @@
+diff --git a/internal/resources/osz_processing.go b/internal/resources/osz_processing.go
+index 53faed0..1b3229a 100644
+--- a/internal/resources/osz_processing.go
++++ b/internal/resources/osz_processing.go
+@@ -12,6 +12,7 @@ import (
+ )
+ 
+ const noVideoBufferSize = 256 * 1024
++const storyboardExtension = ".osb"
+ 
+ var videoFileExtensions = map[string]struct{}{
+ 	".wmv":  {},
+@@ -33,6 +34,11 @@ func IsVideoFile(name string) bool {
+ 	return ok
+ }
+ 
++func IsStoryboardFile(name string) bool {
++	fileExtension := path.Ext(name)
++	return strings.EqualFold(fileExtension, storyboardExtension)
++}
++
+ func StreamWithoutVideo(ctx context.Context, store storage.Storage, key string) (io.ReadCloser, int64, error) {
+ 	source, size, err := store.ReadStreamAt(ctx, key, "osz")
+ 	if err != nil {
+diff --git a/services/deck/cmd/api/main.go b/services/deck/cmd/api/main.go
+index 8d6d8c0..b10f7cc 100644
+--- a/services/deck/cmd/api/main.go
++++ b/services/deck/cmd/api/main.go
+@@ -59,6 +59,7 @@ func InitializeRoutes(server *server.Server) {
+ 	server.Handle("GET /web/osu-getscores5.php", routes.GetScores5)
+ 	server.Handle("GET /web/osu-getscores6.php", routes.GetScores6)
+ 	server.Handle("GET /web/osu-osz2-bmsubmit-getid.php", routes.BeatmapSubmissionOsz2GetId)
++	server.Handle("POST /web/osu-osz2-bmsubmit-upload.php", routes.BeatmapSubmissionOsz2Upload)
+ 	server.Handle("GET /web/osu-osz2-getscores.php", routes.GetScoresOsz2)
+ 	server.Handle("GET /web/osu-getseasonal.php", routes.SeasonalBackgrounds)
+ 	server.Handle("GET /web/osu-getstatus.php", routes.BeatmapStatus)
+diff --git a/services/deck/internal/bss/beatmap.go b/services/deck/internal/bss/beatmap.go
+index acdfaf6..ea38db7 100644
+--- a/services/deck/internal/bss/beatmap.go
++++ b/services/deck/internal/bss/beatmap.go
+@@ -143,3 +143,13 @@ func (p *PreparedBeatmap) CalculateDifficulty(contents []byte, ppv1 *performance
+ 	p.Target.MaxCombo = int(attributes.MaxCombo)
+ 	return nil
+ }
++
++// BeatmapsHaveSB reports whether any prepared beatmap contains storyboard elements.
++func (submission *SubmissionContext) BeatmapsHaveSB() bool {
++	for _, beatmap := range submission.Beatmaps {
++		if beatmap.Source != nil && beatmap.Source.HasStoryboardElements() {
++			return true
++		}
++	}
++	return false
++}
+diff --git a/services/deck/internal/bss/resources.go b/services/deck/internal/bss/resources.go
+index 6dad39d..689ca07 100644
+--- a/services/deck/internal/bss/resources.go
++++ b/services/deck/internal/bss/resources.go
+@@ -11,6 +11,8 @@ import (
+ 	"strconv"
+ 	"strings"
+ 
++	"github.com/Lekuruu/zipstream"
++	"github.com/osuTitanic/titanic/internal/resources"
+ 	"github.com/osuTitanic/titanic/internal/storage"
+ )
+ 
+@@ -101,6 +103,43 @@ func (submission *SubmissionContext) PutFSFrom(target *zip.Writer, sourceFS fs.F
+ 	})
+ }
+ 
++// CheckFSIncludes checks whether the submission contains a file specified by include.
++func (submission *SubmissionContext) CheckFSIncludes(include func(filename string) bool) (bool, error) {
++	if submission.FS == nil {
++		return false, errors.New("bss: filesystem not set")
++	}
++	if submission.IsCanceled() {
++		return false, submission.Context.Err()
++	}
++	found := false
++
++	err := fs.WalkDir(submission.FS, ".", func(filename string, entry fs.DirEntry, err error) error {
++		if err != nil {
++			return fmt.Errorf("bss: walk package file %q: %w", filename, err)
++		}
++		if filename == "." || entry.IsDir() {
++			return nil
++		}
++
++		if include(filename) {
++			found = true
++			return fs.SkipAll
++		}
++		return nil
++	})
++	return found, err
++}
++
++// CheckFSHasVideo reports whether the submission contains a video.
++func (submission *SubmissionContext) CheckFSHasVideo() (bool, error) {
++	return submission.CheckFSIncludes(resources.IsVideoFile)
++}
++
++// CheckFSHasOsb checks whether the submission contains a storyboard file.
++func (submission *SubmissionContext) CheckFSHasOsb() (bool, error) {
++	return submission.CheckFSIncludes(resources.IsStoryboardFile)
++}
++
+ // PutBeatmap writes a prepared difficulty to an
+ // osz archive without changing its metadata.
+ func (submission *SubmissionContext) PutBeatmap(writer *zip.Writer, beatmapId int, contents []byte) error {
+diff --git a/services/deck/internal/routes/bss_osz2_prepare.go b/services/deck/internal/routes/bss_osz2_prepare.go
+index 71ec385..2147efc 100644
+--- a/services/deck/internal/routes/bss_osz2_prepare.go
++++ b/services/deck/internal/routes/bss_osz2_prepare.go
+@@ -17,11 +17,17 @@ import (
+ 	"github.com/osuTitanic/titanic/services/deck/internal/server"
+ )
+ 
++type Osz2SubmissionType int
++
+ const (
+-	osz2SubmissionFull  = 1
+-	osz2SubmissionPatch = 2
++	osz2SubmissionFull Osz2SubmissionType = iota + 1
++	osz2SubmissionPatch
+ )
+ 
++func (submissionType Osz2SubmissionType) Valid() bool {
++	return submissionType == osz2SubmissionFull || submissionType == osz2SubmissionPatch
++}
++
+ type Osz2GetIdRequest struct {
+ 	SetId        int
+ 	BeatmapIds   []int
+@@ -31,7 +37,7 @@ type Osz2GetIdRequest struct {
+ type Osz2GetIdResult struct {
+ 	SetId          int
+ 	BeatmapIds     []int
+-	SubmissionType int
++	SubmissionType Osz2SubmissionType
+ 	RemainingSlots *int
+ 	Bubbled        bool
+ 	NewBeatmapset  bool
+@@ -57,7 +63,7 @@ func (result Osz2GetIdResult) FormatResponse() string {
+ 		"0", // status / error code (0 = success)
+ 		strconv.Itoa(result.SetId),
+ 		strings.Join(beatmapIds, ","),
+-		strconv.Itoa(result.SubmissionType),
++		strconv.Itoa(int(result.SubmissionType)),
+ 		remainingSlots,
+ 		bubbled,
+ 	}, "\n")
+@@ -246,7 +252,7 @@ func isBubbledBeatmapset(transaction *state.Repositories, beatmapset *schemas.Be
+ 	return isBubbled, nil
+ }
+ 
+-func resolveOsz2SubmissionType(ctx *server.Context, setId int, newBeatmapset bool, clientChecksum string) int {
++func resolveOsz2SubmissionType(ctx *server.Context, setId int, newBeatmapset bool, clientChecksum string) Osz2SubmissionType {
+ 	if newBeatmapset || clientChecksum == "" {
+ 		return osz2SubmissionFull
+ 	}
+diff --git a/services/deck/internal/routes/bss_osz2_upload.go b/services/deck/internal/routes/bss_osz2_upload.go
+new file mode 100644
+index 0000000..46112c2
+--- /dev/null
++++ b/services/deck/internal/routes/bss_osz2_upload.go
+@@ -0,0 +1,147 @@
++package routes
++
++import (
++	"errors"
++	"fmt"
++	"mime/multipart"
++	"net/http"
++	"strings"
++
++	"github.com/osuTitanic/titanic/services/deck/internal/bss"
++	"github.com/osuTitanic/titanic/services/deck/internal/server"
++)
++
++type Osz2UploadRequest struct {
++	Username       string
++	Password       string
++	SetId          int
++	SubmissionType Osz2SubmissionType
++	Osz2Checksum   string
++
++	File       multipart.File
++	FileHeader *multipart.FileHeader
++	Form       *multipart.Form
++}
++
++func (request *Osz2UploadRequest) Size() int64 {
++	if request.FileHeader == nil {
++		return -1
++	}
++	return request.FileHeader.Size
++}
++
++func (request *Osz2UploadRequest) Close() {
++	if request == nil {
++		return
++	}
++	if request.File != nil {
++		request.File.Close()
++		request.File = nil
++	}
++	if request.Form != nil {
++		request.Form.RemoveAll()
++		request.Form = nil
++	}
++}
++
++func NewOsz2UploadRequest(ctx *server.Context) (request *Osz2UploadRequest, err error) {
++	err = ctx.EnsureMultipartForm(
++		bss.MaxPackageFileSize,
++		1<<20, // 1 MiB in-memory (larger file parts -> temporary storage)
++	)
++	if err != nil {
++		if sizeError, ok := errors.AsType[*http.MaxBytesError](err); ok {
++			return nil, fmt.Errorf("%w: multipart body exceeds %d bytes", bss.ErrOsz2TooLarge, sizeError.Limit)
++		}
++		return nil, fmt.Errorf("parse multipart form: %w", err)
++	}
++	request = &Osz2UploadRequest{Form: ctx.Request.MultipartForm}
++
++	defer func(r *Osz2UploadRequest) {
++		// Close only if there was an error
++		// We want to keep the file stream open for the submission
++		if err != nil {
++			r.Close()
++		}
++	}(request)
++
++	request.Username = strings.TrimSpace(ctx.FormValue("u"))
++	request.Password = strings.TrimSpace(ctx.FormValue("h"))
++	request.Osz2Checksum = strings.TrimSpace(ctx.FormValue("z"))
++
++	request.SetId, err = ctx.FormValueInt("s")
++	if err != nil {
++		return nil, fmt.Errorf("parse beatmapset ID: %w", err)
++	}
++	if request.SetId <= 0 {
++		return nil, fmt.Errorf("invalid beatmapset ID %d", request.SetId)
++	}
++
++	request.SubmissionType, err = ctx.FormValueEnum[Osz2SubmissionType]("t")
++	if err != nil {
++		return nil, fmt.Errorf("parse submission type: %w", err)
++	}
++
++	request.File, request.FileHeader, err = ctx.Request.FormFile("0")
++	if err != nil {
++		return nil, fmt.Errorf("open osz2 upload: %w", err)
++	}
++	if request.Size() > bss.MaxPackageFileSize {
++		return nil, fmt.Errorf("%w: osz2 upload is %d bytes", bss.ErrOsz2TooLarge, request.Size())
++	}
++	if request.Size() <= 0 {
++		return nil, fmt.Errorf("invalid osz2 upload size %d", request.Size())
++	}
++	return request, nil
++}
++
++// /web/osu-osz2-bmsubmit-upload.php -> Applies a full osz2 package or patch
++// and updates the canonical beatmap resources and metadata.
++func BeatmapSubmissionOsz2Upload(ctx *server.Context) {
++	request, err := NewOsz2UploadRequest(ctx)
++	if errors.Is(err, bss.ErrOsz2TooLarge) {
++		renderBssError(ctx, err)
++		return
++	}
++	if err != nil {
++		renderBssError(ctx, fmt.Errorf("%w: %v", bss.ErrInvalidSubmissionRequest, err))
++		return
++	}
++	defer request.Close()
++
++	user, err := ctx.AuthenticateUser(
++		request.Username,
++		request.Password,
++		false, // doesn't have to be connected to bancho
++	)
++	if errors.Is(err, server.ErrUserNotFound) || errors.Is(err, server.ErrInvalidPassword) {
++		renderBssError(ctx, bss.ErrAuthenticationFailed)
++		return
++	}
++	if err != nil {
++		renderBssError(ctx, fmt.Errorf("authenticate user: %w", err))
++		return
++	}
++
++	userPermissions, err := ctx.State.Permissions.Resolve(user.Id)
++	if err != nil {
++		renderBssError(ctx, fmt.Errorf("resolve permissions for user %d: %w", user.Id, err))
++		return
++	}
++
++	submission := bss.NewSubmissionContext(ctx.Context())
++	submission.User = user
++
++	// Check if user is allowed to upload any beatmaps
++	if err := submission.CheckSubmissionEligibility(
++		ctx.State.Config.BeatmapSubmissionEnabled,
++		userPermissions,
++	); err != nil {
++		renderBssError(ctx, err)
++		return
++	}
++
++	// TODO: Submission implementation
++
++	ctx.RenderText(http.StatusOK, "0")
++}
