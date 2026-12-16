@@ -1,0 +1,178 @@
+diff --git a/packages/differs.core/src/walker.ts b/packages/differs.core/src/walker.ts
+index 0fc5e0d..a35a544 100644
+--- a/packages/differs.core/src/walker.ts
++++ b/packages/differs.core/src/walker.ts
+@@ -1377,6 +1377,7 @@ function compareOneOf(
+   // Both have oneOf - compare options
+   if (oldOneOf !== undefined && newOneOf !== undefined) {
+     const matched = matchCompositionOptions(oldOneOf, newOneOf);
++    const disjointByConst = hasDisjointConstBranches(oldOneOf, newOneOf, matched);
+ 
+     // Report removed options
+     for (const idx of matched.removed) {
+@@ -1406,13 +1407,86 @@ function compareOneOf(
+         joinPath(path, 'oneOf', String(newIdx)),
+         depth + 1
+       );
+-      changes.push(...uncertainPropertyAdditions(nestedChanges));
++      changes.push(
++        ...(disjointByConst
++          ? nestedChanges.map((change) =>
++              change.propertyAddition
++                ? {
++                    ...change,
++                    propertyAddition: { ...change.propertyAddition, disjointOneOf: true },
++                  }
++                : change
++            )
++          : uncertainPropertyAdditions(nestedChanges))
++      );
+     }
+   }
+ 
+   return changes;
+ }
+ 
++/**
++ * A candidate object with a required, unique const tag cannot overlap another
++ * candidate branch. Matching consts on every old branch also rule out overlap
++ * with an old sibling, even if the old tag was optional.
++ */
++function hasDisjointConstBranches(
++  oldOptions: ResolvedSchema[],
++  newOptions: ResolvedSchema[],
++  matched: { matched: Array<[number, number]>; removed: number[]; added: number[] }
++): boolean {
++  if (
++    newOptions.length < 2 ||
++    oldOptions.length !== newOptions.length ||
++    matched.matched.length !== newOptions.length ||
++    matched.removed.length > 0 ||
++    matched.added.length > 0
++  )
++    return false;
++
++  const first = newOptions[0];
++  if (!isSchemaObject(first) || !isSchemaObject(first.properties)) return false;
++
++  return Object.keys(first.properties).some((tagName) => {
++    const seen = new Set<string>();
++    return matched.matched.every(([oldIdx, newIdx]) => {
++      const oldBranch = oldOptions[oldIdx];
++      const newBranch = newOptions[newIdx];
++      if (
++        !isSchemaObject(oldBranch) ||
++        !isSchemaObject(newBranch) ||
++        newBranch.type !== 'object' ||
++        newBranch.nullable === true ||
++        Object.hasOwn(oldBranch, '$ref') ||
++        Object.hasOwn(newBranch, '$ref') ||
++        Object.hasOwn(oldBranch, '$schema') ||
++        Object.hasOwn(newBranch, '$schema') ||
++        !Array.isArray(newBranch.required) ||
++        !newBranch.required.includes(tagName)
++      )
++        return false;
++
++      const oldTag = oldBranch.properties?.[tagName];
++      const newTag = newBranch.properties?.[tagName];
++      if (
++        !isSchemaObject(oldTag) ||
++        !isSchemaObject(newTag) ||
++        Object.hasOwn(oldTag, '$ref') ||
++        Object.hasOwn(newTag, '$ref') ||
++        Object.hasOwn(oldTag, '$schema') ||
++        Object.hasOwn(newTag, '$schema') ||
++        typeof oldTag.const !== 'string' ||
++        oldTag.const !== newTag.const ||
++        seen.has(oldTag.const)
++      )
++        return false;
++
++      seen.add(oldTag.const);
++      return true;
++    });
++  });
++}
++
+ /**
+  * Compare allOf composition (member additions are breaking, removals are non-breaking)
+  */
+diff --git a/packages/differs.openapi/src/differ.ts b/packages/differs.openapi/src/differ.ts
+index 0495f25..1e31b7a 100644
+--- a/packages/differs.openapi/src/differ.ts
++++ b/packages/differs.openapi/src/differ.ts
+@@ -42,6 +42,9 @@ export function diffOpenApiObjects(
+   const supportedDocumentDialects = [oldSpec, newSpec].every(
+     (spec) => !Object.hasOwn(spec, 'jsonSchemaDialect') || supportedDialect(spec.jsonSchemaDialect)
+   );
++  const bothOpenApi31 = [oldSpec, newSpec].every(
++    (spec) => typeof spec.openapi === 'string' && spec.openapi.startsWith('3.1.')
++  );
+   return assembleResult(rawChanges, newSpec, {
+     classifyFn: (change, schema) =>
+       classifyOpenApiChange(
+@@ -49,7 +52,8 @@ export function diffOpenApiObjects(
+         schema,
+         oldUsesNullable,
+         newUsesNullable,
+-        supportedDocumentDialects
++        supportedDocumentDialects,
++        bothOpenApi31
+       ),
+   });
+ }
+@@ -59,7 +63,8 @@ function classifyOpenApiChange(
+   newSpec: unknown,
+   oldUsesNullable: boolean,
+   newUsesNullable: boolean,
+-  supportedDocumentDialects: boolean
++  supportedDocumentDialects: boolean,
++  bothOpenApi31: boolean
+ ): ChangeSeverity {
+   if (change.enumConstraintEquivalent) return 'non-breaking';
+ 
+@@ -105,7 +110,8 @@ function classifyOpenApiChange(
+         change,
+         oldUsesNullable,
+         newUsesNullable,
+-        supportedDocumentDialects
++        supportedDocumentDialects,
++        bothOpenApi31
+       );
+     return classifyPropertyAdded(change, newSpec);
+   }
+diff --git a/packages/differs.openapi/src/property-addition.ts b/packages/differs.openapi/src/property-addition.ts
+index c42ffcc..c755a0e 100644
+--- a/packages/differs.openapi/src/property-addition.ts
++++ b/packages/differs.openapi/src/property-addition.ts
+@@ -58,12 +58,15 @@ export function classifyPropertyAddition(
+   change: RawChange,
+   oldUsesNullable: boolean,
+   newUsesNullable: boolean,
+-  supportedDocumentDialects = true
++  supportedDocumentDialects = true,
++  bothOpenApi31 = true
+ ): ChangeSeverity {
+   const context = change.propertyAddition;
+   if (!context || !change.schemaDirection) return 'breaking';
+   // Equal nested schemas need not have equal semantics across dialect changes.
+   if (!supportedDocumentDialects || oldUsesNullable !== newUsesNullable) return 'breaking';
++  // The oneOf proof relies on JSON Schema `const`, defined for OpenAPI 3.1.
++  if (context.disjointOneOf && !bothOpenApi31) return 'breaking';
+   if (context.schemaDialects?.some((dialect) => oldUsesNullable || !supportedDialect(dialect)))
+     return 'breaking';
+   const { name, oldParent, newParent } = context;
+diff --git a/packages/types/governance.ts b/packages/types/governance.ts
+index fc8e69a..99ec767 100644
+--- a/packages/types/governance.ts
++++ b/packages/types/governance.ts
+@@ -281,6 +281,8 @@ export interface RawChange {
+     newParent: Record<string, unknown>;
+     /** Ancestor evaluation/composition prevents a local compatibility proof. */
+     uncertain?: boolean;
++    /** A surrounding oneOf has required, distinct const tags on matched branches. */
++    disjointOneOf?: boolean;
+     /** Explicit dialect declarations on enclosing old/new schemas. */
+     schemaDialects?: unknown[];
+   };
