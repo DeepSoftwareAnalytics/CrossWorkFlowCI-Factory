@@ -1,0 +1,229 @@
+diff --git a/src/app/message_opening.rs b/src/app/message_opening.rs
+index 73ca83f..c615915 100644
+--- a/src/app/message_opening.rs
++++ b/src/app/message_opening.rs
+@@ -86,7 +86,7 @@ impl App<'_> {
+         }
+     }
+ 
+-    fn launch_url(&mut self, url: &str) {
++    pub(crate) fn launch_url(&mut self, url: &str) {
+         let plan = crate::url::url_launch_plan(url);
+         if self.url_opener.open(&plan).is_err() {
+             self.unavailable("Could not open URL");
+diff --git a/src/app/mouse_input.rs b/src/app/mouse_input.rs
+index 5d1549f..6452c0b 100644
+--- a/src/app/mouse_input.rs
++++ b/src/app/mouse_input.rs
+@@ -18,6 +18,7 @@ pub(crate) struct MouseHitMap {
+     pub(crate) message_list: Option<Rect>,
+     pub(crate) picker: Option<PickerHit>,
+     pub(crate) messages: Vec<MessageHit>,
++    pub(crate) urls: Vec<UrlHit>,
+     /// Remaining rows before the oldest message reaches the top, if measured.
+     pub(crate) scroll_up_remaining: Option<usize>,
+ }
+@@ -27,6 +28,12 @@ pub(crate) struct MessageHit {
+     pub(crate) id: wr::MessageId,
+ }
+ 
++pub(crate) struct UrlHit {
++    pub(crate) area: Rect,
++    pub(crate) id: wr::MessageId,
++    pub(crate) url: String,
++}
++
+ #[derive(Clone, Copy, PartialEq, Eq)]
+ pub(crate) enum PickerKind {
+     Share,
+@@ -131,11 +138,22 @@ impl App<'_> {
+                     .map(|hit| hit.id.clone())
+                     .filter(|id| self.messages.contains_key(id))
+                 {
+-                    self.message_list_state.set_selected_message(id);
++                    self.message_list_state.set_selected_message(id.clone());
+                     self.focus_pane = FocusPane::Conversation;
+                     if self.conversation_mode == ConversationMode::ComposerEditing {
+                         self.conversation_mode = ConversationMode::MessageNavigation;
+                     }
++                    if !self.selected_message_is_deleted() {
++                        if let Some(url) = self
++                            .mouse_hit_map
++                            .urls
++                            .iter()
++                            .find(|hit| hit.id == id && hit.area.contains(point))
++                            .map(|hit| hit.url.clone())
++                        {
++                            self.launch_url(&url);
++                        }
++                    }
+                 }
+             }
+             _ => {} // Terminal-dependent Shift+drag remains native selection.
+diff --git a/src/ui/message_list.rs b/src/ui/message_list.rs
+index d001e2b..e508f89 100644
+--- a/src/ui/message_list.rs
++++ b/src/ui/message_list.rs
+@@ -4,7 +4,7 @@ use chrono::{DateTime, Datelike, Local};
+ use ratatui::{
+     Frame,
+     buffer::Buffer,
+-    layout::{Constraint, Layout, Rect},
++    layout::{Alignment, Constraint, Layout, Rect},
+     style::{Color, Style, Stylize},
+     text::Line,
+     widgets::{Paragraph, Widget},
+@@ -606,6 +606,52 @@ mod layout_contract_tests {
+ 
+ pub use message_layout_integration::message_height;
+ 
++/// Probe the exact wrapped/bidi paragraph into an offscreen buffer. Marking one
++/// source URL as a mention changes only style, not the rendered cell positions.
++/// The actual message is rendered unchanged; the probe's blue cells become hits.
++pub(super) fn record_url_hits(
++    app: &mut App,
++    id: &wr::MessageId,
++    body: &str,
++    status: Option<StatusLabel>,
++    area: Rect,
++    alignment: Alignment,
++) {
++    if area.is_empty() || matches!(status, Some(StatusLabel::Deleted)) {
++        return;
++    }
++    let mut search_from = 0;
++    for url in crate::url::extract_openable_urls(body) {
++        let Some(offset) = body[search_from..].find(&url) else {
++            continue;
++        };
++        let start = search_from + offset;
++        search_from = start + url.len();
++        let mut probe = Buffer::empty(Rect::new(0, 0, area.width, area.height));
++        Paragraph::new(inline_content_lines(
++            body,
++            &[start..search_from],
++            status,
++            area.width as usize,
++        ))
++        .alignment(alignment)
++        .render(Rect::new(0, 0, area.width, area.height), &mut probe);
++        for y in 0..area.height {
++            for x in 0..area.width {
++                if probe[(x, y)].fg == Color::Blue {
++                    app.mouse_hit_map
++                        .urls
++                        .push(crate::app::mouse_input::UrlHit {
++                            area: Rect::new(area.x + x, area.y + y, 1, 1),
++                            id: id.clone(),
++                            url: url.clone(),
++                        });
++                }
++            }
++        }
++    }
++}
++
+ fn spacing_after_message(
+     index: usize,
+     author_groups: &[AuthorGroupContext],
+@@ -763,6 +809,7 @@ fn render_message(
+                 })
+                 .alignment(alignment)
+                 .render(content_area, buf);
++            record_url_hits(app, &message.info.id, text, status, content_area, alignment);
+         }
+         wr::MessageContent::File(data) => {
+             render_file(
+diff --git a/src/ui/message_media.rs b/src/ui/message_media.rs
+index 5dfbe0f..a7842bd 100644
+--- a/src/ui/message_media.rs
++++ b/src/ui/message_media.rs
+@@ -197,6 +197,16 @@ pub fn render_file(
+             text_mode,
+         ))
+         .render(caption_area, buf);
++        if let Some(caption) = data.caption.as_deref() {
++            super::record_url_hits(
++                app,
++                message_id,
++                caption,
++                status,
++                caption_area,
++                Alignment::Left,
++            );
++        }
+     }
+ }
+ 
+diff --git a/src/ui/message_viewport.rs b/src/ui/message_viewport.rs
+index 40cfdeb..45c40cf 100644
+--- a/src/ui/message_viewport.rs
++++ b/src/ui/message_viewport.rs
+@@ -95,6 +95,7 @@ pub(super) fn render(
+             }
+             let too_low = top < list_area.top() as isize;
+             let too_high = bottom > list_area.bottom() as isize;
++            let url_start = app.mouse_hit_map.urls.len();
+ 
+             if too_low || too_high {
+                 let item_area = Rect::new(0, 0, width as u16, height as u16);
+@@ -220,6 +221,29 @@ pub(super) fn render(
+                     text_mode,
+                 );
+             }
++            if too_low || too_high {
++                // The clipped renderer painted into an origin-zero buffer.
++                // Retain only cells copied to this message's visible viewport.
++                let mut new_hits = app.mouse_hit_map.urls.split_off(url_start);
++                for hit in &mut new_hits {
++                    let screen_y = top + hit.area.y as isize;
++                    if let Ok(screen_y) = u16::try_from(screen_y) {
++                        hit.area.x = hit.area.x.saturating_add(list_area.left());
++                        hit.area.y = screen_y;
++                    } else {
++                        hit.area.width = 0;
++                    }
++                }
++                app.mouse_hit_map
++                    .urls
++                    .extend(new_hits.into_iter().filter(|hit| {
++                        hit.area.width != 0
++                            && hit.area.y >= visible_top
++                            && hit.area.y < visible_bottom
++                            && hit.area.x >= list_area.left()
++                            && hit.area.x < list_area.right()
++                    }));
++            }
+         }
+ 
+         y -= height
+diff --git a/tests/mouse_navigation.rs b/tests/mouse_navigation.rs
+index 8893593..a97b866 100644
+--- a/tests/mouse_navigation.rs
++++ b/tests/mouse_navigation.rs
+@@ -87,11 +87,14 @@ fn clicking_only_a_painted_url_opens_the_clicked_message_not_the_previous_select
+     let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
+     draw(&mut app, &mut terminal);
+ 
++    let conversation =
++        ui::navigation_areas(terminal.backend().buffer().area, app.pane_visibility).conversation;
+     let painted = |needle: &str, terminal: &Terminal<TestBackend>| {
+         let buffer = terminal.backend().buffer();
+-        (0..buffer.area.height)
++        (conversation.top()..conversation.bottom())
+             .flat_map(|y| {
+-                (0..buffer.area.width.saturating_sub(needle.len() as u16)).map(move |x| (x, y))
++                (conversation.left()..conversation.right().saturating_sub(needle.len() as u16))
++                    .map(move |x| (x, y))
+             })
+             .find(|&(x, y)| {
+                 (0..needle.len())
+@@ -99,7 +102,7 @@ fn clicking_only_a_painted_url_opens_the_clicked_message_not_the_previous_select
+                     .collect::<String>()
+                     == needle
+             })
+-            .expect("action target must be actually painted")
++            .expect("action target must be painted in the conversation pane")
+     };
+     let plain = painted("plain", &terminal);
+     app.on_terminal_event(mouse(
