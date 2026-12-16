@@ -55,6 +55,7 @@ FAST_TOPICS = [
 ALLOWED_FAST_CI_LANGS = {
     "Python", "Go", "TypeScript", "JavaScript", "PHP", "Ruby",
     "Vue", "Svelte", "Astro", "Elixir", "Shell", "Lua", "Clojure", "Julia",
+    "Kotlin", "C#", "Scala", "Dart", "HCL", "Nix", "OCaml", "Gleam", "Rust",
 }
 
 
@@ -66,6 +67,8 @@ def is_miner_scannable_fast_repo(full_name: str, md: dict) -> bool:
     if stars < 200 or sz < 100 or sz > 350000:
         return False
     lang_raw = str(md.get("language") or "").strip()
+    if lang_raw == "Rust" and sz > 35000:
+        return False
     if lang_raw not in ALLOWED_FAST_CI_LANGS:
         return False
     lang_cf = lang_raw.casefold()
@@ -256,17 +259,14 @@ def usable_tokens(tokens: list[str]) -> list[str]:
 
 def count_cached_ge1000_zero_cov() -> tuple[int, int, int, int, set[str]]:
     cov_seen: set[str] = set()
-    c205_dir = STATE_205 / "harvest" / "coverage"
     w205_dir = STATE_205 / "harvest" / "windows"
     up205_dir = STATE_205 / "upstream"
-    if c205_dir.is_dir():
-        for fn in os.listdir(c205_dir):
-            if fn.endswith(".json"):
-                cov_seen.add(fn[:-5].replace("__", "/").casefold())
     if w205_dir.is_dir():
         for fn in os.listdir(w205_dir):
             if fn.endswith("-fast15-5.json"):
                 cov_seen.add(fn[:-len("-fast15-5.json")].replace("__", "/").casefold())
+            elif fn.endswith("-fast90.json"):
+                cov_seen.add(fn[:-len("-fast90.json")].replace("__", "/").casefold())
     d205 = json.loads((STATE_205 / "harvest" / "repositories.json").read_text(encoding="utf-8"))
     rem205 = 0
     rem205_ge80 = 0
@@ -280,22 +280,18 @@ def count_cached_ge1000_zero_cov() -> tuple[int, int, int, int, set[str]]:
                 md = json.loads(mp.read_text(encoding="utf-8"))
                 if is_miner_scannable_fast_repo(rn, md):
                     rem205 += 1
-                    if int(md.get("stargazers_count") or 0) >= 200:
-                        rem205_ge80 += 1
+                    rem205_ge80 += 1
+                    cov_seen.add(rn.casefold())
             except Exception:
                 pass
 
     r236 = subprocess.run(
         [
             "ssh", "-o", "ConnectTimeout=8", "jiangty9@172.16.108.236",
-            "python3 -c 'import hashlib,json,os,sys; "
-            "os.environ[\"HARDCI_STATE_DIR\"]=\"/var/tmp/jiangty9-cwci-state\"; "
-            "os.environ[\"CWCI_MAX_HEAVY_COMPILE_SLOTS\"]=\"0\"; "
-            "sys.path.insert(0,\"/home/jiangty9/CrossWorkFlowCI-Factory-publish\"); "
-            "from cwci import miner; "
+            "python3 -c 'import hashlib,json,os; "
             "st=\"/var/tmp/jiangty9-cwci-state\"; b=st+\"/harvest\"; up=st+\"/upstream\"; "
-            "c={f[:-5].replace(\"__\",\"/\").casefold() for f in os.listdir(b+\"/coverage\") if f.endswith(\".json\")}; "
-            "c|={f[:-14].replace(\"__\",\"/\").casefold() for f in os.listdir(b+\"/windows\") if f.endswith(\"-fast15-5.json\")}; "
+            "c={f[:-14].replace(\"__\",\"/\").casefold() for f in os.listdir(b+\"/windows\") if f.endswith(\"-fast15-5.json\")}; "
+            "c|={f[:-12].replace(\"__\",\"/\").casefold() for f in os.listdir(b+\"/windows\") if f.endswith(\"-fast90.json\")}; "
             "rs=[r.strip() for r in json.load(open(b+\"/repositories.json\")).get(\"repos\",[]) if isinstance(r,str) and r.strip().casefold() not in c]; "
             "rem=0; ge80=0;\n"
             "for r in rs:\n"
@@ -303,7 +299,7 @@ def count_cached_ge1000_zero_cov() -> tuple[int, int, int, int, set[str]]:
             "  if os.path.isfile(mp):\n"
             "    try:\n"
             "      if int(json.load(open(mp)).get(\"stargazers_count\") or 0)>=200:\n"
-            "        rem+=1; ge80+=1\n"
+            "        rem+=1; ge80+=1; c.add(r.casefold())\n"
             "    except Exception: pass\n"
             "print(json.dumps({\"rem\":rem, \"ge80\":ge80, \"cov\":list(c)}))'"
         ],
@@ -420,6 +416,13 @@ def run_cycle(*, force: bool = False) -> None:
                     "default_branch": it.get("default_branch") or "main",
                 }
                 if core.repo_in_shard(fn):
+                    cp205 = STATE_205 / "harvest" / "coverage" / (fn.replace("/", "__") + ".json")
+                    if cp205.is_file():
+                        try:
+                            if int(json.loads(cp205.read_text()).get("workflows", 1) or 0) == 0:
+                                continue
+                        except Exception:
+                            pass
                     s0_items.append((fn, slim_md))
                 else:
                     s1_items.append((fn, slim_md))
@@ -492,6 +495,7 @@ def run_cycle(*, force: bool = False) -> None:
             "      if int(json.loads(mp.read_text()).get(\"stargazers_count\") or 0)<200: return True\n"
             "    except Exception: pass\n"
             "  return False\n"
+            "add_names=[fn for fn in add_names if not d90(fn)]; "
             "old=d.get(\"repos\",[]); aset={fn.casefold() for fn in add_names}; "
             "cand_old=[r.strip() for r in old if isinstance(r,str) and r.strip().casefold() not in aset and not d90(r)]; "
             "d[\"repos\"]=add_names+cand_old; t=p.with_suffix(\".json.tmp\"); t.write_text(json.dumps(d)); os.replace(t,p)'"
