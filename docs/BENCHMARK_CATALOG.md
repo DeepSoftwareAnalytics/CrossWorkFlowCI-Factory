@@ -5,7 +5,7 @@
 
 ---
 
-## 高难纯 Linux CI/CD 题目清单（162 题 / 126 仓库 · 多容器 / 级联多提交 / 多 Workflow 回归）
+## 高难纯 Linux CI/CD 题目清单（163 题 / 127 仓库 · 多容器 / 级联多提交 / 多 Workflow 回归）
 
 | # | Task Slug | 仓库 & 架构拓扑 | 失败 → 修复范围 | GitHub Actions 失败 Run & Compare | QA (`nop`/`oracle`/`developer`) |
 |---|---|---|---|---|---|
@@ -170,4 +170,5 @@
 | 159 | `yyjeqhc-webcodex-77a44e6d-1a3141b6-885bffa3a7-gha` | `yyjeqhc/webcodex`<br>Runner.Client (Separate-Verifier) | **4 commits / 15 files / 274L**（`streak=2`） | [Fail Run](https://github.com/yyjeqhc/webcodex/actions/runs/35194958654) · [Compare](https://github.com/yyjeqhc/webcodex/compare/77a44e6ddc1e...1a3141b68208) | `0.0` / `1.0` / `1.0` |
 | 160 | `yyjeqhc-webcodex-aa697a46-fbb83ca9-3803c49b58-gha` | `yyjeqhc/webcodex`<br>Runner.Client (Separate-Verifier) | **2 commits / 16 files / 257L**（`streak=2`） | [Fail Run](https://github.com/yyjeqhc/webcodex/actions/runs/35615995721) · [Compare](https://github.com/yyjeqhc/webcodex/compare/aa697a46f876...fbb83ca9610b) | `0.0` / `1.0` / `1.0` |
 | 161 | `zellij-org-zellij-033e6bc7-cb27407e-53e88cf680-gha` | `zellij-org/zellij`<br>Runner.Client (Separate-Verifier) + 2 Jobs | **9 files / 63L** | [Fail Run](https://github.com/zellij-org/zellij/actions/runs/38236121662) · [Compare](https://github.com/zellij-org/zellij/compare/033e6bc783c3...cb27407e44a3) | `0.0` / `1.0` / `1.0` |
-| 162 | `zxcalc-pyzx-db4d2723-890cf320-5ad49d1910-gha` | `zxcalc/pyzx`<br>Runner.Client (Separate-Verifier) | **7 files / 67L** | [Fail Run](https://github.com/zxcalc/pyzx/actions/runs/36720543282) · [Compare](https://github.com/zxcalc/pyzx/compare/db4d2723655e...890cf320dc78) | `0.0` / `1.0` / `1.0` |
+| 162 | `zilliztech-woodpecker-8994d786-7859b6cd-a94f46398d-gha` | `zilliztech/woodpecker`<br>Runner.Client (Separate-Verifier) | **13 files / 214L** | [Fail Run](https://github.com/zilliztech/woodpecker/actions/runs/44474831451) · [Compare](https://github.com/zilliztech/woodpecker/compare/8994d786a98f...7859b6cd89f5) | `0.0` / `1.0` / `1.0` |
+| 163 | `zxcalc-pyzx-db4d2723-890cf320-5ad49d1910-gha` | `zxcalc/pyzx`<br>Runner.Client (Separate-Verifier) | **7 files / 67L** | [Fail Run](https://github.com/zxcalc/pyzx/actions/runs/36720543282) · [Compare](https://github.com/zxcalc/pyzx/compare/db4d2723655e...890cf320dc78) | `0.0` / `1.0` / `1.0` |

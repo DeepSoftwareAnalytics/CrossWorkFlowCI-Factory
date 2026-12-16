@@ -1,0 +1,777 @@
+diff --git a/common/fileutil/directory.go b/common/fileutil/directory.go
+new file mode 100644
+index 0000000..4f9807d
+--- /dev/null
++++ b/common/fileutil/directory.go
+@@ -0,0 +1,83 @@
++// Copyright (C) 2025 Zilliz. All rights reserved.
++//
++// This file is part of the Woodpecker project.
++//
++// Woodpecker is dual-licensed under the GNU Affero General Public License v3.0
++// (AGPLv3) and the Server Side Public License v1 (SSPLv1). You may use this
++// file under either license, at your option.
++//
++// AGPLv3 License: https://www.gnu.org/licenses/agpl-3.0.html
++// SSPLv1 License: https://www.mongodb.com/licensing/server-side-public-license
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under these licenses is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the license texts for specific language governing permissions and
++// limitations under the licenses.
++
++package fileutil
++
++import (
++	"fmt"
++	"os"
++	"path/filepath"
++)
++
++// SyncDir persists a directory's entries, including newly created or renamed files.
++// Syncing a file does not provide this guarantee for its name in the parent.
++func SyncDir(path string) error {
++	dir, err := os.Open(path)
++	if err != nil {
++		return fmt.Errorf("open directory %s: %w", path, err)
++	}
++	info, err := dir.Stat()
++	if err != nil {
++		_ = dir.Close()
++		return fmt.Errorf("stat directory %s: %w", path, err)
++	}
++	if !info.IsDir() {
++		_ = dir.Close()
++		return fmt.Errorf("%s is not a directory", path)
++	}
++	syncErr := dir.Sync()
++	closeErr := dir.Close()
++	if syncErr != nil {
++		return fmt.Errorf("sync directory %s: %w", path, syncErr)
++	}
++	if closeErr != nil {
++		return fmt.Errorf("close directory %s: %w", path, closeErr)
++	}
++	return nil
++}
++
++// MkdirAllSync creates and durably publishes the complete directory path. Use it
++// when later file fsyncs must remain reachable after a host crash. New files still
++// require syncing their containing directory after creation.
++//
++// Existing ancestors are also synced: they may have been created by a reader,
++// another process, or a previous attempt that failed during directory sync. Mere
++// existence is not proof of durability. This barrier belongs at directory setup,
++// not in per-entry flushes or every repeated Fence.
++func MkdirAllSync(path string, perm os.FileMode) error {
++	return mkdirAllSync(path, perm, SyncDir)
++}
++
++func mkdirAllSync(path string, perm os.FileMode, syncDir func(string) error) error {
++	if err := os.MkdirAll(path, perm); err != nil {
++		return err
++	}
++	dir, err := filepath.Abs(path)
++	if err != nil {
++		return fmt.Errorf("resolve directory %s: %w", path, err)
++	}
++	for {
++		if err := syncDir(dir); err != nil {
++			return err
++		}
++		parent := filepath.Dir(dir)
++		if parent == dir {
++			return nil
++		}
++		dir = parent
++	}
++}
+diff --git a/common/fileutil/directory_test.go b/common/fileutil/directory_test.go
+new file mode 100644
+index 0000000..86a8288
+--- /dev/null
++++ b/common/fileutil/directory_test.go
+@@ -0,0 +1,98 @@
++// Copyright (C) 2025 Zilliz. All rights reserved.
++//
++// This file is part of the Woodpecker project.
++//
++// Woodpecker is dual-licensed under the GNU Affero General Public License v3.0
++// (AGPLv3) and the Server Side Public License v1 (SSPLv1). You may use this
++// file under either license, at your option.
++//
++// AGPLv3 License: https://www.gnu.org/licenses/agpl-3.0.html
++// SSPLv1 License: https://www.mongodb.com/licensing/server-side-public-license
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under these licenses is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the license texts for specific language governing permissions and
++// limitations under the licenses.
++
++package fileutil
++
++import (
++	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
++	"sync"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestMkdirAllSyncRepairsExistingPathAfterFailedSync(t *testing.T) {
++	root := t.TempDir()
++	dir := filepath.Join(root, "instance", "log", "segment")
++	injected := errors.New("parent fsync failed")
++	err := mkdirAllSync(dir, 0o755, func(path string) error {
++		if path == filepath.Join(root, "instance") {
++			return injected
++		}
++		return SyncDir(path)
++	})
++	require.ErrorIs(t, err, injected)
++	require.DirExists(t, dir, "MkdirAll can succeed before directory sync fails")
++
++	// Retry must publish ancestors even though all directories now exist. This
++	// also covers a path initially created by a reader or another process.
++	var synced []string
++	require.NoError(t, mkdirAllSync(dir, 0o755, func(path string) error {
++		synced = append(synced, path)
++		return SyncDir(path)
++	}))
++	require.Equal(t, dir, synced[0])
++	require.Contains(t, synced, filepath.Join(root, "instance", "log"))
++	require.Contains(t, synced, filepath.Join(root, "instance"))
++	require.Contains(t, synced, root)
++}
++
++func TestMkdirAllSyncConcurrentSharedParents(t *testing.T) {
++	root := t.TempDir()
++	var wg sync.WaitGroup
++	errors := make(chan error, 8)
++	for i := range 8 {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			errors <- MkdirAllSync(filepath.Join(root, "instance", "log", fmt.Sprint(i%2)), 0o755)
++		}()
++	}
++	wg.Wait()
++	close(errors)
++	for err := range errors {
++		require.NoError(t, err)
++	}
++	for i := range 2 {
++		require.DirExists(t, filepath.Join(root, "instance", "log", fmt.Sprint(i)))
++	}
++}
++
++func TestMkdirAllSyncRejectsFileComponents(t *testing.T) {
++	p := filepath.Join(t.TempDir(), "file")
++	require.NoError(t, os.WriteFile(p, nil, 0o600))
++	require.Error(t, MkdirAllSync(filepath.Join(p, "child"), 0o755))
++	require.Error(t, MkdirAllSync(p, 0o755))
++	require.Error(t, MkdirAllSync("", 0o755))
++	require.Error(t, SyncDir(p))
++	require.ErrorIs(t, SyncDir(filepath.Join(t.TempDir(), "missing")), os.ErrNotExist)
++}
++
++func TestMkdirAllSyncCreatesDirectoryWithRequestedMode(t *testing.T) {
++	dir := filepath.Join(t.TempDir(), "private")
++	require.NoError(t, MkdirAllSync(dir, 0o700))
++	info, err := os.Stat(dir)
++	require.NoError(t, err)
++	require.Equal(t, os.FileMode(0o700), info.Mode().Perm())
++	require.NoError(t, MkdirAllSync(dir, 0o755), "idempotence must preserve existing mode")
++	info, err = os.Stat(dir)
++	require.NoError(t, err)
++	require.Equal(t, os.FileMode(0o700), info.Mode().Perm())
++}
+diff --git a/server/README.md b/server/README.md
+index a0741f8..04e2bc5 100644
+--- a/server/README.md
++++ b/server/README.md
+@@ -20,9 +20,16 @@ Local and service storage keep a `write.fence` file beside each fenced segment's
+ missing data file is reopened after a server restart. Reopening a fenced local
+ segment uses recovery mode so a stale append cannot truncate its existing data.
+ 
++Persistent directory setup uses `fileutil.MkdirAllSync`: it creates the path and
++syncs its directory ancestry, including on retries after an earlier sync failure.
++The first data-file flush also syncs the containing directory before acknowledging
++entries; later appends only need the file sync.
++
+ Fence returns success only after pending flushes finish and the marker and its
+-directory ancestry have been synced. Repeated fences preserve existing marker
+-contents and retry the sync, including after a failed persistence attempt. Marker
++containing directory have been synced. Ancestor synchronization is done during
++directory setup, so repeated fences do not walk back to the filesystem root.
++Repeated fences preserve existing marker contents and retry the sync, including
++after a failed persistence attempt. Marker
+ inspection errors prevent writer creation. Finalize, reads and compaction remain
+ available; the marker is kept when local data is reclaimed after compaction.
+ 
+diff --git a/server/compacted_mark.go b/server/compacted_mark.go
+index be3be73..58a21c0 100644
+--- a/server/compacted_mark.go
++++ b/server/compacted_mark.go
+@@ -24,6 +24,7 @@ import (
+ 
+ 	"go.uber.org/zap"
+ 
++	"github.com/zilliztech/woodpecker/common/fileutil"
+ 	"github.com/zilliztech/woodpecker/common/logger"
+ 	"github.com/zilliztech/woodpecker/server/storage/stagedstorage"
+ )
+@@ -48,23 +49,23 @@ func hasCompactedMark(segmentDir string) bool {
+ // fsyncs the parent segment dir so the marker is durable. Durability matters because
+ // findDataLogSegmentDirs keys off data.log: once data.log is dropped, a lost mark could never
+ // be re-created by the reconcile pass, leaving the segment unreadable. Only the marker's
+-// existence is meaningful, so there is no content to write — the create + a single parent-dir
+-// fsync replaces the old temp-write + rename + double-fsync.
++// existence is meaningful, so after durable directory setup there is no content
++// to write: creating the marker and syncing its containing directory is sufficient.
+ func writeCompactedMark(ctx context.Context, segmentDir string) error {
+ 	_, err := writeCompactedMarkCreated(ctx, segmentDir)
+ 	return err
+ }
+ 
+ func writeCompactedMarkCreated(ctx context.Context, segmentDir string) (bool, error) {
++	if err := fileutil.MkdirAllSync(segmentDir, 0o755); err != nil {
++		return false, err
++	}
+ 	p := compactedMarkPath(segmentDir)
+ 	if _, err := os.Stat(p); err == nil {
+ 		return false, nil // already marked
+ 	} else if !os.IsNotExist(err) {
+ 		return false, err
+ 	}
+-	if err := os.MkdirAll(segmentDir, 0o755); err != nil {
+-		return false, err
+-	}
+ 	f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+ 	if err != nil {
+ 		if os.IsExist(err) {
+@@ -76,15 +77,7 @@ func writeCompactedMarkCreated(ctx context.Context, segmentDir string) (bool, er
+ 		return false, err
+ 	}
+ 	// Fsync the parent dir so the new directory entry survives a crash.
+-	dir, err := os.Open(segmentDir)
+-	if err != nil {
+-		return false, err
+-	}
+-	if err := dir.Sync(); err != nil {
+-		dir.Close()
+-		return false, err
+-	}
+-	if err := dir.Close(); err != nil {
++	if err := fileutil.SyncDir(segmentDir); err != nil {
+ 		return false, err
+ 	}
+ 	logger.Ctx(ctx).Info("compacted mark created", zap.String("path", p))
+diff --git a/server/delete_marker.go b/server/delete_marker.go
+index fa49bdf..ca85fcb 100644
+--- a/server/delete_marker.go
++++ b/server/delete_marker.go
+@@ -27,6 +27,7 @@ import (
+ 
+ 	"go.uber.org/zap"
+ 
++	"github.com/zilliztech/woodpecker/common/fileutil"
+ 	"github.com/zilliztech/woodpecker/common/logger"
+ )
+ 
+@@ -60,6 +61,9 @@ func markerPath(storageRoot string, m deleteMarker) string {
+ // left untouched (the grace clock / DeletedAt is stable across re-marks). fsync'd for durability.
+ func writeDeleteMarker(ctx context.Context, storageRoot string, m deleteMarker) error {
+ 	p := markerPath(storageRoot, m)
++	if err := fileutil.MkdirAllSync(filepath.Dir(p), 0o755); err != nil {
++		return err
++	}
+ 	if _, err := os.Stat(p); err == nil {
+ 		logger.Ctx(ctx).Info("delete marker already exists, keeping original",
+ 			zap.String("path", p))
+@@ -67,9 +71,6 @@ func writeDeleteMarker(ctx context.Context, storageRoot string, m deleteMarker)
+ 	} else if !os.IsNotExist(err) {
+ 		return err
+ 	}
+-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+-		return err
+-	}
+ 	data, err := json.Marshal(m)
+ 	if err != nil {
+ 		return err
+@@ -96,15 +97,7 @@ func writeDeleteMarker(ctx context.Context, storageRoot string, m deleteMarker)
+ 	}
+ 	// fsync the parent directory so the rename (the new directory entry) is durable;
+ 	// without this, a crash right after rename can lose the marker.
+-	dir, err := os.Open(filepath.Dir(p))
+-	if err != nil {
+-		return err
+-	}
+-	if err := dir.Sync(); err != nil {
+-		dir.Close()
+-		return err
+-	}
+-	if err := dir.Close(); err != nil {
++	if err := fileutil.SyncDir(filepath.Dir(p)); err != nil {
+ 		return err
+ 	}
+ 	logger.Ctx(ctx).Info("delete marker created",
+diff --git a/server/lifecycle.go b/server/lifecycle.go
+index 56f326c..6a4982e 100644
+--- a/server/lifecycle.go
++++ b/server/lifecycle.go
+@@ -29,6 +29,7 @@ import (
+ 
+ 	"go.uber.org/zap"
+ 
++	"github.com/zilliztech/woodpecker/common/fileutil"
+ 	"github.com/zilliztech/woodpecker/common/logger"
+ )
+ 
+@@ -285,16 +286,29 @@ func (m *NodeLifecycleManager) persistStateLocked() error {
+ 		return err
+ 	}
+ 	// Ensure parent directory exists
+-	if err := os.MkdirAll(filepath.Dir(m.stateFilePath), 0o755); err != nil {
++	if err := fileutil.MkdirAllSync(filepath.Dir(m.stateFilePath), 0o755); err != nil {
+ 		return fmt.Errorf("failed to create state file directory: %w", err)
+ 	}
+ 	// Write to temp file then rename for atomicity
+ 	tmpPath := m.stateFilePath + ".tmp"
+-	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
++	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
++	if err != nil {
++		return fmt.Errorf("failed to open state file: %w", err)
++	}
++	if _, err := f.Write(data); err != nil {
++		_ = f.Close()
+ 		return fmt.Errorf("failed to write state file: %w", err)
+ 	}
++	syncErr := f.Sync()
++	closeErr := f.Close()
++	if syncErr != nil {
++		return fmt.Errorf("failed to sync state file: %w", syncErr)
++	}
++	if closeErr != nil {
++		return fmt.Errorf("failed to close state file: %w", closeErr)
++	}
+ 	if err := os.Rename(tmpPath, m.stateFilePath); err != nil {
+ 		return fmt.Errorf("failed to rename state file: %w", err)
+ 	}
+-	return nil
++	return fileutil.SyncDir(filepath.Dir(m.stateFilePath))
+ }
+diff --git a/server/storage/disk/reader_impl.go b/server/storage/disk/reader_impl.go
+index e9bcf72..5accb67 100644
+--- a/server/storage/disk/reader_impl.go
++++ b/server/storage/disk/reader_impl.go
+@@ -30,6 +30,7 @@ import (
+ 
+ 	"go.uber.org/zap"
+ 
++	"github.com/zilliztech/woodpecker/common/fileutil"
+ 	"github.com/zilliztech/woodpecker/common/logger"
+ 	"github.com/zilliztech/woodpecker/common/metrics"
+ 	"github.com/zilliztech/woodpecker/common/werr"
+@@ -77,7 +78,7 @@ func NewLocalFileReaderAdv(ctx context.Context, baseDir string, logId int64, seg
+ 
+ 	segmentDir := getSegmentDir(baseDir, logId, segId)
+ 	// Ensure directory exists
+-	if err := os.MkdirAll(segmentDir, 0o755); err != nil {
++	if err := fileutil.MkdirAllSync(segmentDir, 0o755); err != nil {
+ 		return nil, fmt.Errorf("create directory: %w", err)
+ 	}
+ 
+diff --git a/server/storage/disk/writer_impl.go b/server/storage/disk/writer_impl.go
+index a57cbf0..1673c02 100644
+--- a/server/storage/disk/writer_impl.go
++++ b/server/storage/disk/writer_impl.go
+@@ -35,6 +35,7 @@ import (
+ 
+ 	"github.com/zilliztech/woodpecker/common/channel"
+ 	"github.com/zilliztech/woodpecker/common/config"
++	"github.com/zilliztech/woodpecker/common/fileutil"
+ 	"github.com/zilliztech/woodpecker/common/logger"
+ 	"github.com/zilliztech/woodpecker/common/metrics"
+ 	"github.com/zilliztech/woodpecker/common/werr"
+@@ -83,16 +84,17 @@ type LocalFileWriter struct {
+ 	lastModifiedTime   time.Time
+ 
+ 	// written state
+-	firstEntryID  atomic.Int64 // The first entryId written to disk
+-	lastEntryID   atomic.Int64 // The last entryId written to disk
+-	headerWritten atomic.Bool  // Ensures header is written before data
+-	finalizeMu    sync.Mutex   // Ensures that the finalize operation is done in a single thread
+-	finalized     atomic.Bool
+-	finalizing    atomic.Bool
+-	fenced        atomic.Bool
+-	recovered     atomic.Bool
+-	lockFile      *flock.Flock // Lock file handle
+-	lockFilePath  string       // Path to the lock file
++	firstEntryID    atomic.Int64 // The first entryId written to disk
++	lastEntryID     atomic.Int64 // The last entryId written to disk
++	headerWritten   atomic.Bool  // Ensures header is written before data
++	fileEntrySynced atomic.Bool  // The data.log name has been synced after its first file fsync.
++	finalizeMu      sync.Mutex   // Ensures that the finalize operation is done in a single thread
++	finalized       atomic.Bool
++	finalizing      atomic.Bool
++	fenced          atomic.Bool
++	recovered       atomic.Bool
++	lockFile        *flock.Flock // Lock file handle
++	lockFilePath    string       // Path to the lock file
+ 
+ 	// Async flush management
+ 	flushTaskChan                chan *blockFlushTask
+@@ -138,7 +140,7 @@ func NewLocalFileWriterWithMode(ctx context.Context, baseDir string, logId int64
+ 
+ 	segmentDir := getSegmentDir(baseDir, logId, segmentId)
+ 	// Ensure directory exists
+-	if err := os.MkdirAll(segmentDir, 0o755); err != nil {
++	if err := fileutil.MkdirAllSync(segmentDir, 0o755); err != nil {
+ 		logger.Ctx(ctx).Warn("failed to create directory",
+ 			zap.String("segmentDir", segmentDir),
+ 			zap.Error(err))
+@@ -603,7 +605,7 @@ func (w *LocalFileWriter) processFlushTask(ctx context.Context, task *blockFlush
+ 		zap.Int64("totalWrittenBytes", w.writtenBytes))
+ 
+ 	// Sync to disk
+-	if err := w.file.Sync(); err != nil {
++	if err := w.syncFile(); err != nil {
+ 		logger.Ctx(ctx).Warn("sync file error", zap.Int64("logId", w.logId), zap.Int64("segId", w.segmentId), zap.Error(err))
+ 		w.storageWritable.Store(false)
+ 		w.notifyFlushError(ctx, task.entries, werr.ErrStorageNotWritable.WithCauseErr(err))
+@@ -976,7 +978,7 @@ func (w *LocalFileWriter) Finalize(ctx context.Context, lac int64 /*not used, ca
+ 	w.writtenBytes += int64(n)
+ 
+ 	// Final sync
+-	if err := w.file.Sync(); err != nil {
++	if err := w.syncFile(); err != nil {
+ 		return w.lastEntryID.Load(), fmt.Errorf("final sync: %w", err)
+ 	}
+ 
+@@ -986,6 +988,21 @@ func (w *LocalFileWriter) Finalize(ctx context.Context, lac int64 /*not used, ca
+ 	return w.lastEntryID.Load(), nil
+ }
+ 
++// syncFile publishes a newly created data.log before any durable ACK or Finalize
++// success. Directory ancestry is already durable from constructor setup.
++func (w *LocalFileWriter) syncFile() error {
++	if err := w.file.Sync(); err != nil {
++		return err
++	}
++	if !w.fileEntrySynced.Load() {
++		if err := fileutil.SyncDir(filepath.Dir(w.segmentFilePath)); err != nil {
++			return err
++		}
++		w.fileEntrySynced.Store(true)
++	}
++	return nil
++}
++
+ // GetLastEntryId returns the last entry ID written
+ func (w *LocalFileWriter) GetLastEntryId(ctx context.Context) int64 {
+ 	return w.lastEntryID.Load()
+diff --git a/server/storage/fence.go b/server/storage/fence.go
+index bdb2dc8..89de79b 100644
+--- a/server/storage/fence.go
++++ b/server/storage/fence.go
+@@ -22,6 +22,8 @@ import (
+ 	"fmt"
+ 	"os"
+ 	"path/filepath"
++
++	"github.com/zilliztech/woodpecker/common/fileutil"
+ )
+ 
+ // FenceMarkerName is a permanent, per-segment prohibition on ordinary appends.
+@@ -46,13 +48,14 @@ func FenceMarkerExists(segmentDir string) (bool, error) {
+ }
+ 
+ // PersistFenceMarker makes a fence survive both process restart and host crash.
+-// The segment directory must already exist. Existing markers are never truncated,
+-// and are synced again: a previous attempt may have created one but failed to sync.
++// The segment directory must have been published by fileutil.MkdirAllSync.
++// Existing markers are never truncated, and are synced again: a previous attempt
++// may have created one but failed to sync.
+ func PersistFenceMarker(ctx context.Context, segmentDir string) error {
+-	return persistFenceMarker(ctx, segmentDir, (*os.File).Sync)
++	return persistFenceMarker(ctx, segmentDir, (*os.File).Sync, fileutil.SyncDir)
+ }
+ 
+-func persistFenceMarker(ctx context.Context, segmentDir string, syncFile func(*os.File) error) error {
++func persistFenceMarker(ctx context.Context, segmentDir string, syncFile func(*os.File) error, syncDir func(string) error) error {
+ 	if err := ctx.Err(); err != nil {
+ 		return err
+ 	}
+@@ -96,28 +99,13 @@ func persistFenceMarker(ctx context.Context, segmentDir string, syncFile func(*o
+ 		return fmt.Errorf("close fence marker: %w", closeErr)
+ 	}
+ 
+-	// Writers create their paths with MkdirAll. Sync every ancestor, bottom up,
+-	// so a new log/instance directory cannot disappear along with a synced marker.
+-	// This also repairs retries after an earlier directory sync failed; existence
+-	// alone cannot tell us which directory entries were durably created.
+-	for dir := segmentDir; ; dir = filepath.Dir(dir) {
+-		if err := ctx.Err(); err != nil {
+-			return err
+-		}
+-		d, err := os.Open(dir)
+-		if err != nil {
+-			return fmt.Errorf("open fence directory %s: %w", dir, err)
+-		}
+-		syncErr := syncFile(d)
+-		closeErr := d.Close()
+-		if syncErr != nil {
+-			return fmt.Errorf("sync fence directory %s: %w", dir, syncErr)
+-		}
+-		if closeErr != nil {
+-			return fmt.Errorf("close fence directory %s: %w", dir, closeErr)
+-		}
+-		if filepath.Dir(dir) == dir {
+-			return ctx.Err()
+-		}
++	// Constructor setup already published every directory component. Only the
++	// marker's own name is new here, including on a retry after failed sync.
++	if err := ctx.Err(); err != nil {
++		return err
++	}
++	if err := syncDir(segmentDir); err != nil {
++		return fmt.Errorf("sync fence directory %s: %w", segmentDir, err)
+ 	}
++	return ctx.Err()
+ }
+diff --git a/server/storage/fence_restart_test.go b/server/storage/fence_restart_test.go
+index 2101260..853689d 100644
+--- a/server/storage/fence_restart_test.go
++++ b/server/storage/fence_restart_test.go
+@@ -197,3 +197,42 @@ func TestConcurrentFencesPersistOneMarker(t *testing.T) {
+ 		})
+ 	}
+ }
++
++// An open data.log can still be fsynced after its directory was renamed. The
++// original directory name can no longer be synced, so neither first-append ACK
++// nor empty Finalize may report durable success.
++func TestFirstFileSyncRequiresDirectoryPublication(t *testing.T) {
++	for backend, newWriter := range fenceBackends {
++		for _, operation := range []string{"append", "finalize"} {
++			t.Run(backend+"/"+operation, func(t *testing.T) {
++				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++				defer cancel()
++				cfg, err := config.NewConfiguration()
++				require.NoError(t, err)
++				cfg.Woodpecker.Logstore.SegmentSyncPolicy.MaxIntervalForLocalStorage = config.NewDurationMillisecondsFromInt(60000)
++				cfg.Woodpecker.Logstore.SegmentSyncPolicy.MaxIntervalForService = config.NewDurationMillisecondsFromInt(60000)
++				dir := t.TempDir()
++				w, err := newWriter(ctx, dir, cfg, backend == "local")
++				require.NoError(t, err)
++				defer w.Close(context.Background())
++				segmentDir := filepath.Join(dir, "1", "0")
++				moved := segmentDir + ".moved"
++				require.NoError(t, os.Rename(segmentDir, moved))
++				defer func() { require.NoError(t, os.Rename(moved, segmentDir)) }()
++				if operation == "finalize" {
++					_, err = w.Finalize(ctx, -1)
++					require.ErrorIs(t, err, os.ErrNotExist)
++					return
++				}
++				ch := channel.NewLocalResultChannel("directory-sync-failure")
++				_, err = w.WriteDataAsync(ctx, 0, []byte("must not be acknowledged"), ch)
++				require.NoError(t, err)
++				require.NoError(t, w.Sync(ctx))
++				result, err := ch.ReadResult(ctx)
++				require.NoError(t, err)
++				require.ErrorIs(t, result.Err, werr.ErrStorageNotWritable)
++				require.EqualValues(t, -1, w.GetLastEntryId(ctx))
++			})
++		}
++	}
++}
+diff --git a/server/storage/fence_test.go b/server/storage/fence_test.go
+index b7a82ab..4d94a6f 100644
+--- a/server/storage/fence_test.go
++++ b/server/storage/fence_test.go
+@@ -26,24 +26,29 @@ import (
+ 	"testing"
+ 
+ 	"github.com/stretchr/testify/require"
++
++	"github.com/zilliztech/woodpecker/common/fileutil"
+ )
+ 
+ func TestPersistFenceMarkerSyncFailureAndRetry(t *testing.T) {
+-	for _, stage := range []string{"file", "segment directory", "parent directory"} {
++	for _, stage := range []string{"file", "segment directory"} {
+ 		t.Run(stage, func(t *testing.T) {
+ 			ctx := context.Background()
+ 			dir := filepath.Join(t.TempDir(), "log", "segment")
+-			require.NoError(t, os.MkdirAll(dir, 0o755))
++			require.NoError(t, fileutil.MkdirAllSync(dir, 0o755))
+ 			injected := errors.New("injected fsync failure")
+ 			var synced []string
+ 			err := persistFenceMarker(ctx, dir, func(f *os.File) error {
+ 				synced = append(synced, f.Name())
+-				if (stage == "file" && f.Name() == filepath.Join(dir, FenceMarkerName)) ||
+-					(stage == "segment directory" && f.Name() == dir) ||
+-					(stage == "parent directory" && f.Name() == filepath.Dir(dir)) {
++				if stage == "file" {
+ 					return injected
+ 				}
+ 				return f.Sync()
++			}, func(dir string) error {
++				if stage == "segment directory" {
++					return injected
++				}
++				return fileutil.SyncDir(dir)
+ 			})
+ 			require.ErrorIs(t, err, injected)
+ 			require.FileExists(t, filepath.Join(dir, FenceMarkerName))
+@@ -58,9 +63,9 @@ func TestPersistFenceMarkerSyncFailureAndRetry(t *testing.T) {
+ 	}
+ }
+ 
+-func TestPersistFenceMarkerPreservesLegacyContentsAndSyncsAncestors(t *testing.T) {
++func TestPersistFenceMarkerPreservesLegacyContentsAndSyncsContainingDirectory(t *testing.T) {
+ 	dir := filepath.Join(t.TempDir(), "instance", "log", "segment")
+-	require.NoError(t, os.MkdirAll(dir, 0o755))
++	require.NoError(t, fileutil.MkdirAllSync(dir, 0o755))
+ 	p := filepath.Join(dir, FenceMarkerName)
+ 	legacy := []byte("logId=1\nreason=manual_fence\n")
+ 	require.NoError(t, os.WriteFile(p, legacy, 0o644))
+@@ -68,14 +73,14 @@ func TestPersistFenceMarkerPreservesLegacyContentsAndSyncsAncestors(t *testing.T
+ 	require.NoError(t, persistFenceMarker(context.Background(), dir, func(f *os.File) error {
+ 		synced = append(synced, f.Name())
+ 		return f.Sync()
++	}, func(dir string) error {
++		synced = append(synced, dir)
++		return fileutil.SyncDir(dir)
+ 	}))
+ 	contents, err := os.ReadFile(p)
+ 	require.NoError(t, err)
+ 	require.Equal(t, legacy, contents)
+-	require.Equal(t, p, synced[0], "sync the marker before publishing its directory entry")
+-	require.Contains(t, synced, dir)
+-	require.Contains(t, synced, filepath.Dir(dir))
+-	require.Contains(t, synced, filepath.Dir(filepath.Dir(dir)))
++	require.Equal(t, []string{p, dir}, synced, "Fence only publishes the marker after directory setup")
+ }
+ 
+ func TestFenceMarkerInspectionFailsClosed(t *testing.T) {
+@@ -130,7 +135,7 @@ func TestPersistFenceMarkerCancellation(t *testing.T) {
+ 	err := persistFenceMarker(ctx, dir, func(f *os.File) error {
+ 		cancel()
+ 		return f.Sync()
+-	})
++	}, fileutil.SyncDir)
+ 	require.ErrorIs(t, err, context.Canceled)
+ 	require.NoError(t, PersistFenceMarker(context.Background(), dir))
+ }
+diff --git a/server/storage/stagedstorage/reader_impl.go b/server/storage/stagedstorage/reader_impl.go
+index 60b2798..6ac1db2 100644
+--- a/server/storage/stagedstorage/reader_impl.go
++++ b/server/storage/stagedstorage/reader_impl.go
+@@ -32,6 +32,7 @@ import (
+ 
+ 	"github.com/zilliztech/woodpecker/common/conc"
+ 	"github.com/zilliztech/woodpecker/common/config"
++	"github.com/zilliztech/woodpecker/common/fileutil"
+ 	"github.com/zilliztech/woodpecker/common/logger"
+ 	"github.com/zilliztech/woodpecker/common/metrics"
+ 	minioHandler "github.com/zilliztech/woodpecker/common/minio"
+@@ -98,7 +99,7 @@ func NewStagedFileReaderAdv(ctx context.Context, bucket string, rootPath string,
+ 
+ 	segmentDir := getSegmentDir(localBaseDir, logId, segId)
+ 	// Ensure directory exists
+-	if err := os.MkdirAll(segmentDir, 0o755); err != nil {
++	if err := fileutil.MkdirAllSync(segmentDir, 0o755); err != nil {
+ 		return nil, fmt.Errorf("create directory: %w", err)
+ 	}
+ 
+diff --git a/server/storage/stagedstorage/writer_impl.go b/server/storage/stagedstorage/writer_impl.go
+index 8516731..5aacb8c 100644
+--- a/server/storage/stagedstorage/writer_impl.go
++++ b/server/storage/stagedstorage/writer_impl.go
+@@ -36,6 +36,7 @@ import (
+ 
+ 	"github.com/zilliztech/woodpecker/common/channel"
+ 	"github.com/zilliztech/woodpecker/common/config"
++	"github.com/zilliztech/woodpecker/common/fileutil"
+ 	"github.com/zilliztech/woodpecker/common/logger"
+ 	"github.com/zilliztech/woodpecker/common/metrics"
+ 	"github.com/zilliztech/woodpecker/common/objectstorage"
+@@ -97,13 +98,14 @@ type StagedFileWriter struct {
+ 	recoveredFooter    *codec.FooterRecord // Footer recovered during initialization (only for finalized segments)
+ 
+ 	// written state
+-	firstEntryID   atomic.Int64 // The first entryId written to disk
+-	lastEntryID    atomic.Int64 // The last entryId written to disk
+-	headerWritten  atomic.Bool  // Ensures header is written before data
+-	finalized      atomic.Bool
+-	finalizing     atomic.Bool
+-	fenced         atomic.Bool
+-	inRecoveryMode atomic.Bool
++	firstEntryID    atomic.Int64 // The first entryId written to disk
++	lastEntryID     atomic.Int64 // The last entryId written to disk
++	headerWritten   atomic.Bool  // Ensures header is written before data
++	fileEntrySynced atomic.Bool  // The data.log name has been synced after its first file fsync.
++	finalized       atomic.Bool
++	finalizing      atomic.Bool
++	fenced          atomic.Bool
++	inRecoveryMode  atomic.Bool
+ 	// compacted marks a writer opened on a segment whose directory carries the
+ 	// data.compacted tombstone: the segment is durably compacted in object storage and its
+ 	// local data.log has been (or is being) reclaimed. Such a writer holds NO local file and
+@@ -177,7 +179,7 @@ func NewStagedFileWriterWithMode(ctx context.Context, bucket string, rootPath st
+ 		return newCompactedStagedFileWriter(ctx, bucket, rootPath, localBaseDir, logId, segmentId, storageCli, cfg)
+ 	}
+ 	// Ensure directory exists
+-	if err := os.MkdirAll(segmentDir, 0o755); err != nil {
++	if err := fileutil.MkdirAllSync(segmentDir, 0o755); err != nil {
+ 		logger.Ctx(ctx).Warn("failed to create directory",
+ 			zap.String("segmentDir", segmentDir),
+ 			zap.Error(err))
+@@ -789,7 +791,7 @@ func (w *StagedFileWriter) processFlushTask(ctx context.Context, task *blockFlus
+ 		zap.Int64("totalWrittenBytes", w.writtenBytes))
+ 
+ 	// Sync to disk
+-	if err := w.file.Sync(); err != nil {
++	if err := w.syncFile(); err != nil {
+ 		logger.Ctx(ctx).Warn("sync file error", zap.Int64("logId", w.logId), zap.Int64("segId", w.segmentId), zap.Error(err))
+ 		w.storageWritable.Store(false)
+ 		w.notifyFlushError(task.entries, werr.ErrStorageNotWritable.WithCauseErr(err))
+@@ -1265,7 +1267,7 @@ func (w *StagedFileWriter) Finalize(ctx context.Context, lac int64) (_ int64, re
+ 	w.writtenBytes += int64(n)
+ 
+ 	// Final sync
+-	if err := w.file.Sync(); err != nil {
++	if err := w.syncFile(); err != nil {
+ 		return w.lastEntryID.Load(), fmt.Errorf("final sync: %w", err)
+ 	}
+ 
+@@ -1276,6 +1278,21 @@ func (w *StagedFileWriter) Finalize(ctx context.Context, lac int64) (_ int64, re
+ 	return w.lastEntryID.Load(), nil
+ }
+ 
++// syncFile publishes a newly created data.log before any durable ACK or Finalize
++// success. Directory ancestry is already durable from constructor setup.
++func (w *StagedFileWriter) syncFile() error {
++	if err := w.file.Sync(); err != nil {
++		return err
++	}
++	if !w.fileEntrySynced.Load() {
++		if err := fileutil.SyncDir(filepath.Dir(w.segmentFilePath)); err != nil {
++			return err
++		}
++		w.fileEntrySynced.Store(true)
++	}
++	return nil
++}
++
+ // GetLastEntryId returns the last entry ID written
+ func (w *StagedFileWriter) GetLastEntryId(ctx context.Context) int64 {
+ 	return w.lastEntryID.Load()
