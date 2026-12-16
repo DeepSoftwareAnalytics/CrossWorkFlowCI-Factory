@@ -73,20 +73,20 @@ def is_miner_scannable_fast_repo(full_name: str, md: dict) -> bool:
         return False
     stars = int(md.get("stargazers_count") or 0)
     sz = int(md.get("size") or 0)
-    if stars < 50 or sz < 100 or sz > 350000:
+    if stars < 50 or sz < 100 or sz > 1500000:
         return False
     lang_raw = str(md.get("language") or "").strip()
-    if lang_raw == "C" and sz > 280000:
+    if lang_raw == "C" and sz > 800000:
         return False
-    if lang_raw == "C++" and sz > 260000:
+    if lang_raw == "C++" and sz > 800000:
         return False
-    if lang_raw in ("Java", "Kotlin") and sz > 260000:
+    if lang_raw in ("Java", "Kotlin") and sz > 800000:
         return False
-    if lang_raw in ("C#", "F#", "Scala") and sz > 280000:
+    if lang_raw in ("C#", "F#", "Scala") and sz > 800000:
         return False
-    if lang_raw == "Rust" and sz > 220000:
+    if lang_raw == "Rust" and sz > 280000:
         return False
-    if lang_raw == "" and sz > 220000:
+    if lang_raw == "" and sz > 450000:
         return False
     if lang_raw not in ALLOWED_FAST_CI_LANGS:
         return False
@@ -478,6 +478,31 @@ def _ge50_199_deep_orthogonal_queries(pushed_cutoff: str) -> list[tuple[str, str
         for lg, sz_q in (("C++", "size:100..260000"), ("C#", "size:100..280000"), ("Java", "size:100..260000"), ("Kotlin", "size:100..260000")):
             for st in ("200..299", "300..449", "450..699", "700..1199", "1200..2499", "2500..350000"):
                 queries.append((f'language:"{lg}" stars:{st} {sz_q} fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "asc", pg))
+
+    # Wave N1 (FAST-FIRST: 3,500+ 100%-UNTOUCHED >=50* MATURE MONOREPOS size:350001..1500000 IN Go/Python/TS/JS/PHP/Ruby/C — shallow --depth=2 fetched in 3s!):
+    for pg, od in ((1, "desc"), (2, "desc"), (3, "desc"), (4, "desc"), (1, "asc")):
+        for lg, sz_q in (
+            ("Go", "size:350001..1500000"),
+            ("Python", "size:350001..1500000"),
+            ("TypeScript", "size:350001..1500000"),
+            ("JavaScript", "size:350001..1500000"),
+            ("PHP", "size:280001..1500000"),
+            ("Ruby", "size:280001..1500000"),
+            ("C", "size:250001..800000"),
+        ):
+            for st in ("200..999", "1000..350000", "90..199", "50..89"):
+                queries.append((f'language:"{lg}" stars:{st} {sz_q} fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", od, pg))
+
+    # Wave N2 (BACKFALL: MATURE >=50* C++ / Java / C# / Kotlin size:260001..800000 + >=200* 6-DAY PUSHED SUBWINDOWS, strictly behind fast languages):
+    for pg, od in ((1, "desc"), (2, "desc"), (3, "desc"), (1, "asc")):
+        for lg in ("C++", "Java", "C#", "Kotlin"):
+            for st in ("200..999", "1000..350000", "90..199", "50..89"):
+                queries.append((f'language:"{lg}" stars:{st} size:260001..800000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", od, pg))
+    for pg in (1, 2):
+        for pw in sub_windows_50_199:
+            for lg in ("C++", "Java", "C#", "Kotlin", "C"):
+                for st in ("50..119", "120..399", "400..350000"):
+                    queries.append((f'language:"{lg}" stars:{st} size:100..800000 fork:false archived:false is:public {pw}', "updated", "desc", pg))
 
     # Wave J2 (BACKFALL RUST 50..199* PAGES 2..3 & UPDATED-ASC <=220MB, strictly behind fast languages):
     for lo in range(50, 200, 2):
