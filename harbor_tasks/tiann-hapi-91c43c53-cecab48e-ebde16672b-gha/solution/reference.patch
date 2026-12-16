@@ -1,0 +1,674 @@
+diff --git a/cli/src/claude/utils/startHappyServer.ts b/cli/src/claude/utils/startHappyServer.ts
+index 9d04761..18d8fd8 100644
+--- a/cli/src/claude/utils/startHappyServer.ts
++++ b/cli/src/claude/utils/startHappyServer.ts
+@@ -21,7 +21,7 @@ import {
+ import type { InlineMediaSource } from "@/modules/common/inlineMediaSource";
+ import { DISPLAY_IMAGE_PROMPT_CURSOR, DISPLAY_MEDIA_PROMPT_CURSOR, DISPLAY_VIDEO_PROMPT_CURSOR } from "@/modules/common/displayImagePrompt";
+ import { resolveSkill } from "@/modules/common/skills";
+-import { SESSION_NAME_MAX_LENGTH } from '@hapi/protocol'
++import { SESSION_NAME_MAX_LENGTH, toSessionSummaryMetadata } from '@hapi/protocol'
+ import {
+     INSPECT_PEER_TOOL_DESCRIPTION,
+     PING_PEER_TOOL_DESCRIPTION,
+@@ -31,11 +31,8 @@ import {
+ import { CREATABLE_AGENT_FLAVORS } from '@hapi/protocol/modes'
+ import { PermissionModeSchema } from '@hapi/protocol/schemas'
+ import { PingPeerError, formatInspectPeerReport, formatPeerSessionsList, inspectPeer, listPeerSessions, peerListFetchLimit, pingPeer } from "@/modules/pingPeer/pingPeer";
+-<<<<<<< HEAD
+ import { applySessionDisplayRename, normalizeSessionDisplayTitle } from "@/agent/sessionDisplayRename";
+-=======
+ import { SpawnPeerError, spawnPeer } from "@/modules/spawnPeer/spawnPeer";
+->>>>>>> d25ea0b39 (feat(cli): spawn-peer with required remit and MCP spawn_peer)
+ 
+ type StartHappyServerOptions = {
+     /**
+@@ -381,6 +378,8 @@ function createHapiMcpServer(
+     }) => {
+         logger.debug('[hapiMCP] spawn_peer:', args.directory);
+         try {
++            const metadata = client.getMetadata()
++            const summaryMeta = toSessionSummaryMetadata(metadata)
+             const result = await spawnPeer({
+                 directory: args.directory,
+                 cwd: skillLookup?.workingDirectory,
+@@ -391,6 +390,12 @@ function createHapiMcpServer(
+                 effort: args.effort,
+                 sessionType: args.sessionType,
+                 permissionMode: args.permissionMode as Parameters<typeof spawnPeer>[0]['permissionMode'],
++                parent: {
++                    sessionId: client.sessionId,
++                    name: metadata?.name ?? null,
++                    agentSessionId: summaryMeta?.agentSessionId ?? null,
++                },
++                requireParent: true,
+             });
+             return {
+                 content: [
+diff --git a/cli/src/commands/spawnPeer.ts b/cli/src/commands/spawnPeer.ts
+index 81a0413..c331a35 100644
+--- a/cli/src/commands/spawnPeer.ts
++++ b/cli/src/commands/spawnPeer.ts
+@@ -40,6 +40,8 @@ ${chalk.bold('Notes:')}
+   This command spawns, optionally renames, delivers via the ping-peer path,
+   then exits non-zero if the new session still has no user message.
+   Same hub token/namespace as this CLI. Prefer MCP spawn_peer in-session.
++  When HAPI_SESSION_ID is set, the remit is auto-stamped with a durable
++  Parent [title](/sessions/<uuid>) chip (rename-proof identity).
+ 
+ ${chalk.bold('Options:')}
+   --dir PATH              Working directory on this machine (required; relative paths resolve here, not in the runner)
+@@ -55,6 +57,7 @@ ${chalk.bold('Options:')}
+ ${chalk.bold('Env:')}
+   HAPI_API_URL / CLI_API_TOKEN (or ~/.hapi/settings.json via \`hapi auth login\`)
+   HAPI_WAIT_ACTIVE_SECS (default 60; overridable with --wait)
++  HAPI_SESSION_ID / HAPI_SESSION_NAME / HAPI_AGENT_SESSION_ID (Parent stamp when set)
+ `)
+ }
+ 
+diff --git a/cli/src/modules/spawnPeer/spawnPeer.test.ts b/cli/src/modules/spawnPeer/spawnPeer.test.ts
+index 007712a..3890de8 100644
+--- a/cli/src/modules/spawnPeer/spawnPeer.test.ts
++++ b/cli/src/modules/spawnPeer/spawnPeer.test.ts
+@@ -83,6 +83,10 @@ describe('spawnPeer', () => {
+ 
+     beforeEach(() => {
+         nowMs = 1_000_000
++        // Unit tests must not inherit the wrapping HAPI session identity.
++        delete process.env.HAPI_SESSION_ID
++        delete process.env.HAPI_SESSION_NAME
++        delete process.env.HAPI_AGENT_SESSION_ID
+     })
+ 
+     it('rejects an empty remit', async () => {
+@@ -1512,6 +1516,83 @@ it('resolves relative directory against cwd (MCP session working directory)', as
+         expect(spawnedBody).toMatchObject({ sessionType: 'worktree' })
+     })
+ 
++    it('stamps a durable Parent chip onto the remit before delivery', async () => {
++        const PARENT_ID = '4bd4d2b9-e114-4e03-af4c-03e9e4f7439e'
++        let deliveredText = ''
++        const http = createHttpMock({
++            post: (url, body) => {
++                if (url.endsWith('/api/auth')) {
++                    return { status: 200, data: { token: 'jwt' } }
++                }
++                if (url.endsWith(`/api/machines/${MACHINE_ID}/spawn`)) {
++                    return { status: 200, data: { type: 'success', sessionId: SESSION_ID } }
++                }
++                if (url.endsWith(`/api/sessions/${SESSION_ID}/messages`)) {
++                    deliveredText = String((body as { text?: string }).text ?? '')
++                    return { status: 200, data: { ok: true } }
++                }
++                throw new Error(`unexpected POST ${url}`)
++            },
++            get: (url) => {
++                if (url.endsWith(`/api/sessions/${SESSION_ID}`)) {
++                    return {
++                        status: 200,
++                        data: {
++                            session: {
++                                id: SESSION_ID,
++                                active: true,
++                                metadata: { name: 'Child', flavor: 'claude' }
++                            }
++                        }
++                    }
++                }
++                if (url.includes(`/api/sessions/${SESSION_ID}/messages`)) {
++                    return {
++                        status: 200,
++                        data: {
++                            messages: [userMessageRow(deliveredText)]
++                        }
++                    }
++                }
++                throw new Error(`unexpected GET ${url}`)
++            }
++        })
++
++        await spawnPeer({
++            directory: '/tmp/project',
++            message: 'Own steps: implement P0',
++            parent: {
++                sessionId: PARENT_ID,
++                name: 'Producer',
++                agentSessionId: 'cursor-agent-xyz',
++            },
++            machineId: MACHINE_ID,
++            accessToken: 'tok',
++            apiUrl: 'http://hub.test',
++            http: http as never,
++        })
++
++        expect(deliveredText).toContain(`## Parent`)
++        expect(deliveredText).toContain(`[Producer](/sessions/${PARENT_ID})`)
++        expect(deliveredText).toContain('agentSessionId: `cursor-agent-xyz`')
++        expect(deliveredText).toContain('Own steps: implement P0')
++    })
++
++    it('fail-closes in-session spawn when requireParent and parent id is missing', async () => {
++        await expect(spawnPeer({
++            directory: '/tmp/project',
++            message: 'do the work',
++            requireParent: true,
++            parent: null,
++            machineId: MACHINE_ID,
++            accessToken: 'tok',
++            apiUrl: 'http://hub.test',
++        })).rejects.toMatchObject({
++            code: 'bad_args',
++            message: expect.stringMatching(/parent session id/i),
++        })
++    })
++
+     it('maps exit codes', () => {
+         expect(exitCodeForSpawnPeerError(new SpawnPeerError('bad_args', 'x'))).toBe(2)
+         expect(exitCodeForSpawnPeerError(new SpawnPeerError('spawn_failed', 'x'))).toBe(3)
+diff --git a/cli/src/modules/spawnPeer/spawnPeer.ts b/cli/src/modules/spawnPeer/spawnPeer.ts
+index 025ad63..ec31d2e 100644
+--- a/cli/src/modules/spawnPeer/spawnPeer.ts
++++ b/cli/src/modules/spawnPeer/spawnPeer.ts
+@@ -27,6 +27,11 @@ import {
+     type PeerSpawnDefaults,
+     type ResolvedPeerSpawnDefaults
+ } from '@hapi/protocol/peerSpawnDefaults'
++import {
++    ParentStampError,
++    ensureParentStamp,
++    type PeerParentIdentity,
++} from '@hapi/protocol/peerParentStamp'
+ import { configuration } from '@/configuration'
+ import { getAuthToken } from '@/api/auth'
+ import { buildHubRequestHeaders } from '@/api/hubExtraHeaders'
+@@ -79,6 +84,17 @@ export type SpawnPeerOptions = {
+      * Absolute directories are unchanged. Defaults to process.cwd().
+      */
+     cwd?: string
++    /**
++     * Orchestrator identity for rename-proof Parent stamp (heavygee/hapi#175).
++     * When omitted, falls back to `HAPI_SESSION_ID` / `HAPI_SESSION_NAME` /
++     * `HAPI_AGENT_SESSION_ID` env (in-session CLI).
++     */
++    parent?: PeerParentIdentity | null
++    /**
++     * MCP / in-session: fail closed when parent id is missing.
++     * Outside-session CLI leaves this false and warns instead.
++     */
++    requireParent?: boolean
+     http?: AxiosInstance
+     sleep?: (ms: number) => Promise<void>
+     now?: () => number
+@@ -102,6 +118,21 @@ function defaultSleep(ms: number): Promise<void> {
+     return new Promise((resolve) => setTimeout(resolve, ms))
+ }
+ 
++/** Resolve parent identity from in-session env when callers omit `parent`. */
++export function parentIdentityFromEnv(
++    env: NodeJS.ProcessEnv = process.env
++): PeerParentIdentity | null {
++    const sessionId = (env.HAPI_SESSION_ID ?? '').trim()
++    if (!sessionId) {
++        return null
++    }
++    return {
++        sessionId,
++        name: (env.HAPI_SESSION_NAME ?? '').trim() || null,
++        agentSessionId: (env.HAPI_AGENT_SESSION_ID ?? '').trim() || null,
++    }
++}
++
+ function resolveApiUrl(apiUrl?: string): string {
+     const raw = (apiUrl ?? configuration.apiUrl).trim().replace(/\/+$/, '')
+     if (!raw) {
+@@ -304,7 +335,7 @@ async function sessionHasRemit(
+ 
+ export async function spawnPeer(options: SpawnPeerOptions): Promise<SpawnPeerResult> {
+     const rawDirectory = (options.directory ?? '').trim()
+-    const message = options.message ?? ''
++    const onProgress = options.onProgress
+     if (!rawDirectory) {
+         throw new SpawnPeerError('bad_args', 'directory is required')
+     }
+@@ -314,6 +345,32 @@ export async function spawnPeer(options: SpawnPeerOptions): Promise<SpawnPeerRes
+     const directory = options.cwd
+         ? resolvePath(options.cwd, rawDirectory)
+         : resolvePath(rawDirectory)
++
++    const parent = options.parent !== undefined
++        ? options.parent
++        : parentIdentityFromEnv()
++    let message: string
++    try {
++        const stamped = ensureParentStamp(options.message ?? '', parent, {
++            requireParent: options.requireParent === true,
++        })
++        message = stamped.message
++        if (stamped.stamped) {
++            onProgress?.(
++                `stamped Parent chip /sessions/${(parent?.sessionId ?? '').trim()}`
++            )
++        } else if (!(parent?.sessionId ?? '').trim()) {
++            onProgress?.(
++                'WARNING: no parent session id — remit unattributed '
++                + '(outside-session OK; in-session set HAPI_SESSION_ID or use MCP spawn_peer)'
++            )
++        }
++    } catch (error) {
++        if (error instanceof ParentStampError) {
++            throw new SpawnPeerError('bad_args', error.message)
++        }
++        throw error
++    }
+     if (!message.trim()) {
+         throw new SpawnPeerError(
+             'bad_args',
+@@ -343,7 +400,6 @@ export async function spawnPeer(options: SpawnPeerOptions): Promise<SpawnPeerRes
+     const http = options.http ?? axios
+     const sleep = options.sleep ?? defaultSleep
+     const now = options.now ?? Date.now
+-    const onProgress = options.onProgress
+ 
+     let machineId = (options.machineId ?? '').trim()
+     if (!machineId) {
+diff --git a/docs/guide/how-it-works.md b/docs/guide/how-it-works.md
+index 998381b..9dedb98 100644
+--- a/docs/guide/how-it-works.md
++++ b/docs/guide/how-it-works.md
+@@ -36,7 +36,7 @@ hapi runner start # Run background service for remote session spawning
+ hapi ping-peer --list  # Shell peer shortlist (prefer MCP list_peers in-session)
+ ```
+ 
+-MCP peer tools (same hub/namespace as the session): `list_peers` (discover), `inspect_peer` (read), `ping_peer` (message), `spawn_peer` (create with a required remit). These work from runner-spawned sessions even when the hub is on another host - see [Installation → Split hub + remote runner](./installation.md#split-hub-remote-runner-peer-discovery). Never treat machine-spawn HTTP 200 as a working peer.
++MCP peer tools (same hub/namespace as the session): `list_peers` (discover), `inspect_peer` (read), `ping_peer` (message), `spawn_peer` (create with a required remit). These work from runner-spawned sessions even when the hub is on another host - see [Installation → Split hub + remote runner](./installation.md#split-hub-remote-runner-peer-discovery). Never treat machine-spawn HTTP 200 as a working peer. In-session `spawn_peer` auto-stamps a durable Parent `[title](/sessions/<uuid>)` chip onto the remit (UUID is identity; titles are decoration).
+ 
+ ### HAPI Hub
+ 
+diff --git a/shared/package.json b/shared/package.json
+index 7cda845..9f011fa 100644
+--- a/shared/package.json
++++ b/shared/package.json
+@@ -18,6 +18,7 @@
+         "./runnerCapabilities": "./src/runnerCapabilities.ts",
+         "./schemas": "./src/schemas.ts",
+         "./sessionCitation": "./src/sessionCitation.ts",
++        "./peerParentStamp": "./src/peerParentStamp.ts",
+         "./sessionExport": "./src/sessionExport.ts",
+         "./sessionLifecycle": "./src/sessionLifecycle.ts",
+         "./types": "./src/types.ts",
+diff --git a/shared/src/index.ts b/shared/src/index.ts
+index 1f06953..d35f474 100644
+--- a/shared/src/index.ts
++++ b/shared/src/index.ts
+@@ -17,6 +17,7 @@ export * from './search'
+ export * from './socket'
+ export * from './sessionSummary'
+ export * from './sessionCitation'
++export * from './peerParentStamp'
+ export * from './sessionLifecycle'
+ export * from './sessionExport'
+ export * from './piThinkingLevel'
+diff --git a/shared/src/peerParentStamp.test.ts b/shared/src/peerParentStamp.test.ts
+new file mode 100644
+index 0000000..59289af
+--- /dev/null
++++ b/shared/src/peerParentStamp.test.ts
+@@ -0,0 +1,112 @@
++import { describe, expect, it } from 'bun:test'
++import {
++    ParentStampError,
++    ensureParentStamp,
++    extractParentSessionIdFromRemit,
++    formatParentStampBlock,
++    formatSessionChip,
++    remitCitesSessionId,
++} from './peerParentStamp'
++import { extractSessionCitationIds, normalizeSessionIdPrefix } from './sessionCitation'
++
++const PARENT_ID = '4bd4d2b9-e114-4e03-af4c-03e9e4f7439e'
++const AGENT_SESSION_ID = 'cursor-agent-session-abc'
++
++describe('formatSessionChip', () => {
++    it('builds a durable [title](/sessions/<uuid>) chip', () => {
++        expect(formatSessionChip({ sessionId: PARENT_ID, name: 'Producer to Infra' })).toBe(
++            `[Producer to Infra](/sessions/${PARENT_ID})`
++        )
++    })
++
++    it('falls back to a short id when name is missing (never invents a nickname)', () => {
++        expect(formatSessionChip({ sessionId: PARENT_ID })).toBe(
++            `[4bd4d2b9](/sessions/${PARENT_ID})`
++        )
++    })
++})
++
++describe('formatParentStampBlock', () => {
++    it('stamps Parent with the full UUID chip and optional agentSessionId', () => {
++        const block = formatParentStampBlock({
++            sessionId: PARENT_ID,
++            name: 'cursor - tooling/meta bot',
++            agentSessionId: AGENT_SESSION_ID,
++        })
++        expect(block).toContain('## Parent')
++        expect(block).toContain(`[cursor - tooling/meta bot](/sessions/${PARENT_ID})`)
++        expect(block).toContain(`agentSessionId: \`${AGENT_SESSION_ID}\``)
++        expect(block.toLowerCase()).toMatch(/uuid|decoration|rename/)
++    })
++})
++
++describe('ensureParentStamp', () => {
++    it('prepends a Parent block when the remit lacks the parent UUID', () => {
++        const result = ensureParentStamp('## Your assignment\n- do the work', {
++            sessionId: PARENT_ID,
++            name: 'Orchestrator',
++        })
++        expect(result.stamped).toBe(true)
++        expect(result.alreadyPresent).toBe(false)
++        expect(result.message.startsWith('## Parent')).toBe(true)
++        expect(result.message).toContain(`/sessions/${PARENT_ID}`)
++        expect(result.message).toContain('## Your assignment')
++    })
++
++    it('is a no-op when the remit already cites the parent UUID', () => {
++        const body = `## Parent\n- Orchestrator chip: [Old Title](/sessions/${PARENT_ID})\n\nGo.`
++        const result = ensureParentStamp(body, {
++            sessionId: PARENT_ID,
++            name: 'Renamed',
++        })
++        expect(result.stamped).toBe(false)
++        expect(result.alreadyPresent).toBe(true)
++        expect(result.message).toBe(body)
++    })
++
++    it('fail-closes when requireParent and parent id is missing', () => {
++        expect(() =>
++            ensureParentStamp('brief', null, { requireParent: true })
++        ).toThrow(ParentStampError)
++        expect(() =>
++            ensureParentStamp('brief', { sessionId: '  ' }, { requireParent: true })
++        ).toThrow(/parent session id/i)
++    })
++
++    it('allows missing parent when requireParent is false (outside-session CLI)', () => {
++        const result = ensureParentStamp('brief', undefined, { requireParent: false })
++        expect(result.message).toBe('brief')
++        expect(result.stamped).toBe(false)
++    })
++})
++
++describe('P2 falsification: spawn → rename → ping by handoff UUID only', () => {
++    it('keeps the handoff UUID usable after the parent display name changes', () => {
++        const originalName = 'Producer'
++        const renamedName = 'Producer to Infra'
++        const stamped = ensureParentStamp('Own steps: implement P0', {
++            sessionId: PARENT_ID,
++            name: originalName,
++            agentSessionId: AGENT_SESSION_ID,
++        })
++
++        // Parent is renamed mid-flight; remit text still has the old decorative title.
++        expect(stamped.message).toContain(originalName)
++        expect(stamped.message).not.toContain(renamedName)
++
++        // Child must address parent by UUID from the handoff chip — not invent titles.
++        const handoffIds = extractSessionCitationIds(stamped.message)
++        expect(handoffIds).toEqual([PARENT_ID])
++        expect(extractParentSessionIdFromRemit(stamped.message)).toBe(PARENT_ID)
++        expect(remitCitesSessionId(stamped.message, PARENT_ID)).toBe(true)
++
++        const chip = stamped.message.match(/\[[^\]]*\]\(\/sessions\/[^)]+\)/)?.[0] ?? ''
++        expect(normalizeSessionIdPrefix(chip)).toBe(PARENT_ID)
++
++        // Rename is a non-event for routing: UUID is identity; title is decoration.
++        const pingTarget = extractParentSessionIdFromRemit(stamped.message)
++        expect(pingTarget).toBe(PARENT_ID)
++        expect(pingTarget).not.toBe(renamedName)
++        expect(pingTarget).not.toBe(originalName)
++    })
++})
+diff --git a/shared/src/peerParentStamp.ts b/shared/src/peerParentStamp.ts
+new file mode 100644
+index 0000000..25731be
+--- /dev/null
++++ b/shared/src/peerParentStamp.ts
+@@ -0,0 +1,134 @@
++/**
++ * Rename-proof parent identity for peer spawn/ping remits (heavygee/hapi#175).
++ *
++ * Display names are decoration. Hub session UUIDs (and agentSessionId across
++ * hub-row churn) are identity. Orchestrated remits must stamp a durable
++ * `[title](/sessions/<uuid>)` Parent chip so children never invent nicknames
++ * like `upstream` when a parent is renamed mid-flight.
++ */
++
++import { extractSessionCitationIds } from './sessionCitation'
++
++export type PeerParentIdentity = {
++    sessionId: string
++    name?: string | null
++    agentSessionId?: string | null
++}
++
++export type EnsureParentStampOptions = {
++    /**
++     * When true (MCP / in-session spawn), missing parent id fails closed.
++     * Outside-session CLI may omit this and allow unattributed remits with a
++     * warning at the call site.
++     */
++    requireParent?: boolean
++}
++
++export type EnsureParentStampResult = {
++    message: string
++    stamped: boolean
++    alreadyPresent: boolean
++}
++
++export class ParentStampError extends Error {
++    constructor(message: string) {
++        super(message)
++        this.name = 'ParentStampError'
++    }
++}
++
++/** Escape markdown link label so brackets in titles do not break the chip. */
++function escapeChipTitle(title: string): string {
++    return title.replace(/\\/g, '\\\\').replace(/\[/g, '\\[').replace(/\]/g, '\\]')
++}
++
++/**
++ * Build a composer-compatible session chip. Title is decorative; UUID is identity.
++ */
++export function formatSessionChip(identity: PeerParentIdentity): string {
++    const sessionId = identity.sessionId.trim()
++    const rawTitle = (identity.name ?? '').trim() || sessionId.slice(0, 8)
++    return `[${escapeChipTitle(rawTitle)}](/sessions/${sessionId})`
++}
++
++/**
++ * Canonical Parent block prepended to orchestrated spawn remits.
++ */
++export function formatParentStampBlock(identity: PeerParentIdentity): string {
++    const sessionId = identity.sessionId.trim()
++    const lines = [
++        '## Parent',
++        `- Orchestrator chip (mandatory): ${formatSessionChip({ ...identity, sessionId })}`,
++        '  Title is decoration and may change mid-flight - address parent by UUID only; never invent nicknames.',
++    ]
++    const agentSessionId = (identity.agentSessionId ?? '').trim()
++    if (agentSessionId) {
++        lines.push(`- agentSessionId: \`${agentSessionId}\``)
++    }
++    return lines.join('\n')
++}
++
++export function remitCitesSessionId(message: string, sessionId: string): boolean {
++    const id = sessionId.trim()
++    if (!id) return false
++    return extractSessionCitationIds(message).includes(id)
++}
++
++/**
++ * Prefer the first `/sessions/<id>` under a `## Parent` heading when present;
++ * otherwise the first citation in the remit (handoff UUID).
++ */
++export function extractParentSessionIdFromRemit(message: string): string | null {
++    if (!message) return null
++    const parentHeader = /^##\s*Parent\b/im.exec(message)
++    if (parentHeader && parentHeader.index !== undefined) {
++        const fromParent = message.slice(parentHeader.index)
++        const afterHeader = fromParent.slice(parentHeader[0].length)
++        const nextHeading = /\n##\s/.exec(afterHeader)
++        const section = nextHeading
++            ? fromParent.slice(0, parentHeader[0].length + (nextHeading.index ?? 0))
++            : fromParent
++        const ids = extractSessionCitationIds(section)
++        if (ids[0]) return ids[0]!
++    }
++    return extractSessionCitationIds(message)[0] ?? null
++}
++
++/**
++ * Ensure an orchestrated remit cites the parent as `[title](/sessions/<uuid>)`.
++ * Idempotent when the UUID is already present (including agent-authored Parent blocks).
++ */
++export function ensureParentStamp(
++    message: string,
++    identity: PeerParentIdentity | null | undefined,
++    options: EnsureParentStampOptions = {}
++): EnsureParentStampResult {
++    const requireParent = options.requireParent === true
++    const sessionId = (identity?.sessionId ?? '').trim()
++
++    if (!sessionId) {
++        if (requireParent) {
++            throw new ParentStampError(
++                'in-session spawn requires a parent session id '
++                + '(HAPI_SESSION_ID / MCP client session). '
++                + 'Refusing unattributed remit for an orchestrated child.'
++            )
++        }
++        return { message, stamped: false, alreadyPresent: false }
++    }
++
++    if (remitCitesSessionId(message, sessionId)) {
++        return { message, stamped: false, alreadyPresent: true }
++    }
++
++    const block = formatParentStampBlock({
++        sessionId,
++        name: identity?.name,
++        agentSessionId: identity?.agentSessionId,
++    })
++    const stampedMessage = message.trim().length > 0
++        ? `${block}\n\n${message}`
++        : block
++
++    return { message: stampedMessage, stamped: true, alreadyPresent: false }
++}
+diff --git a/shared/src/sessionCitation.test.ts b/shared/src/sessionCitation.test.ts
+index 5a48274..b61a3d2 100644
+--- a/shared/src/sessionCitation.test.ts
++++ b/shared/src/sessionCitation.test.ts
+@@ -141,4 +141,17 @@ describe('SPAWN_PEER_TOOL_DESCRIPTION', () => {
+             /pass permissionmode only when the operator asked/
+         )
+     })
++
++    it('forbids inventing peer titles and teaches Parent UUID stamp', () => {
++        expect(SPAWN_PEER_TOOL_DESCRIPTION.toLowerCase()).toMatch(/never invent/)
++        expect(SPAWN_PEER_TOOL_DESCRIPTION.toLowerCase()).toMatch(/parent/)
++        expect(SPAWN_PEER_TOOL_DESCRIPTION.toLowerCase()).toMatch(/uuid/)
++    })
++})
++
++describe('PING_PEER_TOOL_DESCRIPTION identity rule', () => {
++    it('forbids inventing peer titles', async () => {
++        const { PING_PEER_TOOL_DESCRIPTION } = await import('./sessionCitation')
++        expect(PING_PEER_TOOL_DESCRIPTION.toLowerCase()).toMatch(/never invent/)
++    })
+ })
+diff --git a/shared/src/sessionCitation.ts b/shared/src/sessionCitation.ts
+index 5b25a4e..56c60a5 100644
+--- a/shared/src/sessionCitation.ts
++++ b/shared/src/sessionCitation.ts
+@@ -22,7 +22,17 @@ export const INSPECT_PEER_TOOL_DESCRIPTION =
+     'Fires when the user cites a peer via markdown [title](/sessions/<id>), Copy-reference prose ' +
+     'See session "…" (/sessions/<id>) for context, or a bare /sessions/<id>. ' +
+     'Extract <id> and pass it as sessionIdPrefix. /sessions/<id> is a hub path - do NOT Grep, Glob, or Read it as a local filesystem path. ' +
+-    'Read-only: does not resume. Prefer this (or `hapi inspect-peer`) over JWT+curl.'
++    'Read-only: does not resume. Prefer this (or `hapi inspect-peer`) over JWT+curl. ' +
++    'Never invent peer titles; always use the /sessions/<uuid> from the citation.'
++
++/**
++ * Hard rule for peer tools: UUID is identity; titles are decoration.
++ * Shared across spawn_peer / ping_peer / inspect_peer descriptions.
++ */
++export const PEER_IDENTITY_UUID_RULE =
++    'Never invent peer titles (upstream, orchestrator, nicknames). '
++    + 'Always copy [title](/sessions/<uuid>) from the handoff or inspect_peer / search_peers; '
++    + 'title is decoration - UUID is identity. Rename of a parent is a non-event.'
+ 
+ /** MCP `spawn_peer` tool description. Remit is required; empty shell is failure. */
+ export const SPAWN_PEER_TOOL_DESCRIPTION =
+@@ -31,21 +41,25 @@ export const SPAWN_PEER_TOOL_DESCRIPTION =
+     'Returns the new sessionId + name. Fails if the remit does not land (a sessionId with 0 user messages is a failed spawn). ' +
+     'Do not call POST /api/machines/.../spawn with a message field - the hub rejects it. Use spawn_peer to create and deliver the remit. ' +
+     'Prefer this (or `hapi spawn-peer`) over JWT+curl. Same hub/namespace as this session. ' +
+-    'Default permissionMode is yolo via hub peerSpawnDefaults / stock — omit the field to keep that default so peers work without approval prompts. ' +
++    'Default permissionMode is yolo via hub peerSpawnDefaults / stock - omit the field to keep that default so peers work without approval prompts. ' +
+     'Pass permissionMode only to tighten (e.g. default/plan) or when the operator names a mode; do not clone the parent session\'s mode. ' +
+-    'When agent/model are omitted, resolves from hub peerSpawnDefaults (Settings → General → Agents), then stock (claude + sonnet).'
++    'When agent/model are omitted, resolves from hub peerSpawnDefaults (Settings → General → Agents), then stock (claude + sonnet). ' +
++    'In-session calls auto-stamp a durable Parent [title](/sessions/<uuid>) chip for this session onto the remit (fail-closed if parent id is missing). ' +
++    PEER_IDENTITY_UUID_RULE
+ 
+ /** MCP `ping_peer` tool description (same citation forms as inspect_peer). */
+ export const PING_PEER_TOOL_DESCRIPTION =
+     'Send a message to another HAPI session (peer handoff / nudge). Resolves by session id prefix, resumes if inactive, then POSTs on the same hub/namespace. ' +
+     'When the user cites a peer via [title](/sessions/<id>), Copy-reference prose See session "…" (/sessions/<id>) for context, or a bare /sessions/<id>, ' +
+     'extract <id> and pass it as sessionIdPrefix. /sessions/<id> is a hub path - do NOT search the local filesystem for it. ' +
+-    'Prefer this (or `hapi ping-peer`) over reinventing JWT+curl. Targets another session - not the current chat.'
++    'Prefer this (or `hapi ping-peer`) over reinventing JWT+curl. Targets another session - not the current chat. ' +
++    PEER_IDENTITY_UUID_RULE
+ 
+ /** Zod `.describe` for sessionIdPrefix on inspect_peer / ping_peer. */
+ export const SESSION_ID_PREFIX_PARAM_DESCRIPTION =
+     'Target HAPI session id or unique id prefix (another session - not this chat). ' +
+-    'Prefer the full UUID from [title](/sessions/<id>) or Copy-reference See session "…" (/sessions/<id>) for context.'
++    'Prefer the full UUID from [title](/sessions/<id>) or Copy-reference See session "…" (/sessions/<id>) for context. ' +
++    'Do not pass invented titles or nicknames - UUID only.'
+ 
+ /**
+  * Hub session ids have no dots. Reject dotted tails so source paths like
+diff --git a/web/src/components/NewSession/index.test.tsx b/web/src/components/NewSession/index.test.tsx
+index 9cbf687..b597463 100644
+--- a/web/src/components/NewSession/index.test.tsx
++++ b/web/src/components/NewSession/index.test.tsx
+@@ -548,7 +548,7 @@ describe('NewSession launch preferences', () => {
+             { modelId: 'openrouter-union-alpha', provider: 'openrouter' }
+         ]
+ 
+-        render(
++        renderWithQuery(
+             <NewSession
+                 api={api}
+                 machines={[machine]}
+@@ -580,7 +580,7 @@ describe('NewSession launch preferences', () => {
+             modelReasoningEffort: 'default'
+         })
+ 
+-        render(
++        renderWithQuery(
+             <NewSession
+                 api={api}
+                 machines={[machine]}
+@@ -609,7 +609,7 @@ describe('NewSession launch preferences', () => {
+             modelReasoningEffort: 'default'
+         })
+ 
+-        render(
++        renderWithQuery(
+             <NewSession
+                 api={api}
+                 machines={[machine]}
