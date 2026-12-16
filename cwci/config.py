@@ -402,13 +402,28 @@ def mirror_settings() -> dict[str, Any]:
         default_npm = "https://registry.npmjs.org" if has_outbound_proxy else "https://registry.npmmirror.com"
         default_pip = "https://mirrors.nju.edu.cn/pypi/web/simple"
         default_pip_extra = "https://pypi.org/simple" if has_outbound_proxy else "https://mirrors.aliyun.com/pypi/simple/"
-        pip_idx = os.environ.get("HARDCI_PIP_INDEX_URL", default_pip)
-        pip_extra = os.environ.get("HARDCI_PIP_EXTRA_INDEX_URL", default_pip_extra)
+        raw_pip_idx = (os.environ.get("HARDCI_PIP_INDEX_URL") or "").strip()
+        raw_pip_extra = (os.environ.get("HARDCI_PIP_EXTRA_INDEX_URL") or "").strip()
+        if (
+            not raw_pip_idx
+            or (
+                raw_pip_idx.rstrip("/") == "https://pypi.org/simple"
+                and os.environ.get("CWCI_FORCE_UPSTREAM_PYPI", "").strip().lower() not in ("1", "true", "yes")
+            )
+        ):
+            pip_idx = default_pip
+            pip_extra = raw_pip_extra or default_pip_extra
+        else:
+            pip_idx = raw_pip_idx
+            pip_extra = raw_pip_extra or default_pip_extra
         return {
             "profile": "cn",
             "docker_mirrors": docker_mirrors,
             "npm_registry": os.environ.get("HARDCI_NPM_REGISTRY", default_npm),
-            "goproxy": os.environ.get("HARDCI_GOPROXY", "https://goproxy.cn,https://proxy.golang.org,direct"),
+            "goproxy": os.environ.get("HARDCI_GOPROXY", "https://proxy.golang.org,https://mirrors.aliyun.com/goproxy/,direct"),
+            "cargo_mirror": os.environ.get("HARDCI_CARGO_MIRROR", "sparse+https://mirror.nju.edu.cn/crates.io-index/"),
+            "rustup_dist_server": os.environ.get("HARDCI_RUSTUP_DIST_SERVER", "https://mirrors.nju.edu.cn/rustup"),
+            "rustup_update_root": os.environ.get("HARDCI_RUSTUP_UPDATE_ROOT", "https://mirrors.nju.edu.cn/rustup/rustup"),
             "pip_index_url": pip_idx,
             "pypi_index": pip_idx,
             "pip_extra_index_url": pip_extra,

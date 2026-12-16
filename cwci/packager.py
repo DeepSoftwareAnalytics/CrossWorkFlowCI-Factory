@@ -2782,6 +2782,23 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                         ]
                         if not eligible_now:
                             break
+                max_per_repo_conc = int(
+                    throttle.get(
+                        "max_concurrent_builds_per_repo",
+                        hard_policy.get("max_concurrent_builds_per_repo", 1),
+                    )
+                    or 0
+                )
+                if max_per_repo_conc > 0:
+                    non_dup_eligible = [
+                        item
+                        for item in eligible_now
+                        if active_repos.get(item[0]["repository"], 0) < max_per_repo_conc
+                    ]
+                    if non_dup_eligible:
+                        eligible_now = non_dup_eligible
+                    elif running or primary_active:
+                        break
                 has_idle_repo = any(active_repos.get(item[0]["repository"], 0) == 0 for item in eligible_now)
                 def _dispatch_sort_key(item):
                     r = item[0]
@@ -2863,6 +2880,8 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                         4 if (is_pure_000 or is_proven_zero)
                         else (3 if allow_dual_warm_chain else 1)
                     )
+                    if max_per_repo_conc > 0:
+                        repo_busy_threshold = min(repo_busy_threshold, max_per_repo_conc)
                     # Strict Pure `0/0/0` > `0/0/1` > Other priority ladder (`v809`):
                     #   0: Pure `0/0/0` (Archetypes 1/2/4 + Multi-Layer Archetype 3) WITH warm sibling base
                     #   1: Pure `0/0/0` fresh build (heavy slots bounded separately by max_heavy_compile_slots)

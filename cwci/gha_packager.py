@@ -1732,7 +1732,7 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             "mkdir -p /root/.cargo",
             f"cat <<'CARGO_CFG' > /root/.cargo/config.toml\n"
             "[source.crates-io]\nreplace-with = 'mirror'\n"
-            "[source.mirror]\nregistry = \"sparse+https://mirrors.ustc.edu.cn/crates.io-index/\"\n"
+            f"[source.mirror]\nregistry = \"{ms['cargo_mirror']}\"\n"
             "[net]\ngit-fetch-with-cli = true\nCARGO_CFG",
         ])
 
@@ -1757,8 +1757,10 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             '(timeout 120 go test -run=^$ ./... >/dev/null 2>&1 || true); fi'
         )
     if "rust" in tools:
+        _r_dist = str(ms.get("rustup_dist_server") or "https://mirrors.nju.edu.cn/rustup")
+        _r_root = str(ms.get("rustup_update_root") or "https://mirrors.nju.edu.cn/rustup/rustup")
         lines.append("echo '[cwci-gha-warm] Warming Cargo crates...'")
-        lines.append("export RUSTUP_DIST_SERVER=https://rsproxy.cn RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup")
+        lines.append(f"export RUSTUP_DIST_SERVER={shlex.quote(_r_dist)} RUSTUP_UPDATE_ROOT={shlex.quote(_r_root)}")
         lines.append("if [ -d /usr/local/rustup ] && [ ! -e /root/.rustup ]; then ln -s /usr/local/rustup /root/.rustup || true; fi")
         lines.append("export RUSTUP_HOME=\"${RUSTUP_HOME:-/usr/local/rustup}\"")
         lines.append(
@@ -4874,6 +4876,7 @@ def _warm_no_proxy(existing: str) -> str:
         ".myqcloud.com",
         ".tencent.com",
         "mirrors.nju.edu.cn",
+        "mirror.nju.edu.cn",
         ".nju.edu.cn",
         "mirrors.ustc.edu.cn",
         ".ustc.edu.cn",
