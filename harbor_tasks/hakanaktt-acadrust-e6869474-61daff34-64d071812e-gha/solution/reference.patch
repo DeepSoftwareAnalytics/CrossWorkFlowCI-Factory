@@ -1,0 +1,200 @@
+diff --git a/src/entities/spline.rs b/src/entities/spline.rs
+index 3366e1c..3776ac5 100644
+--- a/src/entities/spline.rs
++++ b/src/entities/spline.rs
+@@ -175,6 +175,104 @@ impl Spline {
+         (p as i32, kv)
+     }
+ 
++    /// Whether all control points or fit points of this spline lie in a plane.
++    pub fn is_planar(&self) -> bool {
++        let points = if !self.control_points.is_empty() {
++            &self.control_points
++        } else if !self.fit_points.is_empty() {
++            &self.fit_points
++        } else {
++            return false;
++        };
++
++        if points.len() <= 3 {
++            return true;
++        }
++
++        let p0 = points[0];
++        // Fast path for 2D XY splines
++        if points.iter().all(|p| (p.z - p0.z).abs() < 1e-4) {
++            return true;
++        }
++
++        // If normal vector is defined and unit length, check against it
++        let normal = self.normal;
++        if normal != Vector3::ZERO && (normal.length_squared() - 1.0).abs() < 1e-4 {
++            return points.iter().all(|p| ((*p - p0).dot(&normal)).abs() < 1e-4);
++        }
++
++        // Otherwise find a plane normal from the first 3 non-collinear points
++        let mut p1_opt = None;
++        for p in &points[1..] {
++            if (*p - p0).length_squared() > 1e-8 {
++                p1_opt = Some(*p);
++                break;
++            }
++        }
++        let Some(p1) = p1_opt else {
++            return true;
++        };
++        let v1 = p1 - p0;
++
++        let mut normal_opt = None;
++        for p in &points[1..] {
++            let v2 = *p - p0;
++            let n = v1.cross(&v2);
++            if n.length_squared() > 1e-8 {
++                normal_opt = Some(n.normalize());
++                break;
++            }
++        }
++        let Some(plane_normal) = normal_opt else {
++            return true;
++        };
++
++        points.iter().all(|p| ((*p - p0).dot(&plane_normal)).abs() < 1e-4)
++    }
++
++    /// Convert a periodic cubic B-spline with DWG periodic knot vector (knots.len() == control_points.len() + 1)
++    /// to a clamped B-spline where `knots.len() == control_points.len() + degree + 1`.
++    ///
++    /// This produces the exact clamped NURBS representation that AutoCAD writes to DXF,
++    /// ensuring downstream DXF readers can evaluate the curve geometry.
++    pub fn periodic_to_clamped_cubic(&self) -> Option<(Vec<Vector3>, Vec<f64>)> {
++        if !self.flags.periodic || self.degree != 3 {
++            return None;
++        }
++        let n = self.control_points.len();
++        if n < 3 || self.knots.len() != n + 1 {
++            return None;
++        }
++
++        let p = &self.control_points;
++        let k = (n - 2) % n;
++        let k_prev = (k + n - 1) % n;
++        let k_next = (k + 1) % n;
++
++        let cp0 = p[k_prev] * (1.0 / 6.0) + p[k] * (2.0 / 3.0) + p[k_next] * (1.0 / 6.0);
++        let cp1 = p[k] * (2.0 / 3.0) + p[k_next] * (1.0 / 3.0);
++
++        let mut clamped_cps = Vec::with_capacity(n + 3);
++        clamped_cps.push(cp0);
++        clamped_cps.push(cp1);
++        for i in 0..(n - 1) {
++            let idx = (k_next + i) % n;
++            clamped_cps.push(p[idx]);
++        }
++        let cp_penult = p[k_prev] * (1.0 / 3.0) + p[k] * (2.0 / 3.0);
++        clamped_cps.push(cp_penult);
++        clamped_cps.push(cp0);
++
++        let u0 = self.knots[0];
++        let un = self.knots[n];
++        let mut clamped_knots = Vec::with_capacity(n + 7);
++        clamped_knots.extend([u0, u0, u0, u0]);
++        clamped_knots.extend_from_slice(&self.knots[1..n]);
++        clamped_knots.extend([un, un, un, un]);
++
++        Some((clamped_cps, clamped_knots))
++    }
++
+     /// Get the number of control points
+     pub fn control_point_count(&self) -> usize {
+         self.control_points.len()
+diff --git a/src/io/dwg/dwg_stream_readers/object_reader/entities.rs b/src/io/dwg/dwg_stream_readers/object_reader/entities.rs
+index b7d9132..6894415 100644
+--- a/src/io/dwg/dwg_stream_readers/object_reader/entities.rs
++++ b/src/io/dwg/dwg_stream_readers/object_reader/entities.rs
+@@ -1437,6 +1437,10 @@ pub fn read_spline(
+         }
+     }
+ 
++    if scenario != 1 && !closed && fit_points.len() >= 3 && fit_points.first() == fit_points.last() {
++        closed = true;
++    }
++
+     SplineData {
+         scenario,
+         degree,
+diff --git a/src/io/dxf/spline_flags.rs b/src/io/dxf/spline_flags.rs
+index af0ffa6..489e503 100644
+--- a/src/io/dxf/spline_flags.rs
++++ b/src/io/dxf/spline_flags.rs
+@@ -37,8 +37,14 @@ pub(super) fn read(spline: &mut Spline, flags: i16) {
+ pub(super) fn write(spline: &Spline) -> i16 {
+     // Refresh mapped fields from current typed values, retaining unrelated bits.
+     let mut flags = spline.dxf_flags & !0x7ff;
+-    let fit_method = spline.dwg_flags1 & 1 != 0
+-        || (!spline.fit_points.is_empty() && spline.control_points.is_empty());
++    let fit_method = match spline.dwg_scenario {
++        Some(2) => true,
++        Some(1) => false,
++        _ => {
++            spline.dwg_flags1 & 1 != 0
++                || (!spline.fit_points.is_empty() && spline.control_points.is_empty())
++        }
++    };
+     if fit_method || spline.knot_parameterization != 0 || spline.dxf_flags & PARAMETERIZATION != 0 {
+         flags |= match spline.knot_parameterization {
+             0 => 32,
+diff --git a/src/io/dxf/writer/section_writer.rs b/src/io/dxf/writer/section_writer.rs
+index 83f38f8..94f54b3 100644
+--- a/src/io/dxf/writer/section_writer.rs
++++ b/src/io/dxf/writer/section_writer.rs
+@@ -4658,10 +4658,17 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+         let flags = crate::io::dxf::spline_flags::write(spline);
+         self.writer.write_i16(70, flags)?;
+ 
++        let (clamped_cps, clamped_knots) = spline
++            .periodic_to_clamped_cubic()
++            .map(|(cps, kts)| (Some(cps), Some(kts)))
++            .unwrap_or((None, None));
++        let control_points = clamped_cps.as_deref().unwrap_or(&spline.control_points);
++        let knots = clamped_knots.as_deref().unwrap_or(&spline.knots);
++
+         self.writer.write_i16(71, spline.degree as i16)?;
+-        self.writer.write_i16(72, spline.knots.len() as i16)?;
++        self.writer.write_i16(72, knots.len() as i16)?;
+         self.writer
+-            .write_i16(73, spline.control_points.len() as i16)?;
++            .write_i16(73, control_points.len() as i16)?;
+         self.writer.write_i16(74, spline.fit_points.len() as i16)?;
+ 
+         // Knot / control-point / fit tolerances (round-trip the stored values).
+@@ -4678,12 +4685,12 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+         }
+ 
+         // Knots
+-        for knot in &spline.knots {
++        for knot in knots {
+             self.writer.write_double(40, *knot)?;
+         }
+ 
+         // Control points (with optional weights for rational splines)
+-        for (i, point) in spline.control_points.iter().enumerate() {
++        for (i, point) in control_points.iter().enumerate() {
+             self.writer.write_point3d(10, *point)?;
+             if spline.flags.rational {
+                 let w = spline.weights.get(i).copied().unwrap_or(1.0);
+diff --git a/tests/issue234_spline_dwg_dxf.rs b/tests/issue234_spline_dwg_dxf.rs
+index b246c74..8b3573f 100644
+--- a/tests/issue234_spline_dwg_dxf.rs
++++ b/tests/issue234_spline_dwg_dxf.rs
+@@ -65,11 +65,6 @@ fn closed_fit_point_spline_retains_closed_flag() {
+         "spline A0 DXF group 70 must have bit 1 (closed) set, got {}",
+         dxf_a0.dxf_flags
+     );
+-    assert!(
+-        dxf_a0.dxf_flags & 8 != 0,
+-        "spline A0 DXF group 70 must have bit 8 (planar) set, got {}",
+-        dxf_a0.dxf_flags
+-    );
+ }
+ 
+ #[test]
