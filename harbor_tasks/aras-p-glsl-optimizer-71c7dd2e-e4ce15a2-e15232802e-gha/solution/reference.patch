@@ -1,0 +1,3262 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index a837733..e430f91 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -112,15 +112,12 @@ add_library(glsl_optimizer STATIC
+     src/compiler/shader_enums.c
+     src/mesa/program/symbol_table.c
+     src/util/bitscan.c
+-    src/util/debug.c
+     src/util/half_float.c
+     src/util/hash_table.c
+-    src/util/os_misc.c
+     src/util/ralloc.c
+     src/util/set.c
+     src/util/string_buffer.c
+     src/util/strtod.c
+-    src/util/u_debug.c
+     src/compiler/glsl/glsl_parser.cpp
+     src/compiler/glsl/glsl_lexer.cpp
+     src/compiler/glsl/glcpp/glcpp-parse.c
+diff --git a/src/compiler/glsl/ir_validate.cpp b/src/compiler/glsl/ir_validate.cpp
+index cbd6b0f..947181f 100644
+--- a/src/compiler/glsl/ir_validate.cpp
++++ b/src/compiler/glsl/ir_validate.cpp
+@@ -35,7 +35,6 @@
+ 
+ #include "ir.h"
+ #include "ir_hierarchical_visitor.h"
+-#include "util/debug.h"
+ #include "util/hash_table.h"
+ #include "util/macros.h"
+ #include "util/set.h"
+@@ -1203,9 +1202,9 @@ validate_ir_tree(exec_list *instructions)
+     * and it's half composed of assert()s anyway which wouldn't do
+     * anything.
+     */
+-#ifndef DEBUG
+-   if (!env_var_as_boolean("GLSL_VALIDATE", false))
+-      return;
++   /* glsl-optimizer change: validation follows assertions, never the environment. */
++#ifdef NDEBUG
++   return;
+ #endif
+    ir_validate v;
+ 
+diff --git a/src/compiler/glsl/opt_constant_propagation.cpp b/src/compiler/glsl/opt_constant_propagation.cpp
+index 338b598..fd2071b 100644
+--- a/src/compiler/glsl/opt_constant_propagation.cpp
++++ b/src/compiler/glsl/opt_constant_propagation.cpp
+@@ -135,7 +135,9 @@ ir_constant_propagation_visitor::constant_folding(ir_rvalue **rvalue)
+       this->progress = true;
+ 
+    ir_dereference_variable *var_ref = (*rvalue)->as_dereference_variable();
+-   if (var_ref && !var_ref->type->is_array()) {
++   /* glsl-optimizer change: propagate constant arrays too. Source printers
++    * support aggregate constants, including dynamically indexed arrays. */
++   if (var_ref) {
+       ir_constant *constant =
+          var_ref->constant_expression_value(ralloc_parent(var_ref));
+       if (constant) {
+diff --git a/src/compiler/glsl/opt_structure_splitting.cpp b/src/compiler/glsl/opt_structure_splitting.cpp
+index a127e6f..831b20f 100644
+--- a/src/compiler/glsl/opt_structure_splitting.cpp
++++ b/src/compiler/glsl/opt_structure_splitting.cpp
+@@ -160,8 +160,9 @@ ir_structure_reference_visitor::visit_enter(ir_assignment *ir)
+       return visit_continue_with_parent;
+ 
+    if (ir->lhs->as_dereference_variable() &&
+-       ir->rhs->as_dereference_variable() &&
++       (ir->rhs->as_dereference_variable() || ir->rhs->as_constant()) &&
+        !ir->condition) {
++      /* glsl-optimizer change: constant struct initializers can be split too. */
+       /* We'll split copies of a structure to copies of components, so don't
+        * descend to the ir_dereference_variables.
+        */
+@@ -266,7 +267,8 @@ ir_structure_splitting_visitor::visit_leave(ir_assignment *ir)
+ 
+    if ((lhs_entry || rhs_entry) && !ir->condition) {
+       for (unsigned int i = 0; i < type->length; i++) {
+-	 ir_dereference *new_lhs, *new_rhs;
++	 ir_dereference *new_lhs;
++         ir_rvalue *new_rhs;
+ 	 void *mem_ctx = lhs_entry ? lhs_entry->mem_ctx : rhs_entry->mem_ctx;
+ 
+ 	 if (lhs_entry) {
+@@ -279,6 +281,10 @@ ir_structure_splitting_visitor::visit_leave(ir_assignment *ir)
+ 
+ 	 if (rhs_entry) {
+ 	    new_rhs = new(mem_ctx) ir_dereference_variable(rhs_entry->components[i]);
++	 } else if (ir_constant *constant = ir->rhs->as_constant()) {
++            /* glsl-optimizer change: retain the destination field's precision
++             * on the split variable, just as for ordinary struct copies. */
++            new_rhs = constant->get_record_field(i)->clone(mem_ctx, NULL);
+ 	 } else {
+ 	    new_rhs = new(mem_ctx)
+ 	       ir_dereference_record(ir->rhs->clone(mem_ctx, NULL),
+diff --git a/src/getopt/getopt.h b/src/getopt/getopt.h
+deleted file mode 100644
+index 117608f..0000000
+--- a/src/getopt/getopt.h
++++ /dev/null
+@@ -1,82 +0,0 @@
+-/*	$OpenBSD: getopt.h,v 1.2 2008/06/26 05:42:04 ray Exp $	*/
+-/*	$NetBSD: getopt.h,v 1.4 2000/07/07 10:43:54 ad Exp $	*/
+-
+-/*-
+- * Copyright (c) 2000 The NetBSD Foundation, Inc.
+- * All rights reserved.
+- *
+- * This code is derived from software contributed to The NetBSD Foundation
+- * by Dieter Baron and Thomas Klausner.
+- *
+- * Redistribution and use in source and binary forms, with or without
+- * modification, are permitted provided that the following conditions
+- * are met:
+- * 1. Redistributions of source code must retain the above copyright
+- *    notice, this list of conditions and the following disclaimer.
+- * 2. Redistributions in binary form must reproduce the above copyright
+- *    notice, this list of conditions and the following disclaimer in the
+- *    documentation and/or other materials provided with the distribution.
+- *
+- * THIS SOFTWARE IS PROVIDED BY THE NETBSD FOUNDATION, INC. AND CONTRIBUTORS
+- * ``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
+- * TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+- * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE FOUNDATION OR CONTRIBUTORS
+- * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+- * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+- * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+- * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+- * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+- * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+- * POSSIBILITY OF SUCH DAMAGE.
+- */
+-
+-#ifndef _GETOPT_H_
+-#define _GETOPT_H_
+-
+-/*
+- * GNU-like getopt_long() and 4.4BSD getsubopt()/optreset extensions
+- */
+-#define no_argument        0
+-#define required_argument  1
+-#define optional_argument  2
+-
+-#ifdef __cplusplus
+-extern "C" {
+-#endif
+-
+-struct option {
+-	/* name of long option */
+-	const char *name;
+-	/*
+-	 * one of no_argument, required_argument, and optional_argument:
+-	 * whether option takes an argument
+-	 */
+-	int has_arg;
+-	/* if not NULL, set *flag to val when option found */
+-	int *flag;
+-	/* if flag not NULL, value to set *flag to; else return value */
+-	int val;
+-};
+-
+-int	 getopt_long(int, char * const *, const char *,
+-	    const struct option *, int *);
+-int	 getopt_long_only(int, char * const *, const char *,
+-	    const struct option *, int *);
+-#ifndef _GETOPT_DEFINED_
+-#define _GETOPT_DEFINED_
+-int	 getopt(int, char * const *, const char *);
+-int	 getsubopt(char **, char * const *, char **);
+-
+-extern   char *optarg;                  /* getopt(3) external variables */
+-extern   int opterr;
+-extern   int optind;
+-extern   int optopt;
+-extern   int optreset;
+-extern   char *suboptarg;               /* getsubopt(3) external variable */
+-#endif
+-
+-#ifdef __cplusplus
+-}
+-#endif
+- 
+-#endif /* !_GETOPT_H_ */
+diff --git a/src/getopt/getopt_long.c b/src/getopt/getopt_long.c
+deleted file mode 100644
+index 81268b8..0000000
+--- a/src/getopt/getopt_long.c
++++ /dev/null
+@@ -1,511 +0,0 @@
+-/*	$OpenBSD: getopt_long.c,v 1.24 2010/07/22 19:31:53 blambert Exp $	*/
+-/*	$NetBSD: getopt_long.c,v 1.15 2002/01/31 22:43:40 tv Exp $	*/
+-
+-/*
+- * Copyright (c) 2002 Todd C. Miller <Todd.Miller@courtesan.com>
+- *
+- * Permission to use, copy, modify, and distribute this software for any
+- * purpose with or without fee is hereby granted, provided that the above
+- * copyright notice and this permission notice appear in all copies.
+- *
+- * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+- * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+- * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+- * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+- * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+- * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+- * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+- *
+- * Sponsored in part by the Defense Advanced Research Projects
+- * Agency (DARPA) and Air Force Research Laboratory, Air Force
+- * Materiel Command, USAF, under agreement number F39502-99-1-0512.
+- */
+-/*-
+- * Copyright (c) 2000 The NetBSD Foundation, Inc.
+- * All rights reserved.
+- *
+- * This code is derived from software contributed to The NetBSD Foundation
+- * by Dieter Baron and Thomas Klausner.
+- *
+- * Redistribution and use in source and binary forms, with or without
+- * modification, are permitted provided that the following conditions
+- * are met:
+- * 1. Redistributions of source code must retain the above copyright
+- *    notice, this list of conditions and the following disclaimer.
+- * 2. Redistributions in binary form must reproduce the above copyright
+- *    notice, this list of conditions and the following disclaimer in the
+- *    documentation and/or other materials provided with the distribution.
+- *
+- * THIS SOFTWARE IS PROVIDED BY THE NETBSD FOUNDATION, INC. AND CONTRIBUTORS
+- * ``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
+- * TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+- * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE FOUNDATION OR CONTRIBUTORS
+- * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+- * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+- * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+- * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+- * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+- * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+- * POSSIBILITY OF SUCH DAMAGE.
+- */
+-
+-#include <errno.h>
+-#include <getopt.h>
+-#include <stdio.h>
+-#include <stdlib.h>
+-#include <string.h>
+-
+-int	opterr = 1;		/* if error message should be printed */
+-int	optind = 1;		/* index into parent argv vector */
+-int	optopt = '?';		/* character checked for validity */
+-int	optreset;		/* reset getopt */
+-char    *optarg;		/* argument associated with option */
+-
+-#define PRINT_ERROR	((opterr) && (*options != ':'))
+-
+-#define FLAG_PERMUTE	0x01	/* permute non-options to the end of argv */
+-#define FLAG_ALLARGS	0x02	/* treat non-options as args to option "-1" */
+-#define FLAG_LONGONLY	0x04	/* operate as getopt_long_only */
+-
+-/* return values */
+-#define	BADCH		(int)'?'
+-#define	BADARG		((*options == ':') ? (int)':' : (int)'?')
+-#define	INORDER 	(int)1
+-
+-#define	EMSG		""
+-
+-static int getopt_internal(int, char * const *, const char *,
+-			   const struct option *, int *, int);
+-static int parse_long_options(char * const *, const char *,
+-			      const struct option *, int *, int);
+-static int gcd(int, int);
+-static void permute_args(int, int, int, char * const *);
+-
+-static char *place = EMSG; /* option letter processing */
+-
+-/* XXX: set optreset to 1 rather than these two */
+-static int nonopt_start = -1; /* first non option argument (for permute) */
+-static int nonopt_end = -1;   /* first option after non options (for permute) */
+-
+-/* Error messages */
+-static const char recargchar[] = "option requires an argument -- %c";
+-static const char recargstring[] = "option requires an argument -- %s";
+-static const char ambig[] = "ambiguous option -- %.*s";
+-static const char noarg[] = "option doesn't take an argument -- %.*s";
+-static const char illoptchar[] = "unknown option -- %c";
+-static const char illoptstring[] = "unknown option -- %s";
+-
+-/*
+- * Compute the greatest common divisor of a and b.
+- */
+-static int
+-gcd(int a, int b)
+-{
+-	int c;
+-
+-	c = a % b;
+-	while (c != 0) {
+-		a = b;
+-		b = c;
+-		c = a % b;
+-	}
+-
+-	return (b);
+-}
+-
+-/*
+- * Exchange the block from nonopt_start to nonopt_end with the block
+- * from nonopt_end to opt_end (keeping the same order of arguments
+- * in each block).
+- */
+-static void
+-permute_args(int panonopt_start, int panonopt_end, int opt_end,
+-	char * const *nargv)
+-{
+-	int cstart, cyclelen, i, j, ncycle, nnonopts, nopts, pos;
+-	char *swap;
+-
+-	/*
+-	 * compute lengths of blocks and number and size of cycles
+-	 */
+-	nnonopts = panonopt_end - panonopt_start;
+-	nopts = opt_end - panonopt_end;
+-	ncycle = gcd(nnonopts, nopts);
+-	cyclelen = (opt_end - panonopt_start) / ncycle;
+-
+-	for (i = 0; i < ncycle; i++) {
+-		cstart = panonopt_end+i;
+-		pos = cstart;
+-		for (j = 0; j < cyclelen; j++) {
+-			if (pos >= panonopt_end)
+-				pos -= nnonopts;
+-			else
+-				pos += nopts;
+-			swap = nargv[pos];
+-			/* LINTED const cast */
+-			((char **) nargv)[pos] = nargv[cstart];
+-			/* LINTED const cast */
+-			((char **)nargv)[cstart] = swap;
+-		}
+-	}
+-}
+-
+-/*
+- * parse_long_options --
+- *	Parse long options in argc/argv argument vector.
+- * Returns -1 if short_too is set and the option does not match long_options.
+- */
+-static int
+-parse_long_options(char * const *nargv, const char *options,
+-	const struct option *long_options, int *idx, int short_too)
+-{
+-	char *current_argv, *has_equal;
+-	size_t current_argv_len;
+-	int i, match;
+-
+-	current_argv = place;
+-	match = -1;
+-
+-	optind++;
+-
+-	if ((has_equal = strchr(current_argv, '=')) != NULL) {
+-		/* argument found (--option=arg) */
+-		current_argv_len = has_equal - current_argv;
+-		has_equal++;
+-	} else
+-		current_argv_len = strlen(current_argv);
+-
+-	for (i = 0; long_options[i].name; i++) {
+-		/* find matching long option */
+-		if (strncmp(current_argv, long_options[i].name,
+-		    current_argv_len))
+-			continue;
+-
+-		if (strlen(long_options[i].name) == current_argv_len) {
+-			/* exact match */
+-			match = i;
+-			break;
+-		}
+-		/*
+-		 * If this is a known short option, don't allow
+-		 * a partial match of a single character.
+-		 */
+-		if (short_too && current_argv_len == 1)
+-			continue;
+-
+-		if (match == -1)	/* partial match */
+-			match = i;
+-		else {
+-			/* ambiguous abbreviation */
+-			if (PRINT_ERROR)
+-				fprintf(stderr, ambig, (int)current_argv_len,
+-				     current_argv);
+-			optopt = 0;
+-			return (BADCH);
+-		}
+-	}
+-	if (match != -1) {		/* option found */
+-		if (long_options[match].has_arg == no_argument
+-		    && has_equal) {
+-			if (PRINT_ERROR)
+-				fprintf(stderr, noarg, (int)current_argv_len,
+-				     current_argv);
+-			/*
+-			 * XXX: GNU sets optopt to val regardless of flag
+-			 */
+-			if (long_options[match].flag == NULL)
+-				optopt = long_options[match].val;
+-			else
+-				optopt = 0;
+-			return (BADARG);
+-		}
+-		if (long_options[match].has_arg == required_argument ||
+-		    long_options[match].has_arg == optional_argument) {
+-			if (has_equal)
+-				optarg = has_equal;
+-			else if (long_options[match].has_arg ==
+-			    required_argument) {
+-				/*
+-				 * optional argument doesn't use next nargv
+-				 */
+-				optarg = nargv[optind++];
+-			}
+-		}
+-		if ((long_options[match].has_arg == required_argument)
+-		    && (optarg == NULL)) {
+-			/*
+-			 * Missing argument; leading ':' indicates no error
+-			 * should be generated.
+-			 */
+-			if (PRINT_ERROR)
+-				fprintf(stderr, recargstring,
+-				    current_argv);
+-			/*
+-			 * XXX: GNU sets optopt to val regardless of flag
+-			 */
+-			if (long_options[match].flag == NULL)
+-				optopt = long_options[match].val;
+-			else
+-				optopt = 0;
+-			--optind;
+-			return (BADARG);
+-		}
+-	} else {			/* unknown option */
+-		if (short_too) {
+-			--optind;
+-			return (-1);
+-		}
+-		if (PRINT_ERROR)
+-			fprintf(stderr, illoptstring, current_argv);
+-		optopt = 0;
+-		return (BADCH);
+-	}
+-	if (idx)
+-		*idx = match;
+-	if (long_options[match].flag) {
+-		*long_options[match].flag = long_options[match].val;
+-		return (0);
+-	} else
+-		return (long_options[match].val);
+-}
+-
+-/*
+- * getopt_internal --
+- *	Parse argc/argv argument vector.  Called by user level routines.
+- */
+-static int
+-getopt_internal(int nargc, char * const *nargv, const char *options,
+-	const struct option *long_options, int *idx, int flags)
+-{
+-	char *oli;				/* option letter list index */
+-	int optchar, short_too;
+-	static int posixly_correct = -1;
+-
+-	if (options == NULL)
+-		return (-1);
+-
+-	/*
+-	 * Disable GNU extensions if POSIXLY_CORRECT is set or options
+-	 * string begins with a '+'.
+-	 */
+-	if (posixly_correct == -1)
+-		posixly_correct = (getenv("POSIXLY_CORRECT") != NULL);
+-	if (posixly_correct || *options == '+')
+-		flags &= ~FLAG_PERMUTE;
+-	else if (*options == '-')
+-		flags |= FLAG_ALLARGS;
+-	if (*options == '+' || *options == '-')
+-		options++;
+-
+-	/*
+-	 * XXX Some GNU programs (like cvs) set optind to 0 instead of
+-	 * XXX using optreset.  Work around this braindamage.
+-	 */
+-	if (optind == 0)
+-		optind = optreset = 1;
+-
+-	optarg = NULL;
+-	if (optreset)
+-		nonopt_start = nonopt_end = -1;
+-start:
+-	if (optreset || !*place) {		/* update scanning pointer */
+-		optreset = 0;
+-		if (optind >= nargc) {          /* end of argument vector */
+-			place = EMSG;
+-			if (nonopt_end != -1) {
+-				/* do permutation, if we have to */
+-				permute_args(nonopt_start, nonopt_end,
+-				    optind, nargv);
+-				optind -= nonopt_end - nonopt_start;
+-			}
+-			else if (nonopt_start != -1) {
+-				/*
+-				 * If we skipped non-options, set optind
+-				 * to the first of them.
+-				 */
+-				optind = nonopt_start;
+-			}
+-			nonopt_start = nonopt_end = -1;
+-			return (-1);
+-		}
+-		if (*(place = nargv[optind]) != '-' ||
+-		    (place[1] == '\0' && strchr(options, '-') == NULL)) {
+-			place = EMSG;		/* found non-option */
+-			if (flags & FLAG_ALLARGS) {
+-				/*
+-				 * GNU extension:
+-				 * return non-option as argument to option 1
+-				 */
+-				optarg = nargv[optind++];
+-				return (INORDER);
+-			}
+-			if (!(flags & FLAG_PERMUTE)) {
+-				/*
+-				 * If no permutation wanted, stop parsing
+-				 * at first non-option.
+-				 */
+-				return (-1);
+-			}
+-			/* do permutation */
+-			if (nonopt_start == -1)
+-				nonopt_start = optind;
+-			else if (nonopt_end != -1) {
+-				permute_args(nonopt_start, nonopt_end,
+-				    optind, nargv);
+-				nonopt_start = optind -
+-				    (nonopt_end - nonopt_start);
+-				nonopt_end = -1;
+-			}
+-			optind++;
+-			/* process next argument */
+-			goto start;
+-		}
+-		if (nonopt_start != -1 && nonopt_end == -1)
+-			nonopt_end = optind;
+-
+-		/*
+-		 * If we have "-" do nothing, if "--" we are done.
+-		 */
+-		if (place[1] != '\0' && *++place == '-' && place[1] == '\0') {
+-			optind++;
+-			place = EMSG;
+-			/*
+-			 * We found an option (--), so if we skipped
+-			 * non-options, we have to permute.
+-			 */
+-			if (nonopt_end != -1) {
+-				permute_args(nonopt_start, nonopt_end,
+-				    optind, nargv);
+-				optind -= nonopt_end - nonopt_start;
+-			}
+-			nonopt_start = nonopt_end = -1;
+-			return (-1);
+-		}
+-	}
+-
+-	/*
+-	 * Check long options if:
+-	 *  1) we were passed some
+-	 *  2) the arg is not just "-"
+-	 *  3) either the arg starts with -- we are getopt_long_only()
+-	 */
+-	if (long_options != NULL && place != nargv[optind] &&
+-	    (*place == '-' || (flags & FLAG_LONGONLY))) {
+-		short_too = 0;
+-		if (*place == '-')
+-			place++;		/* --foo long option */
+-		else if (*place != ':' && strchr(options, *place) != NULL)
+-			short_too = 1;		/* could be short option too */
+-
+-		optchar = parse_long_options(nargv, options, long_options,
+-		    idx, short_too);
+-		if (optchar != -1) {
+-			place = EMSG;
+-			return (optchar);
+-		}
+-	}
+-
+-	if ((optchar = (int)*place++) == (int)':' ||
+-	    (optchar == (int)'-' && *place != '\0') ||
+-	    (oli = strchr(options, optchar)) == NULL) {
+-		/*
+-		 * If the user specified "-" and  '-' isn't listed in
+-		 * options, return -1 (non-option) as per POSIX.
+-		 * Otherwise, it is an unknown option character (or ':').
+-		 */
+-		if (optchar == (int)'-' && *place == '\0')
+-			return (-1);
+-		if (!*place)
+-			++optind;
+-		if (PRINT_ERROR)
+-			fprintf(stderr, illoptchar, optchar);
+-		optopt = optchar;
+-		return (BADCH);
+-	}
+-	if (long_options != NULL && optchar == 'W' && oli[1] == ';') {
+-		/* -W long-option */
+-		if (*place)			/* no space */
+-			/* NOTHING */;
+-		else if (++optind >= nargc) {	/* no arg */
+-			place = EMSG;
+-			if (PRINT_ERROR)
+-				fprintf(stderr, recargchar, optchar);
+-			optopt = optchar;
+-			return (BADARG);
+-		} else				/* white space */
+-			place = nargv[optind];
+-		optchar = parse_long_options(nargv, options, long_options,
+-		    idx, 0);
+-		place = EMSG;
+-		return (optchar);
+-	}
+-	if (*++oli != ':') {			/* doesn't take argument */
+-		if (!*place)
+-			++optind;
+-	} else {				/* takes (optional) argument */
+-		optarg = NULL;
+-		if (*place)			/* no white space */
+-			optarg = place;
+-		else if (oli[1] != ':') {	/* arg not optional */
+-			if (++optind >= nargc) {	/* no arg */
+-				place = EMSG;
+-				if (PRINT_ERROR)
+-					fprintf(stderr, recargchar, optchar);
+-				optopt = optchar;
+-				return (BADARG);
+-			} else
+-				optarg = nargv[optind];
+-		}
+-		place = EMSG;
+-		++optind;
+-	}
+-	/* dump back option letter */
+-	return (optchar);
+-}
+-
+-/*
+- * getopt --
+- *	Parse argc/argv argument vector.
+- *
+- * [eventually this will replace the BSD getopt]
+- */
+-int
+-getopt(int nargc, char * const *nargv, const char *options)
+-{
+-
+-	/*
+-	 * We don't pass FLAG_PERMUTE to getopt_internal() since
+-	 * the BSD getopt(3) (unlike GNU) has never done this.
+-	 *
+-	 * Furthermore, since many privileged programs call getopt()
+-	 * before dropping privileges it makes sense to keep things
+-	 * as simple (and bug-free) as possible.
+-	 */
+-	return (getopt_internal(nargc, nargv, options, NULL, NULL, 0));
+-}
+-
+-/*
+- * getopt_long --
+- *	Parse argc/argv argument vector.
+- */
+-int
+-getopt_long(int nargc, char * const *nargv, const char *options,
+-    const struct option *long_options, int *idx)
+-{
+-
+-	return (getopt_internal(nargc, nargv, options, long_options, idx,
+-	    FLAG_PERMUTE));
+-}
+-
+-/*
+- * getopt_long_only --
+- *	Parse argc/argv argument vector.
+- */
+-int
+-getopt_long_only(int nargc, char * const *nargv, const char *options,
+-    const struct option *long_options, int *idx)
+-{
+-
+-	return (getopt_internal(nargc, nargv, options, long_options, idx,
+-	    FLAG_PERMUTE|FLAG_LONGONLY));
+-}
+diff --git a/src/glsl/ir_print_metal_visitor.cpp b/src/glsl/ir_print_metal_visitor.cpp
+index 6c01df5..d9d2c0e 100644
+--- a/src/glsl/ir_print_metal_visitor.cpp
++++ b/src/glsl/ir_print_metal_visitor.cpp
+@@ -333,7 +333,13 @@ _mesa_print_ir_metal(exec_list *instructions,
+ 			{
+ 				if (i != 0)
+ 					v.buffer.asprintf_append (", ");
+-				c->get_array_element(i)->accept(&v);
++				ir_constant* element = c->get_array_element(i);
++				// Array precision applies to its elements, including propagated constants.
++				if ((c->get_precision() == GLSL_PRECISION_MEDIUM) !=
++					(element->get_precision() == GLSL_PRECISION_MEDIUM))
++					v.print_array_initializer(element, c->get_precision());
++				else
++					element->accept(&v);
+ 			}
+ 		}
+ 		else
+diff --git a/src/glsl_optimizer_lib.gyp b/src/glsl_optimizer_lib.gyp
+index eaf54e7..f765d19 100644
+--- a/src/glsl_optimizer_lib.gyp
++++ b/src/glsl_optimizer_lib.gyp
+@@ -121,15 +121,12 @@
+         'compiler/shader_enums.c',
+         'mesa/program/symbol_table.c',
+         'util/bitscan.c',
+-        'util/debug.c',
+         'util/half_float.c',
+         'util/hash_table.c',
+-        'util/os_misc.c',
+         'util/ralloc.c',
+         'util/set.c',
+         'util/string_buffer.c',
+         'util/strtod.c',
+-        'util/u_debug.c',
+         'compiler/glsl/glsl_parser.cpp',
+         'compiler/glsl/glsl_lexer.cpp',
+         'compiler/glsl/glcpp/glcpp-parse.c',
+diff --git a/src/util/debug.c b/src/util/debug.c
+deleted file mode 100644
+index 89ae613..0000000
+--- a/src/util/debug.c
++++ /dev/null
+@@ -1,114 +0,0 @@
+-/*
+- * Copyright © 2015 Intel Corporation
+- *
+- * Permission is hereby granted, free of charge, to any person obtaining a
+- * copy of this software and associated documentation files (the "Software"),
+- * to deal in the Software without restriction, including without limitation
+- * the rights to use, copy, modify, merge, publish, distribute, sublicense,
+- * and/or sell copies of the Software, and to permit persons to whom the
+- * Software is furnished to do so, subject to the following conditions:
+- *
+- * The above copyright notice and this permission notice (including the next
+- * paragraph) shall be included in all copies or substantial portions of the
+- * Software.
+- *
+- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+- * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+- * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+- * IN THE SOFTWARE.
+- */
+-
+-#include <errno.h>
+-#include <string.h>
+-#include "debug.h"
+-#include "u_string.h"
+-
+-uint64_t
+-parse_debug_string(const char *debug,
+-                   const struct debug_control *control)
+-{
+-   uint64_t flag = 0;
+-
+-   if (debug != NULL) {
+-      for (; control->string != NULL; control++) {
+-         if (!strcmp(debug, "all")) {
+-            flag |= control->flag;
+-
+-         } else {
+-            const char *s = debug;
+-            unsigned n;
+-
+-            for (; n = strcspn(s, ", "), *s; s += MAX2(1, n)) {
+-               if (strlen(control->string) == n &&
+-                   !strncmp(control->string, s, n))
+-                  flag |= control->flag;
+-            }
+-         }
+-      }
+-   }
+-
+-   return flag;
+-}
+-
+-bool
+-comma_separated_list_contains(const char *list, const char *s)
+-{
+-   assert(list);
+-   const size_t len = strlen(s);
+-
+-   for (unsigned n; n = strcspn(list, ","), *list; list += MAX2(1, n)) {
+-      if (n == len && !strncmp(list, s, n))
+-         return true;
+-   }
+-
+-   return false;
+-}
+-
+-/**
+- * Reads an environment variable and interprets its value as a boolean.
+- *
+- * Recognizes 0/false/no and 1/true/yes.  Other values result in the default value.
+- */
+-bool
+-env_var_as_boolean(const char *var_name, bool default_value)
+-{
+-   const char *str = getenv(var_name);
+-   if (str == NULL)
+-      return default_value;
+-
+-   if (strcmp(str, "1") == 0 ||
+-       strcasecmp(str, "true") == 0 ||
+-       strcasecmp(str, "y") == 0 ||
+-       strcasecmp(str, "yes") == 0) {
+-      return true;
+-   } else if (strcmp(str, "0") == 0 ||
+-              strcasecmp(str, "false") == 0 ||
+-              strcasecmp(str, "n") == 0 ||
+-              strcasecmp(str, "no") == 0) {
+-      return false;
+-   } else {
+-      return default_value;
+-   }
+-}
+-
+-/**
+- * Reads an environment variable and interprets its value as a unsigned.
+- */
+-unsigned
+-env_var_as_unsigned(const char *var_name, unsigned default_value)
+-{
+-   char *str = getenv(var_name);
+-   if (str) {
+-      char *end;
+-      unsigned long result;
+-
+-      errno = 0;
+-      result = strtoul(str, &end, 0);
+-      if (errno == 0 && end != str && *end == '\0')
+-        return result;
+-   }
+-   return default_value;
+-}
+diff --git a/src/util/debug.h b/src/util/debug.h
+deleted file mode 100644
+index bbcc197..0000000
+--- a/src/util/debug.h
++++ /dev/null
+@@ -1,53 +0,0 @@
+-/*
+- * Copyright © 2015 Intel Corporation
+- *
+- * Permission is hereby granted, free of charge, to any person obtaining a
+- * copy of this software and associated documentation files (the "Software"),
+- * to deal in the Software without restriction, including without limitation
+- * the rights to use, copy, modify, merge, publish, distribute, sublicense,
+- * and/or sell copies of the Software, and to permit persons to whom the
+- * Software is furnished to do so, subject to the following conditions:
+- *
+- * The above copyright notice and this permission notice (including the next
+- * paragraph) shall be included in all copies or substantial portions of the
+- * Software.
+- *
+- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+- * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+- * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+- * IN THE SOFTWARE.
+- */
+-
+-#ifndef _UTIL_DEBUG_H
+-#define _UTIL_DEBUG_H
+-
+-#include <stdint.h>
+-#include <stdbool.h>
+-
+-#ifdef __cplusplus
+-extern "C" {
+-#endif
+-
+-struct debug_control {
+-    const char * string;
+-    uint64_t     flag;
+-};
+-
+-uint64_t
+-parse_debug_string(const char *debug,
+-                   const struct debug_control *control);
+-bool
+-comma_separated_list_contains(const char *list, const char *s);
+-bool
+-env_var_as_boolean(const char *var_name, bool default_value);
+-unsigned
+-env_var_as_unsigned(const char *var_name, unsigned default_value);
+-
+-#ifdef __cplusplus
+-} /* extern C */
+-#endif
+-
+-#endif /* _UTIL_DEBUG_H */
+diff --git a/src/util/os_file.h b/src/util/os_file.h
+deleted file mode 100644
+index cf0dc20..0000000
+--- a/src/util/os_file.h
++++ /dev/null
+@@ -1,57 +0,0 @@
+-/*
+- * Copyright 2019 Intel Corporation
+- * SPDX-License-Identifier: MIT
+- *
+- * File operations helpers
+- */
+-
+-#ifndef _OS_FILE_H_
+-#define _OS_FILE_H_
+-
+-#include <stdbool.h>
+-#include <stdio.h>
+-
+-#ifdef  __cplusplus
+-extern "C" {
+-#endif
+-
+-/*
+- * Create a new file and opens it for writing-only.
+- * If the given filename already exists, nothing is done and NULL is returned.
+- * `errno` gets set to the failure reason; if that is not EEXIST, the caller
+- * might want to do something other than trying again.
+- */
+-FILE *
+-os_file_create_unique(const char *filename, int filemode);
+-
+-/*
+- * Duplicate a file descriptor, making sure not to keep it open after an exec*()
+- */
+-int
+-os_dupfd_cloexec(int fd);
+-
+-/*
+- * Read a file.
+- * Returns a char* that the caller must free(), or NULL and sets errno.
+- * If size is not null and no error occured it's set to the size of the
+- * file.
+- */
+-char *
+-os_read_file(const char *filename, size_t *size);
+-
+-/*
+- * Try to determine if two file descriptors reference the same file description
+- *
+- * Return values:
+- * - 0:   They reference the same file description
+- * - > 0: They do not reference the same file description
+- * - < 0: Unable to determine whether they reference the same file description
+- */
+-int
+-os_same_file_description(int fd1, int fd2);
+-
+-#ifdef __cplusplus
+-}
+-#endif
+-
+-#endif /* _OS_FILE_H_ */
+diff --git a/src/util/os_misc.c b/src/util/os_misc.c
+deleted file mode 100644
+index e5a780b..0000000
+--- a/src/util/os_misc.c
++++ /dev/null
+@@ -1,239 +0,0 @@
+-/**************************************************************************
+- *
+- * Copyright 2008-2010 VMware, Inc.
+- * All Rights Reserved.
+- *
+- * Permission is hereby granted, free of charge, to any person obtaining a
+- * copy of this software and associated documentation files (the
+- * "Software"), to deal in the Software without restriction, including
+- * without limitation the rights to use, copy, modify, merge, publish,
+- * distribute, sub license, and/or sell copies of the Software, and to
+- * permit persons to whom the Software is furnished to do so, subject to
+- * the following conditions:
+- *
+- * The above copyright notice and this permission notice (including the
+- * next paragraph) shall be included in all copies or substantial portions
+- * of the Software.
+- *
+- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+- * OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+- * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT.
+- * IN NO EVENT SHALL VMWARE AND/OR ITS SUPPLIERS BE LIABLE FOR
+- * ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+- * TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+- * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+- *
+- **************************************************************************/
+-
+-
+-#include "os_misc.h"
+-#include "os_file.h"
+-#include "macros.h"
+-
+-#include <stdarg.h>
+-
+-
+-#if DETECT_OS_WINDOWS
+-
+-#ifndef WIN32_LEAN_AND_MEAN
+-#define WIN32_LEAN_AND_MEAN      // Exclude rarely-used stuff from Windows headers
+-#endif
+-#include <windows.h>
+-#include <stdio.h>
+-#include <stdlib.h>
+-
+-#else
+-
+-#include <stdio.h>
+-#include <stdlib.h>
+-#include <string.h>
+-#include <inttypes.h>
+-
+-#endif
+-
+-
+-#if DETECT_OS_ANDROID
+-#  define LOG_TAG "MESA"
+-#  include <unistd.h>
+-#  include <log/log.h>
+-#elif DETECT_OS_LINUX || DETECT_OS_CYGWIN || DETECT_OS_SOLARIS || DETECT_OS_HURD
+-#  include <unistd.h>
+-#elif DETECT_OS_OPENBSD || DETECT_OS_FREEBSD
+-#  include <sys/resource.h>
+-#  include <sys/sysctl.h>
+-#elif DETECT_OS_APPLE || DETECT_OS_BSD
+-#  include <sys/sysctl.h>
+-#elif DETECT_OS_HAIKU
+-#  include <kernel/OS.h>
+-#elif DETECT_OS_WINDOWS
+-#  include <windows.h>
+-#else
+-#error unexpected platform in os_sysinfo.c
+-#endif
+-
+-
+-void
+-os_log_message(const char *message)
+-{
+-   /* If the GALLIUM_LOG_FILE environment variable is set to a valid filename,
+-    * write all messages to that file.
+-    */
+-   static FILE *fout = NULL;
+-
+-   if (!fout) {
+-#ifdef DEBUG
+-      /* one-time init */
+-      const char *filename = os_get_option("GALLIUM_LOG_FILE");
+-      if (filename) {
+-         const char *mode = "w";
+-         if (filename[0] == '+') {
+-            /* If the filename is prefixed with '+' then open the file for
+-             * appending instead of normal writing.
+-             */
+-            mode = "a";
+-            filename++; /* skip the '+' */
+-         }
+-         fout = fopen(filename, mode);
+-      }
+-#endif
+-      if (!fout)
+-         fout = stderr;
+-   }
+-
+-#if DETECT_OS_WINDOWS
+-   OutputDebugStringA(message);
+-   if(GetConsoleWindow() && !IsDebuggerPresent()) {
+-      fflush(stdout);
+-      fputs(message, fout);
+-      fflush(fout);
+-   }
+-   else if (fout != stderr) {
+-      fputs(message, fout);
+-      fflush(fout);
+-   }
+-#else /* !DETECT_OS_WINDOWS */
+-   fflush(stdout);
+-   fputs(message, fout);
+-   fflush(fout);
+-#  if DETECT_OS_ANDROID
+-   LOG_PRI(ANDROID_LOG_ERROR, LOG_TAG, "%s", message);
+-#  endif
+-#endif
+-}
+-
+-
+-#if !defined(EMBEDDED_DEVICE)
+-const char *
+-os_get_option(const char *name)
+-{
+-   return getenv(name);
+-}
+-#endif /* !EMBEDDED_DEVICE */
+-
+-
+-/**
+- * Return the size of the total physical memory.
+- * \param size returns the size of the total physical memory
+- * \return true for success, or false on failure
+- */
+-bool
+-os_get_total_physical_memory(uint64_t *size)
+-{
+-#if DETECT_OS_LINUX || DETECT_OS_CYGWIN || DETECT_OS_SOLARIS || DETECT_OS_HURD
+-   const long phys_pages = sysconf(_SC_PHYS_PAGES);
+-   const long page_size = sysconf(_SC_PAGE_SIZE);
+-
+-   if (phys_pages <= 0 || page_size <= 0)
+-      return false;
+-
+-   *size = (uint64_t)phys_pages * (uint64_t)page_size;
+-   return true;
+-#elif DETECT_OS_APPLE || DETECT_OS_BSD
+-   size_t len = sizeof(*size);
+-   int mib[2];
+-
+-   mib[0] = CTL_HW;
+-#if DETECT_OS_APPLE
+-   mib[1] = HW_MEMSIZE;
+-#elif DETECT_OS_NETBSD || DETECT_OS_OPENBSD
+-   mib[1] = HW_PHYSMEM64;
+-#elif DETECT_OS_FREEBSD
+-   mib[1] = HW_REALMEM;
+-#elif DETECT_OS_DRAGONFLY
+-   mib[1] = HW_PHYSMEM;
+-#else
+-#error Unsupported *BSD
+-#endif
+-
+-   return (sysctl(mib, 2, size, &len, NULL, 0) == 0);
+-#elif DETECT_OS_HAIKU
+-   system_info info;
+-   status_t ret;
+-
+-   ret = get_system_info(&info);
+-   if (ret != B_OK || info.max_pages <= 0)
+-      return false;
+-
+-   *size = (uint64_t)info.max_pages * (uint64_t)B_PAGE_SIZE;
+-   return true;
+-#elif DETECT_OS_WINDOWS
+-   MEMORYSTATUSEX status;
+-   BOOL ret;
+-
+-   status.dwLength = sizeof(status);
+-   ret = GlobalMemoryStatusEx(&status);
+-   *size = status.ullTotalPhys;
+-   return (ret == TRUE);
+-#else
+-#error unexpected platform in os_sysinfo.c
+-   return false;
+-#endif
+-}
+-
+-bool
+-os_get_available_system_memory(uint64_t *size)
+-{
+-#if DETECT_OS_LINUX
+-   char *meminfo = os_read_file("/proc/meminfo", NULL);
+-   if (!meminfo)
+-      return false;
+-
+-   char *str = strstr(meminfo, "MemAvailable:");
+-   if (!str) {
+-      free(meminfo);
+-      return false;
+-   }
+-
+-   uint64_t kb_mem_available;
+-   if (sscanf(str, "MemAvailable: %" PRIx64, &kb_mem_available) == 1) {
+-      free(meminfo);
+-      *size = kb_mem_available << 10;
+-      return true;
+-   }
+-
+-   free(meminfo);
+-   return false;
+-#elif DETECT_OS_OPENBSD || DETECT_OS_FREEBSD
+-   struct rlimit rl;
+-#if DETECT_OS_OPENBSD
+-   int mib[] = { CTL_HW, HW_USERMEM64 };
+-#elif DETECT_OS_FREEBSD
+-   int mib[] = { CTL_HW, HW_USERMEM };
+-#endif
+-   int64_t mem_available;
+-   size_t len = sizeof(mem_available);
+-
+-   /* physmem - wired */
+-   if (sysctl(mib, 2, &mem_available, &len, NULL, 0) == -1)
+-      return false;
+-
+-   /* static login.conf limit */
+-   if (getrlimit(RLIMIT_DATA, &rl) == -1)
+-      return false;
+-
+-   *size = MIN2(mem_available, rl.rlim_cur);
+-   return true;
+-#else
+-   return false;
+-#endif
+-}
+diff --git a/src/util/os_misc.h b/src/util/os_misc.h
+deleted file mode 100644
+index ef474c6..0000000
+--- a/src/util/os_misc.h
++++ /dev/null
+@@ -1,110 +0,0 @@
+-/**************************************************************************
+- *
+- * Copyright 2010 VMware, Inc.
+- * All Rights Reserved.
+- *
+- * Permission is hereby granted, free of charge, to any person obtaining a
+- * copy of this software and associated documentation files (the
+- * "Software"), to deal in the Software without restriction, including
+- * without limitation the rights to use, copy, modify, merge, publish,
+- * distribute, sub license, and/or sell copies of the Software, and to
+- * permit persons to whom the Software is furnished to do so, subject to
+- * the following conditions:
+- *
+- * The above copyright notice and this permission notice (including the
+- * next paragraph) shall be included in all copies or substantial portions
+- * of the Software.
+- *
+- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+- * OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+- * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT.
+- * IN NO EVENT SHALL VMWARE AND/OR ITS SUPPLIERS BE LIABLE FOR
+- * ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+- * TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+- * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+- *
+- **************************************************************************/
+-
+-
+-/*
+- * Miscellaneous OS services.
+- */
+-
+-
+-#ifndef _OS_MISC_H_
+-#define _OS_MISC_H_
+-
+-#include <stdint.h>
+-#include <stdbool.h>
+-
+-#include "detect_os.h"
+-
+-
+-#if DETECT_OS_UNIX
+-#  include <signal.h> /* for kill() */
+-#  include <unistd.h> /* getpid() */
+-#endif
+-
+-
+-#ifdef  __cplusplus
+-extern "C" {
+-#endif
+-
+-
+-/*
+- * Trap into the debugger.
+- */
+-#if (defined(PIPE_ARCH_X86) || defined(PIPE_ARCH_X86_64)) && defined(PIPE_CC_GCC)
+-#  define os_break() __asm("int3")
+-#elif defined(PIPE_CC_MSVC)
+-#  define os_break()  __debugbreak()
+-#elif DETECT_OS_UNIX
+-#  define os_break() kill(getpid(), SIGTRAP)
+-#else
+-#  define os_break() abort()
+-#endif
+-
+-
+-/*
+- * Abort the program.
+- */
+-#if defined(DEBUG)
+-#  define os_abort() do { os_break(); abort(); } while(0)
+-#else
+-#  define os_abort() abort()
+-#endif
+-
+-
+-/*
+- * Output a message. Message should preferably end in a newline.
+- */
+-void
+-os_log_message(const char *message);
+-
+-
+-/*
+- * Get an option. Should return NULL if specified option is not set.
+- */
+-const char *
+-os_get_option(const char *name);
+-
+-
+-/*
+- * Get the total amount of physical memory available on the system.
+- */
+-bool
+-os_get_total_physical_memory(uint64_t *size);
+-
+-/*
+- * Amount of physical memory available to a process
+- */
+-bool
+-os_get_available_system_memory(uint64_t *size);
+-
+-
+-#ifdef	__cplusplus
+-}
+-#endif
+-
+-
+-#endif /* _OS_MISC_H_ */
+diff --git a/src/util/ralloc.h b/src/util/ralloc.h
+index 857ca5f..b9d4c82 100644
+--- a/src/util/ralloc.h
++++ b/src/util/ralloc.h
+@@ -515,17 +515,25 @@ public:                                                                  \
+       ralloc_free(p);                                                    \
+    }
+ 
++/* glsl-optimizer change: matching placement deletes handle failed constructors.
++ * Ralloc cleanup must clear the registered destructor; an incompletely
++ * constructed object must not be destroyed. Linear children cannot be freed
++ * individually and remain owned by their allocator. */
+ #define DECLARE_RALLOC_CXX_OPERATORS(type) \
+-   DECLARE_ALLOC_CXX_OPERATORS_TEMPLATE(type, ralloc_size)
++   DECLARE_ALLOC_CXX_OPERATORS_TEMPLATE(type, ralloc_size) \
++   static void operator delete(void *p, void *) { operator delete(p); }
+ 
+ #define DECLARE_RZALLOC_CXX_OPERATORS(type) \
+-   DECLARE_ALLOC_CXX_OPERATORS_TEMPLATE(type, rzalloc_size)
++   DECLARE_ALLOC_CXX_OPERATORS_TEMPLATE(type, rzalloc_size) \
++   static void operator delete(void *p, void *) { operator delete(p); }
+ 
+ #define DECLARE_LINEAR_ALLOC_CXX_OPERATORS(type) \
+-   DECLARE_ALLOC_CXX_OPERATORS_TEMPLATE(type, linear_alloc_child)
++   DECLARE_ALLOC_CXX_OPERATORS_TEMPLATE(type, linear_alloc_child) \
++   static void operator delete(void *, void *) {}
+ 
+ #define DECLARE_LINEAR_ZALLOC_CXX_OPERATORS(type) \
+-   DECLARE_ALLOC_CXX_OPERATORS_TEMPLATE(type, linear_zalloc_child)
++   DECLARE_ALLOC_CXX_OPERATORS_TEMPLATE(type, linear_zalloc_child) \
++   static void operator delete(void *, void *) {}
+ 
+ 
+ /**
+diff --git a/src/util/u_debug.c b/src/util/u_debug.c
+deleted file mode 100644
+index f4ff1b9..0000000
+--- a/src/util/u_debug.c
++++ /dev/null
+@@ -1,430 +0,0 @@
+-/**************************************************************************
+- *
+- * Copyright 2008 VMware, Inc.
+- * Copyright (c) 2008 VMware, Inc.
+- * All Rights Reserved.
+- *
+- * Permission is hereby granted, free of charge, to any person obtaining a
+- * copy of this software and associated documentation files (the
+- * "Software"), to deal in the Software without restriction, including
+- * without limitation the rights to use, copy, modify, merge, publish,
+- * distribute, sub license, and/or sell copies of the Software, and to
+- * permit persons to whom the Software is furnished to do so, subject to
+- * the following conditions:
+- *
+- * The above copyright notice and this permission notice (including the
+- * next paragraph) shall be included in all copies or substantial portions
+- * of the Software.
+- *
+- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+- * OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+- * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT.
+- * IN NO EVENT SHALL VMWARE AND/OR ITS SUPPLIERS BE LIABLE FOR
+- * ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+- * TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+- * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+- *
+- **************************************************************************/
+-
+-
+-
+-/* glsl-optimizer change: Omit the unused Gallium debug callback and pipe state/config dependencies;
+- * retain compiler assertions and diagnostic utilities.
+- */
+-
+-#include "util/u_debug.h"
+-#include "util/u_string.h"
+-#include "util/u_math.h"
+-#include <inttypes.h>
+-
+-#include <stdio.h>
+-#include <limits.h> /* CHAR_BIT */
+-#include <ctype.h> /* isalnum */
+-
+-#ifdef _WIN32
+-#include <windows.h>
+-#include <stdlib.h>
+-#endif
+-
+-
+-void
+-_debug_vprintf(const char *format, va_list ap)
+-{
+-   static char buf[4096] = {'\0'};
+-#if DETECT_OS_WINDOWS || defined(EMBEDDED_DEVICE)
+-   /* We buffer until we find a newline. */
+-   size_t len = strlen(buf);
+-   int ret = vsnprintf(buf + len, sizeof(buf) - len, format, ap);
+-   if (ret > (int)(sizeof(buf) - len - 1) || strchr(buf + len, '\n')) {
+-      os_log_message(buf);
+-      buf[0] = '\0';
+-   }
+-#else
+-   vsnprintf(buf, sizeof(buf), format, ap);
+-   os_log_message(buf);
+-#endif
+-}
+-
+-
+-
+-
+-
+-void
+-debug_disable_error_message_boxes(void)
+-{
+-#ifdef _WIN32
+-   /* When Windows' error message boxes are disabled for this process (as is
+-    * typically the case when running tests in an automated fashion) we disable
+-    * CRT message boxes too.
+-    */
+-   UINT uMode = SetErrorMode(0);
+-   SetErrorMode(uMode);
+-   if (uMode & SEM_FAILCRITICALERRORS) {
+-      /* Disable assertion failure message box.
+-       * http://msdn.microsoft.com/en-us/library/sas1dkb2.aspx
+-       */
+-      _set_error_mode(_OUT_TO_STDERR);
+-#ifdef _MSC_VER
+-      /* Disable abort message box.
+-       * http://msdn.microsoft.com/en-us/library/e631wekh.aspx
+-       */
+-      _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+-#endif
+-   }
+-#endif /* _WIN32 */
+-}
+-
+-
+-#ifdef DEBUG
+-void
+-debug_print_blob(const char *name, const void *blob, unsigned size)
+-{
+-   const unsigned *ublob = (const unsigned *)blob;
+-   unsigned i;
+-
+-   debug_printf("%s (%d dwords%s)\n", name, size/4,
+-                size%4 ? "... plus a few bytes" : "");
+-
+-   for (i = 0; i < size/4; i++) {
+-      debug_printf("%d:\t%08x\n", i, ublob[i]);
+-   }
+-}
+-#endif
+-
+-
+-static bool
+-debug_get_option_should_print(void)
+-{
+-   static bool first = true;
+-   static bool value = false;
+-
+-   if (!first)
+-      return value;
+-
+-   /* Oh hey this will call into this function,
+-    * but its cool since we set first to false
+-    */
+-   first = false;
+-   value = debug_get_bool_option("GALLIUM_PRINT_OPTIONS", false);
+-   /* XXX should we print this option? Currently it wont */
+-   return value;
+-}
+-
+-
+-const char *
+-debug_get_option(const char *name, const char *dfault)
+-{
+-   const char *result;
+-
+-   result = os_get_option(name);
+-   if (!result)
+-      result = dfault;
+-
+-   if (debug_get_option_should_print())
+-      debug_printf("%s: %s = %s\n", __FUNCTION__, name,
+-                   result ? result : "(null)");
+-
+-   return result;
+-}
+-
+-
+-bool
+-debug_get_bool_option(const char *name, bool dfault)
+-{
+-   const char *str = os_get_option(name);
+-   bool result;
+-
+-   if (str == NULL)
+-      result = dfault;
+-   else if (!strcmp(str, "n"))
+-      result = false;
+-   else if (!strcmp(str, "no"))
+-      result = false;
+-   else if (!strcmp(str, "0"))
+-      result = false;
+-   else if (!strcmp(str, "f"))
+-      result = false;
+-   else if (!strcmp(str, "F"))
+-      result = false;
+-   else if (!strcmp(str, "false"))
+-      result = false;
+-   else if (!strcmp(str, "FALSE"))
+-      result = false;
+-   else
+-      result = true;
+-
+-   if (debug_get_option_should_print())
+-      debug_printf("%s: %s = %s\n", __FUNCTION__, name,
+-                   result ? "TRUE" : "FALSE");
+-
+-   return result;
+-}
+-
+-
+-long
+-debug_get_num_option(const char *name, long dfault)
+-{
+-   long result;
+-   const char *str;
+-
+-   str = os_get_option(name);
+-   if (!str) {
+-      result = dfault;
+-   } else {
+-      char *endptr;
+-
+-      result = strtol(str, &endptr, 0);
+-      if (str == endptr) {
+-         /* Restore the default value when no digits were found. */
+-         result = dfault;
+-      }
+-   }
+-
+-   if (debug_get_option_should_print())
+-      debug_printf("%s: %s = %li\n", __FUNCTION__, name, result);
+-
+-   return result;
+-}
+-
+-
+-static bool
+-str_has_option(const char *str, const char *name)
+-{
+-   /* Empty string. */
+-   if (!*str) {
+-      return false;
+-   }
+-
+-   /* OPTION=all */
+-   if (!strcmp(str, "all")) {
+-      return true;
+-   }
+-
+-   /* Find 'name' in 'str' surrounded by non-alphanumeric characters. */
+-   {
+-      const char *start = str;
+-      unsigned name_len = strlen(name);
+-
+-      /* 'start' is the beginning of the currently-parsed word,
+-       * we increment 'str' each iteration.
+-       * if we find either the end of string or a non-alphanumeric character,
+-       * we compare 'start' up to 'str-1' with 'name'. */
+-
+-      while (1) {
+-         if (!*str || !(isalnum(*str) || *str == '_')) {
+-            if (str-start == name_len &&
+-                !memcmp(start, name, name_len)) {
+-               return true;
+-            }
+-
+-            if (!*str) {
+-               return false;
+-            }
+-
+-            start = str+1;
+-         }
+-
+-         str++;
+-      }
+-   }
+-
+-   return false;
+-}
+-
+-
+-uint64_t
+-debug_get_flags_option(const char *name,
+-                       const struct debug_named_value *flags,
+-                       uint64_t dfault)
+-{
+-   uint64_t result;
+-   const char *str;
+-   const struct debug_named_value *orig = flags;
+-   unsigned namealign = 0;
+-
+-   str = os_get_option(name);
+-   if (!str)
+-      result = dfault;
+-   else if (!strcmp(str, "help")) {
+-      result = dfault;
+-      _debug_printf("%s: help for %s:\n", __FUNCTION__, name);
+-      for (; flags->name; ++flags)
+-         namealign = MAX2(namealign, strlen(flags->name));
+-      for (flags = orig; flags->name; ++flags)
+-         _debug_printf("| %*s [0x%0*"PRIx64"]%s%s\n", namealign, flags->name,
+-                      (int)sizeof(uint64_t)*CHAR_BIT/4, flags->value,
+-                      flags->desc ? " " : "", flags->desc ? flags->desc : "");
+-   }
+-   else {
+-      result = 0;
+-      while (flags->name) {
+-	 if (str_has_option(str, flags->name))
+-	    result |= flags->value;
+-	 ++flags;
+-      }
+-   }
+-
+-   if (debug_get_option_should_print()) {
+-      if (str) {
+-         debug_printf("%s: %s = 0x%"PRIx64" (%s)\n",
+-                      __FUNCTION__, name, result, str);
+-      } else {
+-         debug_printf("%s: %s = 0x%"PRIx64"\n", __FUNCTION__, name, result);
+-      }
+-   }
+-
+-   return result;
+-}
+-
+-
+-void
+-_debug_assert_fail(const char *expr, const char *file, unsigned line,
+-                   const char *function)
+-{
+-   _debug_printf("%s:%u:%s: Assertion `%s' failed.\n",
+-                 file, line, function, expr);
+-   os_abort();
+-}
+-
+-
+-const char *
+-debug_dump_enum(const struct debug_named_value *names,
+-                unsigned long value)
+-{
+-   static char rest[64];
+-
+-   while (names->name) {
+-      if (names->value == value)
+-	 return names->name;
+-      ++names;
+-   }
+-
+-   snprintf(rest, sizeof(rest), "0x%08lx", value);
+-   return rest;
+-}
+-
+-
+-const char *
+-debug_dump_enum_noprefix(const struct debug_named_value *names,
+-                         const char *prefix,
+-                         unsigned long value)
+-{
+-   static char rest[64];
+-
+-   while (names->name) {
+-      if (names->value == value) {
+-         const char *name = names->name;
+-         while (*name == *prefix) {
+-            name++;
+-            prefix++;
+-         }
+-         return name;
+-      }
+-      ++names;
+-   }
+-
+-   snprintf(rest, sizeof(rest), "0x%08lx", value);
+-   return rest;
+-}
+-
+-
+-const char *
+-debug_dump_flags(const struct debug_named_value *names, unsigned long value)
+-{
+-   static char output[4096];
+-   static char rest[256];
+-   int first = 1;
+-
+-   output[0] = '\0';
+-
+-   while (names->name) {
+-      if ((names->value & value) == names->value) {
+-	 if (!first)
+-	    strncat(output, "|", sizeof(output) - strlen(output) - 1);
+-	 else
+-	    first = 0;
+-	 strncat(output, names->name, sizeof(output) - strlen(output) - 1);
+-	 output[sizeof(output) - 1] = '\0';
+-	 value &= ~names->value;
+-      }
+-      ++names;
+-   }
+-
+-   if (value) {
+-      if (!first)
+-	 strncat(output, "|", sizeof(output) - strlen(output) - 1);
+-      else
+-	 first = 0;
+-
+-      snprintf(rest, sizeof(rest), "0x%08lx", value);
+-      strncat(output, rest, sizeof(output) - strlen(output) - 1);
+-      output[sizeof(output) - 1] = '\0';
+-   }
+-
+-   if (first)
+-      return "0";
+-
+-   return output;
+-}
+-
+-
+-
+-#ifdef DEBUG
+-int fl_indent = 0;
+-const char* fl_function[1024];
+-
+-int
+-debug_funclog_enter(const char* f, UNUSED const int line,
+-                    UNUSED const char* file)
+-{
+-   int i;
+-
+-   for (i = 0; i < fl_indent; i++)
+-      debug_printf("  ");
+-   debug_printf("%s\n", f);
+-
+-   assert(fl_indent < 1023);
+-   fl_function[fl_indent++] = f;
+-
+-   return 0;
+-}
+-
+-void
+-debug_funclog_exit(const char* f, UNUSED const int line,
+-                   UNUSED const char* file)
+-{
+-   --fl_indent;
+-   assert(fl_indent >= 0);
+-   assert(fl_function[fl_indent] == f);
+-}
+-
+-void
+-debug_funclog_enter_exit(const char* f, UNUSED const int line,
+-                         UNUSED const char* file)
+-{
+-   int i;
+-   for (i = 0; i < fl_indent; i++)
+-      debug_printf("  ");
+-   debug_printf("%s\n", f);
+-}
+-#endif
+diff --git a/src/util/u_debug.h b/src/util/u_debug.h
+deleted file mode 100644
+index 976ed9e..0000000
+--- a/src/util/u_debug.h
++++ /dev/null
+@@ -1,442 +0,0 @@
+-/**************************************************************************
+- * 
+- * Copyright 2008 VMware, Inc.
+- * All Rights Reserved.
+- * 
+- * Permission is hereby granted, free of charge, to any person obtaining a
+- * copy of this software and associated documentation files (the
+- * "Software"), to deal in the Software without restriction, including
+- * without limitation the rights to use, copy, modify, merge, publish,
+- * distribute, sub license, and/or sell copies of the Software, and to
+- * permit persons to whom the Software is furnished to do so, subject to
+- * the following conditions:
+- * 
+- * The above copyright notice and this permission notice (including the
+- * next paragraph) shall be included in all copies or substantial portions
+- * of the Software.
+- * 
+- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+- * OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+- * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT.
+- * IN NO EVENT SHALL VMWARE AND/OR ITS SUPPLIERS BE LIABLE FOR
+- * ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+- * TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+- * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+- * 
+- **************************************************************************/
+-
+-/**
+- * @file
+- * Cross-platform debugging helpers.
+- * 
+- * For now it just has assert and printf replacements, but it might be extended 
+- * with stack trace reports and more advanced logging in the near future. 
+- * 
+- * @author Jose Fonseca <jfonseca@vmware.com>
+- */
+-
+-/* glsl-optimizer change: Omit Gallium debug callback declarations/macros; compiler diagnostics do
+- * not require Gallium rendering state.
+- */
+-
+-#ifndef U_DEBUG_H_
+-#define U_DEBUG_H_
+-
+-#include <stdarg.h>
+-#include <string.h>
+-#include "util/os_misc.h"
+-#include "util/detect_os.h"
+-#include "util/macros.h"
+-
+-#if DETECT_OS_HAIKU
+-/* Haiku provides debug_printf in libroot with OS.h */
+-#include <OS.h>
+-#endif
+-
+-#ifdef	__cplusplus
+-extern "C" {
+-#endif
+-
+-
+-#if defined(__GNUC__)
+-#define _util_printf_format(fmt, list) __attribute__ ((format (printf, fmt, list)))
+-#else
+-#define _util_printf_format(fmt, list)
+-#endif
+-
+-void _debug_vprintf(const char *format, va_list ap);
+-   
+-
+-static inline void
+-_debug_printf(const char *format, ...)
+-{
+-   va_list ap;
+-   va_start(ap, format);
+-   _debug_vprintf(format, ap);
+-   va_end(ap);
+-}
+-
+-
+-/**
+- * Print debug messages.
+- *
+- * The actual channel used to output debug message is platform specific. To
+- * avoid misformating or truncation, follow these rules of thumb:
+- * - output whole lines
+- * - avoid outputing large strings (512 bytes is the current maximum length
+- * that is guaranteed to be printed in all platforms)
+- */
+-#if !DETECT_OS_HAIKU
+-static inline void
+-debug_printf(const char *format, ...) _util_printf_format(1,2);
+-
+-static inline void
+-debug_printf(const char *format, ...)
+-{
+-#ifdef DEBUG
+-   va_list ap;
+-   va_start(ap, format);
+-   _debug_vprintf(format, ap);
+-   va_end(ap);
+-#else
+-   (void) format; /* silence warning */
+-#endif
+-}
+-#endif
+-
+-
+-/*
+- * ... isn't portable so we need to pass arguments in parentheses.
+- *
+- * usage:
+- *    debug_printf_once(("answer: %i\n", 42));
+- */
+-#define debug_printf_once(args) \
+-   do { \
+-      static bool once = true; \
+-      if (once) { \
+-         once = false; \
+-         debug_printf args; \
+-      } \
+-   } while (0)
+-
+-
+-#ifdef DEBUG
+-#define debug_vprintf(_format, _ap) _debug_vprintf(_format, _ap)
+-#else
+-#define debug_vprintf(_format, _ap) ((void)0)
+-#endif
+-
+-
+-#ifdef DEBUG
+-/**
+- * Dump a blob in hex to the same place that debug_printf sends its
+- * messages.
+- */
+-void debug_print_blob( const char *name, const void *blob, unsigned size );
+-#else
+-#define debug_print_blob(_name, _blob, _size) ((void)0)
+-#endif
+-
+-
+-/**
+- * Disable interactive error message boxes.
+- *
+- * Should be called as soon as possible for effectiveness.
+- */
+-void
+-debug_disable_error_message_boxes(void);
+-
+-
+-/**
+- * Hard-coded breakpoint.
+- */
+-#ifdef DEBUG
+-#define debug_break() os_break()
+-#else /* !DEBUG */
+-#define debug_break() ((void)0)
+-#endif /* !DEBUG */
+-
+-
+-long
+-debug_get_num_option(const char *name, long dfault);
+-
+-#ifdef _MSC_VER
+-__declspec(noreturn)
+-#endif
+-void _debug_assert_fail(const char *expr, 
+-                        const char *file, 
+-                        unsigned line, 
+-                        const char *function)
+-#if defined(__GNUC__) && !defined(DEBUG)
+-   __attribute__((noreturn))
+-#endif
+-;
+-
+-
+-/** 
+- * Assert macro
+- * 
+- * Do not expect that the assert call terminates -- errors must be handled 
+- * regardless of assert behavior.
+- *
+- * For non debug builds the assert macro will expand to a no-op, so do not
+- * call functions with side effects in the assert expression.
+- */
+-#ifndef NDEBUG
+-#define debug_assert(expr) ((expr) ? (void)0 : _debug_assert_fail(#expr, __FILE__, __LINE__, __FUNCTION__))
+-#else
+-#define debug_assert(expr) (void)(0 && (expr))
+-#endif
+-
+-
+-/** Override standard assert macro */
+-#ifdef assert
+-#undef assert
+-#endif
+-#define assert(expr) debug_assert(expr)
+-
+-
+-/**
+- * Output the current function name.
+- */
+-#ifdef DEBUG
+-#define debug_checkpoint() \
+-   _debug_printf("%s\n", __FUNCTION__)
+-#else
+-#define debug_checkpoint() \
+-   ((void)0) 
+-#endif
+-
+-
+-/**
+- * Output the full source code position.
+- */
+-#ifdef DEBUG
+-#define debug_checkpoint_full() \
+-   _debug_printf("%s:%u:%s\n", __FILE__, __LINE__, __FUNCTION__)
+-#else
+-#define debug_checkpoint_full() \
+-   ((void)0) 
+-#endif
+-
+-
+-/**
+- * Output a warning message. Muted on release version.
+- */
+-#ifdef DEBUG
+-#define debug_warning(__msg) \
+-   _debug_printf("%s:%u:%s: warning: %s\n", __FILE__, __LINE__, __FUNCTION__, __msg)
+-#else
+-#define debug_warning(__msg) \
+-   ((void)0) 
+-#endif
+-
+-
+-/**
+- * Emit a warning message, but only once.
+- */
+-#ifdef DEBUG
+-#define debug_warn_once(__msg) \
+-   do { \
+-      static bool warned = false; \
+-      if (!warned) { \
+-         _debug_printf("%s:%u:%s: one time warning: %s\n", \
+-                       __FILE__, __LINE__, __FUNCTION__, __msg); \
+-         warned = true; \
+-      } \
+-   } while (0)
+-#else
+-#define debug_warn_once(__msg) \
+-   ((void)0) 
+-#endif
+-
+-
+-/**
+- * Output an error message. Not muted on release version.
+- */
+-#ifdef DEBUG
+-#define debug_error(__msg) \
+-   _debug_printf("%s:%u:%s: error: %s\n", __FILE__, __LINE__, __FUNCTION__, __msg) 
+-#else
+-#define debug_error(__msg) \
+-   _debug_printf("error: %s\n", __msg)
+-#endif
+-
+-/**
+- * Used by debug_dump_enum and debug_dump_flags to describe symbols.
+- */
+-struct debug_named_value
+-{
+-   const char *name;
+-   uint64_t value;
+-   const char *desc;
+-};
+-
+-
+-/**
+- * Some C pre-processor magic to simplify creating named values.
+- * 
+- * Example:
+- * @code
+- * static const debug_named_value my_names[] = {
+- *    DEBUG_NAMED_VALUE(MY_ENUM_VALUE_X),
+- *    DEBUG_NAMED_VALUE(MY_ENUM_VALUE_Y),
+- *    DEBUG_NAMED_VALUE(MY_ENUM_VALUE_Z),
+- *    DEBUG_NAMED_VALUE_END
+- * };
+- * 
+- *    ...
+- *    debug_printf("%s = %s\n", 
+- *                 name,
+- *                 debug_dump_enum(my_names, my_value));
+- *    ...
+- * @endcode
+- */
+-#define DEBUG_NAMED_VALUE(__symbol) {#__symbol, (unsigned long)__symbol, NULL}
+-#define DEBUG_NAMED_VALUE_WITH_DESCRIPTION(__symbol, __desc) {#__symbol, (unsigned long)__symbol, __desc}
+-#define DEBUG_NAMED_VALUE_END {NULL, 0, NULL}
+-
+-
+-/**
+- * Convert a enum value to a string.
+- */
+-const char *
+-debug_dump_enum(const struct debug_named_value *names, 
+-                unsigned long value);
+-
+-const char *
+-debug_dump_enum_noprefix(const struct debug_named_value *names, 
+-                         const char *prefix,
+-                         unsigned long value);
+-
+-
+-/**
+- * Convert binary flags value to a string.
+- */
+-const char *
+-debug_dump_flags(const struct debug_named_value *names, 
+-                 unsigned long value);
+-
+-
+-/**
+- * Function enter exit loggers
+- */
+-#ifdef DEBUG
+-int debug_funclog_enter(const char* f, const int line, const char* file);
+-void debug_funclog_exit(const char* f, const int line, const char* file);
+-void debug_funclog_enter_exit(const char* f, const int line, const char* file);
+-
+-#define DEBUG_FUNCLOG_ENTER() \
+-   int __debug_decleration_work_around = \
+-      debug_funclog_enter(__FUNCTION__, __LINE__, __FILE__)
+-#define DEBUG_FUNCLOG_EXIT() \
+-   do { \
+-      (void)__debug_decleration_work_around; \
+-      debug_funclog_exit(__FUNCTION__, __LINE__, __FILE__); \
+-      return; \
+-   } while(0)
+-#define DEBUG_FUNCLOG_EXIT_RET(ret) \
+-   do { \
+-      (void)__debug_decleration_work_around; \
+-      debug_funclog_exit(__FUNCTION__, __LINE__, __FILE__); \
+-      return ret; \
+-   } while(0)
+-#define DEBUG_FUNCLOG_ENTER_EXIT() \
+-   debug_funclog_enter_exit(__FUNCTION__, __LINE__, __FILE__)
+-
+-#else
+-#define DEBUG_FUNCLOG_ENTER() \
+-   int __debug_decleration_work_around
+-#define DEBUG_FUNCLOG_EXIT() \
+-   do { (void)__debug_decleration_work_around; return; } while(0)
+-#define DEBUG_FUNCLOG_EXIT_RET(ret) \
+-   do { (void)__debug_decleration_work_around; return ret; } while(0)
+-#define DEBUG_FUNCLOG_ENTER_EXIT()
+-#endif
+-
+-
+-/**
+- * Get option.
+- * 
+- * It is an alias for getenv on Linux. 
+- * 
+- * On Windows it reads C:\gallium.cfg, which is a text file with CR+LF line 
+- * endings with one option per line as
+- *  
+- *   NAME=value
+- * 
+- * This file must be terminated with an extra empty line.
+- */
+-const char *
+-debug_get_option(const char *name, const char *dfault);
+-
+-bool
+-debug_get_bool_option(const char *name, bool dfault);
+-
+-long
+-debug_get_num_option(const char *name, long dfault);
+-
+-uint64_t
+-debug_get_flags_option(const char *name, 
+-                       const struct debug_named_value *flags,
+-                       uint64_t dfault);
+-
+-#define DEBUG_GET_ONCE_OPTION(suffix, name, dfault) \
+-static const char * \
+-debug_get_option_ ## suffix (void) \
+-{ \
+-   static bool first = true; \
+-   static const char * value; \
+-   if (first) { \
+-      first = false; \
+-      value = debug_get_option(name, dfault); \
+-   } \
+-   return value; \
+-}
+-
+-#define DEBUG_GET_ONCE_BOOL_OPTION(sufix, name, dfault) \
+-static bool \
+-debug_get_option_ ## sufix (void) \
+-{ \
+-   static bool first = true; \
+-   static bool value; \
+-   if (first) { \
+-      first = false; \
+-      value = debug_get_bool_option(name, dfault); \
+-   } \
+-   return value; \
+-}
+-
+-#define DEBUG_GET_ONCE_NUM_OPTION(sufix, name, dfault) \
+-static long \
+-debug_get_option_ ## sufix (void) \
+-{ \
+-   static bool first = true; \
+-   static long value; \
+-   if (first) { \
+-      first = false; \
+-      value = debug_get_num_option(name, dfault); \
+-   } \
+-   return value; \
+-}
+-
+-#define DEBUG_GET_ONCE_FLAGS_OPTION(sufix, name, flags, dfault) \
+-static unsigned long \
+-debug_get_option_ ## sufix (void) \
+-{ \
+-   static bool first = true; \
+-   static unsigned long value; \
+-   if (first) { \
+-      first = false; \
+-      value = debug_get_flags_option(name, flags, dfault); \
+-   } \
+-   return value; \
+-}
+-
+-
+-#ifdef	__cplusplus
+-}
+-#endif
+-
+-#endif /* U_DEBUG_H_ */
+diff --git a/src/util/u_memory.h b/src/util/u_memory.h
+index 4cdccb6..ff2ff69 100644
+--- a/src/util/u_memory.h
++++ b/src/util/u_memory.h
+@@ -34,7 +34,9 @@
+ #ifndef U_MEMORY_H
+ #define U_MEMORY_H
+ 
+-#include "util/u_debug.h"
++/* glsl-optimizer change: use standard assertions, without Mesa debug options. */
++#include <assert.h>
++#include <string.h>
+ #include "util/os_memory.h"
+ 
+ 
+diff --git a/src/util/u_string.h b/src/util/u_string.h
+index 88df2cc..db306df 100644
+--- a/src/util/u_string.h
++++ b/src/util/u_string.h
+@@ -111,7 +111,8 @@ util_asprintf(char **str, const char *fmt, ...)
+ }
+ 
+ #ifndef strcasecmp
+-#define strcasecmp stricmp
++/* glsl-optimizer change: use the CRT name available with __STDC__ enabled. */
++#define strcasecmp _stricmp
+ #endif
+ 
+ #define strdup _strdup
+diff --git a/tests/fragment/bug-sampler-highpfull-outES3.txt b/tests/fragment/bug-sampler-highpfull-outES3.txt
+index b618981..15e970a 100644
+--- a/tests/fragment/bug-sampler-highpfull-outES3.txt
++++ b/tests/fragment/bug-sampler-highpfull-outES3.txt
+@@ -1,6 +1,5 @@
+ #version 300 es
+ uniform highp vec4 _ZBufferParams;
+-highp vec2 SmallDiscKernel[12] = vec2[12](vec2(-0.326212, -0.40581), vec2(-0.840144, -0.07358), vec2(-0.695914, 0.457137), vec2(-0.203345, 0.620716), vec2(0.96234, -0.194983), vec2(0.473434, -0.480026), vec2(0.519456, 0.767022), vec2(0.185461, -0.893124), vec2(0.507431, 0.064425), vec2(0.89642, 0.412458), vec2(-0.32194, -0.932615), vec2(-0.791559, -0.59771));
+ uniform mediump sampler2D _MainTex;
+ uniform highp sampler2D _CameraDepthTexture;
+ uniform mediump sampler2D _VelTex;
+@@ -14,7 +13,6 @@ in highp vec2 xlv_TEXCOORD0;
+ out mediump vec4 _fragData;
+ void main ()
+ {
+-  SmallDiscKernel = vec2[12](vec2(-0.326212, -0.40581), vec2(-0.840144, -0.07358), vec2(-0.695914, 0.457137), vec2(-0.203345, 0.620716), vec2(0.96234, -0.194983), vec2(0.473434, -0.480026), vec2(0.519456, 0.767022), vec2(0.185461, -0.893124), vec2(0.507431, 0.064425), vec2(0.89642, 0.412458), vec2(-0.32194, -0.932615), vec2(-0.791559, -0.59771));
+   highp vec4 jitteredDir_2;
+   highp vec4 sum_3;
+   highp float weight_4;
+@@ -77,7 +75,7 @@ void main ()
+     highp vec2 vy_25;
+     highp vec4 yf_26;
+     highp vec4 tmpvar_27;
+-    tmpvar_27 = (xlv_TEXCOORD0.xyxy + ((jitteredDir_2.xyxy * SmallDiscKernel[l_1].xyxy) * vec4(1.0, 1.0, -1.0, -1.0)));
++    tmpvar_27 = (xlv_TEXCOORD0.xyxy + ((jitteredDir_2.xyxy * vec2[12](vec2(-0.326212, -0.40581), vec2(-0.840144, -0.07358), vec2(-0.695914, 0.457137), vec2(-0.203345, 0.620716), vec2(0.96234, -0.194983), vec2(0.473434, -0.480026), vec2(0.519456, 0.767022), vec2(0.185461, -0.893124), vec2(0.507431, 0.064425), vec2(0.89642, 0.412458), vec2(-0.32194, -0.932615), vec2(-0.791559, -0.59771))[l_1].xyxy) * vec4(1.0, 1.0, -1.0, -1.0)));
+     yf_26 = tmpvar_27;
+     if ((_MainTex_TexelSize.y < 0.0)) {
+       yf_26.yw = (1.0 - tmpvar_27.yw);
+@@ -162,7 +160,7 @@ void main ()
+ }
+ 
+ 
+-// stats: 113 alu 8 tex 4 flow
++// stats: 112 alu 8 tex 4 flow
+ // inputs: 1
+ //  #0: xlv_TEXCOORD0 (high float) 2x1 [-1]
+ // uniforms: 5 (total size: 0)
+diff --git a/tests/fragment/bug-sampler-highpfull-outES3Metal.txt b/tests/fragment/bug-sampler-highpfull-outES3Metal.txt
+index e1e60b0..4b3b995 100644
+--- a/tests/fragment/bug-sampler-highpfull-outES3Metal.txt
++++ b/tests/fragment/bug-sampler-highpfull-outES3Metal.txt
+@@ -23,168 +23,155 @@ fragment xlatMtlShaderOutput xlatMtlMain (xlatMtlShaderInput _mtl_i [[stage_in]]
+   , texture2d<half> _NoiseTex [[texture(4)]], sampler _mtlsmp__NoiseTex [[sampler(4)]])
+ {
+   xlatMtlShaderOutput _mtl_o;
+-float2 SmallDiscKernel_1[12] = {float2(float2(-0.326212, -0.40581)), float2(float2(-0.840144, -0.07358)), float2(float2(-0.695914, 0.457137)), float2(float2(-0.203345, 0.620716)), float2(float2(0.96234, -0.194983)), float2(float2(0.473434, -0.480026)), float2(float2(0.519456, 0.767022)), float2(float2(0.185461, -0.893124)), float2(float2(0.507431, 0.064425)), float2(float2(0.89642, 0.412458)), float2(float2(-0.32194, -0.932615)), float2(float2(-0.791559, -0.59771))};
+-  SmallDiscKernel_1[0] = _xlat_mtl_const1[0];
+-  SmallDiscKernel_1[1] = _xlat_mtl_const1[1];
+-  SmallDiscKernel_1[2] = _xlat_mtl_const1[2];
+-  SmallDiscKernel_1[3] = _xlat_mtl_const1[3];
+-  SmallDiscKernel_1[4] = _xlat_mtl_const1[4];
+-  SmallDiscKernel_1[5] = _xlat_mtl_const1[5];
+-  SmallDiscKernel_1[6] = _xlat_mtl_const1[6];
+-  SmallDiscKernel_1[7] = _xlat_mtl_const1[7];
+-  SmallDiscKernel_1[8] = _xlat_mtl_const1[8];
+-  SmallDiscKernel_1[9] = _xlat_mtl_const1[9];
+-  SmallDiscKernel_1[10] = _xlat_mtl_const1[10];
+-  SmallDiscKernel_1[11] = _xlat_mtl_const1[11];
+-  float4 jitteredDir_3 = 0;
+-  float4 sum_4 = 0;
+-  float weight_5 = 0;
+-  float zx_6 = 0;
+-  float4 noise_7 = 0;
+-  float2 vx_8 = 0;
+-  float4 cx_9 = 0;
+-  float2 vn_10 = 0;
+-  float2 xf_11 = 0;
+-  xf_11 = _mtl_i.xlv_TEXCOORD0;
++  float4 jitteredDir_2 = 0;
++  float4 sum_3 = 0;
++  float weight_4 = 0;
++  float zx_5 = 0;
++  float4 noise_6 = 0;
++  float2 vx_7 = 0;
++  float4 cx_8 = 0;
++  float2 vn_9 = 0;
++  float2 xf_10 = 0;
++  xf_10 = _mtl_i.xlv_TEXCOORD0;
+   if ((_mtl_u._MainTex_TexelSize.y < 0.0)) {
+-    xf_11.y = (1.0 - _mtl_i.xlv_TEXCOORD0.y);
++    xf_10.y = (1.0 - _mtl_i.xlv_TEXCOORD0.y);
+   };
+-  float4 tmpvar_12 = 0;
+-  tmpvar_12.zw = float2(0.0, 0.0);
+-  tmpvar_12.xy = xf_11;
+-  half4 tmpvar_13 = 0;
+-  tmpvar_13 = half4(tmpvar_12);
+-  vn_10 = float2(_NeighbourMaxTex.sample(_mtlsmp__NeighbourMaxTex, (float2)((tmpvar_13.xy)), level(tmpvar_13.w)).xy);
+-  float4 tmpvar_14 = 0;
+-  tmpvar_14.zw = float2(0.0, 0.0);
+-  tmpvar_14.xy = _mtl_i.xlv_TEXCOORD0;
+-  half4 tmpvar_15 = 0;
+-  tmpvar_15 = half4(tmpvar_14);
+-  cx_9 = float4(_MainTex.sample(_mtlsmp__MainTex, (float2)((tmpvar_15.xy)), level(tmpvar_15.w)));
+-  float4 tmpvar_16 = 0;
+-  tmpvar_16.zw = float2(0.0, 0.0);
+-  tmpvar_16.xy = xf_11;
+-  half4 tmpvar_17 = 0;
+-  tmpvar_17 = half4(tmpvar_16);
+-  vx_8 = float2(_VelTex.sample(_mtlsmp__VelTex, (float2)((tmpvar_17.xy)), level(tmpvar_17.w)).xy);
+-  float4 tmpvar_18 = 0;
+-  tmpvar_18.zw = float2(0.0, 0.0);
+-  tmpvar_18.xy = _mtl_i.xlv_TEXCOORD0;
+-  half4 tmpvar_19 = 0;
+-  tmpvar_19 = half4((tmpvar_18 * 11.0));
+-  noise_7 = float4(((_NoiseTex.sample(_mtlsmp__NoiseTex, (float2)((tmpvar_19.xy)), level(tmpvar_19.w)) * (half)(2.0)) - (half)(1.0)));
+-  float4 tmpvar_20 = 0;
+-  tmpvar_20.zw = float2(0.0, 0.0);
+-  tmpvar_20.xy = _mtl_i.xlv_TEXCOORD0;
+-  half4 tmpvar_21 = 0;
+-  tmpvar_21 = half4(tmpvar_20);
+-  zx_6 = -((1.0/((
+-    (_mtl_u._ZBufferParams.x * _CameraDepthTexture.sample(_mtlsmp__CameraDepthTexture, (float2)((tmpvar_21.xy)), level(tmpvar_21.w)).x)
++  float4 tmpvar_11 = 0;
++  tmpvar_11.zw = float2(0.0, 0.0);
++  tmpvar_11.xy = xf_10;
++  half4 tmpvar_12 = 0;
++  tmpvar_12 = half4(tmpvar_11);
++  vn_9 = float2(_NeighbourMaxTex.sample(_mtlsmp__NeighbourMaxTex, (float2)((tmpvar_12.xy)), level(tmpvar_12.w)).xy);
++  float4 tmpvar_13 = 0;
++  tmpvar_13.zw = float2(0.0, 0.0);
++  tmpvar_13.xy = _mtl_i.xlv_TEXCOORD0;
++  half4 tmpvar_14 = 0;
++  tmpvar_14 = half4(tmpvar_13);
++  cx_8 = float4(_MainTex.sample(_mtlsmp__MainTex, (float2)((tmpvar_14.xy)), level(tmpvar_14.w)));
++  float4 tmpvar_15 = 0;
++  tmpvar_15.zw = float2(0.0, 0.0);
++  tmpvar_15.xy = xf_10;
++  half4 tmpvar_16 = 0;
++  tmpvar_16 = half4(tmpvar_15);
++  vx_7 = float2(_VelTex.sample(_mtlsmp__VelTex, (float2)((tmpvar_16.xy)), level(tmpvar_16.w)).xy);
++  float4 tmpvar_17 = 0;
++  tmpvar_17.zw = float2(0.0, 0.0);
++  tmpvar_17.xy = _mtl_i.xlv_TEXCOORD0;
++  half4 tmpvar_18 = 0;
++  tmpvar_18 = half4((tmpvar_17 * 11.0));
++  noise_6 = float4(((_NoiseTex.sample(_mtlsmp__NoiseTex, (float2)((tmpvar_18.xy)), level(tmpvar_18.w)) * (half)(2.0)) - (half)(1.0)));
++  float4 tmpvar_19 = 0;
++  tmpvar_19.zw = float2(0.0, 0.0);
++  tmpvar_19.xy = _mtl_i.xlv_TEXCOORD0;
++  half4 tmpvar_20 = 0;
++  tmpvar_20 = half4(tmpvar_19);
++  zx_5 = -((1.0/((
++    (_mtl_u._ZBufferParams.x * _CameraDepthTexture.sample(_mtlsmp__CameraDepthTexture, (float2)((tmpvar_20.xy)), level(tmpvar_20.w)).x)
+    + _mtl_u._ZBufferParams.y))));
+-  noise_7 = (noise_7 * (_mtl_u._MainTex_TexelSize.xyxy * _mtl_u._Jitter));
+-  weight_5 = 1.0;
+-  sum_4 = cx_9;
+-  float4 tmpvar_22 = 0;
+-  tmpvar_22 = (vn_10.xyxy + noise_7.xyyz);
+-  jitteredDir_3 = ((max (
+-    abs(tmpvar_22.xyxy)
++  noise_6 = (noise_6 * (_mtl_u._MainTex_TexelSize.xyxy * _mtl_u._Jitter));
++  weight_4 = 1.0;
++  sum_3 = cx_8;
++  float4 tmpvar_21 = 0;
++  tmpvar_21 = (vn_9.xyxy + noise_6.xyyz);
++  jitteredDir_2 = ((max (
++    abs(tmpvar_21.xyxy)
+   , 
+     ((_mtl_u._MainTex_TexelSize.xyxy * _mtl_u._MaxVelocity) * 0.15)
+-  ) * sign(tmpvar_22.xyxy)) * float4(1.0, 1.0, -1.0, -1.0));
+-  for (int l_2 = 0; l_2 < 12; l_2++) {
+-    float4 cy_23 = 0;
+-    float alphay_24 = 0;
+-    float zy_25 = 0;
+-    float2 vy_26 = 0;
+-    float4 yf_27 = 0;
+-    float4 tmpvar_28 = 0;
+-    tmpvar_28 = (_mtl_i.xlv_TEXCOORD0.xyxy + ((jitteredDir_3.xyxy * SmallDiscKernel_1[l_2].xyxy) * float4(1.0, 1.0, -1.0, -1.0)));
+-    yf_27 = tmpvar_28;
++  ) * sign(tmpvar_21.xyxy)) * float4(1.0, 1.0, -1.0, -1.0));
++  for (int l_1 = 0; l_1 < 12; l_1++) {
++    float4 cy_22 = 0;
++    float alphay_23 = 0;
++    float zy_24 = 0;
++    float2 vy_25 = 0;
++    float4 yf_26 = 0;
++    float4 tmpvar_27 = 0;
++    tmpvar_27 = (_mtl_i.xlv_TEXCOORD0.xyxy + ((jitteredDir_2.xyxy * _xlat_mtl_const1[l_1].xyxy) * float4(1.0, 1.0, -1.0, -1.0)));
++    yf_26 = tmpvar_27;
+     if ((_mtl_u._MainTex_TexelSize.y < 0.0)) {
+-      yf_27.yw = (1.0 - tmpvar_28.yw);
++      yf_26.yw = (1.0 - tmpvar_27.yw);
+     };
+-    float4 tmpvar_29 = 0;
+-    tmpvar_29.zw = float2(0.0, 0.0);
+-    tmpvar_29.xy = yf_27.xy;
+-    half4 tmpvar_30 = 0;
+-    tmpvar_30 = half4(tmpvar_29);
+-    vy_26 = float2(_VelTex.sample(_mtlsmp__VelTex, (float2)((tmpvar_30.xy)), level(tmpvar_30.w)).xy);
+-    float4 tmpvar_31 = 0;
+-    tmpvar_31.zw = float2(0.0, 0.0);
+-    tmpvar_31.xy = tmpvar_28.xy;
+-    half4 tmpvar_32 = 0;
+-    tmpvar_32 = half4(tmpvar_31);
+-    zy_25 = -((1.0/((
+-      (_mtl_u._ZBufferParams.x * _CameraDepthTexture.sample(_mtlsmp__CameraDepthTexture, (float2)((tmpvar_32.xy)), level(tmpvar_32.w)).x)
++    float4 tmpvar_28 = 0;
++    tmpvar_28.zw = float2(0.0, 0.0);
++    tmpvar_28.xy = yf_26.xy;
++    half4 tmpvar_29 = 0;
++    tmpvar_29 = half4(tmpvar_28);
++    vy_25 = float2(_VelTex.sample(_mtlsmp__VelTex, (float2)((tmpvar_29.xy)), level(tmpvar_29.w)).xy);
++    float4 tmpvar_30 = 0;
++    tmpvar_30.zw = float2(0.0, 0.0);
++    tmpvar_30.xy = tmpvar_27.xy;
++    half4 tmpvar_31 = 0;
++    tmpvar_31 = half4(tmpvar_30);
++    zy_24 = -((1.0/((
++      (_mtl_u._ZBufferParams.x * _CameraDepthTexture.sample(_mtlsmp__CameraDepthTexture, (float2)((tmpvar_31.xy)), level(tmpvar_31.w)).x)
+      + _mtl_u._ZBufferParams.y))));
++    float2 tmpvar_32 = 0;
++    tmpvar_32 = (_mtl_i.xlv_TEXCOORD0 - tmpvar_27.xy);
+     float2 tmpvar_33 = 0;
+-    tmpvar_33 = (_mtl_i.xlv_TEXCOORD0 - tmpvar_28.xy);
+-    float2 tmpvar_34 = 0;
+-    tmpvar_34 = (tmpvar_28.xy - _mtl_i.xlv_TEXCOORD0);
+-    float tmpvar_35 = 0;
+-    tmpvar_35 = sqrt(dot (vy_26, vy_26));
+-    float2 tmpvar_36 = 0;
+-    tmpvar_36 = (tmpvar_28.xy - _mtl_i.xlv_TEXCOORD0);
++    tmpvar_33 = (tmpvar_27.xy - _mtl_i.xlv_TEXCOORD0);
++    float tmpvar_34 = 0;
++    tmpvar_34 = sqrt(dot (vy_25, vy_25));
++    float2 tmpvar_35 = 0;
++    tmpvar_35 = (tmpvar_27.xy - _mtl_i.xlv_TEXCOORD0);
++    float tmpvar_36 = 0;
++    tmpvar_36 = (0.95 * tmpvar_34);
+     float tmpvar_37 = 0;
+-    tmpvar_37 = (0.95 * tmpvar_35);
++    tmpvar_37 = saturate(((
++      sqrt(dot (tmpvar_35, tmpvar_35))
++     - tmpvar_36) / (
++      (1.05 * tmpvar_34)
++     - tmpvar_36)));
+     float tmpvar_38 = 0;
+-    tmpvar_38 = saturate(((
+-      sqrt(dot (tmpvar_36, tmpvar_36))
+-     - tmpvar_37) / (
+-      (1.05 * tmpvar_35)
+-     - tmpvar_37)));
+-    float tmpvar_39 = 0;
+-    tmpvar_39 = sqrt(dot (vx_8, vx_8));
+-    float2 tmpvar_40 = 0;
+-    tmpvar_40 = (_mtl_i.xlv_TEXCOORD0 - tmpvar_28.xy);
++    tmpvar_38 = sqrt(dot (vx_7, vx_7));
++    float2 tmpvar_39 = 0;
++    tmpvar_39 = (_mtl_i.xlv_TEXCOORD0 - tmpvar_27.xy);
++    float tmpvar_40 = 0;
++    tmpvar_40 = (0.95 * tmpvar_38);
+     float tmpvar_41 = 0;
+-    tmpvar_41 = (0.95 * tmpvar_39);
+-    float tmpvar_42 = 0;
+-    tmpvar_42 = saturate(((
+-      sqrt(dot (tmpvar_40, tmpvar_40))
+-     - tmpvar_41) / (
+-      (1.05 * tmpvar_39)
+-     - tmpvar_41)));
+-    alphay_24 = (((
+-      saturate((1.0 - ((zy_25 - zx_6) / _mtl_u._SoftZDistance)))
++    tmpvar_41 = saturate(((
++      sqrt(dot (tmpvar_39, tmpvar_39))
++     - tmpvar_40) / (
++      (1.05 * tmpvar_38)
++     - tmpvar_40)));
++    alphay_23 = (((
++      saturate((1.0 - ((zy_24 - zx_5) / _mtl_u._SoftZDistance)))
+      * 
+       saturate((1.0 - (sqrt(
+-        dot (tmpvar_33, tmpvar_33)
++        dot (tmpvar_32, tmpvar_32)
+       ) / sqrt(
+-        dot (vx_8, vx_8)
++        dot (vx_7, vx_7)
+       ))))
+     ) + (
+-      saturate((1.0 - ((zx_6 - zy_25) / _mtl_u._SoftZDistance)))
++      saturate((1.0 - ((zx_5 - zy_24) / _mtl_u._SoftZDistance)))
+      * 
+       saturate((1.0 - (sqrt(
+-        dot (tmpvar_34, tmpvar_34)
++        dot (tmpvar_33, tmpvar_33)
+       ) / sqrt(
+-        dot (vy_26, vy_26)
++        dot (vy_25, vy_25)
+       ))))
+     )) + ((
+-      (1.0 - (tmpvar_38 * (tmpvar_38 * (3.0 - 
+-        (2.0 * tmpvar_38)
++      (1.0 - (tmpvar_37 * (tmpvar_37 * (3.0 - 
++        (2.0 * tmpvar_37)
+       ))))
+      * 
+-      (1.0 - (tmpvar_42 * (tmpvar_42 * (3.0 - 
+-        (2.0 * tmpvar_42)
++      (1.0 - (tmpvar_41 * (tmpvar_41 * (3.0 - 
++        (2.0 * tmpvar_41)
+       ))))
+     ) * 2.0));
+-    float4 tmpvar_43 = 0;
+-    tmpvar_43.zw = float2(0.0, 0.0);
+-    tmpvar_43.xy = tmpvar_28.xy;
+-    half4 tmpvar_44 = 0;
+-    tmpvar_44 = half4(tmpvar_43);
+-    cy_23 = float4(_MainTex.sample(_mtlsmp__MainTex, (float2)((tmpvar_44.xy)), level(tmpvar_44.w)));
+-    sum_4 = (sum_4 + (cy_23 * alphay_24));
+-    weight_5 = (weight_5 + alphay_24);
++    float4 tmpvar_42 = 0;
++    tmpvar_42.zw = float2(0.0, 0.0);
++    tmpvar_42.xy = tmpvar_27.xy;
++    half4 tmpvar_43 = 0;
++    tmpvar_43 = half4(tmpvar_42);
++    cy_22 = float4(_MainTex.sample(_mtlsmp__MainTex, (float2)((tmpvar_43.xy)), level(tmpvar_43.w)));
++    sum_3 = (sum_3 + (cy_22 * alphay_23));
++    weight_4 = (weight_4 + alphay_23);
+   };
+-  _mtl_o._fragData = half4((sum_4 / weight_5));
++  _mtl_o._fragData = half4((sum_3 / weight_4));
+   return _mtl_o;
+ }
+ 
+ 
+-// stats: 107 alu 8 tex 4 flow
++// stats: 106 alu 8 tex 4 flow
+ // inputs: 1
+ //  #0: xlv_TEXCOORD0 (high float) 2x1 [-1]
+ // uniforms: 5 (total size: 44)
+diff --git a/tests/fragment/const-precision-outES3.txt b/tests/fragment/const-precision-outES3.txt
+index 7a51a0d..fe4339e 100644
+--- a/tests/fragment/const-precision-outES3.txt
++++ b/tests/fragment/const-precision-outES3.txt
+@@ -1,12 +1,8 @@
+ #version 300 es
+ layout(location=0) out mediump vec4 _glesFragData[1];
+-mediump vec3 ha[3] = vec3[3](vec3(1.0, 2.0, 3.0), vec3(4.0, 5.0, 6.0), vec3(7.0, 8.0, 9.0));
+-highp vec3 fa[3] = vec3[3](vec3(11.0, 12.0, 13.0), vec3(14.0, 15.0, 16.0), vec3(17.0, 18.0, 19.0));
+ in mediump vec2 xlv_TEXCOORD0;
+ void main ()
+ {
+-  ha = vec3[3](vec3(1.0, 2.0, 3.0), vec3(4.0, 5.0, 6.0), vec3(7.0, 8.0, 9.0));
+-  fa = vec3[3](vec3(11.0, 12.0, 13.0), vec3(14.0, 15.0, 16.0), vec3(17.0, 18.0, 19.0));
+   highp vec3 p_2;
+   highp vec3 f_3;
+   mediump vec3 h_4;
+@@ -17,10 +13,10 @@ void main ()
+   tmpvar_5.xy = xlv_TEXCOORD0;
+   p_2 = tmpvar_5;
+   for (highp int j_1 = 0; j_1 < int((xlv_TEXCOORD0.x * 3.0)); j_1++) {
+-    h_4 = (h_4 + ha[j_1]);
+-    f_3 = (f_3 + fa[j_1]);
+-    f_3 = (f_3 + (p_2 * ha[0]));
+-    f_3 = (f_3 + (ha[1] * p_2));
++    h_4 = (h_4 + vec3[3](vec3(1.0, 2.0, 3.0), vec3(4.0, 5.0, 6.0), vec3(7.0, 8.0, 9.0))[j_1]);
++    f_3 = (f_3 + vec3[3](vec3(11.0, 12.0, 13.0), vec3(14.0, 15.0, 16.0), vec3(17.0, 18.0, 19.0))[j_1]);
++    f_3 = (f_3 + (p_2 * vec3(1.0, 2.0, 3.0)));
++    f_3 = (f_3 + (vec3(4.0, 5.0, 6.0) * p_2));
+   };
+   highp vec4 tmpvar_6;
+   tmpvar_6.xy = h_4.xy;
+@@ -29,6 +25,6 @@ void main ()
+ }
+ 
+ 
+-// stats: 16 alu 0 tex 2 flow
++// stats: 14 alu 0 tex 2 flow
+ // inputs: 1
+ //  #0: xlv_TEXCOORD0 (medium float) 2x1 [-1]
+diff --git a/tests/fragment/const-precision-outES3Metal.txt b/tests/fragment/const-precision-outES3Metal.txt
+index f42c784..ec890a3 100644
+--- a/tests/fragment/const-precision-outES3Metal.txt
++++ b/tests/fragment/const-precision-outES3Metal.txt
+@@ -1,7 +1,7 @@
+ #include <metal_stdlib>
+ #pragma clang diagnostic ignored "-Wparentheses-equality"
+ using namespace metal;
+-constant float3 _xlat_mtl_const1[3] = {float3(1.0, 2.0, 3.0), float3(4.0, 5.0, 6.0), float3(7.0, 8.0, 9.0)};
++constant half3 _xlat_mtl_const1[3] = {half3(float3(1.0, 2.0, 3.0)), half3(float3(4.0, 5.0, 6.0)), half3(float3(7.0, 8.0, 9.0))};
+ constant float3 _xlat_mtl_const2[3] = {float3(11.0, 12.0, 13.0), float3(14.0, 15.0, 16.0), float3(17.0, 18.0, 19.0)};
+ struct xlatMtlShaderInput {
+   half2 xlv_TEXCOORD0;
+@@ -14,37 +14,29 @@ struct xlatMtlShaderUniform {
+ fragment xlatMtlShaderOutput xlatMtlMain (xlatMtlShaderInput _mtl_i [[stage_in]], constant xlatMtlShaderUniform& _mtl_u [[buffer(0)]])
+ {
+   xlatMtlShaderOutput _mtl_o;
+-half3 ha_1[3] = {half3(float3(1.0, 2.0, 3.0)), half3(float3(4.0, 5.0, 6.0)), half3(float3(7.0, 8.0, 9.0))};
+-float3 fa_2[3] = {float3(float3(11.0, 12.0, 13.0)), float3(float3(14.0, 15.0, 16.0)), float3(float3(17.0, 18.0, 19.0))};
+-  ha_1[0] = half3(_xlat_mtl_const1[0]);
+-  ha_1[1] = half3(_xlat_mtl_const1[1]);
+-  ha_1[2] = half3(_xlat_mtl_const1[2]);
+-  fa_2[0] = _xlat_mtl_const2[0];
+-  fa_2[1] = _xlat_mtl_const2[1];
+-  fa_2[2] = _xlat_mtl_const2[2];
+-  float3 p_4 = 0;
+-  float3 f_5 = 0;
+-  half3 h_6 = 0;
+-  h_6 = half3(float3(0.0, 0.0, 0.0));
+-  f_5 = float3(0.0, 0.0, 0.0);
+-  half3 tmpvar_7 = 0;
+-  tmpvar_7.z = half(1.0);
+-  tmpvar_7.xy = _mtl_i.xlv_TEXCOORD0;
+-  p_4 = float3(tmpvar_7);
+-  for (int j_3 = 0; j_3 < short((_mtl_i.xlv_TEXCOORD0.x * (half)(3.0))); j_3++) {
+-    h_6 = (h_6 + ha_1[j_3]);
+-    f_5 = (f_5 + fa_2[j_3]);
+-    f_5 = (f_5 + (p_4 * (float3)(ha_1[0])));
+-    f_5 = (f_5 + ((float3)(ha_1[1]) * p_4));
++  float3 p_2 = 0;
++  float3 f_3 = 0;
++  half3 h_4 = 0;
++  h_4 = half3(float3(0.0, 0.0, 0.0));
++  f_3 = float3(0.0, 0.0, 0.0);
++  half3 tmpvar_5 = 0;
++  tmpvar_5.z = half(1.0);
++  tmpvar_5.xy = _mtl_i.xlv_TEXCOORD0;
++  p_2 = float3(tmpvar_5);
++  for (int j_1 = 0; j_1 < short((_mtl_i.xlv_TEXCOORD0.x * (half)(3.0))); j_1++) {
++    h_4 = (h_4 + (half3)(_xlat_mtl_const1[j_1]));
++    f_3 = (f_3 + _xlat_mtl_const2[j_1]);
++    f_3 = (f_3 + (p_2 * float3(1.0, 2.0, 3.0)));
++    f_3 = (f_3 + (float3(4.0, 5.0, 6.0) * p_2));
+   };
+-  float4 tmpvar_8 = 0;
+-  tmpvar_8.xy = float2(h_6.xy);
+-  tmpvar_8.zw = f_5.xy;
+-  _mtl_o._glesFragData_0 = half4(tmpvar_8);
++  float4 tmpvar_6 = 0;
++  tmpvar_6.xy = float2(h_4.xy);
++  tmpvar_6.zw = f_3.xy;
++  _mtl_o._glesFragData_0 = half4(tmpvar_6);
+   return _mtl_o;
+ }
+ 
+ 
+-// stats: 16 alu 0 tex 2 flow
++// stats: 14 alu 0 tex 2 flow
+ // inputs: 1
+ //  #0: xlv_TEXCOORD0 (medium float) 2x1 [-1]
+diff --git a/tests/fragment/global-struct-constant-init-metal-outES3.txt b/tests/fragment/global-struct-constant-init-metal-outES3.txt
+index 53ea00d..de3adfc 100644
+--- a/tests/fragment/global-struct-constant-init-metal-outES3.txt
++++ b/tests/fragment/global-struct-constant-init-metal-outES3.txt
+@@ -1,14 +1,4 @@
+ #version 300 es
+-struct FragmentCommonData {
+-  mediump vec3 diffColor;
+-  mediump vec3 specColor;
+-  mediump float oneMinusReflectivity;
+-  mediump float oneMinusRoughness;
+-  mediump vec3 normalWorld;
+-  mediump vec3 eyeVec;
+-  mediump vec3 posWorld;
+-  mediump float alpha;
+-};
+ uniform mediump vec4 _WorldSpaceLightPos0;
+ uniform mediump vec4 unity_SHAr;
+ uniform mediump vec4 unity_SHAg;
+@@ -37,123 +27,100 @@ void main ()
+   mediump vec4 c_1;
+   mediump vec3 s_diffColor_2;
+   mediump vec3 s_specColor_3;
+-  mediump float tmpvar_4;
+-  FragmentCommonData o_5;
+-  mediump vec2 tmpvar_6;
+-  tmpvar_6.x = _Metallic;
+-  tmpvar_6.y = _Glossiness;
++  mediump vec3 tmpvar_4;
++  tmpvar_4 = (_Color.xyz * texture (_MainTex, xlv_TEXCOORD0.xy).xyz);
++  mediump float tmpvar_5;
++  tmpvar_5 = (unity_ColorSpaceDielectricSpec.w - (_Metallic * unity_ColorSpaceDielectricSpec.w));
++  mediump vec3 tmpvar_6;
++  tmpvar_6 = normalize(xlv_TEXCOORD2_2.xyz);
+   mediump vec3 tmpvar_7;
+-  tmpvar_7 = (_Color.xyz * texture (_MainTex, xlv_TEXCOORD0.xy).xyz);
++  tmpvar_7 = normalize(xlv_TEXCOORD1);
++  s_diffColor_2 = (tmpvar_4 * tmpvar_5);
++  s_specColor_3 = mix (unity_ColorSpaceDielectricSpec.xyz, tmpvar_4, vec3(_Metallic));
+   mediump float tmpvar_8;
+-  tmpvar_8 = (unity_ColorSpaceDielectricSpec.w - (_Metallic * unity_ColorSpaceDielectricSpec.w));
+-  o_5 = FragmentCommonData(vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0), 0.0, 0.0, vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0), 0.0);
+-  o_5.diffColor = (tmpvar_7 * tmpvar_8);
+-  o_5.specColor = mix (unity_ColorSpaceDielectricSpec.xyz, tmpvar_7, vec3(_Metallic));
+-  o_5.oneMinusReflectivity = tmpvar_8;
+-  o_5.oneMinusRoughness = tmpvar_6.y;
+-  tmpvar_4 = o_5.oneMinusRoughness;
+-  mediump vec3 tmpvar_9;
+-  tmpvar_9 = normalize(xlv_TEXCOORD2_2.xyz);
+-  mediump vec3 tmpvar_10;
+-  tmpvar_10 = normalize(xlv_TEXCOORD1);
+-  s_diffColor_2 = o_5.diffColor;
+-  s_specColor_3 = o_5.specColor;
++  tmpvar_8 = ((1.0 - _OcclusionStrength) + (texture (_OcclusionMap, xlv_TEXCOORD0.xy).y * _OcclusionStrength));
++  highp vec4 tmpvar_9;
++  tmpvar_9 = unity_SpecCube0_HDR;
++  mediump vec3 g_reflUVW_10;
+   mediump float tmpvar_11;
+-  tmpvar_11 = ((1.0 - _OcclusionStrength) + (texture (_OcclusionMap, xlv_TEXCOORD0.xy).y * _OcclusionStrength));
+-  FragmentCommonData s_12;
+-  s_12 = FragmentCommonData(vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0), 0.0, 0.0, vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0), 0.0);
+-  s_12.oneMinusRoughness = tmpvar_4;
+-  s_12.normalWorld = tmpvar_9;
+-  s_12.eyeVec = tmpvar_10;
+-  s_12.posWorld = vec3(0.0, 0.0, 0.0);
+-  mediump vec3 tmpvar_13;
+-  mediump vec3 tmpvar_14;
+-  tmpvar_13 = s_12.normalWorld;
+-  tmpvar_14 = s_12.eyeVec;
+-  highp vec4 tmpvar_15;
+-  tmpvar_15 = unity_SpecCube0_HDR;
+-  mediump float g_roughness_16;
+-  mediump vec3 g_reflUVW_17;
+-  g_roughness_16 = (1.0 - s_12.oneMinusRoughness);
+-  g_reflUVW_17 = (tmpvar_14 - (2.0 * (
+-    dot (tmpvar_13, tmpvar_14)
+-   * tmpvar_13)));
+-  mediump vec3 tmpvar_18;
+-  mediump vec4 tmpvar_19;
+-  tmpvar_19.w = 1.0;
+-  tmpvar_19.xyz = tmpvar_13;
+-  mediump vec3 x_20;
+-  x_20.x = dot (unity_SHAr, tmpvar_19);
+-  x_20.y = dot (unity_SHAg, tmpvar_19);
+-  x_20.z = dot (unity_SHAb, tmpvar_19);
+-  tmpvar_18 = max (vec3(0.0, 0.0, 0.0), (xlv_TEXCOORD5.xyz + x_20));
+-  tmpvar_18 = max (((1.055 * 
+-    pow (max (tmpvar_18, vec3(0.0, 0.0, 0.0)), vec3(0.4166667, 0.4166667, 0.4166667))
++  tmpvar_11 = (1.0 - _Glossiness);
++  g_reflUVW_10 = (tmpvar_7 - (2.0 * (
++    dot (tmpvar_6, tmpvar_7)
++   * tmpvar_6)));
++  mediump vec3 tmpvar_12;
++  mediump vec4 tmpvar_13;
++  tmpvar_13.w = 1.0;
++  tmpvar_13.xyz = tmpvar_6;
++  mediump vec3 x_14;
++  x_14.x = dot (unity_SHAr, tmpvar_13);
++  x_14.y = dot (unity_SHAg, tmpvar_13);
++  x_14.z = dot (unity_SHAb, tmpvar_13);
++  tmpvar_12 = max (vec3(0.0, 0.0, 0.0), (xlv_TEXCOORD5.xyz + x_14));
++  tmpvar_12 = max (((1.055 * 
++    pow (max (tmpvar_12, vec3(0.0, 0.0, 0.0)), vec3(0.4166667, 0.4166667, 0.4166667))
+   ) - 0.055), vec3(0.0, 0.0, 0.0));
+-  mediump vec4 tmpvar_21;
+-  tmpvar_21 = tmpvar_15;
+-  mediump vec4 tmpvar_22;
+-  tmpvar_22.xyz = g_reflUVW_17;
+-  tmpvar_22.w = ((g_roughness_16 * (1.7 - 
+-    (0.7 * g_roughness_16)
++  mediump vec4 tmpvar_15;
++  tmpvar_15 = tmpvar_9;
++  mediump vec4 tmpvar_16;
++  tmpvar_16.xyz = g_reflUVW_10;
++  tmpvar_16.w = ((tmpvar_11 * (1.7 - 
++    (0.7 * tmpvar_11)
+   )) * 6.0);
+-  mediump vec4 tmpvar_23;
+-  tmpvar_23 = textureLod (unity_SpecCube0, g_reflUVW_17, tmpvar_22.w);
+-  mediump vec3 tmpvar_24;
+-  tmpvar_24 = -(tmpvar_10);
+-  mediump float specular_25;
+-  mediump vec3 tmpvar_26;
+-  mediump vec3 tmpvar_27;
+-  tmpvar_27 = (_WorldSpaceLightPos0.xyz + tmpvar_24);
+-  tmpvar_26 = (tmpvar_27 * inversesqrt(max (0.001, 
+-    dot (tmpvar_27, tmpvar_27)
++  mediump vec4 tmpvar_17;
++  tmpvar_17 = textureLod (unity_SpecCube0, g_reflUVW_10, tmpvar_16.w);
++  mediump vec3 tmpvar_18;
++  tmpvar_18 = -(tmpvar_7);
++  mediump float specular_19;
++  mediump vec3 tmpvar_20;
++  mediump vec3 tmpvar_21;
++  tmpvar_21 = (_WorldSpaceLightPos0.xyz + tmpvar_18);
++  tmpvar_20 = (tmpvar_21 * inversesqrt(max (0.001, 
++    dot (tmpvar_21, tmpvar_21)
+   )));
+-  mediump float tmpvar_28;
+-  tmpvar_28 = max (0.0, dot (_WorldSpaceLightPos0.xyz, tmpvar_26));
+-  mediump float tmpvar_29;
+-  tmpvar_29 = (1.0 - tmpvar_4);
+-  mediump float tmpvar_30;
+-  tmpvar_30 = max (0.0001, (tmpvar_29 * tmpvar_29));
+-  mediump float tmpvar_31;
+-  tmpvar_31 = max (((2.0 / 
+-    (tmpvar_30 * tmpvar_30)
++  mediump float tmpvar_22;
++  tmpvar_22 = max (0.0, dot (_WorldSpaceLightPos0.xyz, tmpvar_20));
++  mediump float tmpvar_23;
++  tmpvar_23 = max (0.0001, (tmpvar_11 * tmpvar_11));
++  mediump float tmpvar_24;
++  tmpvar_24 = max (((2.0 / 
++    (tmpvar_23 * tmpvar_23)
+   ) - 2.0), 0.0001);
+-  specular_25 = (((tmpvar_31 + 1.0) * pow (
+-    max (0.0, dot (tmpvar_9, tmpvar_26))
+-  , tmpvar_31)) / ((
+-    (8.0 * (((tmpvar_28 * tmpvar_28) * tmpvar_4) + (tmpvar_29 * tmpvar_29)))
+-   * tmpvar_28) + 0.0001));
+-  specular_25 = sqrt(max (0.0001, specular_25));
+-  mediump float tmpvar_32;
+-  tmpvar_32 = (1.0 - max (0.0, dot (tmpvar_9, tmpvar_24)));
+-  mediump vec4 tmpvar_33;
+-  tmpvar_33.w = 1.0;
+-  tmpvar_33.xyz = (((
+-    ((s_diffColor_2 + (specular_25 * s_specColor_3)) * (_LightColor0.xyz * mix (_LightShadowData.x, 1.0, texture (_ShadowMapTexture, vec3(xlv_TEXCOORD6.xy, xlv_TEXCOORD6.z)))))
++  specular_19 = (((tmpvar_24 + 1.0) * pow (
++    max (0.0, dot (tmpvar_6, tmpvar_20))
++  , tmpvar_24)) / ((
++    (8.0 * (((tmpvar_22 * tmpvar_22) * _Glossiness) + (tmpvar_11 * tmpvar_11)))
++   * tmpvar_22) + 0.0001));
++  specular_19 = sqrt(max (0.0001, specular_19));
++  mediump float tmpvar_25;
++  tmpvar_25 = (1.0 - max (0.0, dot (tmpvar_6, tmpvar_18)));
++  mediump vec4 tmpvar_26;
++  tmpvar_26.w = 1.0;
++  tmpvar_26.xyz = (((
++    ((s_diffColor_2 + (specular_19 * s_specColor_3)) * (_LightColor0.xyz * mix (_LightShadowData.x, 1.0, texture (_ShadowMapTexture, vec3(xlv_TEXCOORD6.xy, xlv_TEXCOORD6.z)))))
+    * 
+-    max (0.0, dot (tmpvar_9, _WorldSpaceLightPos0.xyz))
++    max (0.0, dot (tmpvar_6, _WorldSpaceLightPos0.xyz))
+   ) + (
+-    (tmpvar_18 * tmpvar_11)
++    (tmpvar_12 * tmpvar_8)
+    * s_diffColor_2)) + ((
+-    (1.0 - ((tmpvar_29 * tmpvar_29) * (tmpvar_29 * 0.28)))
++    (1.0 - ((tmpvar_11 * tmpvar_11) * (tmpvar_11 * 0.28)))
+    * 
+-    (((tmpvar_21.x * tmpvar_23.w) * tmpvar_23.xyz) * tmpvar_11)
++    (((tmpvar_15.x * tmpvar_17.w) * tmpvar_17.xyz) * tmpvar_8)
+   ) * mix (s_specColor_3, vec3(
+-    clamp ((tmpvar_4 + (1.0 - o_5.oneMinusReflectivity)), 0.0, 1.0)
++    clamp ((_Glossiness + (1.0 - tmpvar_5)), 0.0, 1.0)
+   ), vec3(
+-    ((tmpvar_32 * tmpvar_32) * (tmpvar_32 * tmpvar_32))
++    ((tmpvar_25 * tmpvar_25) * (tmpvar_25 * tmpvar_25))
+   ))));
+-  c_1 = (tmpvar_33 * xlv_COLOR);
++  c_1 = (tmpvar_26 * xlv_COLOR);
+   c_1.xyz = c_1.xyz;
+   c_1.xyz = c_1.xyz;
+-  mediump vec4 tmpvar_34;
+-  tmpvar_34.xyz = c_1.xyz;
+-  tmpvar_34.w = 1.0;
+-  FragData[0] = tmpvar_34;
++  mediump vec4 tmpvar_27;
++  tmpvar_27.xyz = c_1.xyz;
++  tmpvar_27.w = 1.0;
++  FragData[0] = tmpvar_27;
+ }
+ 
+ 
+-// stats: 98 alu 4 tex 0 flow
++// stats: 94 alu 4 tex 0 flow
+ // inputs: 6
+ //  #0: xlv_TEXCOORD0 (high float) 4x1 [-1]
+ //  #1: xlv_TEXCOORD1 (medium float) 3x1 [-1]
+diff --git a/tests/fragment/global-struct-constant-init-metal-outES3Metal.txt b/tests/fragment/global-struct-constant-init-metal-outES3Metal.txt
+index 4bdfd77..4b3626a 100644
+--- a/tests/fragment/global-struct-constant-init-metal-outES3Metal.txt
++++ b/tests/fragment/global-struct-constant-init-metal-outES3Metal.txt
+@@ -2,18 +2,6 @@
+ #pragma clang diagnostic ignored "-Wparentheses-equality"
+ using namespace metal;
+ constexpr sampler _mtl_xl_shadow_sampler(address::clamp_to_edge, filter::linear, compare_func::less_equal);
+-struct FragmentCommonData {
+-  half3 diffColor;
+-  half3 specColor;
+-  half oneMinusReflectivity;
+-  half oneMinusRoughness;
+-  half3 normalWorld;
+-  half3 eyeVec;
+-  half3 posWorld;
+-  half alpha;
+-};
+-constant FragmentCommonData _xlat_mtl_const1 = {half3(float3(0.0, 0.0, 0.0)), half3(float3(0.0, 0.0, 0.0)), half(0.0), half(0.0), half3(float3(0.0, 0.0, 0.0)), half3(float3(0.0, 0.0, 0.0)), half3(float3(0.0, 0.0, 0.0)), half(0.0)};
+-constant FragmentCommonData _xlat_mtl_const2 = {half3(float3(0.0, 0.0, 0.0)), half3(float3(0.0, 0.0, 0.0)), half(0.0), half(0.0), half3(float3(0.0, 0.0, 0.0)), half3(float3(0.0, 0.0, 0.0)), half3(float3(0.0, 0.0, 0.0)), half(0.0)};
+ struct xlatMtlShaderInput {
+   float4 xlv_TEXCOORD0;
+   half3 xlv_TEXCOORD1;
+@@ -49,124 +37,101 @@ fragment xlatMtlShaderOutput xlatMtlMain (xlatMtlShaderInput _mtl_i [[stage_in]]
+   half4 c_1 = 0;
+   half3 s_diffColor_2 = 0;
+   half3 s_specColor_3 = 0;
+-  half tmpvar_4 = 0;
+-  FragmentCommonData o_5;
+-  half2 tmpvar_6 = 0;
+-  tmpvar_6.x = _mtl_u._Metallic;
+-  tmpvar_6.y = _mtl_u._Glossiness;
++  half3 tmpvar_4 = 0;
++  tmpvar_4 = (_mtl_u._Color.xyz * _MainTex.sample(_mtlsmp__MainTex, (float2)((_mtl_i.xlv_TEXCOORD0.xy))).xyz);
++  half tmpvar_5 = 0;
++  tmpvar_5 = (_mtl_u.unity_ColorSpaceDielectricSpec.w - (_mtl_u._Metallic * _mtl_u.unity_ColorSpaceDielectricSpec.w));
++  half3 tmpvar_6 = 0;
++  tmpvar_6 = normalize(_mtl_i.xlv_TEXCOORD2_2.xyz);
+   half3 tmpvar_7 = 0;
+-  tmpvar_7 = (_mtl_u._Color.xyz * _MainTex.sample(_mtlsmp__MainTex, (float2)((_mtl_i.xlv_TEXCOORD0.xy))).xyz);
++  tmpvar_7 = normalize(_mtl_i.xlv_TEXCOORD1);
++  s_diffColor_2 = (tmpvar_4 * tmpvar_5);
++  s_specColor_3 = mix (_mtl_u.unity_ColorSpaceDielectricSpec.xyz, tmpvar_4, half3(_mtl_u._Metallic));
+   half tmpvar_8 = 0;
+-  tmpvar_8 = (_mtl_u.unity_ColorSpaceDielectricSpec.w - (_mtl_u._Metallic * _mtl_u.unity_ColorSpaceDielectricSpec.w));
+-  o_5 = _xlat_mtl_const1;
+-  o_5.diffColor = (tmpvar_7 * tmpvar_8);
+-  o_5.specColor = mix (_mtl_u.unity_ColorSpaceDielectricSpec.xyz, tmpvar_7, half3(_mtl_u._Metallic));
+-  o_5.oneMinusReflectivity = tmpvar_8;
+-  o_5.oneMinusRoughness = tmpvar_6.y;
+-  tmpvar_4 = o_5.oneMinusRoughness;
+-  half3 tmpvar_9 = 0;
+-  tmpvar_9 = normalize(_mtl_i.xlv_TEXCOORD2_2.xyz);
+-  half3 tmpvar_10 = 0;
+-  tmpvar_10 = normalize(_mtl_i.xlv_TEXCOORD1);
+-  s_diffColor_2 = o_5.diffColor;
+-  s_specColor_3 = o_5.specColor;
++  tmpvar_8 = (((half)(1.0) - _mtl_u._OcclusionStrength) + (_OcclusionMap.sample(_mtlsmp__OcclusionMap, (float2)((_mtl_i.xlv_TEXCOORD0.xy))).y * _mtl_u._OcclusionStrength));
++  float4 tmpvar_9 = 0;
++  tmpvar_9 = float4(_mtl_u.unity_SpecCube0_HDR);
++  half3 g_reflUVW_10 = 0;
+   half tmpvar_11 = 0;
+-  tmpvar_11 = (((half)(1.0) - _mtl_u._OcclusionStrength) + (_OcclusionMap.sample(_mtlsmp__OcclusionMap, (float2)((_mtl_i.xlv_TEXCOORD0.xy))).y * _mtl_u._OcclusionStrength));
+-  FragmentCommonData s_12;
+-  s_12 = _xlat_mtl_const2;
+-  s_12.oneMinusRoughness = tmpvar_4;
+-  s_12.normalWorld = tmpvar_9;
+-  s_12.eyeVec = tmpvar_10;
+-  s_12.posWorld = half3(float3(0.0, 0.0, 0.0));
+-  half3 tmpvar_13 = 0;
+-  half3 tmpvar_14 = 0;
+-  tmpvar_13 = s_12.normalWorld;
+-  tmpvar_14 = s_12.eyeVec;
+-  float4 tmpvar_15 = 0;
+-  tmpvar_15 = float4(_mtl_u.unity_SpecCube0_HDR);
+-  half g_roughness_16 = 0;
+-  half3 g_reflUVW_17 = 0;
+-  g_roughness_16 = ((half)(1.0) - s_12.oneMinusRoughness);
+-  g_reflUVW_17 = (tmpvar_14 - ((half)(2.0) * (
+-    dot (tmpvar_13, tmpvar_14)
+-   * tmpvar_13)));
+-  half3 tmpvar_18 = 0;
+-  half4 tmpvar_19 = 0;
+-  tmpvar_19.w = half(1.0);
+-  tmpvar_19.xyz = tmpvar_13;
+-  half3 x_20 = 0;
+-  x_20.x = dot (_mtl_u.unity_SHAr, tmpvar_19);
+-  x_20.y = dot (_mtl_u.unity_SHAg, tmpvar_19);
+-  x_20.z = dot (_mtl_u.unity_SHAb, tmpvar_19);
+-  tmpvar_18 = max ((half3)float3(0.0, 0.0, 0.0), (_mtl_i.xlv_TEXCOORD5.xyz + x_20));
+-  tmpvar_18 = max ((((half)(1.055) * 
+-    pow (max (tmpvar_18, (half3)float3(0.0, 0.0, 0.0)), (half3)float3(0.4166667, 0.4166667, 0.4166667))
++  tmpvar_11 = ((half)(1.0) - _mtl_u._Glossiness);
++  g_reflUVW_10 = (tmpvar_7 - ((half)(2.0) * (
++    dot (tmpvar_6, tmpvar_7)
++   * tmpvar_6)));
++  half3 tmpvar_12 = 0;
++  half4 tmpvar_13 = 0;
++  tmpvar_13.w = half(1.0);
++  tmpvar_13.xyz = tmpvar_6;
++  half3 x_14 = 0;
++  x_14.x = dot (_mtl_u.unity_SHAr, tmpvar_13);
++  x_14.y = dot (_mtl_u.unity_SHAg, tmpvar_13);
++  x_14.z = dot (_mtl_u.unity_SHAb, tmpvar_13);
++  tmpvar_12 = max ((half3)float3(0.0, 0.0, 0.0), (_mtl_i.xlv_TEXCOORD5.xyz + x_14));
++  tmpvar_12 = max ((((half)(1.055) * 
++    pow (max (tmpvar_12, (half3)float3(0.0, 0.0, 0.0)), (half3)float3(0.4166667, 0.4166667, 0.4166667))
+   ) - (half)(0.055)), (half3)float3(0.0, 0.0, 0.0));
+-  half4 tmpvar_21 = 0;
+-  tmpvar_21 = half4(tmpvar_15);
+-  half4 tmpvar_22 = 0;
+-  tmpvar_22.xyz = g_reflUVW_17;
+-  tmpvar_22.w = ((g_roughness_16 * ((half)(1.7) - 
+-    ((half)(0.7) * g_roughness_16)
++  half4 tmpvar_15 = 0;
++  tmpvar_15 = half4(tmpvar_9);
++  half4 tmpvar_16 = 0;
++  tmpvar_16.xyz = g_reflUVW_10;
++  tmpvar_16.w = ((tmpvar_11 * ((half)(1.7) - 
++    ((half)(0.7) * tmpvar_11)
+   )) * (half)(6.0));
+-  half4 tmpvar_23 = 0;
+-  tmpvar_23 = unity_SpecCube0.sample(_mtlsmp_unity_SpecCube0, (float3)((g_reflUVW_17)), level(tmpvar_22.w));
+-  half3 tmpvar_24 = 0;
+-  tmpvar_24 = -(tmpvar_10);
+-  half specular_25 = 0;
+-  half3 tmpvar_26 = 0;
+-  half3 tmpvar_27 = 0;
+-  tmpvar_27 = (_mtl_u._WorldSpaceLightPos0.xyz + tmpvar_24);
+-  tmpvar_26 = (tmpvar_27 * rsqrt(max ((half)0.001, 
+-    dot (tmpvar_27, tmpvar_27)
++  half4 tmpvar_17 = 0;
++  tmpvar_17 = unity_SpecCube0.sample(_mtlsmp_unity_SpecCube0, (float3)((g_reflUVW_10)), level(tmpvar_16.w));
++  half3 tmpvar_18 = 0;
++  tmpvar_18 = -(tmpvar_7);
++  half specular_19 = 0;
++  half3 tmpvar_20 = 0;
++  half3 tmpvar_21 = 0;
++  tmpvar_21 = (_mtl_u._WorldSpaceLightPos0.xyz + tmpvar_18);
++  tmpvar_20 = (tmpvar_21 * rsqrt(max ((half)0.001, 
++    dot (tmpvar_21, tmpvar_21)
+   )));
+-  half tmpvar_28 = 0;
+-  tmpvar_28 = max ((half)0.0, dot (_mtl_u._WorldSpaceLightPos0.xyz, tmpvar_26));
+-  half tmpvar_29 = 0;
+-  tmpvar_29 = ((half)(1.0) - tmpvar_4);
+-  half tmpvar_30 = 0;
+-  tmpvar_30 = max ((half)0.0001, (tmpvar_29 * tmpvar_29));
+-  half tmpvar_31 = 0;
+-  tmpvar_31 = max ((((half)(2.0) / 
+-    (tmpvar_30 * tmpvar_30)
++  half tmpvar_22 = 0;
++  tmpvar_22 = max ((half)0.0, dot (_mtl_u._WorldSpaceLightPos0.xyz, tmpvar_20));
++  half tmpvar_23 = 0;
++  tmpvar_23 = max ((half)0.0001, (tmpvar_11 * tmpvar_11));
++  half tmpvar_24 = 0;
++  tmpvar_24 = max ((((half)(2.0) / 
++    (tmpvar_23 * tmpvar_23)
+   ) - (half)(2.0)), (half)0.0001);
+-  specular_25 = (((tmpvar_31 + (half)(1.0)) * pow (
+-    max ((half)0.0, dot (tmpvar_9, tmpvar_26))
+-  , tmpvar_31)) / ((
+-    ((half)(8.0) * (((tmpvar_28 * tmpvar_28) * tmpvar_4) + (tmpvar_29 * tmpvar_29)))
+-   * tmpvar_28) + (half)(0.0001)));
+-  specular_25 = sqrt(max ((half)0.0001, specular_25));
+-  half tmpvar_32 = 0;
+-  tmpvar_32 = ((half)(1.0) - max ((half)0.0, dot (tmpvar_9, tmpvar_24)));
+-  half4 tmpvar_33 = 0;
+-  tmpvar_33.w = half(1.0);
+-  tmpvar_33.xyz = (((
+-    ((s_diffColor_2 + (specular_25 * s_specColor_3)) * (_mtl_u._LightColor0.xyz * mix (_mtl_u._LightShadowData.x, (half)1.0, half(_ShadowMapTexture.sample_compare(_mtl_xl_shadow_sampler, (float2)((_mtl_i.xlv_TEXCOORD6.xy)), saturate((float)(_mtl_i.xlv_TEXCOORD6.z)))))))
++  specular_19 = (((tmpvar_24 + (half)(1.0)) * pow (
++    max ((half)0.0, dot (tmpvar_6, tmpvar_20))
++  , tmpvar_24)) / ((
++    ((half)(8.0) * (((tmpvar_22 * tmpvar_22) * _mtl_u._Glossiness) + (tmpvar_11 * tmpvar_11)))
++   * tmpvar_22) + (half)(0.0001)));
++  specular_19 = sqrt(max ((half)0.0001, specular_19));
++  half tmpvar_25 = 0;
++  tmpvar_25 = ((half)(1.0) - max ((half)0.0, dot (tmpvar_6, tmpvar_18)));
++  half4 tmpvar_26 = 0;
++  tmpvar_26.w = half(1.0);
++  tmpvar_26.xyz = (((
++    ((s_diffColor_2 + (specular_19 * s_specColor_3)) * (_mtl_u._LightColor0.xyz * mix (_mtl_u._LightShadowData.x, (half)1.0, half(_ShadowMapTexture.sample_compare(_mtl_xl_shadow_sampler, (float2)((_mtl_i.xlv_TEXCOORD6.xy)), saturate((float)(_mtl_i.xlv_TEXCOORD6.z)))))))
+    * 
+-    max ((half)0.0, dot (tmpvar_9, _mtl_u._WorldSpaceLightPos0.xyz))
++    max ((half)0.0, dot (tmpvar_6, _mtl_u._WorldSpaceLightPos0.xyz))
+   ) + (
+-    (tmpvar_18 * tmpvar_11)
++    (tmpvar_12 * tmpvar_8)
+    * s_diffColor_2)) + ((
+-    ((half)(1.0) - ((tmpvar_29 * tmpvar_29) * (tmpvar_29 * (half)(0.28))))
++    ((half)(1.0) - ((tmpvar_11 * tmpvar_11) * (tmpvar_11 * (half)(0.28))))
+    * 
+-    (((tmpvar_21.x * tmpvar_23.w) * tmpvar_23.xyz) * tmpvar_11)
++    (((tmpvar_15.x * tmpvar_17.w) * tmpvar_17.xyz) * tmpvar_8)
+   ) * mix (s_specColor_3, half3(
+-    saturate((tmpvar_4 + ((half)(1.0) - o_5.oneMinusReflectivity)))
++    saturate((_mtl_u._Glossiness + ((half)(1.0) - tmpvar_5)))
+   ), half3(
+-    ((tmpvar_32 * tmpvar_32) * (tmpvar_32 * tmpvar_32))
++    ((tmpvar_25 * tmpvar_25) * (tmpvar_25 * tmpvar_25))
+   ))));
+-  c_1 = (tmpvar_33 * _mtl_i.xlv_COLOR);
++  c_1 = (tmpvar_26 * _mtl_i.xlv_COLOR);
+   c_1.xyz = c_1.xyz;
+   c_1.xyz = c_1.xyz;
+-  half4 tmpvar_34 = 0;
+-  tmpvar_34.xyz = c_1.xyz;
+-  tmpvar_34.w = half(1.0);
+-  _mtl_o.FragData_0 = tmpvar_34;
++  half4 tmpvar_27 = 0;
++  tmpvar_27.xyz = c_1.xyz;
++  tmpvar_27.w = half(1.0);
++  _mtl_o.FragData_0 = tmpvar_27;
+   return _mtl_o;
+ }
+ 
+ 
+-// stats: 97 alu 4 tex 0 flow
++// stats: 93 alu 4 tex 0 flow
+ // inputs: 6
+ //  #0: xlv_TEXCOORD0 (high float) 4x1 [-1]
+ //  #1: xlv_TEXCOORD1 (medium float) 3x1 [-1]
+diff --git a/tests/fragment/struct-constant-precision-inES3.txt b/tests/fragment/struct-constant-precision-inES3.txt
+new file mode 100644
+index 0000000..98c6dd4
+--- /dev/null
++++ b/tests/fragment/struct-constant-precision-inES3.txt
+@@ -0,0 +1,21 @@
++#version 300 es
++precision highp float;
++struct Pair {
++    highp float full;
++    mediump float rounded;
++};
++struct Data {
++    Pair pair;
++    highp float untouched;
++};
++in highp float value;
++uniform highp float scale;
++out highp vec4 result;
++void main()
++{
++    Data data = Data(Pair(0.0, 0.0), 3.0);
++    data.pair.full = value;
++    data.pair.rounded = value;
++    result = vec4(data.pair.full * scale, data.pair.rounded * scale,
++                  data.untouched, 1.0);
++}
+diff --git a/tests/fragment/struct-constant-precision-outES3.txt b/tests/fragment/struct-constant-precision-outES3.txt
+new file mode 100644
+index 0000000..9eb21da
+--- /dev/null
++++ b/tests/fragment/struct-constant-precision-outES3.txt
+@@ -0,0 +1,22 @@
++#version 300 es
++in highp float value;
++uniform highp float scale;
++out highp vec4 result;
++void main ()
++{
++  mediump float data_pair_rounded_1;
++  data_pair_rounded_1 = value;
++  highp vec4 tmpvar_2;
++  tmpvar_2.w = 1.0;
++  tmpvar_2.x = (value * scale);
++  tmpvar_2.y = (data_pair_rounded_1 * scale);
++  tmpvar_2.z = 3.0;
++  result = tmpvar_2;
++}
++
++
++// stats: 4 alu 0 tex 0 flow
++// inputs: 1
++//  #0: value (high float) 1x1 [-1]
++// uniforms: 1 (total size: 0)
++//  #0: scale (high float) 1x1 [-1]
+diff --git a/tests/fragment/struct-constant-precision-outES3Metal.txt b/tests/fragment/struct-constant-precision-outES3Metal.txt
+new file mode 100644
+index 0000000..ae60975
+--- /dev/null
++++ b/tests/fragment/struct-constant-precision-outES3Metal.txt
+@@ -0,0 +1,32 @@
++#include <metal_stdlib>
++#pragma clang diagnostic ignored "-Wparentheses-equality"
++using namespace metal;
++struct xlatMtlShaderInput {
++  float value;
++};
++struct xlatMtlShaderOutput {
++  float4 result [[color(0)]];
++};
++struct xlatMtlShaderUniform {
++  float scale;
++};
++fragment xlatMtlShaderOutput xlatMtlMain (xlatMtlShaderInput _mtl_i [[stage_in]], constant xlatMtlShaderUniform& _mtl_u [[buffer(0)]])
++{
++  xlatMtlShaderOutput _mtl_o;
++  half data_pair_rounded_1 = 0;
++  data_pair_rounded_1 = half(_mtl_i.value);
++  float4 tmpvar_2 = 0;
++  tmpvar_2.w = 1.0;
++  tmpvar_2.x = (_mtl_i.value * _mtl_u.scale);
++  tmpvar_2.y = ((float)(data_pair_rounded_1) * _mtl_u.scale);
++  tmpvar_2.z = 3.0;
++  _mtl_o.result = tmpvar_2;
++  return _mtl_o;
++}
++
++
++// stats: 4 alu 0 tex 0 flow
++// inputs: 1
++//  #0: value (high float) 1x1 [-1]
++// uniforms: 1 (total size: 4)
++//  #0: scale (high float) 1x1 [-1] loc 0
