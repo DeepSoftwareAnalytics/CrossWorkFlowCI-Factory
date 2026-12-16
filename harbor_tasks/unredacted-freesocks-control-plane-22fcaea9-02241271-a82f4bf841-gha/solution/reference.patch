@@ -1,0 +1,488 @@
+diff --git a/convex/httpEdges.test.ts b/convex/httpEdges.test.ts
+index 7806de5..d09c080 100644
+--- a/convex/httpEdges.test.ts
++++ b/convex/httpEdges.test.ts
+@@ -742,6 +742,23 @@ describe('relay admin routes', () => {
+     expect((await call('POST', `${publishedEdgeId}/probe`, {})).status).toBe(429);
+   });
+ 
++  test('sni-pick: the version is REQUIRED; a missing field is never read as the legacy null', async () => {
++    const { t, call, listenerId } = await fixture();
++    for (const body of [{}, { versoin: 'hrw1' }, { version: 'nope' }]) {
++      const res = await call('POST', `listeners/${listenerId}/sni-pick`, body);
++      expect(res.status).toBe(400);
++      expect((await res.json()).error.code).toBe('validation');
++    }
++    expect(
++      ((await t.run((ctx) => ctx.db.get(listenerId as never))) as { sniPick?: string }).sniPick,
++    ).toBeUndefined();
++    const on = await call('POST', `listeners/${listenerId}/sni-pick`, { version: 'hrw1' });
++    expect(await on.json()).toMatchObject({ ok: true, changed: true, sniPick: 'hrw1' });
++    // An explicit null is the deliberate way back.
++    const off = await call('POST', `listeners/${listenerId}/sni-pick`, { version: null });
++    expect(await off.json()).toMatchObject({ ok: true, changed: true, sniPick: null });
++  });
++
+   test('per-edge probe: audited with the actor, returns the run ids; a skipped-only target is an error', async () => {
+     const { t, call, publishedEdgeId, relayId, listenerId } = await fixture();
+     const res = await call('POST', `${publishedEdgeId}/probe`, {});
+diff --git a/convex/httpEdges.ts b/convex/httpEdges.ts
+index 4d906eb..daf9c83 100644
+--- a/convex/httpEdges.ts
++++ b/convex/httpEdges.ts
+@@ -796,7 +796,12 @@ const postHandler: Handler = async (ctx, _req, parts, admin, body) => {
+         }),
+       );
+     if (c === 'sni-pick') {
+-      const version = body.version ?? null;
++      // The field is REQUIRED: `null` means "back to the legacy PRF", which
++      // reshuffles nearly every member's name, so an empty body or a missing
++      // field must never be read as that.
++      if (!('version' in body))
++        return errorJson('validation', "version is required: 'hrw1' or null", 400);
++      const version = body.version;
+       if (version !== null && version !== 'hrw1')
+         return errorJson('validation', "version must be 'hrw1' or null", 400);
+       return json(
+diff --git a/convex/lib/backends/remnawave.management.integration.test.ts b/convex/lib/backends/remnawave.management.integration.test.ts
+index 4fc99a4..d179133 100644
+--- a/convex/lib/backends/remnawave.management.integration.test.ts
++++ b/convex/lib/backends/remnawave.management.integration.test.ts
+@@ -283,13 +283,21 @@ describe.skipIf(!BASE_URL || !API_TOKEN)('remnawave management contract (integra
+       { id: randomUUID(), email: 'probe', flow: 'xtls-rprx-vision' },
+     ];
+     const patched = await api('PATCH', 'config-profiles', { uuid: profileUuid, config });
+-    observed.normalisingPatchStatus = patched.status;
++    expect(ok(patched)).toBe(true);
+     const after = await api('GET', `config-profiles/${profileUuid}`);
+     const stored = rawInbound(after.data, tagB);
+-    observed.serverNamesStored = stored?.streamSettings?.realitySettings?.serverNames;
+-    observed.publicKeyStored = 'publicKey' in (stored?.streamSettings?.realitySettings ?? {});
+-    observed.clientsStored = stored?.settings?.clients?.length ?? null;
+-    // Whatever it normalises, the panel must never hand back the client list it was sent.
++    // The change token applies EXACTLY this normalisation (lib/panel/digest.ts
++    // `normalizeForToken`): whitespace trimmed, case and duplicates kept, the
++    // submitted publicKey kept, `settings.clients` cleared. A panel that
++    // normalises differently would make every predicted token false-fail.
++    expect(stored.streamSettings.realitySettings.serverNames).toEqual([
++      'C.Example',
++      'c.example',
++      'e.example',
++    ]);
++    expect(stored.streamSettings.realitySettings.publicKey).toBe(publicKey);
++    expect(stored.settings.clients).toEqual([]);
++    // The panel must never hand back the client list it was sent.
+     expect(JSON.stringify(after.data)).not.toContain('"email":"probe"');
+   });
+ 
+@@ -330,13 +338,14 @@ describe.skipIf(!BASE_URL || !API_TOKEN)('remnawave management contract (integra
+       uuid: profileUuid,
+       config: { inbounds: 'not-an-array' },
+     });
+-    // The status is RECORDED, not required: 3.4.4 answers 500 here, not a 4xx.
+-    // A 5xx can never sit on the pre-mutation allowlist (a gateway can answer
+-    // one while upstream commits), so a caller must treat this outcome as
+-    // uncertain and settle it by reading back, exactly as this test does. FCP
+-    // validates a config's shape itself before it ever sends one.
+-    expect(bad.status).toBeGreaterThanOrEqual(400);
+-    observed.invalidConfigStatus = bad.status;
++    // The pinned panel answers 500 here, not a 4xx, and the ledger's rules are
++    // built on that: a 5xx can never sit on the pre-mutation allowlist (a
++    // gateway can answer one while upstream commits), so this outcome is
++    // `uncertain` and is settled by reading back, exactly as this test does. A
++    // panel that moved it to a 4xx would let the classification be revisited;
++    // pin the status so that cannot happen silently. FCP validates a config's
++    // shape itself before it ever sends one.
++    expect(bad.status).toBe(500);
+     const after = await api('GET', `config-profiles/${profileUuid}`);
+     expect(after.data.config).toEqual(before.data.config);
+   });
+@@ -361,8 +370,12 @@ describe.skipIf(!BASE_URL || !API_TOKEN)('remnawave management contract (integra
+       config: profileConfig([realityInbound(tagA, 20450, ['z.example'])]),
+     });
+     if (ok(clash)) created.profiles.push(clash.data.uuid);
+-    observed.duplicateTagStatus = clash.status;
+-    expect(ok(clash)).toBe(false);
++    // A deterministic uniqueness collision, not a retryable or uncertain
++    // failure: the management code classifies it by this status.
++    expect(clash.status).toBe(409);
++    const profiles = await api('GET', 'config-profiles');
++    const rows = profiles.data.configProfiles ?? profiles.data;
++    expect(rows.filter((p: any) => p.name === `FCP contract ${run} clash`)).toEqual([]);
+   });
+ 
+   test('changing an inbound protocol under the same tag replaces its uuid', async () => {
+@@ -377,9 +390,12 @@ describe.skipIf(!BASE_URL || !API_TOKEN)('remnawave management contract (integra
+       streamSettings: { network: 'tcp', security: 'none' },
+     };
+     const patched = await api('PATCH', 'config-profiles', { uuid: profileUuid, config });
+-    observed.protocolChangeStatus = patched.status;
+-    // Recorded, not required: a panel that refuses the change is the safer answer.
+-    if (!ok(patched)) return;
++    // The panel ACCEPTS this and replaces the inbound's uuid, which is why a
++    // patch op may never change an inbound's protocol (lib/panel/patchOps.ts):
++    // every Host, squad and listener binding hangs off that uuid. A panel that
++    // started refusing it would call for different handling, so the outcome is
++    // pinned, not merely recorded.
++    expect(patched.status).toBe(200);
+     const after = await api('GET', `config-profiles/${profileUuid}`);
+     expect(uuidOfTag(after.data, tagA)).toBe(uuidOfTag(before.data, tagA));
+     expect(uuidOfTag(after.data, tagB)).not.toBe(uuidOfTag(before.data, tagB));
+@@ -551,11 +567,11 @@ describe.skipIf(!BASE_URL || !API_TOKEN)('remnawave management contract (integra
+       address: '192.0.2.10',
+       port: 443,
+     });
+-    observed.duplicateHostStatus = twin.status;
+-    if (ok(twin)) {
+-      created.hosts.push(twin.data.uuid);
+-      expect(twin.data.uuid).not.toBe(hostUuid);
+-    }
++    // Pinned: this is why a create whose answer was lost is settled by
++    // DISCOVERY and never by a second create (lib/panel/ops.ts).
++    expect(twin.status).toBe(201);
++    created.hosts.push(twin.data.uuid);
++    expect(twin.data.uuid).not.toBe(hostUuid);
+ 
+     const reordered = await api('POST', 'hosts/actions/reorder', {
+       hosts: created.hosts.map((uuid, i) => ({ uuid, viewPosition: created.hosts.length - i })),
+@@ -614,9 +630,10 @@ describe.skipIf(!BASE_URL || !API_TOKEN)('remnawave management contract (integra
+     const restarted = await api('POST', `nodes/${nodeUuid}/actions/restart`, {
+       forceRestart: true,
+     });
+-    observed.restartStatus = restarted.status;
+     observed.restartBody = restarted.data;
+-    expect(ok(restarted)).toBe(true);
++    // 202: the answer means "queued", not "restarted". The ledger settles a
++    // restart by the node's own clock for exactly this reason.
++    expect(restarted.status).toBe(202);
+ 
+     const gone = await api('DELETE', `nodes/${nodeUuid}`);
+     expect(ok(gone)).toBe(true);
+diff --git a/convex/lib/edges/registration.ts b/convex/lib/edges/registration.ts
+index e75a935..c51a35e 100644
+--- a/convex/lib/edges/registration.ts
++++ b/convex/lib/edges/registration.ts
+@@ -319,19 +319,30 @@ function canonicalJson(v: unknown): string {
+   return JSON.stringify(v);
+ }
+ 
+-/**
+- * The idempotency hash of a canonical listener. Names are hashed as a SORTED
+- * copy (set semantics); everything else field by field. `deployed` and the
+- * match rule are part of it (they change what renders / what the Host is).
+- */
+-export function listenerConfigHash(c: CanonicalListener): string {
++/** Everything `listenerConfigHash` reads apart from the names; a stored row fits it too. */
++export type MaterialListenerLike = Pick<
++  CanonicalListener,
++  | 'protocol'
++  | 'streamTransport'
++  | 'security'
++  | 'originPort'
++  | 'realityTarget'
++  | 'transportParams'
++  | 'originTransport'
++  | 'panelBinding'
++  | 'matchRule'
++  | 'providerScope'
++  | 'deployed'
++>;
++
++function configHashOf(c: MaterialListenerLike, tlsNames: readonly string[]): string {
+   return fnv1a64Hex(
+     canonicalJson({
+       protocol: c.protocol,
+       streamTransport: c.streamTransport,
+       security: c.security,
+       originPort: c.originPort,
+-      tlsNames: [...c.tlsNames].sort(),
++      tlsNames: [...tlsNames].sort(),
+       realityTarget: c.realityTarget ?? null,
+       transportParams: c.transportParams ?? null,
+       originTransport: c.originTransport ?? null,
+@@ -343,6 +354,38 @@ export function listenerConfigHash(c: CanonicalListener): string {
+   );
+ }
+ 
++/**
++ * The idempotency hash of a canonical listener. Names are hashed as a SORTED
++ * copy (set semantics); everything else field by field. `deployed` and the
++ * match rule are part of it (they change what renders / what the Host is).
++ */
++export function listenerConfigHash(c: CanonicalListener): string {
++  return configHashOf(c, c.tlsNames);
++}
++
++/**
++ * The same hash with the names left out: two listeners equal under it differ
++ * at most in which names they present. A registration body judges a candidate
++ * update with it, because the stored `configHash` keeps the names as they were
++ * at the last MATERIAL change (a REALITY name retire is not one, see
++ * lib/edges/verification.ts), so an identical body can still hash differently.
++ */
++export function listenerMaterialHash(c: MaterialListenerLike): string {
++  return configHashOf(c, []);
++}
++
++/**
++ * The hash a stored listener would have as a canonical spec of what it
++ * PRESENTS now: its material fields with exactly `activeNames`. A registration
++ * body is diffed against this, never against the stored `configHash`.
++ */
++export function listenerConfigHashWith(
++  c: MaterialListenerLike,
++  activeNames: readonly string[],
++): string {
++  return configHashOf(c, activeNames);
++}
++
+ export interface MergeNamesResult {
+   next: ListenerName[];
+   added: string[];
+diff --git a/convex/panelWrites.test.ts b/convex/panelWrites.test.ts
+index 0c8642d..f32527a 100644
+--- a/convex/panelWrites.test.ts
++++ b/convex/panelWrites.test.ts
+@@ -485,7 +485,7 @@ describe('Hosts', () => {
+     // The provider sends the panel's own default word for "cleared", and the
+     // panel reads it back as that word: the op must not wait for a null that
+     // will never be seen.
+-    expect(panel.hosts[0]!.securityLayer).toBe('DEFAULT');
++    expect((panel.hosts[0] as { securityLayer?: string }).securityLayer).toBe('DEFAULT');
+     expect(op).toMatchObject({ state: 'done', panelState: 'observed', open: false });
+     expect(await claims(t)).toEqual([]);
+   });
+diff --git a/convex/relayListeners.test.ts b/convex/relayListeners.test.ts
+index 7ef3cc7..8e85d41 100644
+--- a/convex/relayListeners.test.ts
++++ b/convex/relayListeners.test.ts
+@@ -528,6 +528,46 @@ describe('relayListeners: a name retire and the endpoint confirmation', () => {
+     expect(await current(t, edgeId, listenerId)).toBe(false);
+   });
+ 
++  test('REALITY: a registration body that omits a name retires it WITHOUT staling the confirmation; the same body again is unchanged', async () => {
++    const { t, relayId, listenerId } = await seed();
++    const { edgeId } = await adoptL4Edge(t, relayId, listenerId, { publish: true });
++    const before = (await row(t, listenerId))!;
++    const e0 = await epochOf(t, relayId);
++    // The role's next body no longer lists a.example.
++    const r1 = await registerRelay(t, {
++      listeners: [realityListener({ tlsNames: ['b.example'] })],
++    });
++    expect(r1.changed).toBe(true);
++    let l = (await row(t, listenerId))!;
++    expect(names(l)).toEqual({ 'a.example': 'retired', 'b.example': 'active' });
++    expect(l.tlsNames![0]).toMatchObject({ retiredBy: 'role' });
++    expect(l.tlsNames![0].drainUntil).toBeGreaterThan(Date.now());
++    // A names-only REALITY retire: `namesRevision` moves, `revision` and the
++    // hash the confirmation is bound to do not, so the edge still renders.
++    expect(l.namesRevision).toBe(1);
++    expect(l.revision).toBe(before.revision);
++    expect(l.configHash).toBe(before.configHash);
++    expect(await current(t, edgeId, listenerId)).toBe(true);
++    expect(await epochOf(t, relayId)).toBe(e0 + 1);
++    // The identical body again is a no-op, although the stored hash still
++    // carries the retired name.
++    const r2 = await registerRelay(t, {
++      listeners: [realityListener({ tlsNames: ['b.example'] })],
++    });
++    expect(r2.changed).toBe(false);
++    expect(await epochOf(t, relayId)).toBe(e0 + 1);
++    expect((await row(t, listenerId))!.revision).toBe(before.revision);
++    // Listing the name again is ADDING it: material, and the confirmation is due a retest.
++    const r3 = await registerRelay(t, {
++      listeners: [realityListener({ tlsNames: ['a.example', 'b.example'] })],
++    });
++    expect(r3.changed).toBe(true);
++    l = (await row(t, listenerId))!;
++    expect(names(l)).toEqual({ 'a.example': 'active', 'b.example': 'active' });
++    expect(l.revision).toBe(before.revision + 1);
++    expect(await current(t, edgeId, listenerId)).toBe(false);
++  });
++
+   test('a TLS listener is NOT exempt: its names decide certificate coverage', async () => {
+     const { t, relayId } = await seed();
+     const tls = await t.mutation(internal.relayListeners.upsert, {
+diff --git a/convex/relayListeners.ts b/convex/relayListeners.ts
+index be74d9e..2c573da 100644
+--- a/convex/relayListeners.ts
++++ b/convex/relayListeners.ts
+@@ -27,12 +27,16 @@ import {
+   assertNoMatchOverlap,
+   diffListeners,
+   listenerConfigHash,
++  listenerConfigHashWith,
++  listenerMaterialHash,
+   mergeNames,
+   normalizeName,
+   validateListenerSpec,
+   type CanonicalListener,
+   type ListenerName,
+   type ListenerSpecInput,
++  type MaterialListenerLike,
++  type MergeNamesResult,
+ } from './lib/edges/registration';
+ import {
+   assertNoRelayPanelClaim,
+@@ -291,19 +295,79 @@ export async function applyRegistration(
+   await assertNoRelayPanelClaim(ctx.db, relay);
+   const specs = inputs.map((s) => validateListenerSpec(s, { origin: relay.origin }));
+   const existing = await listenersOf(ctx, relay._id);
+-  const diff = diffListeners(existing, specs, source, opts.prune);
++  // Diffed against what each listener PRESENTS now (its active names), never
++  // the stored `configHash`: that one keeps the names as they were at the last
++  // MATERIAL change, because a REALITY name retire leaves it, and the endpoint
++  // confirmation bound to it, alone (nameRetireKeepsVerification). A body that
++  // lists a name the role retired earlier is therefore a change (it comes
++  // back), and one that repeats the current names is not.
++  const diff = diffListeners(
++    existing.map((l) => ({
++      ...l,
++      configHash: listenerConfigHashWith(l as MaterialListenerLike, activeNames(l)),
++    })),
++    specs,
++    source,
++    opts.prune,
++  );
+   if (diff.owned.length > 0)
+     throw new ConvexError({
+       code: 'edge.listener_key_owned',
+       message: `listener key(s) owned by another source: ${diff.owned.join(', ')}`,
+     });
++  const cfg = await resolveEdgeConfig(ctx.db);
++  const drainMs = edgeMs.sniDrain(cfg);
++  const now = Date.now();
++  const result: ApplyRegistrationResult = {
++    created: [],
++    updated: [],
++    unchanged: [],
++    retired: [],
++    owned: [],
++    blockedNames: [],
++    changed: false,
++  };
++  // The stored idempotency hash keeps the names as they were at the last
++  // MATERIAL change: a REALITY name retire, by an operator (`retireOn`) or by
++  // a body that omits the name, leaves it alone so the endpoint confirmation
++  // stands. A body identical to the live listener can therefore hash
++  // differently; judge each candidate update on what it would actually do:
++  // nothing (unchanged), only REALITY names leaving (a names-only retire, no
++  // `revision` bump), or a material change.
++  const updates: {
++    existing: Listener;
++    spec: CanonicalListener;
++    merged: MergeNamesResult;
++    namesOnly: boolean;
++  }[] = [];
++  for (const u of diff.update) {
++    const merged = mergeNames(u.existing.tlsNames ?? [], u.spec.tlsNames, source, now, drainMs);
++    const sameApartFromNames =
++      !u.existing.retired &&
++      listenerMaterialHash(u.spec) === listenerMaterialHash(u.existing as MaterialListenerLike);
++    if (sameApartFromNames && !merged.changed) {
++      result.blockedNames.push(...merged.blocked);
++      diff.unchanged.push(u);
++      continue;
++    }
++    updates.push({
++      ...u,
++      merged,
++      namesOnly:
++        sameApartFromNames &&
++        merged.added.length === 0 &&
++        merged.reactivated.length === 0 &&
++        nameRetireKeepsVerification(u.existing),
++    });
++  }
++  diff.update = updates;
+   // The resulting rule set must be unambiguous.
+   const after = [
+     ...existing
+       .filter(
+         (l) =>
+           !l.retired &&
+-          !diff.prune.includes(l) &&
++          !diff.prune.some((p) => p._id === l._id) &&
+           !diff.update.some((u) => u.existing._id === l._id),
+       )
+       .map((l) => ({
+@@ -335,7 +399,7 @@ export async function applyRegistration(
+         !l.retired &&
+         l.deployed &&
+         l.enabled &&
+-        !diff.prune.includes(l) &&
++        !diff.prune.some((p) => p._id === l._id) &&
+         !diff.update.some((u) => u.existing._id === l._id),
+     ).length +
+     diff.update.filter((u) => u.spec.deployed && u.existing.enabled).length +
+@@ -346,21 +410,9 @@ export async function applyRegistration(
+       message: `a relay can carry at most ${MAX_DESIRED_PUBLISHED} deployed, enabled listeners (this body would leave ${coverageAfter}); retire or disable one first`,
+     });
+ 
+-  const material = diff.create.length + diff.update.length + diff.prune.length > 0;
++  const material = diff.create.length + updates.length + diff.prune.length > 0;
+   if (material) await assertNoRotationOrQuarantine(ctx.db, relay);
+   const live = material ? await liveEdgesOfRelay(ctx.db, relay._id) : [];
+-  const cfg = await resolveEdgeConfig(ctx.db);
+-  const drainMs = edgeMs.sniDrain(cfg);
+-  const now = Date.now();
+-  const result: ApplyRegistrationResult = {
+-    created: [],
+-    updated: [],
+-    unchanged: [],
+-    retired: [],
+-    owned: [],
+-    blockedNames: [],
+-    changed: false,
+-  };
+ 
+   for (const spec of diff.create) {
+     const names: ListenerName[] = spec.tlsNames.map((n) => ({
+@@ -370,7 +422,22 @@ export async function applyRegistration(
+     await ctx.db.insert('relayListeners', specToRow(relay, spec, names, source, now));
+     result.created.push(spec.listenerKey);
+   }
+-  for (const { existing: ex, spec } of diff.update) {
++  for (const { existing: ex, spec, merged, namesOnly } of updates) {
++    result.blockedNames.push(...merged.blocked);
++    if (namesOnly) {
++      // Only REALITY names left the list: exactly what `retireOn` does for an
++      // operator. The names that remain were accepted when the endpoint was
++      // tested, so the confirmation stands: `namesRevision` moves, `revision`
++      // and the stored hash do not (nameRetireKeepsVerification).
++      await ctx.db.patch(ex._id, {
++        tlsNames: merged.next,
++        namesRevision: (ex.namesRevision ?? 0) + 1,
++        updatedAt: now,
++      });
++      await scheduleNameDrain(ctx, ex._id, merged.retired, now + drainMs);
++      result.updated.push(spec.listenerKey);
++      continue;
++    }
+     const rebound =
+       ex.protocol !== spec.protocol ||
+       ex.streamTransport !== spec.streamTransport ||
+@@ -386,8 +453,6 @@ export async function applyRegistration(
+           message: `${users.length} edge(s) still use listener ${ex.listenerKey}; destroy them before rebinding its protocol, inbound or port`,
+         });
+     }
+-    const merged = mergeNames(ex.tlsNames ?? [], spec.tlsNames, source, now, drainMs);
+-    result.blockedNames.push(...merged.blocked);
+     const row = specToRow(relay, spec, merged.next, source, now, ex);
+     // A change that keeps the binding but moves the listener out of a LAYER its
+     // live edges sit on (an origin transport going from HTTPS to plaintext
+diff --git a/convex/relays.test.ts b/convex/relays.test.ts
+index e3f4156..aa17bda 100644
+--- a/convex/relays.test.ts
++++ b/convex/relays.test.ts
+@@ -252,7 +252,9 @@ describe('relays: registration by slug', () => {
+       originAddress: FIXTURE_ORIGIN,
+       listeners: [realityListener()] as never,
+     });
+-    expect(full.listeners.blockedNames).toEqual([]); // hash-equal body: not even re-merged
++    // Judged on what the body would change (nothing), yet the role is told, every
++    // time, which name it wanted that an admin keeps retired.
++    expect(full.listeners.blockedNames).toEqual(['a.example']);
+     expect(full.changed).toBe(false);
+     const l = (await listenerRow(t, listenerId))!;
+     expect(l.tlsNames?.find((n) => n.name === 'a.example')).toMatchObject({

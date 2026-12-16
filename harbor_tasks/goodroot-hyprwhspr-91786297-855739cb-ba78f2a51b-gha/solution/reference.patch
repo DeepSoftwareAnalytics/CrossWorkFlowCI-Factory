@@ -1,0 +1,1045 @@
+diff --git a/docs/CONFIGURATION.md b/docs/CONFIGURATION.md
+index b728805..2c1d486 100644
+--- a/docs/CONFIGURATION.md
++++ b/docs/CONFIGURATION.md
+@@ -1259,7 +1259,7 @@ Opt-in: type words into the focused app as they are recognized, instead of one p
+ }
+ ```
+ 
+-Requires `websocket_provider: "nemo"` (a self-hosted [NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp) server). Other providers ignore this setting.
++Requires `websocket_provider: "nemo"` (a self-hosted [NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp) server) with `realtime_mode: "transcribe"`. Other providers ignore this setting. It is also off while a [`post_transcription_hook`](#post-transcription-hook) is set, because the hook needs the whole dictation, which doesn't exist until you stop.
+ 
+ Completed words are pasted each time the server streams more text, so text lands about once per server chunk: every ~1.12s with the recommended `--asr.streaming.rnnt_right_context 13`, faster with a smaller right context at some cost in accuracy. You don't need to pause. This works because the server's streaming model never changes a word once it has emitted it. Only whole words are pasted. The last partial word waits for the next chunk, or for the end of the segment.
+ 
+@@ -1270,8 +1270,10 @@ Starting the server with `--endpointing --stop-history-eou-ms 1000` is optional
+ A few behavior notes:
+ 
+ - The mic OSD's live transcript preview is turned off while this is on (the waveform itself stays). The typed text is the live feedback.
+-- Hallucination markers are only matched against a whole segment, never a mid-sentence chunk.
+-- `word_overrides` and the `post_transcription_hook` see one chunk at a time, so a multi-word override that spans two chunks won't match. `record copy-last`/`paste-last` recover only the latest chunk.
++- Per-dictation behavior still happens once, when recording stops: `auto_submit` presses Enter after the last chunk, the trailing space from `append_trailing_space` goes after the last chunk, the clipboard is restored once (to what it held before the first chunk), and `record copy-last`/`paste-last` recover the whole dictation.
++- Chunks are joined with a space, except before punctuation (a spoken "comma" attaches to the previous word) and after an opening bracket.
++- Multi-word spoken commands and `word_overrides` still match across chunks: when a chunk ends with words that could start one ("new" of "new line", "question" of "question mark"), those words wait for the next chunk. A spoken "new line" also waits for the word after it.
++- A recording whose first segment matches a hallucination marker holds it until more speech follows. If nothing does, it is dropped, the same as a whole-dictation phantom.
+ - Text is typed wherever the cursor is when each chunk lands, so switching windows mid-recording moves the rest of the dictation.
+ - Canceling a recording can't un-type text already pasted; only text not yet typed is dropped.
+ - `hyprwhspr record capture` still receives one complete result at the end, not a stream of chunks.
+diff --git a/lib/main.py b/lib/main.py
+index a11da50..75856ac 100644
+--- a/lib/main.py
++++ b/lib/main.py
+@@ -138,8 +138,11 @@ class hyprwhsprApp:
+         # Covers the short stop-recording window before _process_audio claims
+         # is_processing, so file requests cannot steal the backend in between.
+         self._recording_finalizing = threading.Event()
+-        # Worst outcome of segments injected mid-recording (realtime_incremental_injection)
++        # Worst outcome of chunks injected mid-recording (realtime_incremental_injection)
+         self._incremental_outcome = None
++        # A recording's first segment when it matches a hallucination marker:
++        # held until real speech follows it, dropped if nothing does.
++        self._stream_phantom = None
+         self.audio_level_thread = None
+         self._audio_level_stop = threading.Event()  # Signals audio level thread to exit immediately
+         self.recovery_attempted = threading.Event()  # Thread-safe flag: track if recovery was attempted for current error state
+@@ -1081,6 +1084,7 @@ class hyprwhsprApp:
+                 # Set flag immediately to prevent duplicate starts
+                 self.is_recording = True
+                 self._incremental_outcome = None
++                self._stream_phantom = None
+                 # Store language override for this recording session
+                 self._current_language_override = language_override
+ 
+@@ -1361,6 +1365,7 @@ class hyprwhsprApp:
+         print("[MUTE] Recording cancelled - microphone returned silence for 1 second", flush=True)
+ 
+         self._cleanup_recording_state()
++        self._end_stream(submit=False)
+         try:
+             self.audio_capture.stop_recording()
+             self.audio_manager.play_error_sound()
+@@ -1379,6 +1384,7 @@ class hyprwhsprApp:
+         print("Recording cancelled (discarded)", flush=True)
+ 
+         self._cleanup_recording_state()
++        self._end_stream(submit=False)
+         try:
+             # Stop capture and discard the audio data
+             self.audio_capture.stop_recording()
+@@ -1512,11 +1518,11 @@ class hyprwhsprApp:
+                 outcome = self._inject_text(text)
+                 success = outcome != InjectionOutcome.FAILED
+             elif self.whisper_manager.realtime_delivered_incrementally():
+-                # Segments were already typed as they finalized mid-recording;
+-                # the empty remainder isn't a silent recording, and the result
+-                # is whatever those segment injections achieved.
+-                outcome = self._incremental_outcome
+-                success = outcome != InjectionOutcome.FAILED
++                # The text was already typed as it streamed in; the empty
++                # remainder isn't a silent recording. Finish the dictation
++                # (held words, trailing space, auto_submit, clipboard restore).
++                outcome = self._finish_stream()
++                success = outcome is not None and outcome != InjectionOutcome.FAILED
+             else:
+                 print("[WARN] No transcription generated")
+                 self.audio_manager.play_error_sound()
+@@ -1524,6 +1530,8 @@ class hyprwhsprApp:
+         except Exception as e:
+             print(f"[ERROR] Error processing audio: {e}", flush=True)
+         finally:
++            # No-op after _finish_stream; ends a stream an error left open.
++            self._end_stream(submit=False)
+             self._notify_capture("", final=True)
+             self._clear_mic_osd_preview_text()
+             with self._recording_lock:
+@@ -1560,7 +1568,8 @@ class hyprwhsprApp:
+         finalized segment (`final`); `whole` means that tail is the entire
+         segment. Returns True when the text was handled here, so the
+         end-of-recording path doesn't deliver the joined transcript again;
+-        False defers it to that path.
++        False defers it to that path. Per-dictation work (auto_submit,
++        clipboard restore, failure notification) waits for _finish_stream.
+         """
+         text = (text or '').strip()
+         if not text:
+@@ -1573,28 +1582,65 @@ class hyprwhsprApp:
+         if not (self.is_recording or self.is_processing or self._recording_finalizing.is_set()):
+             print("[INCREMENTAL] Recording no longer active - text dropped", flush=True)
+             return False
+-        # Hallucination markers are whole-transcript phantoms ("Thank you.");
+-        # matching them against a mid-sentence chunk would drop real speech.
+-        if whole and is_hallucination(text, self.config.get_hallucination_markers()):
+-            print(f"[INCREMENTAL] Hallucination ignored: {text!r}", flush=True)
++        # Hallucination markers are whole-dictation phantoms ("Thank you.").
++        # A first segment that matches one is held: if speech follows, it was
++        # real and goes out with that speech; if not, _finish_stream drops it.
++        if self._stream_phantom is not None:
++            text = f"{self._stream_phantom} {text}"
++            self._stream_phantom = None
++        elif (
++            whole
++            and self._incremental_outcome is None
++            and is_hallucination(text, self.config.get_hallucination_markers())
++        ):
++            self._stream_phantom = text
+             return True
+-        # Mid-segment chunks always need a separating space, or the next chunk
+-        # glues onto this word; a segment's tail follows append_trailing_space.
+-        outcome = self._inject_text(text, trailing_space=None if final else True)
++        try:
++            outcome = self.text_injector.inject_stream_chunk(text, final=final)
++        except Exception as e:
++            print(f"[INCREMENTAL] Injection failed: {e}", flush=True)
++            outcome = InjectionOutcome.FAILED
+         if outcome == InjectionOutcome.FAILED:
+             print(f"[INCREMENTAL] Injection failed ({len(text)} chars)", flush=True)
++        else:
++            print(f"[INCREMENTAL] Chunk dispatched ({len(text)} chars, final={final})", flush=True)
+         # Keep the worst outcome so the recording reports failure if any
+         # chunk failed to deliver.
+         if self._incremental_outcome != InjectionOutcome.FAILED:
+             self._incremental_outcome = outcome
+         return True
+ 
+-    def _inject_text(self, text, trailing_space=None):
+-        """Inject transcribed text into active application.
++    def _end_stream(self, submit=True):
++        injector = getattr(self, 'text_injector', None)
++        if injector is None:
++            return None
++        try:
++            return injector.end_stream(submit=submit)
++        except Exception as e:
++            print(f"[INCREMENTAL] Finishing streamed text failed: {e}", flush=True)
++            return InjectionOutcome.FAILED
++
++    def _finish_stream(self):
++        """Finish a streamed dictation at recording end. Returns its outcome,
++        or None when the only text was a hallucination phantom."""
++        phantom, self._stream_phantom = self._stream_phantom, None
++        if phantom is not None and self._incremental_outcome is None:
++            print(f"[INFO] Whisper hallucination detected: {phantom!r} - ignoring")
++            self._end_stream(submit=False)
++            self.audio_manager.play_error_sound()
++            return None
++        outcome = self._end_stream()
++        if InjectionOutcome.FAILED in (outcome, self._incremental_outcome):
++            print("[ERROR] Streamed text injection failed", flush=True)
++            self._notify_user(
++                "hyprwhspr", "Text delivery failed. Recover with hyprwhspr record copy-last or record paste-last",
++                urgency="normal",
++            )
++            return InjectionOutcome.FAILED
++        return outcome or self._incremental_outcome or InjectionOutcome.INJECTED
+ 
+-        trailing_space overrides append_trailing_space for this injection
+-        (None = use the setting).
+-        """
++    def _inject_text(self, text):
++        """Inject transcribed text into active application"""
+ 
+         # Capture mode: route text to client instead of injecting into active app
+         if self._recording_control_server.has_capture_subscriber():
+@@ -1602,7 +1648,7 @@ class hyprwhsprApp:
+             return InjectionOutcome.INJECTED
+ 
+         try:
+-            outcome = self.text_injector.inject_text(text, trailing_space=trailing_space)
++            outcome = self.text_injector.inject_text(text)
+             if outcome == InjectionOutcome.FAILED:
+                 print(f"[ERROR] Text injection failed ({len(text)} chars)", flush=True)
+                 notify = True
+diff --git a/lib/src/backends/realtime_ws_backend.py b/lib/src/backends/realtime_ws_backend.py
+index 4adf2f6..9bf7972 100644
+--- a/lib/src/backends/realtime_ws_backend.py
++++ b/lib/src/backends/realtime_ws_backend.py
+@@ -406,6 +406,7 @@ class RealtimeWsBackend(TranscriptionBackend):
+         
+         if not self._realtime_client.connected:
+             print('[REALTIME] Client not connected')
++            self._flush_stream_text()
+             return ""
+         
+         try:
+@@ -439,8 +440,16 @@ class RealtimeWsBackend(TranscriptionBackend):
+             
+         except Exception as e:
+             print(f'[REALTIME] Transcription failed: {e}')
++            self._flush_stream_text()
+             return ""
+ 
++    def _flush_stream_text(self) -> None:
++        """The segment will never finalize (socket gone, commit failed):
++        deliver the streamed words still waiting on it rather than losing
++        them behind an empty transcript that counts as success."""
++        if self.delivered_incrementally and hasattr(self._realtime_client, 'flush_stream'):
++            self._realtime_client.flush_stream()
++
+     def get_streaming_callback(self) -> Optional[Callable]:
+         """
+         Get the streaming callback for realtime-ws backend.
+@@ -488,11 +497,16 @@ class RealtimeWsBackend(TranscriptionBackend):
+ 
+     def _incremental_injection_enabled(self, provider_id: Optional[str]) -> bool:
+         """Opt-in incremental injection, for providers whose client can stream
+-        append-only text mid-recording (currently only 'nemo').
++        append-only text mid-recording (currently only 'nemo'). Transcribe
++        mode only: in converse mode the delivered text is the model's reply,
++        not the user's speech. Off while a post_transcription_hook is set, since
++        the hook takes a whole dictation, which streaming never has.
+         """
+         return (
+             provider_id == 'nemo'
+             and bool(self.config.get_setting('realtime_incremental_injection', False))
++            and self.config.get_setting('realtime_mode', 'transcribe') == 'transcribe'
++            and not self.config.get_setting('post_transcription_hook', None)
+         )
+ 
+     @property
+@@ -508,6 +522,9 @@ class RealtimeWsBackend(TranscriptionBackend):
+         keeps behaving as it always has, one injection at the end."""
+         if not self._realtime_client:
+             return
++        # Re-check the opt-in on every wiring, not just at initialize().
++        if not self._incremental_injection_enabled(self.config.get_setting('websocket_provider')):
++            callback = None
+         if hasattr(self._realtime_client, 'set_stream_text_callback'):
+             self._realtime_client.set_stream_text_callback(callback)
+ 
+diff --git a/lib/src/nemo_realtime_client.py b/lib/src/nemo_realtime_client.py
+index a85a3ee..b4a6fc2 100644
+--- a/lib/src/nemo_realtime_client.py
++++ b/lib/src/nemo_realtime_client.py
+@@ -112,6 +112,17 @@ class NemoRealtimeClient(RealtimeClient):
+         if tail:
+             self._deliver(tail, final=True, whole=(already == 0))
+ 
++    def flush_stream(self):
++        """Deliver whatever the current segment has streamed but not yet
++        delivered, including a trailing partial word, for when it will never
++        finalize."""
++        if not self._stream_text_callback:
++            return
++        pending = self._stream_text[self._stream_delivered:].strip()
++        if pending:
++            self._deliver(pending, final=True, whole=self._stream_delivered == 0)
++        self._reset_stream()
++
+     def _handle_event(self, event: dict):
+         event_type = event.get('type')
+         if self._stream_text_callback and not self._is_retired_item(event):
+diff --git a/lib/src/text_injector.py b/lib/src/text_injector.py
+index 7a2b4fb..f9d09e9 100644
+--- a/lib/src/text_injector.py
++++ b/lib/src/text_injector.py
+@@ -189,6 +189,41 @@ class InjectionOutcome(Enum):
+     FAILED = "failed"
+ 
+ 
++_CLIPBOARD_UNSAVED = object()
++
++# A chunk starting with one of these attaches to the previous chunk: spoken
++# "comma" renders as ",", which must not follow a separating space.
++_NO_SPACE_BEFORE = set(',.?!:;)]}')
++# ...and nothing follows these with a space.
++_NO_SPACE_AFTER = set('([{\n\t')
++
++
++def _phrase_word(word: str) -> str:
++    return re.sub(r'[^\w]', '', word.lower())
++
++
++@dataclass
++class _StreamSession:
++    """One recording's incremental (streamed) delivery.
++
++    Per-dictation work - saving and restoring the clipboard, auto_submit's
++    Enter, retaining text for recovery - happens once per session, not once
++    per chunk.
++    """
++    saved_clipboard: Any = _CLIPBOARD_UNSAVED
++    last_pasted: Optional[str] = None
++    last_char: str = ''
++    held: List[str] = None
++    raw_parts: List[str] = None
++    injected_any: bool = False
++    failed: bool = False
++    clipboard_only: bool = False
++
++    def __post_init__(self):
++        self.held = []
++        self.raw_parts = []
++
++
+ DEFAULT_PASTE_KEYCODE = 47  # Linux evdev KEY_V on QWERTY
+ NON_XKB_INPUT_METHOD_LAYOUT = '__non_xkb_input_method__'
+ _UNSET_LAYOUT_VALUES = {'(unset)', 'unset', 'n/a', 'none'}
+@@ -316,6 +351,8 @@ class TextInjector:
+     """Handles injecting text into focused applications"""
+ 
+     _LAYOUT_CACHE_TTL_S = 1.0
++    # The streamed dictation in progress (realtime_incremental_injection).
++    _stream: Optional[_StreamSession] = None
+ 
+     def __init__(self, config_manager=None):
+         # Configuration
+@@ -1367,10 +1404,135 @@ except Exception:
+ 
+     # ------------------------ Public API ------------------------
+ 
+-    def inject_text(self, text: str, trailing_space: Optional[bool] = None) -> InjectionOutcome:
++    def inject_text(self, text: str) -> InjectionOutcome:
+         """Prepare, retain and deliver one dictation at a time."""
+         with self._delivery_lock:
+-            return self._prepare_and_inject_text(text, trailing_space)
++            return self._prepare_and_inject_text(text)
++
++    def inject_stream_chunk(self, text: str, final: bool = False) -> InjectionOutcome:
++        """Deliver one chunk of a dictation that streams in while recording
++        (realtime_incremental_injection).
++
++        Chunks are joined with a separating space, except before punctuation
++        and after an opening bracket or newline. When a chunk ends with words
++        that could begin a multi-word spoken command or word override ("new"
++        of "new line"), those words are held back and delivered with the next
++        chunk, so the phrase is preprocessed as one. `final` (the end of a
++        finalized segment) delivers what's held, except a trailing "new line"
++        (see _stream_holdback). The post-transcription
++        hook doesn't run: it takes a whole dictation, and incremental injection
++        is off while one is configured.
++        """
++        with self._delivery_lock:
++            session = self._stream
++            if session is None:
++                session = self._stream = _StreamSession()
++            words = session.held + text.split()
++            hold = self._stream_holdback(words, final)
++            deliver, session.held = words[:len(words) - hold], words[len(words) - hold:]
++            if not deliver:
++                return InjectionOutcome.INJECTED
++            return self._deliver_stream_words(session, deliver)
++
++    def end_stream(self, submit: bool = True) -> Optional[InjectionOutcome]:
++        """Finish the current streamed dictation.
++
++        Delivers any held words, adds the trailing space append_trailing_space
++        asks for, retains the whole dictation for copy-last/paste-last, sends
++        auto_submit's Enter once, and schedules the one clipboard restore.
++        submit=False (a cancelled recording) skips the held words and the
++        Enter. Returns None when nothing was streamed, else the worst outcome.
++        """
++        with self._delivery_lock:
++            session, self._stream = self._stream, None
++            if session is None:
++                return None
++            if submit and session.held:
++                self._deliver_stream_words(session, session.held)
++            if not session.injected_any:
++                return InjectionOutcome.FAILED if session.failed else None
++
++            full_text = self._preprocess_text(' '.join(session.raw_parts))
++            if (
++                submit
++                and not session.failed
++                and session.last_char not in _NO_SPACE_AFTER
++                and self._should_append_trailing_space(full_text)
++            ):
++                if self._inject_via_clipboard_and_hotkey(' ', auto_submit=False, stream=session):
++                    full_text += ' '
++                else:
++                    session.failed = True
++            with self._last_text_lock:
++                self._last_text = full_text
++
++            if (
++                session.saved_clipboard is not _CLIPBOARD_UNSAVED
++                and not session.clipboard_only
++                and session.last_pasted is not None
++            ):
++                restore_delay = 5.0
++                if self.config_manager:
++                    restore_delay = float(self.config_manager.get_setting('clipboard_clear_delay', 5.0))
++                self._restore_clipboard(
++                    session.saved_clipboard,
++                    injected=session.last_pasted.encode("utf-8"),
++                    delay=restore_delay,
++                )
++            if submit and not session.failed and not session.clipboard_only:
++                self._send_enter_if_auto_submit()
++            return InjectionOutcome.FAILED if session.failed else InjectionOutcome.INJECTED
++
++    def _deliver_stream_words(self, session: _StreamSession, words: List[str]) -> InjectionOutcome:
++        raw = ' '.join(words)
++        processed = self._preprocess_text(raw)
++        session.raw_parts.append(raw)
++        if not processed:
++            return InjectionOutcome.INJECTED
++        if (
++            session.injected_any
++            and session.last_char not in _NO_SPACE_AFTER
++            and processed[0] not in _NO_SPACE_BEFORE
++            and not ends_with_no_space_script(session.last_char)
++        ):
++            processed = ' ' + processed
++        if self._inject_via_clipboard_and_hotkey(processed, auto_submit=False, stream=session):
++            session.injected_any = True
++            session.last_char = processed[-1]
++            return InjectionOutcome.INJECTED
++        session.failed = True
++        return InjectionOutcome.FAILED
++
++    def _stream_holdback(self, words: List[str], final: bool = False) -> int:
++        """How many trailing words to hold for the next chunk.
++
++        A trailing "new line" is held with the word before it: preprocessing
++        strips a chunk's edges, so the newline only survives inside a chunk.
++        Unless `final`, so is any tail that could still grow into a multi-word
++        phrase preprocessing rewrites (spoken commands, word overrides).
++        """
++        symbols = _config_setting(self.config_manager, 'symbol_replacements', True)
++        tail = [_phrase_word(w) for w in words]
++        if symbols and len(tail) >= 2 and tuple(tail[-2:]) == ('new', 'line'):
++            return min(3, len(tail))
++        if final:
++            return 0
++        phrases = []
++        if symbols:
++            phrases.append(('new', 'line'))
++            phrases.extend(tuple(command.split()) for command, _ in _SPOKEN_REPLACEMENTS)
++        if self.config_manager is not None:
++            for original in (self.config_manager.get_word_overrides() or {}):
++                phrases.append(tuple(_phrase_word(w) for w in str(original).split()))
++        longest = 0
++        for phrase in phrases:
++            for k in range(min(len(phrase) - 1, len(tail)), 0, -1):
++                if tuple(tail[-k:]) == phrase[:k]:
++                    # "new" of "new line" also keeps the word before it.
++                    hold = min(k + 1, len(tail)) if phrase == ('new', 'line') else k
++                    longest = max(longest, hold)
++                    break
++        return longest
+ 
+     def recover_last(self, action):
+         """Recover prepared text without rerunning hooks or submitting Enter."""
+@@ -1397,7 +1559,7 @@ except Exception:
+         finally:
+             self._delivery_lock.release()
+ 
+-    def _prepare_and_inject_text(self, text: str, trailing_space: Optional[bool] = None) -> InjectionOutcome:
++    def _prepare_and_inject_text(self, text: str) -> InjectionOutcome:
+         """
+         Inject text into the currently focused application
+ 
+@@ -1424,11 +1586,7 @@ except Exception:
+         if hook_result.outcome == _PostTranscriptionHookOutcome.CONSUME:
+             return InjectionOutcome.CONSUMED
+         processed_text = hook_result.text
+-        # trailing_space (when given) overrides append_trailing_space - a
+-        # mid-sentence streamed chunk must never glue onto the next one.
+-        if trailing_space is None:
+-            trailing_space = self._should_append_trailing_space(processed_text)
+-        if trailing_space:
++        if self._should_append_trailing_space(processed_text):
+             processed_text += ' '
+ 
+         try:
+@@ -1511,7 +1669,10 @@ except Exception:
+ 
+     # ------------------------ Paste injection (primary method) ------------------------
+ 
+-    def _inject_via_clipboard_and_hotkey(self, text: str, auto_submit: bool = True, retain: bool = False) -> bool:
++    def _inject_via_clipboard_and_hotkey(
++        self, text: str, auto_submit: bool = True, retain: bool = False,
++        stream: Optional[_StreamSession] = None,
++    ) -> bool:
+         """Copy text to clipboard, then trigger the compositor-native paste path."""
+         try:
+             window_lookup_needed = self._active_window_lookup_needed()
+@@ -1569,16 +1730,27 @@ except Exception:
+                     return True
+ 
+             with self._clipboard_lock:
++                if stream is not None:
++                    return self._paste_via_clipboard(
++                        text, paste_chord, gnome_wayland_session, auto_submit, stream=stream)
+                 return self._paste_via_clipboard(text, paste_chord, gnome_wayland_session, auto_submit)
+ 
+         except Exception as e:
+             print(f"Clipboard+hotkey injection failed: {e}")
+             return False
+ 
+-    def _paste_via_clipboard(self, text, paste_chord, gnome_wayland_session, auto_submit):
+-        """Deliver while owning _clipboard_lock, excluding background restores."""
++    def _paste_via_clipboard(self, text, paste_chord, gnome_wayland_session, auto_submit, stream=None):
++        """Deliver while owning _clipboard_lock, excluding background restores.
++
++        With a stream session, the clipboard is saved before its first chunk
++        only - by the next chunk it holds the previous one - and restored once,
++        by end_stream.
++        """
+         try:
+-            saved_clipboard = self._save_clipboard()
++            if stream is None:
++                saved_clipboard = self._save_clipboard()
++            elif stream.saved_clipboard is _CLIPBOARD_UNSAVED:
++                stream.saved_clipboard = self._save_clipboard()
+ 
+             # Copy text to clipboard
+             if not self._copy_text_to_clipboard(text):
+@@ -1634,6 +1806,8 @@ except Exception:
+                 print("No key-injection tool available; text is on the clipboard.")
+                 # Text is clipboard-only: don't restore old clipboard (would erase it)
+                 # and don't auto-submit (nothing was pasted into the field).
++                if stream is not None:
++                    stream.clipboard_only = True
+                 return True
+ 
+             # Only restore clipboard after successful injection — if injection failed,
+@@ -1641,7 +1815,10 @@ except Exception:
+             # the exception: the ydotool chord is an automatic fallback after direct
+             # typing was skipped, and a failed chord should not clobber the user's
+             # previous clipboard.
+-            if pasted:
++            if stream is not None:
++                if pasted:
++                    stream.last_pasted = text
++            elif pasted:
+                 restore_delay = 5.0
+                 if self.config_manager:
+                     restore_delay = float(self.config_manager.get_setting('clipboard_clear_delay', 5.0))
+diff --git a/share/config.schema.json b/share/config.schema.json
+index f9ec243..0b13d0e 100644
+--- a/share/config.schema.json
++++ b/share/config.schema.json
+@@ -405,7 +405,7 @@
+     "realtime_incremental_injection": {
+       "type": "boolean",
+       "default": false,
+-      "description": "Type recognized words as they stream in instead of one paste when recording stops (append-only; never revises typed text). Requires websocket_provider 'nemo'; a NeMo-Speech.cpp server started with --endpointing additionally finalizes sentences at pauses."
++      "description": "Type recognized words as they stream in instead of one paste when recording stops (append-only; never revises typed text). Requires websocket_provider 'nemo' in transcribe mode, and is off while post_transcription_hook is set; a NeMo-Speech.cpp server started with --endpointing additionally finalizes sentences at pauses."
+     },
+     "pywhispercpp_use_vad": {
+       "type": "boolean",
+diff --git a/tests/test_nemo_realtime_provider.py b/tests/test_nemo_realtime_provider.py
+index f22ec55..7075d82 100644
+--- a/tests/test_nemo_realtime_provider.py
++++ b/tests/test_nemo_realtime_provider.py
+@@ -330,7 +330,11 @@ class NemoDiagnosticsTests(unittest.TestCase):
+         with tempfile.TemporaryDirectory() as tmp:
+             config_path = Path(tmp) / "config.json"
+             config_path.write_text(json.dumps(payload), encoding="utf-8")
+-            _, findings, fatal = diagnostics.validate_config(path=config_path)
++            # CI sets HYPRWHSPR_ROOT=/nonexistent; validate against this checkout's schema.
++            with mock.patch.object(
++                diagnostics, "SCHEMA_FILE", ROOT / "share" / "config.schema.json"
++            ):
++                _, findings, fatal = diagnostics.validate_config(path=config_path)
+ 
+         self.assertFalse(fatal)
+         check_ids = {f["check_id"] for f in findings}
+diff --git a/tests/test_realtime_incremental_injection.py b/tests/test_realtime_incremental_injection.py
+index e85ad4f..428427e 100644
+--- a/tests/test_realtime_incremental_injection.py
++++ b/tests/test_realtime_incremental_injection.py
+@@ -6,9 +6,11 @@ Covers three layers:
+   (set_stream_text_callback: cb(text, final, whole) -> bool).
+ - RealtimeWsBackend: wiring rules, transcribe() suppression, preview
+   suppression.
+-- main.hyprwhsprApp: _inject_stream_text defer/drop/inject branches and
+-  the _process_audio delivered-incrementally path.
+-- text_injector.TextInjector: trailing_space override behavior.
++- main.hyprwhsprApp: _inject_stream_text defer/drop/inject branches, the
++  held hallucination phantom, and finishing the stream in _process_audio /
++  on cancel.
++- text_injector.TextInjector: the stream session (chunk joining, phrase
++  hold-back, once-per-dictation clipboard restore / auto_submit / retention).
+ """
+ 
+ import json
+@@ -94,6 +96,22 @@ class NemoRealtimeClientIncrementalTests(unittest.TestCase):
+             ],
+         )
+ 
++    def test_flush_stream_delivers_pending_words_including_a_partial_one(self):
++        # The socket dropped before the segment finalized: the words already
++        # streamed must not vanish behind the empty "delivered" transcript.
++        client = _client_with_ws()
++        calls = []
++        client.set_stream_text_callback(
++            lambda text, final, whole: calls.append((text, final, whole)) or True
++        )
++        for delta in ["Going", " along", " slu"]:
++            client._handle_event(_delta_event(delta))
++
++        client.flush_stream()
++
++        self.assertEqual(calls[-1], ("slu", True, False))
++        self.assertEqual(client._stream_text, "")
++
+     def test_falsy_return_keeps_text_pending_for_retry(self):
+         client = _client_with_ws()
+         calls = []
+@@ -332,6 +350,50 @@ class RealtimeWsBackendIncrementalTests(unittest.TestCase):
+         )
+         self.assertIsNone(backend._realtime_client._stream_text_callback)
+ 
++    def test_callback_not_wired_in_converse_mode(self):
++        # Converse returns the model's reply; typing the user's own speech
++        # instead, and then discarding the reply, is wrong.
++        backend, callback = self._init_backend(
++            "nemo", {"realtime_incremental_injection": True, "realtime_mode": "converse"}
++        )
++        self.assertIsNone(backend._realtime_client._stream_text_callback)
++
++    def test_callback_not_wired_while_a_post_transcription_hook_is_set(self):
++        backend, callback = self._init_backend(
++            "nemo", {"realtime_incremental_injection": True, "post_transcription_hook": "cat"}
++        )
++        self.assertIsNone(backend._realtime_client._stream_text_callback)
++
++    def test_rewiring_rechecks_the_opt_in(self):
++        # set_realtime_stream_callback can reach a live backend after init;
++        # it must not switch streaming on for users who left it off.
++        backend, callback = self._init_backend(
++            "nemo", {"realtime_incremental_injection": False}
++        )
++        backend.apply_stream_callback(callback)
++        self.assertIsNone(backend._realtime_client._stream_text_callback)
++
++    def test_transcribe_flushes_streamed_words_when_not_connected(self):
++        backend = RealtimeWsBackend(self._manager(FakeConfig({})))
++        backend._realtime_client = types.SimpleNamespace(
++            connected=False, _incremental_injected_any=True, flush_stream=mock.Mock(),
++        )
++
++        self.assertEqual(backend.transcribe(_audio_data=None), "")
++        backend._realtime_client.flush_stream.assert_called_once()
++
++    def test_transcribe_flushes_streamed_words_when_commit_fails(self):
++        backend = RealtimeWsBackend(self._manager(FakeConfig({})))
++        backend._realtime_client = types.SimpleNamespace(
++            connected=True,
++            _incremental_injected_any=True,
++            commit_and_get_text=mock.Mock(side_effect=TimeoutError("no final")),
++            flush_stream=mock.Mock(),
++        )
++
++        self.assertEqual(backend.transcribe(_audio_data=None), "")
++        backend._realtime_client.flush_stream.assert_called_once()
++
+     def test_transcribe_returns_empty_when_delivered_incrementally(self):
+         config = FakeConfig({})
+         backend = RealtimeWsBackend(self._manager(config))
+@@ -404,6 +466,7 @@ class MainIncrementalInjectionTests(unittest.TestCase):
+         app.is_recording = False
+         app.is_processing = False
+         app._incremental_outcome = None
++        app._stream_phantom = None
+         app._current_language_override = None
+         app.audio_capture = types.SimpleNamespace(
+             sample_rate=16000, abort_recovery=mock.Mock()
+@@ -441,84 +504,142 @@ class MainIncrementalInjectionTests(unittest.TestCase):
+         self.assertFalse(app._inject_stream_text("hello"))
+         app.text_injector.inject_text.assert_not_called()
+ 
+-    def test_proceeds_while_recording_final_uses_none_trailing_space(self):
+-        app = self._app()
+-        app.is_recording = True
+-        app.text_injector.inject_text.return_value = self.main.InjectionOutcome.INJECTED
+-        self.assertTrue(app._inject_stream_text("hello there"))
+-        app.text_injector.inject_text.assert_called_once_with("hello there", trailing_space=None)
+-
+-    def test_non_final_chunk_forces_trailing_space_true(self):
++    def test_chunk_goes_to_the_stream_session_with_its_final_flag(self):
+         app = self._app()
+         app.is_recording = True
+-        app.text_injector.inject_text.return_value = self.main.InjectionOutcome.INJECTED
++        app.text_injector.inject_stream_chunk.return_value = self.main.InjectionOutcome.INJECTED
+         self.assertTrue(app._inject_stream_text("hello", final=False, whole=False))
+-        app.text_injector.inject_text.assert_called_once_with("hello", trailing_space=True)
++        self.assertTrue(app._inject_stream_text("there.", final=True, whole=False))
++        self.assertEqual(
++            app.text_injector.inject_stream_chunk.call_args_list,
++            [mock.call("hello", final=False), mock.call("there.", final=True)],
++        )
++        # Per-dictation delivery (hook, retention, auto_submit) is not per chunk.
++        app.text_injector.inject_text.assert_not_called()
++        self.assertEqual(app._incremental_outcome, self.main.InjectionOutcome.INJECTED)
+ 
+     def test_proceeds_while_processing(self):
+         app = self._app()
+         app.is_processing = True
+-        app.text_injector.inject_text.return_value = self.main.InjectionOutcome.INJECTED
++        app.text_injector.inject_stream_chunk.return_value = self.main.InjectionOutcome.INJECTED
+         self.assertTrue(app._inject_stream_text("hello there"))
++        app.text_injector.inject_stream_chunk.assert_called_once()
+ 
+     def test_proceeds_while_finalizing(self):
+         app = self._app()
+         app._recording_finalizing.set()
+-        app.text_injector.inject_text.return_value = self.main.InjectionOutcome.INJECTED
++        app.text_injector.inject_stream_chunk.return_value = self.main.InjectionOutcome.INJECTED
+         self.assertTrue(app._inject_stream_text("hello there"))
++        app.text_injector.inject_stream_chunk.assert_called_once()
+ 
+-    def test_hallucination_filtered_without_injecting_when_whole(self):
++    def test_first_whole_segment_phantom_is_held_not_typed(self):
+         app = self._app()
+         app.is_recording = True
+         self.assertTrue(app._inject_stream_text("thanks for watching", final=True, whole=True))
+-        app.text_injector.inject_text.assert_not_called()
+-        self.assertIsNone(app._incremental_outcome)
++        app.text_injector.inject_stream_chunk.assert_not_called()
++        self.assertEqual(app._stream_phantom, "thanks for watching")
++
++    def test_held_phantom_goes_out_with_the_speech_that_follows_it(self):
++        # "Thank you." opening a longer dictation is real speech.
++        app = self._app()
++        app.is_recording = True
++        app.text_injector.inject_stream_chunk.return_value = self.main.InjectionOutcome.INJECTED
++        app._inject_stream_text("Thank you.", final=True, whole=True)
++        app._inject_stream_text("for the help", final=False, whole=False)
++        app.text_injector.inject_stream_chunk.assert_called_once_with(
++            "Thank you. for the help", final=False
++        )
++        self.assertIsNone(app._stream_phantom)
+ 
+-    def test_hallucination_text_is_injected_when_not_whole(self):
+-        # A mid-stream chunk that happens to match a hallucination marker
+-        # is real speech, not a whole-transcript phantom - it must go through.
++    def test_phantom_matching_segment_after_real_text_is_typed(self):
+         app = self._app()
+         app.is_recording = True
+-        app.text_injector.inject_text.return_value = self.main.InjectionOutcome.INJECTED
++        app.text_injector.inject_stream_chunk.return_value = self.main.InjectionOutcome.INJECTED
++        app._inject_stream_text("Dear Sam, the report is done.", final=True, whole=True)
++        app._inject_stream_text("Thank you.", final=True, whole=True)
++        self.assertEqual(app.text_injector.inject_stream_chunk.call_count, 2)
++        self.assertIsNone(app._stream_phantom)
++
++    def test_mid_segment_chunk_matching_a_marker_is_typed(self):
++        app = self._app()
++        app.is_recording = True
++        app.text_injector.inject_stream_chunk.return_value = self.main.InjectionOutcome.INJECTED
+         self.assertTrue(
+             app._inject_stream_text("thanks for watching", final=False, whole=False)
+         )
+-        app.text_injector.inject_text.assert_called_once_with(
+-            "thanks for watching", trailing_space=True
++        app.text_injector.inject_stream_chunk.assert_called_once_with(
++            "thanks for watching", final=False
+         )
+ 
++    def test_injector_exception_is_a_failed_chunk_not_a_deferral(self):
++        # Returning False here would leave the text for a joined transcript
++        # that transcribe() discards once anything was delivered.
++        app = self._app()
++        app.is_recording = True
++        app.text_injector.inject_stream_chunk.side_effect = RuntimeError("boom")
++        self.assertTrue(app._inject_stream_text("hello"))
++        self.assertEqual(app._incremental_outcome, self.main.InjectionOutcome.FAILED)
++
+     def test_failed_outcome_is_sticky_across_later_injected_chunks(self):
+         app = self._app()
+         app.is_recording = True
+-        app.text_injector.inject_text.return_value = self.main.InjectionOutcome.FAILED
+-        app._notify_user = mock.Mock()
++        app.text_injector.inject_stream_chunk.return_value = self.main.InjectionOutcome.FAILED
+         self.assertTrue(app._inject_stream_text("first segment"))
+         self.assertEqual(app._incremental_outcome, self.main.InjectionOutcome.FAILED)
+ 
+-        app.text_injector.inject_text.return_value = self.main.InjectionOutcome.INJECTED
++        app.text_injector.inject_stream_chunk.return_value = self.main.InjectionOutcome.INJECTED
+         self.assertTrue(app._inject_stream_text("second segment"))
+         self.assertEqual(app._incremental_outcome, self.main.InjectionOutcome.FAILED)
++        # One notification for the dictation, at the end - not one per chunk.
++        app._notify_user.assert_not_called()
+ 
+     # -- _process_audio ---------------------------------------------------
+ 
+-    def test_process_audio_delivered_incrementally_no_error_sound_success(self):
++    def test_process_audio_delivered_incrementally_finishes_the_stream(self):
+         app = self._app(transcribe_return='', delivered_incrementally=True)
+         app._incremental_outcome = self.main.InjectionOutcome.INJECTED
++        app.text_injector.end_stream.return_value = self.main.InjectionOutcome.INJECTED
+ 
+         app._process_audio(audio_data=[0.0])
+ 
++        self.assertEqual(app.text_injector.end_stream.call_args_list[0], mock.call(submit=True))
+         app.audio_manager.play_error_sound.assert_not_called()
++        app._notify_user.assert_not_called()
+         app._show_result_and_hide.assert_called_once_with(True)
+ 
+-    def test_process_audio_delivered_incrementally_failed_outcome_no_error_sound(self):
++    def test_process_audio_failed_chunk_reports_failure_and_notifies_once(self):
+         app = self._app(transcribe_return='', delivered_incrementally=True)
+         app._incremental_outcome = self.main.InjectionOutcome.FAILED
++        app.text_injector.end_stream.return_value = self.main.InjectionOutcome.INJECTED
+ 
+         app._process_audio(audio_data=[0.0])
+ 
+         app.audio_manager.play_error_sound.assert_not_called()
++        app._notify_user.assert_called_once()
++        app._show_result_and_hide.assert_called_once_with(False)
++
++    def test_process_audio_failed_finish_reports_failure(self):
++        app = self._app(transcribe_return='', delivered_incrementally=True)
++        app._incremental_outcome = self.main.InjectionOutcome.INJECTED
++        app.text_injector.end_stream.return_value = self.main.InjectionOutcome.FAILED
++
++        app._process_audio(audio_data=[0.0])
++
++        app._notify_user.assert_called_once()
+         app._show_result_and_hide.assert_called_once_with(False)
+ 
++    def test_process_audio_phantom_only_recording_is_dropped(self):
++        app = self._app(transcribe_return='', delivered_incrementally=True)
++        app._stream_phantom = "thanks for watching"
++
++        app._process_audio(audio_data=[0.0])
++
++        app.text_injector.inject_stream_chunk.assert_not_called()
++        self.assertEqual(app.text_injector.end_stream.call_args_list[0], mock.call(submit=False))
++        app.audio_manager.play_error_sound.assert_called_once()
++        app._show_result_and_hide.assert_called_once_with(False)
++        self.assertIsNone(app._stream_phantom)
++
+     def test_process_audio_non_delivered_empty_transcription_still_errors(self):
+         # Regression guard: the ordinary silent-recording path must be untouched.
+         app = self._app(transcribe_return='', delivered_incrementally=False)
+@@ -528,36 +649,173 @@ class MainIncrementalInjectionTests(unittest.TestCase):
+         app.audio_manager.play_error_sound.assert_called_once()
+         app._show_result_and_hide.assert_called_once_with(False)
+ 
++    def test_cancel_ends_the_stream_without_submitting(self):
++        app = self._app()
++        app.is_recording = True
++        app._current_language_override = None
++        app._cleanup_recording_state = mock.Mock()
++        app.audio_capture.stop_recording = mock.Mock()
++        app.whisper_manager.discard_realtime_audio = mock.Mock()
++
++        app._cancel_recording()
+ 
+-class TextInjectorTrailingSpaceOverrideTests(unittest.TestCase):
+-    """Layer 4: trailing_space override on TextInjector.inject_text."""
++        app.text_injector.end_stream.assert_called_once_with(submit=False)
+ 
+-    def _injected(self, text, settings, trailing_space):
+-        injector = make_injector()
+-        injector.config_manager = ConfigStub(settings)
+ 
+-        with (
+-            mock.patch.object(injector, "_preprocess_text", return_value=text),
+-            mock.patch.object(
+-                injector, "_inject_via_clipboard_and_hotkey", return_value=True
+-            ) as inject,
+-        ):
+-            outcome = injector.inject_text(text, trailing_space=trailing_space)
+-            self.assertEqual(outcome, InjectionOutcome.INJECTED)
++class TextInjectorStreamSessionTests(unittest.TestCase):
++    """Layer 4: TextInjector.inject_stream_chunk / end_stream."""
+ 
+-        return inject.call_args[0][0]
++    def _injector(self, settings=None):
++        injector = make_injector()
++        injector.config_manager = ConfigStub(settings or {})
++        self.pasted = []
++
++        def paste(text, auto_submit=True, retain=False, stream=None):
++            self.assertFalse(auto_submit)
++            self.assertFalse(retain)
++            self.assertIsNotNone(stream)
++            self.pasted.append(text)
++            return True
+ 
+-    def test_trailing_space_true_overrides_setting_false(self):
+-        result = self._injected("hello", {"append_trailing_space": False}, trailing_space=True)
+-        self.assertEqual(result, "hello ")
++        patcher = mock.patch.object(injector, "_inject_via_clipboard_and_hotkey", side_effect=paste)
++        patcher.start()
++        self.addCleanup(patcher.stop)
++        self.enter = mock.patch.object(injector, "_send_enter_if_auto_submit").start()
++        self.restore = mock.patch.object(injector, "_restore_clipboard").start()
++        self.addCleanup(mock.patch.stopall)
++        return injector
++
++    def test_chunks_are_joined_with_a_leading_space(self):
++        injector = self._injector({"append_trailing_space": False})
++        injector.inject_stream_chunk("can you", final=False)
++        injector.inject_stream_chunk("check the logs", final=False)
++        self.assertEqual(self.pasted, ["can you", " check the logs"])
++
++    def test_auto_submit_enter_is_sent_once_at_the_end(self):
++        injector = self._injector({"auto_submit": True})
++        injector.inject_stream_chunk("can you", final=False)
++        injector.inject_stream_chunk("check the logs", final=True)
++        self.enter.assert_not_called()
++        self.assertEqual(injector.end_stream(), InjectionOutcome.INJECTED)
++        self.enter.assert_called_once()
++
++    def test_segments_stay_separated_when_trailing_space_is_off(self):
++        injector = self._injector({"append_trailing_space": False})
++        injector.inject_stream_chunk("Hello.", final=True)
++        injector.inject_stream_chunk("How are you?", final=True)
++        injector.end_stream()
++        self.assertEqual("".join(self.pasted), "Hello. How are you?")
++
++    def test_trailing_space_setting_applies_once_at_the_end(self):
++        injector = self._injector({"append_trailing_space": True})
++        injector.inject_stream_chunk("Hello there.", final=True)
++        injector.end_stream()
++        self.assertEqual(self.pasted, ["Hello there.", " "])
++
++    def test_spoken_punctuation_attaches_to_the_previous_chunk(self):
++        injector = self._injector({"append_trailing_space": False})
++        injector.inject_stream_chunk("hello", final=False)
++        injector.inject_stream_chunk("comma world", final=False)
++        self.assertEqual("".join(self.pasted), "hello, world")
++
++    def test_multi_word_command_split_across_chunks_is_held_together(self):
++        injector = self._injector({"append_trailing_space": False})
++        injector.inject_stream_chunk("is it done question", final=False)
++        injector.inject_stream_chunk("mark", final=True)
++        self.assertEqual("".join(self.pasted), "is it done?")
++
++    def test_new_line_split_across_chunks_survives(self):
++        injector = self._injector({"append_trailing_space": False})
++        injector.inject_stream_chunk("first item new", final=False)
++        injector.inject_stream_chunk("line second item", final=True)
++        self.assertEqual("".join(self.pasted), "first item\nsecond item")
++
++    def test_new_line_at_a_segment_end_waits_for_the_next_word(self):
++        injector = self._injector({"append_trailing_space": False})
++        injector.inject_stream_chunk("first item new line", final=True)
++        injector.inject_stream_chunk("second item", final=True)
++        injector.end_stream()
++        self.assertEqual("".join(self.pasted), "first item\nsecond item")
++
++    def test_multi_word_override_split_across_chunks_matches(self):
++        injector = self._injector({
++            "append_trailing_space": False,
++            "word_overrides": {"hyper whisper": "hyprwhspr"},
++        })
++        injector.inject_stream_chunk("I use hyper", final=False)
++        injector.inject_stream_chunk("whisper daily", final=False)
++        self.assertEqual("".join(self.pasted), "I use hyprwhspr daily")
++
++    def test_held_words_are_delivered_at_the_end(self):
++        injector = self._injector({"append_trailing_space": False})
++        injector.inject_stream_chunk("open the question", final=False)
++        injector.end_stream()
++        self.assertEqual("".join(self.pasted), "open the question")
++
++    def test_whole_dictation_is_retained_for_recovery(self):
++        injector = self._injector({"append_trailing_space": False})
++        injector.inject_stream_chunk("hello", final=False)
++        injector.inject_stream_chunk("there friend.", final=True)
++        injector.end_stream()
++        self.assertEqual(injector._last_text, "hello there friend.")
++
++    def test_cancel_skips_held_words_and_enter(self):
++        injector = self._injector({"auto_submit": True, "append_trailing_space": True})
++        injector.inject_stream_chunk("open the question", final=False)
++        injector.end_stream(submit=False)
++        self.assertEqual(self.pasted, ["open the"])
++        self.enter.assert_not_called()
++
++    def test_failed_chunk_makes_the_dictation_fail_without_enter(self):
++        injector = self._injector({"auto_submit": True})
++        with mock.patch.object(injector, "_inject_via_clipboard_and_hotkey", return_value=False):
++            self.assertEqual(
++                injector.inject_stream_chunk("hello", final=True), InjectionOutcome.FAILED
++            )
++        self.assertEqual(injector.end_stream(), InjectionOutcome.FAILED)
++        self.enter.assert_not_called()
++
++    def test_end_without_a_stream_is_a_noop(self):
++        injector = self._injector()
++        self.assertIsNone(injector.end_stream())
++        self.enter.assert_not_called()
++        self.restore.assert_not_called()
++
++
++class TextInjectorStreamClipboardTests(unittest.TestCase):
++    """The clipboard is saved before the first chunk and restored once."""
++
++    def test_clipboard_saved_once_and_restored_once_to_the_original(self):
++        injector = make_injector()
++        injector.config_manager = ConfigStub({"append_trailing_space": False})
++        clipboard = {"value": b"https://original.example"}
+ 
+-    def test_trailing_space_false_overrides_setting_true(self):
+-        result = self._injected("hello", {"append_trailing_space": True}, trailing_space=False)
+-        self.assertEqual(result, "hello")
++        def copy(text):
++            clipboard["value"] = text.encode("utf-8")
++            return True
+ 
+-    def test_trailing_space_none_falls_back_to_setting(self):
+-        result = self._injected("hello", {"append_trailing_space": False}, trailing_space=None)
+-        self.assertEqual(result, "hello")
++        with (
++            mock.patch.object(injector, "_save_clipboard", side_effect=lambda: clipboard["value"]) as save,
++            mock.patch.object(injector, "_copy_text_to_clipboard", side_effect=copy),
++            mock.patch.object(injector, "_is_x11_session", return_value=False),
++            mock.patch.object(injector, "_is_hyprland_session", return_value=True),
++            mock.patch.object(injector, "_is_gnome_wayland_session", return_value=False),
++            mock.patch.object(injector, "_active_window_lookup_needed", return_value=False),
++            mock.patch.object(injector, "_resolve_paste_chord", return_value=("ctrl+v", None)),
++            mock.patch.object(injector, "_send_shortcut_hyprland", return_value=True),
++            mock.patch.object(injector, "_restore_clipboard") as restore,
++            mock.patch.object(injector, "_send_enter_if_auto_submit"),
++            mock.patch("text_injector.time.sleep"),
++        ):
++            injector.inject_stream_chunk("hello there", final=False)
++            injector.inject_stream_chunk("friend", final=True)
++            restore.assert_not_called()
++            injector.end_stream()
++
++        save.assert_called_once()
++        restore.assert_called_once()
++        self.assertEqual(restore.call_args.args[0], b"https://original.example")
++        self.assertEqual(restore.call_args.kwargs["injected"], b" friend")
+ 
+ 
+ if __name__ == "__main__":
