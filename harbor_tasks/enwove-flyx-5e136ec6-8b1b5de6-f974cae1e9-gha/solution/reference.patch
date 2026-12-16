@@ -1,0 +1,1122 @@
+diff --git a/apps/common/engine_flags.cpp b/apps/common/engine_flags.cpp
+index fddb438..3db239c 100644
+--- a/apps/common/engine_flags.cpp
++++ b/apps/common/engine_flags.cpp
+@@ -79,13 +79,9 @@ bool engine_flag(const std::string& a, const std::function<std::string()>& value
+       std::fprintf(stderr, "error: %s\n", err.c_str()), std::exit(2);
+     eo->kv_method = v;
+   } else if (a == "--ple") {
+-    const auto v = value();
+-    if (v == "auto") eo->ple_placement = FLYX_PLE_AUTO;
+-    else if (v == "gpu") eo->ple_placement = FLYX_PLE_GPU;
+-    else if (v == "host") eo->ple_placement = FLYX_PLE_HOST;
+-    else if (v == "disk") eo->ple_placement = FLYX_PLE_DISK;
+-    else if (v == "hybrid") eo->ple_placement = FLYX_PLE_HYBRID;
+-    else std::fprintf(stderr, "error: --ple expects auto, gpu, host, disk or hybrid\n"), std::exit(2);
++    std::string error;
++    if (!interfaces::parse_ple_placement(value(), &eo->ple_placement, &error))
++      std::fprintf(stderr, "error: %s\n", error.c_str()), std::exit(2);
+   } else if (a == "--ple-hot-mb") {
+     eo->ple_hot_bytes = uint64_t(whole_flag("--ple-hot-mb", value(), 0, INT_MAX)) << 20;
+   } else if (a == "--backend-opt") {
+diff --git a/backends/cpu_ref/cpu_ref.cpp b/backends/cpu_ref/cpu_ref.cpp
+index 9c0f973..63e5e50 100644
+--- a/backends/cpu_ref/cpu_ref.cpp
++++ b/backends/cpu_ref/cpu_ref.cpp
+@@ -362,17 +362,34 @@ void ple_layer(RefSeq* s, const flyx_ple_block& b, bool verify) {
+   if (verify) replay.resize(size_t(s->rows) * (W + 1));
+   auto table = *s->m->w(b.table);
+   auto& store = *s->m->packed.at(b.table);
+-  std::vector<uint8_t> packed(size_t(heads) * store.stride());
+-  table.data = packed.data(); table.shape[0] = heads; table.nbytes = packed.size();
++  constexpr int tile = 16;
++  const int batch = std::min(tile, s->rows);
++  std::vector<int32_t> indices(size_t(batch) * heads), prior(st.width);
++  std::vector<uint8_t> packed(indices.size() * store.stride());
++  table.shape[0] = heads;
++  table.nbytes = size_t(heads) * store.stride();
+   const auto& conv = s->m->vec(b.conv_w);
+   Vec z(Z), key(W), query(W), value(H), y(W), u(W);
+-  std::vector<int32_t> prior(st.width), indices(heads);
++  const auto* committed = win.data() + size_t(st.conv - 1) * W;
+   for (int r = 0; r < s->rows; ++r) {
+-    int n = 0;
+-    const auto* ids = win.data() + size_t(st.conv - 1) * W;
+-    while (n < st.width && ids[n] >= 0) { prior[n] = int32_t(ids[n]); ++n; }
+-    ple_indices(s->tok[r], prior.data(), n, b, indices.data());
+-    store.gather(indices.data(), heads, packed.data());
++    if (r % tile == 0) {
++      const int count = std::min(tile, s->rows - r);
++      for (int j = 0; j < count; ++j) {
++        int n = 0;
++        for (; n < st.width; ++n) {
++          const int in_tile = j - n - 1;
++          if (in_tile >= 0)
++            prior[n] = s->tok[r + in_tile];
++          else if (committed[-1 - in_tile] >= 0)
++            prior[n] = int32_t(committed[-1 - in_tile]);
++          else
++            break;
++        }
++        ple_indices(s->tok[r + j], prior.data(), n, b, indices.data() + size_t(j) * heads);
++      }
++      store.gather(indices.data(), size_t(count) * heads, packed.data());
++    }
++    table.data = packed.data() + size_t(r % tile) * table.nbytes;
+     for (int i = 0; i < Z; ++i) z[i] = load(&table, i);
+     lin(s->m, b.key, z.data(), 1, Z, W, key.data(), s->rows);
+     lin(s->m, b.value, z.data(), 1, Z, H, value.data(), s->rows);
+@@ -1813,7 +1830,8 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
+       if (!w.t) throw std::runtime_error("weight " + std::to_string(i) + " has no tensor");
+       if (lookup_tables.count(i)) {
+         m->packed[i] = std::make_unique<flyx::backends::PackedRows>(*w.t, opts ? opts->ple_placement : FLYX_PLE_AUTO,
+-                  opts ? opts->ple_hot_bytes : 0, opts ? opts->ple_host_room : 0);
++                                                                    opts ? opts->ple_hot_bytes : 0,
++                                                                    opts ? opts->ple_host_room : 0);
+         m->W.push_back(w.t);  // Decode only the selected rows of the packed table.
+         continue;
+       }
+@@ -2502,11 +2520,13 @@ void verify_given_tree(RefPlan* plan, RefSeq* s) {
+     run_nodes(&path, s);
+     return true;
+   };
+-  for (int row = 0; row <= width; ++row) if (run_path(row)) choice[row] = s->choice.back();
++  for (int row = 0; row <= width; ++row)
++    if (run_path(row)) choice[row] = s->choice.back();
+   const auto& g = s->gen;
+-  int n = accept_tree(width + 1, [&](int r) { return parents[r - 1] + 1; }, draft.data(), choice.data(), false,
+-                      [](int,int) { return false; }, [](int,int) { return 0.f; }, g.stop_ids,
+-                      std::min<int>(g.n_stop_ids, FLYX_MAX_STOP_IDS), taken.data(), tokens.data(), s->max_ctx - s->position);
++  int n = accept_tree(
++      width + 1, [&](int r) { return parents[r - 1] + 1; }, draft.data(), choice.data(), false,
++      [](int, int) { return false; }, [](int, int) { return 0.f; }, g.stop_ids,
++      std::min<int>(g.n_stop_ids, FLYX_MAX_STOP_IDS), taken.data(), tokens.data(), s->max_ctx - s->position);
+   if (!run_path(taken[n])) throw std::runtime_error("given tree: selected node outside context");
+   accept(s, n);
+   commit(s);
+diff --git a/backends/cuda/backend.cpp b/backends/cuda/backend.cpp
+index 697bfbb..71f1f81 100644
+--- a/backends/cuda/backend.cpp
++++ b/backends/cuda/backend.cpp
+@@ -684,13 +684,14 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
+     }
+     if (!resolve_options(opts ? opts->options : nullptr, &m->opt, &err)) return fail("options: " + err);
+     if (!nvfp4_inputs(*desc, &m->opt.kernels.prefill_fp4, &err)) return fail(err);
+-    for (int i = 0; i < desc->n_blocks; ++i) if (desc->blocks[i].kind == FLYX_BLOCK_PLE) {
+-      size_t free_b = 0, total_b = 0;
+-      gpu_memory(&free_b, &total_b);
+-      m->ple_placement = resolve_ple(*desc, opts, free_b);
+-      m->ple_hot_bytes = opts ? opts->ple_hot_bytes : 0;
+-      break;
+-    }
++    for (int i = 0; i < desc->n_blocks; ++i)
++      if (desc->blocks[i].kind == FLYX_BLOCK_PLE) {
++        size_t free_b = 0, total_b = 0;
++        gpu_memory(&free_b, &total_b);
++        m->ple_placement = resolve_ple(*desc, opts, free_b);
++        m->ple_hot_bytes = opts ? opts->ple_hot_bytes : 0;
++        break;
++      }
+     if (m->opt.embed == 0) {
+       // embed=auto: host memory frees the table's GPU memory for a few kilobytes of reads a token; where 32 GB stay
+       // free after the weights the memory is not missed, and a prefill pass reads its rows faster on the GPU (the
+diff --git a/backends/cuda/kernels/indexed_attention.cu b/backends/cuda/kernels/indexed_attention.cu
+index e70d94d..78f205c 100644
+--- a/backends/cuda/kernels/indexed_attention.cu
++++ b/backends/cuda/kernels/indexed_attention.cu
+@@ -1,5 +1,7 @@
+ // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+ 
++#include <algorithm>
++
+ #include "backends/cuda/kernels/common/device.cuh"
+ #include "backends/cuda/kernels/kernels.cuh"
+ 
+diff --git a/backends/cuda/kernels/ple.cu b/backends/cuda/kernels/ple.cu
+index 3a87b19..63107f1 100644
+--- a/backends/cuda/kernels/ple.cu
++++ b/backends/cuda/kernels/ple.cu
+@@ -1,5 +1,7 @@
+ // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+ 
++#include <algorithm>
++
+ #include "backends/cuda/kernels/common/device.cuh"
+ #include "backends/cuda/kernels/kernels.cuh"
+ 
+diff --git a/backends/cuda/loader/bind.cpp b/backends/cuda/loader/bind.cpp
+index 594eeac..a857b74 100644
+--- a/backends/cuda/loader/bind.cpp
++++ b/backends/cuda/loader/bind.cpp
+@@ -320,7 +320,8 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
+   a.kv = state_of(sm.kv, b.kv, "K/V");
+   if (b.has_indexer) {
+     expect(b.index_kv_heads == 1 && b.index_heads > 0 && b.group_size > 0 && b.token_budget >= b.group_size &&
+-           b.token_budget % b.group_size == 0 && b.index_dim >= a.rot, "sparse attention dimensions");
++               b.token_budget % b.group_size == 0 && b.index_dim >= a.rot,
++           "sparse attention dimensions");
+     a.index_state = state_of(sm.index, b.index_state, "indexer");
+     a.index_dim = b.index_dim;
+     a.index_heads = b.index_heads;
+@@ -804,7 +805,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm) {
+   }
+   if (b.has_shared) {
+     f.shared_inter = b.shared_inter;
+-    f.shared_gu = L.lin_stack({b.shared_gate,b.shared_up});
++    f.shared_gu = L.lin_stack({b.shared_gate, b.shared_up});
+     f.shared_down = L.lin(b.shared_down);
+     f.shared_router = L.vec(b.shared_router);
+   }
+@@ -1084,7 +1085,11 @@ TargetQuant target_quant(const flyx_model_desc& d, const std::vector<char>& is_d
+       linears({b.gdn.out});
+     } else if (b.kind == FLYX_BLOCK_MOE) {
+       const auto& e = b.moe;
+-      linears({e.gate_up, e.down, e.router});
++      if (e.separate_gate_up)
++        linears({e.gate, e.up, e.down, e.router});
++      else
++        linears({e.gate_up, e.down, e.router});
++      if (e.has_shared) linears({e.shared_gate, e.shared_up, e.shared_down});
+       if (e.loop_rank > 0) linears({e.loop_ctrl_down, e.loop_ctrl_gain, e.loop_ctrl_forget});
+     } else if (b.kind == FLYX_BLOCK_REL_ATTN) {
+       // The binder splits q|gate|rel and loop gain|forget when their formats differ.
+@@ -1261,7 +1266,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
+         p.dtype = t.dtype;
+         p.stride = size_t(t.nbytes / t.shape[0]);
+         expect(t.dtype == FLYX_DT_F32 || t.dtype == FLYX_DT_BF16 || t.dtype == FLYX_DT_F16 ||
+-               t.dtype == FLYX_DT_GGML_Q4_0 || t.dtype == FLYX_DT_GGML_Q5_0 || t.dtype == FLYX_DT_GGML_Q8_0,
++                   t.dtype == FLYX_DT_GGML_Q4_0 || t.dtype == FLYX_DT_GGML_Q5_0 || t.dtype == FLYX_DT_GGML_Q8_0,
+                "unsupported packed PLE table dtype");
+         auto upload = [&](const uint64_t* src, int count) {
+           auto* dst = m->alloc<uint64_t>(count);
+@@ -1286,22 +1291,29 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
+               std::memcpy(host, t.data, t.nbytes);
+               p.table = static_cast<uint8_t*>(mapped);
+               m->host_bytes += t.nbytes;
+-            } else cudaGetLastError();
++            } else
++              cudaGetLastError();
+           }
+           if (!p.table) {
+             p.store = std::make_shared<backends::PackedRows>(t, m->ple_placement, m->ple_hot_bytes, 0);
+             m->host_bytes += p.store->storage_bytes();
+           }
+         }
+-        p.key = L.lin(b.ple.key); p.value = L.lin(b.ple.value);
+-        p.nk = norm(L, b.ple.norm_key); p.nq = norm(L, b.ple.norm_query); p.nc = norm(L, b.ple.norm_conv);
++        p.key = L.lin(b.ple.key);
++        p.value = L.lin(b.ple.value);
++        p.nk = norm(L, b.ple.norm_key);
++        p.nq = norm(L, b.ple.norm_query);
++        p.nc = norm(L, b.ple.norm_conv);
+         p.conv = L.vec(b.ple.conv_w);
+         put_block(m, i, std::move(p));
+         break;
+       }
+       case FLYX_BLOCK_HC: {
+         HcBlock hc{};
+-        hc.phase = b.hc.phase; hc.hidden = b.hc.hidden; hc.streams = b.hc.streams; hc.rank = b.hc.rank;
++        hc.phase = b.hc.phase;
++        hc.hidden = b.hc.hidden;
++        hc.streams = b.hc.streams;
++        hc.rank = b.hc.rank;
+         if (hc.phase == FLYX_HC_MIX || hc.phase == FLYX_HC_COLLAPSE) {
+           hc.norm = norm(L, b.hc.norm);
+           hc.down = L.lin(b.hc.down);
+@@ -1581,10 +1593,11 @@ int resolve_vision_device(const flyx_model_desc& desc, const BackendOptions& opt
+ int resolve_ple(const flyx_model_desc& d, const flyx_open_options* opts, uint64_t free_bytes) {
+   if (opts && opts->ple_placement) return opts->ple_placement;
+   uint64_t bytes = 0, table = 0;
+-  for (int i=0; i<d.n_weights; ++i) if (d.weights[i].t) bytes = size_add(bytes, d.weights[i].t->nbytes);
+-  for (int i=0; i<d.n_blocks; ++i) if (d.blocks[i].kind == FLYX_BLOCK_PLE)
+-    table = size_add(table, d.weights[d.blocks[i].ple.table].t->nbytes);
+-  if (free_bytes >= bytes && free_bytes - bytes >= (uint64_t(2)<<30)) return FLYX_PLE_GPU;
++  for (int i = 0; i < d.n_weights; ++i)
++    if (d.weights[i].t) bytes = size_add(bytes, d.weights[i].t->nbytes);
++  for (int i = 0; i < d.n_blocks; ++i)
++    if (d.blocks[i].kind == FLYX_BLOCK_PLE) table = size_add(table, d.weights[d.blocks[i].ple.table].t->nbytes);
++  if (free_bytes >= bytes && free_bytes - bytes >= (uint64_t(2) << 30)) return FLYX_PLE_GPU;
+   if (opts && table <= opts->ple_host_room) return FLYX_PLE_HOST;
+   return opts && opts->ple_hot_bytes ? FLYX_PLE_HYBRID : FLYX_PLE_DISK;
+ }
+@@ -1682,7 +1695,8 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
+       if (b.moe.separate_gate_up) {
+         mark(is_expert, b.moe.gate);
+         mark(is_expert, b.moe.up);
+-      } else mark(is_expert, b.moe.gate_up);
++      } else
++        mark(is_expert, b.moe.gate_up);
+       mark(is_expert, b.moe.down);
+     } else if (b.kind == FLYX_BLOCK_DSPARK) {
+       // Its block's norms, vectors, Markov head and joint projection stay as stored (dspark(): not quantized).
+diff --git a/backends/cuda/regions/layers.cpp b/backends/cuda/regions/layers.cpp
+index a8ee2a9..0893733 100644
+--- a/backends/cuda/regions/layers.cpp
++++ b/backends/cuda/regions/layers.cpp
+@@ -913,8 +913,17 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
+   if (a.index_state >= 0) {
+     const int width = (a.index_heads + 1) * a.index_dim;
+     gemm(rv.b.x, H, a.index_in, width, H, rv.b.index_proj, width, R, false, L);
+-    SparseIndex ix{a.index_dim, a.index_heads, a.group, a.budget / a.group, a.rot, a.theta, a.mrope(ps.pos_3d),
+-                   a.index_q_norm.w, a.index_k_norm.w, a.index_q_norm.eps, a.index_q_norm.offset};
++    SparseIndex ix{a.index_dim,
++                   a.index_heads,
++                   a.group,
++                   a.budget / a.group,
++                   a.rot,
++                   a.theta,
++                   a.mrope(ps.pos_3d),
++                   a.index_q_norm.w,
++                   a.index_k_norm.w,
++                   a.index_q_norm.eps,
++                   a.index_q_norm.offset};
+     indexed_attention(ix, rv.b.index_proj, s->index_keys.at(a.index_state), s->index_scores,
+                       s->cap / s->m->need.index_group + 1, s->index_selected, rv.b.qbuf, kv, nh, nkv, hd,
+                       a.gate ? rv.b.proj + nh * hd : nullptr, rv.ld_proj, rv.b.act, R, s->P, tree, st);
+@@ -1583,42 +1592,44 @@ static void CUDART_CB gather_ple_rows(void* data) noexcept {
+ }
+ 
+ void ple_layer(const Pass& ps, const PleBlock& b) {
+-  auto* s=ps.s;
+-  const auto& rv=ps.v;
+-  const auto& buf=rv.b;
+-  const auto& sc=s->sconv.at(b.state);
+-  const PleWindow window{sc.win,sc.replay,sc.w_stride,sc.r_stride};
+-  const int R=ps.rows,H=b.dims.hidden,C=b.dims.streams,W=C*H,heads=b.heads(),D=b.dims.row_width,Z=heads*D;
+-  const auto* tree=tree_of(ps);
+-  cudaStream_t st=rv.L.st;
+-  ple_hash(b.dims,window,buf.tokens,buf.ple_ids,R,s->P,tree,st);
+-  if (b.table) ple_decode(b.table,b.stride,b.dtype,D,buf.ple_ids,R*heads,buf.ple_embed,st);
++  auto* s = ps.s;
++  const auto& rv = ps.v;
++  const auto& buf = rv.b;
++  const auto& sc = s->sconv.at(b.state);
++  const PleWindow window{sc.win, sc.replay, sc.w_stride, sc.r_stride};
++  const int R = ps.rows, H = b.dims.hidden, C = b.dims.streams, W = C * H, heads = b.heads(), D = b.dims.row_width,
++            Z = heads * D;
++  const auto* tree = tree_of(ps);
++  cudaStream_t st = rv.L.st;
++  ple_hash(b.dims, window, buf.tokens, buf.ple_ids, R, s->P, tree, st);
++  if (b.table)
++    ple_decode(b.table, b.stride, b.dtype, D, buf.ple_ids, R * heads, buf.ple_embed, st);
+   else {
+-    auto& stage=s->ple_stages.at(b.state);
+-    for (int r=0;r<R;r+=kPleStage) {
+-      const int rows=std::min(kPleStage,R-r),n=rows*heads;
+-      CK(cudaMemcpyAsync(stage.ids,buf.ple_ids+size_t(r)*heads,n*sizeof(int),cudaMemcpyDeviceToHost,st));
+-      CK(cudaLaunchHostFunc(st,gather_ple_rows,&stage.calls[rows]));
+-      CK(cudaMemcpyAsync(stage.device,stage.host,size_t(n)*b.stride,cudaMemcpyHostToDevice,st));
+-      ple_decode(stage.device,b.stride,b.dtype,D,nullptr,n,buf.ple_embed+size_t(r)*Z,st);
++    auto& stage = s->ple_stages.at(b.state);
++    for (int r = 0; r < R; r += kPleStage) {
++      const int rows = std::min(kPleStage, R - r), n = rows * heads;
++      CK(cudaMemcpyAsync(stage.ids, buf.ple_ids + size_t(r) * heads, n * sizeof(int), cudaMemcpyDeviceToHost, st));
++      CK(cudaLaunchHostFunc(st, gather_ple_rows, &stage.calls[rows]));
++      CK(cudaMemcpyAsync(stage.device, stage.host, size_t(n) * b.stride, cudaMemcpyHostToDevice, st));
++      ple_decode(stage.device, b.stride, b.dtype, D, nullptr, n, buf.ple_embed + size_t(r) * Z, st);
+     }
+   }
+-  gemm(buf.ple_embed,Z,b.key,W,Z,buf.proj,W,R,false,rv.L);
+-  gemm(buf.ple_embed,Z,b.value,H,Z,buf.h,H,R,false,rv.L);
+-  for (int c=0;c<C;++c) {
+-    const int j=c*H;
+-    rmsnorm(buf.proj+j,W,b.nk.w+j,b.nk.offset,b.nk.eps,buf.proj+j,W,R,H,st);
+-    rmsnorm(buf.hc_wide+j,W,b.nq.w+j,b.nq.offset,b.nq.eps,buf.hc_norm+j,W,R,H,st);
+-  }
+-  ple_gates(buf.proj,buf.hc_norm,buf.h,H,C,R,buf.act,st);
+-  for(int c=0;c<C;++c) {
+-    const int j=c*H;
+-    rmsnorm(buf.act+j,W,b.nc.w+j,b.nc.offset,b.nc.eps,buf.ple_input+j,W+1,R,H,st);
+-  }
+-  const int snap=!ps.round && s->pass_snap>=0 ? kSlotExplicit+s->snap_slot : -1;
+-  const int next=!ps.round ? kSlotCur : ps.width()==0 ? kSlotNext : -1;
+-  ple_convolve(b.dims,window,b.conv,buf.act,buf.ple_input,buf.hc_wide,buf.tokens,R,s->P,tree,
+-               ps.round,next,snap,s->pass_snap-s->position,st);
++  gemm(buf.ple_embed, Z, b.key, W, Z, buf.proj, W, R, false, rv.L);
++  gemm(buf.ple_embed, Z, b.value, H, Z, buf.h, H, R, false, rv.L);
++  for (int c = 0; c < C; ++c) {
++    const int j = c * H;
++    rmsnorm(buf.proj + j, W, b.nk.w + j, b.nk.offset, b.nk.eps, buf.act + j, W, R, H, st);
++    rmsnorm(buf.hc_wide + j, W, b.nq.w + j, b.nq.offset, b.nq.eps, buf.hc_norm + j, W, R, H, st);
++  }
++  ple_gates(buf.act, buf.hc_norm, buf.h, H, C, R, buf.proj, st);
++  for (int c = 0; c < C; ++c) {
++    const int j = c * H;
++    rmsnorm(buf.proj + j, W, b.nc.w + j, b.nc.offset, b.nc.eps, buf.ple_input + j, W + 1, R, H, st);
++  }
++  const int snap = !ps.round && s->pass_snap >= 0 ? kSlotExplicit + s->snap_slot : -1;
++  const int next = !ps.round ? kSlotCur : ps.width() == 0 ? kSlotNext : -1;
++  ple_convolve(b.dims, window, b.conv, buf.proj, buf.ple_input, buf.hc_wide, buf.tokens, R, s->P, tree, ps.round, next,
++               snap, s->pass_snap - s->position, st);
+ }
+ 
+ void hc_layer(const Pass& ps, const HcBlock& hc) {
+@@ -1630,12 +1641,12 @@ void hc_layer(const Pass& ps, const HcBlock& hc) {
+     return;
+   }
+   for (int c = 0; c < C; ++c)
+-    rmsnorm(b.hc_wide + c*H, W, hc.norm.w+c*H, hc.norm.offset, hc.norm.eps, b.hc_norm+c*H, W, R, H, v.L.st);
+-  gemm(b.hc_norm,W,hc.down,hc.rank,W,b.act,hc.rank,R,false,v.L);
+-  hc_down_silu(b.act, int64_t(R)*hc.rank, C, v.L.st);
+-  gemm(b.act,hc.rank,hc.up,W,hc.rank,b.proj,W,R,false,v.L);
+-  if (hc.phase == FLYX_HC_MIX) gemm(b.hc_norm,W,hc.inject,C,W,b.hc_inject,C,R,false,v.L);
+-  hc_rows(hc.phase,b.x,b.hc_wide,b.hc_norm,b.hc_inject,b.proj,R,C,H,v.L.st);
++    rmsnorm(b.hc_wide + c * H, W, hc.norm.w + c * H, hc.norm.offset, hc.norm.eps, b.hc_norm + c * H, W, R, H, v.L.st);
++  gemm(b.hc_norm, W, hc.down, hc.rank, W, b.act, hc.rank, R, false, v.L);
++  hc_down_silu(b.act, int64_t(R) * hc.rank, C, v.L.st);
++  gemm(b.act, hc.rank, hc.up, W, hc.rank, b.proj, W, R, false, v.L);
++  if (hc.phase == FLYX_HC_MIX) gemm(b.hc_norm, W, hc.inject, C, W, b.hc_inject, C, R, false, v.L);
++  hc_rows(hc.phase, b.x, b.hc_wide, b.hc_norm, b.hc_inject, b.proj, R, C, H, v.L.st);
+ }
+ 
+ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
+@@ -1739,9 +1750,9 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
+   int grouped = 0;
+   if (f.separate_gate_up) {
+     // Each unfused projection writes I rows of its own dtype into one half of [R, K, 2I].
+-    moe_gate_up(rv.b.h, H, f.gate_up, rv.b.moe_idx, R, K, I / 2, H, 0, 0, false, rv.b.moe_gu, 2*I, msc, L);
+-    grouped = moe_gate_up(rv.b.h, H, f.up, rv.b.moe_idx, R, K, I / 2, H, 0, 0, false, rv.b.moe_gu+I, 2*I, msc, L);
+-    swiglu(rv.b.moe_gu, 2*I, I, rv.b.moe_act, I, R*K, st);
++    moe_gate_up(rv.b.h, H, f.gate_up, rv.b.moe_idx, R, K, I / 2, H, 0, 0, false, rv.b.moe_gu, 2 * I, msc, L);
++    grouped = moe_gate_up(rv.b.h, H, f.up, rv.b.moe_idx, R, K, I / 2, H, 0, 0, false, rv.b.moe_gu + I, 2 * I, msc, L);
++    swiglu(rv.b.moe_gu, 2 * I, I, rv.b.moe_act, I, R * K, st);
+   } else if (fused) {
+     grouped = moe_gate_up(rv.b.h, H, f.gate_up, rv.b.moe_idx, R, K, I, H, f.situ_beta, f.situ_linear_beta, true,
+                           rv.b.moe_act, I, msc, L, round_q8, act_bf16);
+@@ -1773,10 +1784,10 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
+   }
+   if (f.shared_inter) {
+     const int I_shared = f.shared_inter;
+-    gemm(rv.b.h,H,f.shared_gu,2*I_shared,H,rv.b.proj,2*I_shared,R,false,L);
+-    swiglu(rv.b.proj,2*I_shared,I_shared,rv.b.act,I_shared,R,st);
+-    gemm(rv.b.act,I_shared,f.shared_down,H,I_shared,rv.b.post_raw,H,R,false,L);
+-    shared_expert_add(rv.b.x,rv.b.h,f.shared_router,rv.b.post_raw,R,H,st);
++    gemm(rv.b.h, H, f.shared_gu, 2 * I_shared, H, rv.b.proj, 2 * I_shared, R, false, L);
++    swiglu(rv.b.proj, 2 * I_shared, I_shared, rv.b.act, I_shared, R, st);
++    gemm(rv.b.act, I_shared, f.shared_down, H, I_shared, rv.b.post_raw, H, R, false, L);
++    shared_expert_add(rv.b.x, rv.b.h, f.shared_router, rv.b.post_raw, R, H, st);
+   }
+ }
+ 
+@@ -2132,10 +2143,11 @@ void compact_path(const Pass& ps) {
+   auto* s = ps.s;
+   const auto* m = s->m;
+   cudaStream_t st = rv.L.st;
+-  for (const auto& blk : m->blocks) if (const auto* p=std::get_if<PleBlock>(&blk)) {
+-    const auto& sc=s->sconv.at(p->state);
+-    ple_compact({sc.win,sc.replay,sc.w_stride,sc.r_stride},sc.channels,s->P,s->tree,st);
+-  }
++  for (const auto& blk : m->blocks)
++    if (const auto* p = std::get_if<PleBlock>(&blk)) {
++      const auto& sc = s->sconv.at(p->state);
++      ple_compact({sc.win, sc.replay, sc.w_stride, sc.r_stride}, sc.channels, s->P, s->tree, st);
++    }
+   for (size_t i = 0; i < s->index_keys.size(); ++i)
+     compact_index(s->index_keys[i], m->states.index_width[i], s->P, s->tree, st);
+   compact_kv(s->tree_kv, s->n_tree_kv, s->tree_kv_bytes, s->P, s->tree, st);
+diff --git a/backends/cuda/runtime/runner.cpp b/backends/cuda/runtime/runner.cpp
+index b08e9d6..7111b6d 100644
+--- a/backends/cuda/runtime/runner.cpp
++++ b/backends/cuda/runtime/runner.cpp
+@@ -1711,7 +1711,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
+     if (!seqs[i]) return no_sequence("launch_batch");
+   if (n == 1) return launch(plans[0], seqs[0], gens[0]);
+   flyx_bmodel* m = seqs[0]->m;
+-  if (m->need.max_bank > 0 || m->dspark_block >= 0) {
++  if (m->need.max_bank > 0 || m->need.hc_streams > 0 || m->dspark_block >= 0) {
+     for (int i = 0; i < n; ++i)
+       if (const int r = launch(plans[i], seqs[i], gens[i]); r != 0) return r;
+     return 0;
+diff --git a/backends/cuda/runtime/state.cpp b/backends/cuda/runtime/state.cpp
+index 77d8680..a3aa343 100644
+--- a/backends/cuda/runtime/state.cpp
++++ b/backends/cuda/runtime/state.cpp
+@@ -25,10 +25,12 @@ RowNeeds row_needs(const flyx_bmodel* m) {
+   };
+   for (const Block& blk : m->blocks) {
+     if (const auto* p = std::get_if<PleBlock>(&blk)) {
+-      const int W=p->dims.streams*p->dims.hidden, Z=p->heads()*p->dims.row_width;
+-      n.ple_embed=std::max(n.ple_embed,Z); n.ple_input=std::max(n.ple_input,W+1);
+-      n.ple_heads=std::max(n.ple_heads,p->heads());
+-      n.proj=std::max(n.proj,W); n.act=std::max(n.act,W);
++      const int W = p->dims.streams * p->dims.hidden, Z = p->heads() * p->dims.row_width;
++      n.ple_embed = std::max(n.ple_embed, Z);
++      n.ple_input = std::max(n.ple_input, W + 1);
++      n.ple_heads = std::max(n.ple_heads, p->heads());
++      n.proj = std::max(n.proj, W);
++      n.act = std::max(n.act, W);
+       n.q8 |= p->key.q8_inputs() || p->value.q8_inputs();
+       ks({Z});
+     } else if (const auto* hc = std::get_if<HcBlock>(&blk)) {
+@@ -86,8 +88,8 @@ RowNeeds row_needs(const flyx_bmodel* m) {
+       if (r->res_push && r->loop_rank == 0) ++pass0_pushes;
+       ks({r->hidden, q_dim, 2 * r->hidden, r->loop_rank});
+     } else if (const auto* e = std::get_if<MoeBlock>(&blk)) {
+-      n.proj = std::max({n.proj, e->n_experts, 2*e->shared_inter});
+-      n.act = std::max(n.act,e->shared_inter);
++      n.proj = std::max({n.proj, e->n_experts, 2 * e->shared_inter});
++      n.act = std::max(n.act, e->shared_inter);
+       if (e->shared_inter) {
+         ks({e->shared_inter});
+         n.q8 |= e->shared_gu.q8_inputs() || e->shared_down.q8_inputs();
+@@ -176,9 +178,9 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
+   }
+   b->x = f(size_t(R) * H);
+   if (n.ple_heads) {
+-    b->ple_ids = static_cast<int*>(alloc(size_t(R)*n.ple_heads*sizeof(int)));
+-    b->ple_embed = f(size_t(R)*n.ple_embed);
+-    b->ple_input = f(size_t(R)*n.ple_input);
++    b->ple_ids = static_cast<int*>(alloc(size_t(R) * n.ple_heads * sizeof(int)));
++    b->ple_embed = f(size_t(R) * n.ple_embed);
++    b->ple_input = f(size_t(R) * n.ple_input);
+   }
+   if (n.index_proj) b->index_proj = f(size_t(R) * n.index_proj);
+   if (n.hc_streams) {
+@@ -928,16 +930,17 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
+        63) /
+       64 * 64;
+ 
+-  for (const auto& blk : m->blocks) if (const auto* p = std::get_if<PleBlock>(&blk); p && p->store) {
+-    if (s->ple_stages.empty()) s->ple_stages.resize(m->states.sconv.size());
+-    auto& slot = s->ple_stages.at(p->state);
+-    const size_t count = size_t(kPleStage)*p->heads();
+-    slot.ids = s->host_alloc<int>(count);
+-    slot.host = s->host_alloc<uint8_t>(count*p->stride);
+-    slot.device = s->alloc<uint8_t>(count*p->stride);
+-    for (int n=1;n<=kPleStage;++n)
+-      slot.calls[n] = {p->store.get(), slot.ids, slot.host, size_t(n)*p->heads(), &s->ple_failed};
+-  }
++  for (const auto& blk : m->blocks)
++    if (const auto* p = std::get_if<PleBlock>(&blk); p && p->store) {
++      if (s->ple_stages.empty()) s->ple_stages.resize(m->states.sconv.size());
++      auto& slot = s->ple_stages.at(p->state);
++      const size_t count = size_t(kPleStage) * p->heads();
++      slot.ids = s->host_alloc<int>(count);
++      slot.host = s->host_alloc<uint8_t>(count * p->stride);
++      slot.device = s->alloc<uint8_t>(count * p->stride);
++      for (int n = 1; n <= kPleStage; ++n)
++        slot.calls[n] = {p->store.get(), slot.ids, slot.host, size_t(n) * p->heads(), &s->ple_failed};
++    }
+   for (int width : m->states.index_width) s->index_keys.push_back(s->alloc<float>(size_t(s->cap) * width));
+   if (m->need.index_group) {
+     s->index_scores = s->alloc<float>(size_t(kIndexTile) * (s->cap / m->need.index_group + 1));
+diff --git a/core/exec/engine.cpp b/core/exec/engine.cpp
+index 2ddde41..b5765f3 100644
+--- a/core/exec/engine.cpp
++++ b/core/exec/engine.cpp
+@@ -684,6 +684,24 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
+     clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, key);
+   }
+ 
++  for (const char* key : {"ple", "ple_hot_mb"}) {
++    const auto value = interfaces::backend_opt_get(clean_backend_opts, key);
++    if (value.empty()) continue;
++    if (std::string_view(key) == "ple") {
++      if (!interfaces::parse_ple_placement(value, &opt_.ple_placement, err)) return false;
++    } else {
++      int mib = 0;
++      const char* end = value.data() + value.size();
++      const auto parsed = std::from_chars(value.data(), end, mib);
++      if (parsed.ec != std::errc{} || parsed.ptr != end || mib < 0) {
++        *err = "ple_hot_mb requires a nonnegative integer MiB count";
++        return false;
++      }
++      opt_.ple_hot_bytes = uint64_t(mib) << 20;
++    }
++    clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, key);
++  }
++
+   interfaces::ModelOptions mo;
+   mo.drafter = opt_.drafter;
+   mo.speculative = opt_.speculative;
+diff --git a/core/interfaces/options.h b/core/interfaces/options.h
+index 7e1266d..8cdb8e6 100644
+--- a/core/interfaces/options.h
++++ b/core/interfaces/options.h
+@@ -8,6 +8,8 @@
+ #include <string_view>
+ #include <utility>
+ 
++#include "flyx/backend_abi.h"
++
+ namespace flyx::interfaces {
+ 
+ enum class DrafterMode { kAuto, kMtp, kDFlash2, kDv, kDSpark, kDSpine, kDFlash, kEagle4, kAll, kNone };
+@@ -81,6 +83,21 @@ inline bool parse_kv_method(std::string_view value, KvMethodSpec* out, std::stri
+   return true;
+ }
+ 
++inline bool parse_ple_placement(std::string_view value, int* out, std::string* err) {
++  constexpr std::pair<std::string_view, int> modes[] = {{"auto", FLYX_PLE_AUTO},
++                                                        {"gpu", FLYX_PLE_GPU},
++                                                        {"host", FLYX_PLE_HOST},
++                                                        {"disk", FLYX_PLE_DISK},
++                                                        {"hybrid", FLYX_PLE_HYBRID}};
++  for (const auto& [name, mode] : modes)
++    if (value == name) {
++      *out = mode;
++      return true;
++    }
++  if (err) *err = "unknown PLE placement '" + std::string(value) + "' (auto, gpu, host, disk, or hybrid)";
++  return false;
++}
++
+ enum class VisionDeviceMode { kDisk, kHost, kGpu, kAuto };
+ 
+ inline bool parse_vision_device(std::string_view value, VisionDeviceMode* out, std::string* canonical,
+diff --git a/core/os/os_posix.cpp b/core/os/os_posix.cpp
+index 3397f40..dec9510 100644
+--- a/core/os/os_posix.cpp
++++ b/core/os/os_posix.cpp
+@@ -39,7 +39,7 @@ MappedFile::~MappedFile() {
+ }
+ 
+ bool MappedFile::open(const std::string& path, std::string* err) {
+-  fd_ = ::open(path.c_str(), O_RDONLY);
++  fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+   if (fd_ < 0) {
+     *err = path + ": " + strerror(errno);
+     return false;
+diff --git a/docs/models.md b/docs/models.md
+index 41a9e66..3788c14 100644
+--- a/docs/models.md
++++ b/docs/models.md
+@@ -8,9 +8,11 @@ Reference for supported model architectures (Qwen3.5 / Qwen3.8, Qwen3, Inkling-2
+ 
+ | Format | Supported Architectures | Supported Weight Types | Refused / Unsupported |
+ |---|---|---|---|
+-| **GGUF** (native, zero conversion) | `qwen35` (Qwen3.5 / Qwen3.8 hybrid GDN + gated attention, plus multimodal vision via `--mmproj` `qwen3vl_merger` `mmproj-*.gguf`), `qwen3` (dense), `inkling2_loop` (Inkling-2 looped ShortConv + RelAttn + sparse MoE) | `F32`, `F16`, `BF16`, `Q2_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`–`Q6_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, mixed quants, `MXFP4`, GGML `NVFP4`; a split file (`-00001-of-0000N.gguf`) with all its parts in one folder | Inkling-2 vision towers (`mmproj`), scaled RoPE, Llama GGUFs |
++| **GGUF** (native, zero conversion) | `qwen35` (Qwen3.5 / Qwen3.8 hybrid GDN + gated attention, plus multimodal vision via `--mmproj` `qwen3vl_merger` `mmproj-*.gguf`), `qwen3` (dense), `qwen4exp` (Qwen3.8-Flash-Coder and Flash-Next text decoder), `inkling2_loop` (Inkling-2 looped ShortConv + RelAttn + sparse MoE) | `F32`, `F16`, `BF16`, `Q2_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`–`Q6_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, mixed quants, `MXFP4`, GGML `NVFP4`; a split file (`-00001-of-0000N.gguf`) with all its parts in one folder | Inkling-2 vision towers (`mmproj`), scaled RoPE, Llama GGUFs |
+ | **`.flyx`** (via `python/convert`) | Qwen3.5 / Qwen3.8, Qwen3, Llama (e.g. MiniCPM5-1B) | `BF16`, NVIDIA ModelOpt `NVFP4` | Vision / MoE; a Llama GGUF |
+ 
++Qwen4Exp loads the Coder GGUF and the text trunk of the parent's split GGUF. Its hyper-connections mix four residual streams around the attention, GDN and expert layers. A zero compression ratio uses dense causal attention. Positive ratios rank complete groups and retain the trailing tokens. Parent files can contain a per-layer n-gram table. `--ple gpu|host|disk|hybrid|auto` selects its placement, and `--ple-hot-mb N` sets the hybrid cache budget. CUDA reads resident and staged rows with one packed-row decoder. Disk placement keeps the original GGUF shards available for positioned reads throughout the engine lifetime. Coder files omit the table. Both models support prompt lookup and supplied draft verification.
++
+ Inkling-2-Mini stores 24 layers. Running its 12-layer core three times gives 48 effective layer applications. It combines sliding-window and global relative attention, ShortConv and AttnRes with 128 experts, routing each token to eight. Its trained window is 1,048,576 tokens. The usable window depends on available VRAM and host RAM.
+ 
+ Key execution properties:
+diff --git a/docs/prior-art.md b/docs/prior-art.md
+index 451a1aa..343368c 100644
+--- a/docs/prior-art.md
++++ b/docs/prior-art.md
+@@ -55,6 +55,7 @@ Test-only data (not shipped in releases): Qwen3.5-4B, Qwen3-4B and MiniCPM5-1B c
+ - **Speculative Trees**: Miao et al. (*"SpecInfer"*, 2023), Cai et al. (*"Medusa"*, 2024, typical acceptance), Li et al. (*"EAGLE-2"*, 2024, best-first dynamic tree), Chen et al. (*"Sequoia"*, 2024, cost-budgeted trees), Nguyen et al. (*"Turning Up the Heat"*, 2024, min-p), and hybrid tree analyses (STree, TreeWY, Bole, LumoTree).
+ 
+ ### Kernels, Quantization, and Attention
++- **Qwen4Exp text architecture** uses the published hyper-connections, sparse attention indexer and per-layer n-gram embedding equations. The tiny checkpoint tests evaluate the independent Transformers eager implementation. [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) and [Transformers Qwen4Exp](https://github.com/huggingface/transformers/tree/v5.24.1/src/transformers/models/qwen4_exp).
+ - **GGUF & GGML Quants**: [GGUF specification](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md), `llama.cpp` metadata/tensor naming and K-quant/IQ block definitions (I. Kawrakow and ggml authors), packed block GEMMs (`mmvq`, `mmq`, `dp4a`, `get_int_from_table_16`), host-resident input embeddings, and `llama.cpp`'s precision floor (`fattn-mma-f16`, `fattn-vec`, split-bf16 chunked GDN `gated-delta-net-mma.cu`, FP4 prefill on Blackwell).
+ - **Stream-K & Parallel Reductions**: Osama et al. (*"Stream-K: Work-centric Parallel Decomposition for Dense Matrix Multiplication on the GPU"*, 2023) and CUDA `threadFenceReduction` counter-and-fence pattern (adapted with shape-fixed K partitions for bitwise invariance).
+ - **Small-Row Tensor-Core Block GEMMs**: `YASAKANI` (`yasakani-dev/yasakani`) for lane-ordered weight loads and warp-split K reductions without shared memory (adapted to GGML blocks with fixed 32-stream trees).
+diff --git a/python/flyx/__init__.py b/python/flyx/__init__.py
+index 41a42dc..4956fda 100644
+--- a/python/flyx/__init__.py
++++ b/python/flyx/__init__.py
+@@ -156,7 +156,7 @@ class Engine:
+                  chat_template: str | None = None, drafter_file: str | list[str] | None = None,
+                  mmproj_file: str | None = None, vision: bool = True,
+                  vision_device: str | None = None, vision_quant: str | None = None,
+-                 vision_max_tokens: int = 0):
++                 vision_max_tokens: int = 0, ple: str | None = None, ple_hot_mb: int | None = None):
+         """max_ctx: tokens, or "max": the model's own context, or the longest the GPU and host memory hold.
+         width: drafts per round (0: chosen each round by the speculation controller).
+         activations: None (as the file has it), "exact" (every format's own rounding everywhere) or "nvfp4"
+@@ -170,7 +170,17 @@ class Engine:
+         vision: False skips loading any vision encoder even if present.
+         vision_device: "disk" (default, 0 VRAM / 0 locked RAM), "host", "gpu", or "auto".
+         vision_quant: "q8" (default), "exact", or "nvfp4" for float vision linears.
+-        vision_max_tokens: per-image merged visual token cap (0 = auto)."""
++        vision_max_tokens: per-image merged visual token cap (0 = auto).
++        ple: placement of packed n-gram rows ("auto", "gpu", "host", "disk" or "hybrid").
++        ple_hot_mb: hybrid cache budget in MiB, including row directory overhead."""
++        if ple is not None:
++            if ple not in {"auto", "gpu", "host", "disk", "hybrid"}:
++                raise ValueError(f"unknown PLE placement {ple!r}")
++            backend_options = ",".join(filter(None, (backend_options, f"ple={ple}")))
++        if ple_hot_mb is not None:
++            if type(ple_hot_mb) is not int or not 0 <= ple_hot_mb <= 2**31 - 1:
++                raise ValueError("ple_hot_mb must be an integer in [0, 2**31 - 1]")
++            backend_options = ",".join(filter(None, (backend_options, f"ple_hot_mb={ple_hot_mb}")))
+         if isinstance(drafter_file, (list, tuple)):
+             drafter_file = "\n".join(os.path.expanduser(os.fspath(p)) for p in drafter_file)
+         elif drafter_file is not None:
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index f77a4a5..d428637 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -632,6 +632,11 @@ if(TARGET flyx-cuda)
+   add_test(NAME gguf_cuda_unfused COMMAND gguf_e2e_test ${ASSETS} cuda fusion=0)
+   add_test(NAME gguf_cuda_pdl COMMAND gguf_e2e_test ${ASSETS} cuda pdl=1)
+   add_test(NAME gguf_cuda_no_pdl COMMAND gguf_e2e_test ${ASSETS} cuda pdl=0)
++  add_test(NAME qwen4exp_cuda COMMAND qwen4exp_e2e_test ${qwen4exp_assets} cuda)
++  set_tests_properties(qwen4exp_cuda PROPERTIES FIXTURES_REQUIRED qwen4exp_models LABELS "gpu;golden")
++  add_test(NAME qwen4exp_cuda_unfused COMMAND qwen4exp_e2e_test ${qwen4exp_assets} cuda)
++  set_tests_properties(qwen4exp_cuda_unfused PROPERTIES FIXTURES_REQUIRED qwen4exp_models LABELS "gpu;golden"
++                        ENVIRONMENT "FLYX_BACKEND_OPTIONS=fusion=0")
+   flyx_add_golden_test(golden_cuda_qwen3_gguf ARGS cuda qwen3 ${ASSETS}/tiny_qwen3_gguf.gguf FIXTURES gguf_assets)
+   flyx_add_golden_test(golden_cuda_qwen3_gguf_lora ARGS cuda qwen3_lora ${ASSETS}/tiny_qwen3_gguf.gguf
+                        ${ASSETS}/peft_qwen3 FIXTURES gguf_assets)
+diff --git a/tests/backends/cuda/op_test_gdn.cu b/tests/backends/cuda/op_test_gdn.cu
+index fc71e76..5395e79 100644
+--- a/tests/backends/cuda/op_test_gdn.cu
++++ b/tests/backends/cuda/op_test_gdn.cu
+@@ -6,130 +6,171 @@
+ 
+ namespace flyx::optest {
+ 
+-template<class T>
++template <class T>
+ static T* upload_values(const T* values, size_t n) {
+-  T* result=dev<T>(n);
+-  CK(cudaMemcpy(result,values,n*sizeof(T),cudaMemcpyHostToDevice));
++  T* result = dev<T>(n);
++  CK(cudaMemcpy(result, values, n * sizeof(T), cudaMemcpyHostToDevice));
+   return result;
+ }
+ 
+ void test_sparse_index() {
+-  constexpr int R=13, D=32, G=4, Q=2;
+-  seed("sparse index",R,D);
+-  Vec packed=randv(R*(Q+1)*D), q(R*D,0), values=randv(R*D), expected(R*D);
++  constexpr int R = 13, D = 32, G = 4, Q = 2;
++  seed("sparse index", R, D);
++  Vec packed = randv(R * (Q + 1) * D), q(R * D, 0), values = randv(R * D), expected(R * D);
+   round_f16(values);
+-  auto* ones=up(Vec(D,1));
+-  SparseIndex ix{D,Q,G,2,0,10000.0,{},ones,ones,1e-6f,0.f};
+-  KvRef kv{}; kv.k=up_f16(q); kv.v=up_f16(values);
+-  float* out=dev<float>(R*D), *raw=dev<float>(R*(D+3));
+-  auto* p=params(0);
+-  indexed_attention(ix,up(packed),raw,dev<float>(kIndexTile*5),5,dev<int>(kIndexTile*2),
+-                    up(q),kv,1,1,D,nullptr,0,out,R,p,nullptr,0);
+-  for (int r=0;r<R;++r) {
+-    const int groups=(r+1)/G;
+-    Vec nq(Q*D), pooled(D), scores(groups), weights(D,1);
+-    for (int h=0;h<Q;++h)
+-      ops::rmsnorm(&packed[(r*(Q+1)+h)*D],weights.data(),D,1e-6,0,nq.data()+h*D);
+-    for(int g=0;g<groups;++g) {
+-      std::fill(pooled.begin(),pooled.end(),0);
+-      for(int j=0;j<G;++j) for(int d=0;d<D;++d) pooled[d]+=packed[((g*G+j)*(Q+1)+Q)*D+d]/G;
+-      ops::rmsnorm(pooled.data(),weights.data(),D,1e-6,0,pooled.data());
+-      scores[g]=ops::qsa_score(nq.data(),pooled.data(),Q,D);
++  auto* ones = up(Vec(D, 1));
++  SparseIndex ix{D, Q, G, 2, 0, 10000.0, {}, ones, ones, 1e-6f, 0.f};
++  KvRef kv{};
++  kv.k = up_f16(q);
++  kv.v = up_f16(values);
++  float *out = dev<float>(R * D), *raw = dev<float>(R * (D + 3));
++  auto* p = params(0);
++  indexed_attention(ix, up(packed), raw, dev<float>(kIndexTile * 5), 5, dev<int>(kIndexTile * 2), up(q), kv, 1, 1, D,
++                    nullptr, 0, out, R, p, nullptr, 0);
++  for (int r = 0; r < R; ++r) {
++    const int groups = (r + 1) / G;
++    Vec nq(Q * D), pooled(D), scores(groups), weights(D, 1);
++    for (int h = 0; h < Q; ++h)
++      ops::rmsnorm(&packed[(r * (Q + 1) + h) * D], weights.data(), D, 1e-6, 0, nq.data() + h * D);
++    for (int g = 0; g < groups; ++g) {
++      std::fill(pooled.begin(), pooled.end(), 0);
++      for (int j = 0; j < G; ++j)
++        for (int d = 0; d < D; ++d) pooled[d] += packed[((g * G + j) * (Q + 1) + Q) * D + d] / G;
++      ops::rmsnorm(pooled.data(), weights.data(), D, 1e-6, 0, pooled.data());
++      scores[g] = ops::qsa_score(nq.data(), pooled.data(), Q, D);
+     }
+-    const auto pos=ops::qsa_positions(scores,r+1,G,2*G);
+-    for(int t:pos) for(int d=0;d<D;++d) expected[r*D+d]+=values[t*D+d]/pos.size();
++    const auto pos = ops::qsa_positions(scores, r + 1, G, 2 * G);
++    for (int t : pos)
++      for (int d = 0; d < D; ++d) expected[r * D + d] += values[t * D + d] / pos.size();
+   }
+-  expect("sparse selected values",down(out,R*D),expected,2e-6);
+-  TreeRows tree{}; tree.n=4; tree.n_taken=2; tree.taken[1]=2; tree.taken[2]=3;
+-  const auto before=down(raw,R*(D+3));
+-  compact_index(raw,D+3,p,upload_values(&tree,1),0);
+-  const auto after=down(raw,R*(D+3));
+-  for(int r=0;r<3;++r) for(int d=0;d<D;++d)
+-    if (before[tree.taken[r]*(D+3)+d]!=after[r*(D+3)+d]) {++g_fail; return;}
++  expect("sparse selected values", down(out, R * D), expected, 2e-6);
++  TreeRows tree{};
++  tree.n = 4;
++  tree.n_taken = 2;
++  tree.taken[1] = 2;
++  tree.taken[2] = 3;
++  const auto before = down(raw, R * (D + 3));
++  compact_index(raw, D + 3, p, upload_values(&tree, 1), 0);
++  const auto after = down(raw, R * (D + 3));
++  for (int r = 0; r < 3; ++r)
++    for (int d = 0; d < D; ++d)
++      if (before[tree.taken[r] * (D + 3) + d] != after[r * (D + 3) + d]) {
++        ++g_fail;
++        return;
++      }
+ }
+ 
+ void test_ple() {
+-  constexpr int R=13,H=32,C=2,W=H*C,S=W+1,N=3;
+-  uint64_t m[]{3,5,7},of[]{0,23},mod[]{23,29};
+-  const int ids[R]={42,43,44,2,1,6,15,13,9,4,7,8,42};
+-  seed("PLE",R,H,C);
+-  flyx_ple_block b{}; b.hidden=H; b.streams=C; b.ngram=N; b.heads_per_order=1;
+-  b.row_width=H;b.eos=9;b.taps=4;b.dilation=3;
+-  b.multipliers=upload_values(m,N);b.moduli=upload_values(mod,2);b.offsets=upload_values(of,2);
+-  PleWindow w{dev<float>(FLYX_ROUND_SLOTS*9*S),dev<float>(kGdnReplaySlots*R*S),9*S,R*S};
+-  auto* tokens=upload_values(ids,R); auto* keys=dev<int>(R*2); auto* p=params(0);
+-  ple_hash(b,w,tokens,keys,R,p,nullptr,0);
+-  int hits[R*2];CK(cudaMemcpy(hits,keys,sizeof hits,cudaMemcpyDeviceToHost));
+-  b.multipliers=m;b.moduli=mod;b.offsets=of;
+-  Vec embed=randv(52*H), gather(R*2*H);
+-  for(int r=0;r<R;++r) {
+-    int prior[2]={r ? ids[r-1] : 9,r>1 ? ids[r-2] : 9}, want[2];
+-    ops::ple_indices(ids[r],prior,std::min(r,2),b,want);
+-    for(int j=0;j<2;++j) {
+-      if(want[j]!=hits[2*r+j]) ++g_fail;
+-      std::copy_n(embed.data()+want[j]*H,H,gather.data()+(2*r+j)*H);
++  constexpr int R = 13, H = 32, C = 2, W = H * C, S = W + 1, N = 3;
++  uint64_t m[]{3, 5, 7}, of[]{0, 23}, mod[]{23, 29};
++  const int ids[R] = {42, 43, 44, 2, 1, 6, 15, 13, 9, 4, 7, 8, 42};
++  seed("PLE", R, H, C);
++  flyx_ple_block b{};
++  b.hidden = H;
++  b.streams = C;
++  b.ngram = N;
++  b.heads_per_order = 1;
++  b.row_width = H;
++  b.eos = 9;
++  b.taps = 4;
++  b.dilation = 3;
++  b.multipliers = upload_values(m, N);
++  b.moduli = upload_values(mod, 2);
++  b.offsets = upload_values(of, 2);
++  PleWindow w{dev<float>(FLYX_ROUND_SLOTS * 9 * S), dev<float>(kGdnReplaySlots * R * S), 9 * S, R * S};
++  auto* tokens = upload_values(ids, R);
++  auto* keys = dev<int>(R * 2);
++  auto* p = params(0);
++  ple_hash(b, w, tokens, keys, R, p, nullptr, 0);
++  int hits[R * 2];
++  CK(cudaMemcpy(hits, keys, sizeof hits, cudaMemcpyDeviceToHost));
++  b.multipliers = m;
++  b.moduli = mod;
++  b.offsets = of;
++  Vec embed = randv(52 * H), gather(R * 2 * H);
++  for (int r = 0; r < R; ++r) {
++    int prior[2] = {r ? ids[r - 1] : 9, r > 1 ? ids[r - 2] : 9}, want[2];
++    ops::ple_indices(ids[r], prior, std::min(r, 2), b, want);
++    for (int j = 0; j < 2; ++j) {
++      if (want[j] != hits[2 * r + j]) ++g_fail;
++      std::copy_n(embed.data() + want[j] * H, H, gather.data() + (2 * r + j) * H);
+     }
+   }
+-  auto* emb=dev<float>(gather.size());
+-  ple_decode(reinterpret_cast<uint8_t*>(up(embed)),H*sizeof(float),FLYX_DT_F32,H,keys,R*2,emb,0);
+-  expect("packed PLE gather",down(emb,gather.size()),gather,1e-7);
+-  Vec k=randv(R*W),q=randv(R*W),v=randv(R*H),branch(R*W),u=randv(R*S),cw=randv(W*4),wide(R*W);
+-  auto* y=dev<float>(R*W);
+-  ple_gates(up(k),up(q),up(v),H,C,R,y,0);
+-  for(int r=0;r<R;++r) for(int c=0;c<C;++c) {
+-    const int at=(r*C+c)*H;
+-    const double gate=ops::ple_gate(k.data()+at,q.data()+at,H);
+-    for(int j=0;j<H;++j) branch[at+j]=v[r*H+j]*gate;
+-  }
+-  expect("PLE gate",down(y,branch.size()),branch,2e-6);
+-  auto* output=dev<float>(wide.size());
+-  ple_convolve(b,w,up(cw),y,up(u),output,tokens,R,p,nullptr,true,-1,-1,-1,0);
+-  for(int r=0;r<R;++r) for(int d=0;d<W;++d) {
+-    double a=0;
+-    for(int j=0;j<4;++j) if(r>=9-3*j) a+=cw[4*d+j]*u[(r-9+3*j)*S+d];
+-    wide[r*W+d]=branch[r*W+d]+ops::silu(a);
+-  }
+-  expect("PLE convolution",down(output,wide.size()),wide,3e-6);
+-  TreeRows tree{};tree.n=4;tree.n_taken=2;tree.taken[1]=2;tree.taken[2]=3;
+-  ple_compact(w,S,p,upload_values(&tree,1),0);
+-  const auto compacted=down(w.replay,3*S);
+-  for(int r=0;r<3;++r) for(int d=0;d<W;++d)
+-    if(float(u[tree.taken[r]*S+d])!=compacted[r*S+d]) {++g_fail; return;}
++  auto* emb = dev<float>(gather.size());
++  ple_decode(reinterpret_cast<uint8_t*>(up(embed)), H * sizeof(float), FLYX_DT_F32, H, keys, R * 2, emb, 0);
++  expect("packed PLE gather", down(emb, gather.size()), gather, 1e-7);
++  Vec k = randv(R * W), q = randv(R * W), v = randv(R * H), branch(R * W), u = randv(R * S), cw = randv(W * 4),
++      wide(R * W);
++  auto* y = dev<float>(R * W);
++  ple_gates(up(k), up(q), up(v), H, C, R, y, 0);
++  for (int r = 0; r < R; ++r)
++    for (int c = 0; c < C; ++c) {
++      const int at = (r * C + c) * H;
++      const double gate = ops::ple_gate(k.data() + at, q.data() + at, H);
++      for (int j = 0; j < H; ++j) branch[at + j] = v[r * H + j] * gate;
++    }
++  expect("PLE gate", down(y, branch.size()), branch, 2e-6);
++  auto* output = dev<float>(wide.size());
++  ple_convolve(b, w, up(cw), y, up(u), output, tokens, R, p, nullptr, true, -1, -1, -1, 0);
++  for (int r = 0; r < R; ++r)
++    for (int d = 0; d < W; ++d) {
++      double a = 0;
++      for (int j = 0; j < 4; ++j)
++        if (r >= 9 - 3 * j) a += cw[4 * d + j] * u[(r - 9 + 3 * j) * S + d];
++      wide[r * W + d] = branch[r * W + d] + ops::silu(a);
++    }
++  expect("PLE convolution", down(output, wide.size()), wide, 3e-6);
++  TreeRows tree{};
++  tree.n = 4;
++  tree.n_taken = 2;
++  tree.taken[1] = 2;
++  tree.taken[2] = 3;
++  ple_compact(w, S, p, upload_values(&tree, 1), 0);
++  const auto compacted = down(w.replay, 3 * S);
++  for (int r = 0; r < 3; ++r)
++    for (int d = 0; d < W; ++d)
++      if (float(u[tree.taken[r] * S + d]) != compacted[r * S + d]) {
++        ++g_fail;
++        return;
++      }
+ }
+ 
+ void test_hc() {
+   constexpr int R = 3, C = 4, H = 32;
+-  seed("hyper connection",R,C,H);
+-  Vec x = randv(R*H), u = randv(R*C*H), a = randv(R*C*H), j = randv(R*C), router = randv(H);
++  seed("hyper connection", R, C, H);
++  Vec x = randv(R * H), u = randv(R * C * H), a = randv(R * C * H), j = randv(R * C), router = randv(H);
+   auto* dx = up(x);
+   auto* dw = dev<float>(u.size());
+   auto* du = up(u);
+   auto* da = up(a);
+   auto* dj = up(j);
+-  Vec wide(u.size()), mixed(x.size(),0);
+-  for (int r = 0; r < R; ++r) for (int c = 0; c < C; ++c) for (int i = 0; i < H; ++i) {
+-    const size_t k = (r*C+c)*H+i;
+-    wide[k] = x[r*H+i];
+-    mixed[r*H+i] += u[k]*ops::sigmoid(a[k])/C;
+-  }
+-  hc_rows(FLYX_HC_EXPAND,dx,dw,nullptr,nullptr,nullptr,R,C,H,0);
+-  expect("expand",down(dw,wide.size()),wide,1e-7);
+-  hc_rows(FLYX_HC_MIX,dx,dw,du,dj,da,R,C,H,0);
+-  expect("mix",down(dx,x.size()),mixed,1e-6);
+-  hc_rows(FLYX_HC_SCATTER,dx,dw,nullptr,dj,nullptr,R,C,H,0);
+-  for (int r = 0; r < R; ++r) for (int c = 0; c < C; ++c) for (int i = 0; i < H; ++i)
+-    wide[(r*C+c)*H+i] += 2*ops::sigmoid(j[r*C+c]/C)*mixed[r*H+i];
+-  expect("scatter",down(dw,wide.size()),wide,1e-6);
+-  hc_down_silu(du,u.size(),C,0);
+-  for (auto& v : u) v = ops::silu(v/C);
+-  expect("scaled SiLU",down(du,u.size()),u,1e-6);
+-  shared_expert_add(dx,up(x),up(router),da,R,H,0);
++  Vec wide(u.size()), mixed(x.size(), 0);
++  for (int r = 0; r < R; ++r)
++    for (int c = 0; c < C; ++c)
++      for (int i = 0; i < H; ++i) {
++        const size_t k = (r * C + c) * H + i;
++        wide[k] = x[r * H + i];
++        mixed[r * H + i] += u[k] * ops::sigmoid(a[k]) / C;
++      }
++  hc_rows(FLYX_HC_EXPAND, dx, dw, nullptr, nullptr, nullptr, R, C, H, 0);
++  expect("expand", down(dw, wide.size()), wide, 1e-7);
++  hc_rows(FLYX_HC_MIX, dx, dw, du, dj, da, R, C, H, 0);
++  expect("mix", down(dx, x.size()), mixed, 1e-6);
++  hc_rows(FLYX_HC_SCATTER, dx, dw, nullptr, dj, nullptr, R, C, H, 0);
++  for (int r = 0; r < R; ++r)
++    for (int c = 0; c < C; ++c)
++      for (int i = 0; i < H; ++i) wide[(r * C + c) * H + i] += 2 * ops::sigmoid(j[r * C + c] / C) * mixed[r * H + i];
++  expect("scatter", down(dw, wide.size()), wide, 1e-6);
++  hc_down_silu(du, u.size(), C, 0);
++  for (auto& v : u) v = ops::silu(v / C);
++  expect("scaled SiLU", down(du, u.size()), u, 1e-6);
++  shared_expert_add(dx, up(x), up(router), da, R, H, 0);
+   for (int r = 0; r < R; ++r) {
+     double v = 0;
+-    for (int i=0;i<H;++i) v += x[r*H+i]*router[i];
+-    for (int i=0;i<H;++i) mixed[r*H+i] += ops::sigmoid(v)*a[r*H+i];
++    for (int i = 0; i < H; ++i) v += x[r * H + i] * router[i];
++    for (int i = 0; i < H; ++i) mixed[r * H + i] += ops::sigmoid(v) * a[r * H + i];
+   }
+-  expect("shared expert gate", down(dx,mixed.size()),mixed,1e-6);
++  expect("shared expert gate", down(dx, mixed.size()), mixed, 1e-6);
+ }
+ 
+ void test_gdn(const GdnDims d, const int rows, const double tol) {
+diff --git a/tests/e2e/make_qwen4exp.py b/tests/e2e/make_qwen4exp.py
+index aa1ca23..b6e49aa 100644
+--- a/tests/e2e/make_qwen4exp.py
++++ b/tests/e2e/make_qwen4exp.py
+@@ -13,7 +13,7 @@ from transformers import Qwen4ExpForCausalLM, Qwen4ExpTextConfig
+ 
+ def write_fixture(out, ple):
+     torch.manual_seed(31415)
+-    H, C, D, I, R = 32, 4, 16, 32, 8
++    H, C, D, I, R = 64, 4, 32, 64, 16
+     tokens = sorted(ByteLevel.alphabet()) + ["aa", "<|im_end|>", "<|endoftext|>"]
+     eos = len(tokens) - 1
+     cfg = Qwen4ExpTextConfig(
+@@ -41,7 +41,7 @@ def write_fixture(out, ple):
+             rope_type="default",
+             rope_theta=10000.0,
+             partial_rotary_factor=0.5,
+-            mrope_section=[2, 1, 1],
++            mrope_section=[3, 3, 2],
+             mrope_interleaved=True,
+         ),
+         ple_layer_ids=[1] if ple else [],
+@@ -65,6 +65,11 @@ def write_fixture(out, ple):
+             elif name.endswith("norm.weight") and ".linear_attn." not in name:
+                 v.normal_(0.0, 0.13)
+             v.copy_(v.bfloat16().float())
++        # ReLU makes exact zero-score ties common for two random query heads. Opposite
++        # heads give distinct absolute scores for the cross-platform Transformers oracle.
++        # The dedicated selection test exercises the engine's chronological tie policy.
++        index_qk = model.model.layers[1].self_attn.indexer.index_qk_proj.weight
++        index_qk[D : 2 * D].copy_(-index_qk[:D])
+     stem = "qwen4exp_parent" if ple else "qwen4exp_coder"
+     w = gguf.GGUFWriter(out / (stem + ".gguf"), "qwen4exp")
+     w.add_string("tokenizer.ggml.model", "gpt2")
+@@ -97,7 +102,7 @@ def write_fixture(out, ple):
+         "attention.head_count_kv": 1,
+         "attention.key_length": D,
+         "attention.value_length": D,
+-        "rope.dimension_count": 8,
++        "rope.dimension_count": D // 2,
+         "attention.indexer.head_count": 2,
+         "attention.indexer.key_length": D,
+         "attention.indexer.top_k": 8,
+@@ -109,7 +114,7 @@ def write_fixture(out, ple):
+         integer(k, v)
+     w.add_float32("qwen4exp.rope.freq_base", 10000.0)
+     array("attention.compress_ratios", [0, 4 if ple else 0])
+-    array("rope.dimension_sections", [2, 1, 1, 0])
++    array("rope.dimension_sections", [3, 3, 2, 0])
+ 
+     def tensor(name, v):
+         w.add_tensor(name, v.detach().float().contiguous().numpy())
+diff --git a/tests/e2e/qwen4exp_test.cpp b/tests/e2e/qwen4exp_test.cpp
+index aad11a1..8c0ece3 100644
+--- a/tests/e2e/qwen4exp_test.cpp
++++ b/tests/e2e/qwen4exp_test.cpp
+@@ -15,7 +15,83 @@ namespace {
+ void require(bool ok, const std::string& message) {
+   if (!ok) throw std::runtime_error(message);
+ }
+-void fixture(const std::string& stem, bool parent) {
++void check_rounds(Engine& engine, const std::vector<int32_t>& prompt, bool sampled) {
++  const auto* api = engine.api();
++  const int at = int(prompt.size());
++  std::string error;
++  Session plain(&engine), spec(&engine), loaded(&engine);
++  for (auto* s : {&plain, &spec, &loaded}) require(s->init(&error), error);
++  flyx_gen_params g{};
++  g.temperature = sampled ? .8f : 0.f;
++  g.top_p = 1;
++  g.seed = 1123;
++  auto read = [&](Session& s) {
++    flyx_round_result r{};
++    require(api->read(s.seq(), &r) == 0, api->last_error());
++    return r;
++  };
++  auto round = [&](Session& s, flyx_plan* plan, const flyx_gen_params& gen) {
++    require(api->launch(plan, s.seq(), &gen) == 0, api->last_error());
++    return read(s);
++  };
++  auto plain_plan = engine.round_plan(0);
++  std::vector<int> want;
++  int anchor = -1;
++  for (auto* s : {&plain, &spec}) {
++    require(api->prefill(engine.prefill_plan(), s->seq(), prompt.data(), at, &g) == 0, api->last_error());
++    auto r = read(*s);
++    require(r.n_tokens == 1, "prefill returns an anchor");
++    if (anchor >= 0) require(r.tokens[0] == anchor, "same prefix anchor");
++    anchor = r.tokens[0];
++  }
++  require(api->checkpoint(spec.seq(), 0) == at, "checkpoint position");
++  uint64_t bytes = 0;
++  require(api->snapshot_bytes(spec.seq(), 0, 0, &bytes) == 0, api->last_error());
++  std::vector<uint8_t> storage(static_cast<size_t>(bytes));
++  void* data = storage.data();
++  flyx_host_pieces pieces{&data, 1, 0, std::max<uint64_t>(4096, bytes)};
++  require(api->snapshot_save(spec.seq(), 0, 0, &pieces, bytes) == at, api->last_error());
++  require(api->snapshot_load(loaded.seq(), &pieces, bytes, anchor) == at, api->last_error());
++  for (int j = 0; j < 14; ++j) want.push_back(round(plain, plain_plan, g).tokens[0]);
++  for (int j = 0; j < 3; ++j)
++    require(round(loaded, plain_plan, g).tokens[0] == want[j], "snapshot preserves sampled anchor");
++  auto plan_for = [&](bool tree) {
++    const auto& widths = tree ? engine.tree_widths() : engine.lookup_widths();
++    auto it = std::find_if(widths.begin(), widths.end(), [](int n) { return n >= 3 && n <= 15; });
++    require(it != widths.end(), "missing given-draft verification plan");
++    const size_t i = size_t(it - widths.begin());
++    return std::make_pair(*it, tree ? engine.tree_plan(i) : engine.lookup_plan(i));
++  };
++  for (bool tree : {false, true}) {
++    const auto [width, plan] = plan_for(tree);
++    for (bool reject : {false, true}) {
++      require(api->restore(spec.seq(), 0, anchor) == at, "restore prefix");
++      std::vector<int32_t> drafts(width, (want[0] + 1) % engine.model().desc().vocab), parents(width, -1);
++      if (!reject) {
++        const int first = tree ? 1 : 0;
++        drafts[first] = want[0];
++        drafts[first + 1] = want[1];
++        parents[first + 1] = first;
++        if (!tree && width >= 3) drafts[2] = (want[2] + 1) % engine.model().desc().vocab;
++      }
++      auto oracle = g;
++      oracle.drafts = drafts.data();
++      oracle.n_drafts = width;
++      oracle.drafts_at = at + 1;
++      oracle.parents = tree ? parents.data() : nullptr;
++      auto r = round(spec, plan, oracle);
++      require(r.n_accepted == (reject ? 0 : 2), "accepted path length");
++      require(r.n_tokens == r.n_accepted + 1 && std::equal(r.tokens, r.tokens + r.n_tokens, want.begin()),
++              "verified path agrees with plain");
++      const int n = r.n_tokens;
++      require(round(spec, plain_plan, g).tokens[0] == want[n], "post-commit continuation");
++      require(api->rewind(spec.seq(), at + 1, want[0]) == 1, "rewind inside verified round");
++      require(round(spec, plain_plan, g).tokens[0] == want[1], "rewound continuation");
++    }
++  }
++}
++
++void fixture(const std::string& stem, bool parent, const std::string& backend) {
+   const auto golden = nlohmann::json::parse(std::ifstream(stem + ".json"));
+   const auto prompt = golden.at("prompt").get<std::vector<int32_t>>();
+   const auto wanted = golden.at("logits").get<std::vector<std::vector<float>>>();
+@@ -23,7 +99,7 @@ void fixture(const std::string& stem, bool parent) {
+   for (int tier : {FLYX_PLE_GPU, FLYX_PLE_HOST, FLYX_PLE_DISK, FLYX_PLE_HYBRID}) {
+     if (!parent && tier != FLYX_PLE_GPU) continue;
+     EngineOptions opt;
+-    opt.backend = "cpu_ref";
++    opt.backend = backend;
+     opt.prefill_chunk = 32;
+     opt.max_ctx = 128;
+     opt.ple_placement = tier;
+@@ -31,6 +107,8 @@ void fixture(const std::string& stem, bool parent) {
+     Engine engine;
+     std::string err;
+     require(engine.load(stem + ".gguf", opt, &err), err);
++    check_rounds(engine, prompt, false);
++    check_rounds(engine, prompt, true);
+     const auto* api = engine.api();
+     std::vector<float> trace;
+     double maximum = 0;
+@@ -49,13 +127,14 @@ void fixture(const std::string& stem, bool parent) {
+         for (size_t j = 0; j < logits.size(); ++j) maximum = std::max(maximum, std::abs(double(logits[j]) - ref[j]));
+         if (chunk == 1)
+           trace.insert(trace.end(), logits.begin(), logits.end());
+-        else
++        else if (backend == "cpu_ref")
+           check(std::equal(logits.begin(), logits.end(), trace.begin() + size_t(i + n - 1) * logits.size()),
+                 "chunk and step logits match exactly");
+       }
+     }
+     std::printf("%s tier %d max absolute logits error %.8g\n", stem.c_str(), tier, maximum);
+-    check(maximum < 0.0002, "eager Transformers logits");
++    // CUDA stores attention K/V in binary16 and wide prefill GEMMs round their inputs.
++    check(maximum < (backend == "cpu_ref" ? 0.0002 : 0.04), "eager Transformers logits");
+     if (baseline.empty())
+       baseline = trace;
+     else
+@@ -64,10 +143,11 @@ void fixture(const std::string& stem, bool parent) {
+ }
+ }  // namespace
+ int main(int argc, char** argv) {
+-  if (argc != 2) return 2;
++  if (argc != 2 && argc != 3) return 2;
++  const std::string backend = argc == 3 ? argv[2] : "cpu_ref";
+   try {
+-    fixture(std::string(argv[1]) + "/qwen4exp_coder", false);
+-    fixture(std::string(argv[1]) + "/qwen4exp_parent", true);
++    fixture(std::string(argv[1]) + "/qwen4exp_coder", false, backend);
++    fixture(std::string(argv[1]) + "/qwen4exp_parent", true, backend);
+   } catch (const std::exception& ex) {
+     std::fprintf(stderr, "%s\n", ex.what());
+     return 1;
