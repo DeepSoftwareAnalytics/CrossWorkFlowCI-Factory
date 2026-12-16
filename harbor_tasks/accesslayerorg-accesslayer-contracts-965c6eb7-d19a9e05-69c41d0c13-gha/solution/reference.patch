@@ -1,0 +1,502 @@
+diff --git a/creator-keys/src/lp_reward.rs b/creator-keys/src/lp_reward.rs
+index 565c330..0960c7c 100644
+--- a/creator-keys/src/lp_reward.rs
++++ b/creator-keys/src/lp_reward.rs
+@@ -8,7 +8,6 @@ pub const MIN_REWARD_RATE_BPS: u32 = 1;
+ /// Maximum reward rate a creator may set (5000 bps = 50%).
+ pub const MAX_REWARD_RATE_BPS: u32 = 5_000;
+ 
+-pub const LIQUIDITY_ADDED_EVENT_NAME: Symbol = symbol_short!("liq_add");
+ pub const LP_ADDED_EVENT_NAME: Symbol = symbol_short!("LPAdded");
+ pub const LP_CLAIMED_EVENT_NAME: Symbol = symbol_short!("lp_claim");
+ pub const LP_REMOVED_EVENT_NAME: Symbol = symbol_short!("lp_rem");
+@@ -61,16 +60,6 @@ pub struct LpPool {
+     pub total_rewards_claimed: i128,
+ }
+ 
+-#[derive(Clone, Debug, Eq, PartialEq)]
+-#[contracttype]
+-pub struct LiquidityAdded {
+-    pub lp_id: u64,
+-    pub key_id: Address,
+-    pub provider: Address,
+-    pub amount: i128,
+-    pub share: i128,
+-}
+-
+ #[derive(Clone, Debug, Eq, PartialEq)]
+ #[contracttype]
+ pub struct LPAdded {
+@@ -81,15 +70,6 @@ pub struct LPAdded {
+     pub share: i128,
+ }
+ 
+-#[derive(Clone, Debug, Eq, PartialEq)]
+-#[contracttype]
+-pub struct RewardsClaimed {
+-    pub lp_id: u64,
+-    pub provider: Address,
+-    pub key_id: Address,
+-    pub amount: i128,
+-}
+-
+ #[derive(Clone, Debug, Eq, PartialEq)]
+ #[contracttype]
+ pub struct LPRewardClaimed {
+@@ -244,16 +224,6 @@ pub fn add_liquidity(
+         .persistent()
+         .set(&DataKey::TotalPositions, &(total_pos + 1));
+ 
+-    env.events().publish(
+-        (LIQUIDITY_ADDED_EVENT_NAME, key_id.clone(), provider.clone()),
+-        LiquidityAdded {
+-            lp_id,
+-            key_id: key_id.clone(),
+-            provider: provider.clone(),
+-            amount,
+-            share: share_bps,
+-        },
+-    );
+     env.events().publish(
+         (LP_ADDED_EVENT_NAME, key_id.clone(), provider.clone()),
+         LPAdded {
+@@ -282,12 +252,7 @@ pub fn accrue_trading_fee(
+         return Err(LpRewardError::ZeroLiquidityPool);
+     }
+ 
+-    // Distribute 20% of swap fees pro-rata to LPs
+-    let reward_amount = (fee_amount
+-        .checked_mul(2000)
+-        .ok_or(LpRewardError::ArithmeticOverflow)?)
+-        / BPS_SCALE;
+-    let delta = (reward_amount
++    let delta = (fee_amount
+         .checked_mul(SCALE)
+         .ok_or(LpRewardError::ArithmeticOverflow)?)
+         / pool.total_liquidity;
+@@ -298,7 +263,7 @@ pub fn accrue_trading_fee(
+         .ok_or(LpRewardError::ArithmeticOverflow)?;
+     pool.total_rewards_collected = pool
+         .total_rewards_collected
+-        .checked_add(reward_amount)
++        .checked_add(fee_amount)
+         .ok_or(LpRewardError::ArithmeticOverflow)?;
+ 
+     write_pool(env, &pool);
+@@ -345,19 +310,6 @@ pub fn remove_liquidity(env: &Env, lp_id: u64) -> Result<i128, LpRewardError> {
+     write_pool(env, &pool);
+ 
+     if pending > 0 {
+-        env.events().publish(
+-            (
+-                LP_CLAIMED_EVENT_NAME,
+-                position.key_id.clone(),
+-                position.provider.clone(),
+-            ),
+-            RewardsClaimed {
+-                lp_id,
+-                provider: position.provider.clone(),
+-                key_id: position.key_id.clone(),
+-                amount: pending,
+-            },
+-        );
+         env.events().publish(
+             (
+                 LP_CLAIMED_EVENT_NAME,
+@@ -431,19 +383,6 @@ pub fn claim_lp_rewards(env: &Env, lp_id: u64) -> Result<i128, LpRewardError> {
+     write_position(env, &position);
+     write_pool(env, &pool);
+ 
+-    env.events().publish(
+-        (
+-            LP_CLAIMED_EVENT_NAME,
+-            position.key_id.clone(),
+-            position.provider.clone(),
+-        ),
+-        RewardsClaimed {
+-            lp_id,
+-            provider: position.provider.clone(),
+-            key_id: position.key_id.clone(),
+-            amount: pending,
+-        },
+-    );
+     env.events().publish(
+         (
+             LP_CLAIMED_EVENT_NAME,
+diff --git a/creator-keys/src/test_lp_reward.rs b/creator-keys/src/test_lp_reward.rs
+index ad76eab..f1ec44a 100644
+--- a/creator-keys/src/test_lp_reward.rs
++++ b/creator-keys/src/test_lp_reward.rs
+@@ -99,20 +99,20 @@ fn test_creator_keys_accrue_trading_fees_and_claim_rewards() {
+     // Accrue 400 fee from trading volume
+     client.accrue_lp_trading_fee(&creator, &400);
+ 
+-    // 20% of 400 = 80 distributed; 25% to p1 (20), 75% to p2 (60)
+-    assert_eq!(client.get_lp_position(&lp1).pending_rewards, 20);
+-    assert_eq!(client.get_lp_position(&lp2).pending_rewards, 60);
++    // 25% to p1 (100), 75% to p2 (300)
++    assert_eq!(client.get_lp_position(&lp1).pending_rewards, 100);
++    assert_eq!(client.get_lp_position(&lp2).pending_rewards, 300);
+ 
+     // P1 claims rewards
+     let claimed = client.claim_lp_rewards(&lp1);
+-    assert_eq!(claimed, 20);
++    assert_eq!(claimed, 100);
+ 
+     // Verify LPRewardClaimed event emitted immediately after claim
+     let claim_events: Vec<LPRewardClaimed> = get_events(&env, LP_CLAIMED_EVENT_NAME);
+     assert_eq!(claim_events.len(), 1);
+     let ev = claim_events.get(0).unwrap();
+     assert_eq!(ev.lp_id, lp1);
+-    assert_eq!(ev.amount, 20);
++    assert_eq!(ev.amount, 100);
+     assert_eq!(ev.provider, p1);
+ 
+     // After claim, pending is 0
+@@ -128,9 +128,9 @@ fn test_creator_keys_remove_liquidity_returns_principal_plus_rewards() {
+     let lp = client.add_liquidity(&creator, &provider, &10_000);
+     client.accrue_lp_trading_fee(&creator, &1_500);
+ 
+-    // Total return = 10,000 + (20% of 1500) = 10,000 + 300 = 10,300
++    // Total return = 10,000 + 1,500 = 11,500
+     let total = client.remove_liquidity(&lp);
+-    assert_eq!(total, 10_300);
++    assert_eq!(total, 11_500);
+     assert_eq!(client.get_lp_total_liquidity(&creator), 0);
+ 
+     let pos = client.get_lp_position(&lp);
+diff --git a/lp-reward-contract/src/lib.rs b/lp-reward-contract/src/lib.rs
+index 49f7397..9f25e5f 100644
+--- a/lp-reward-contract/src/lib.rs
++++ b/lp-reward-contract/src/lib.rs
+@@ -10,11 +10,9 @@ mod test;
+ pub const SCALE: i128 = 1_000_000_000_000; // 1e12 for fixed-point fee accumulator
+ pub const BPS_SCALE: i128 = 10_000;
+ 
+-pub const LIQUIDITY_ADDED_EVENT_NAME: Symbol = symbol_short!("liq_add");
+-pub const REWARDS_CLAIMED_EVENT_NAME: Symbol = symbol_short!("rew_clm");
++pub const LP_ADDED_EVENT_NAME: Symbol = symbol_short!("LPAdded");
++pub const LP_CLAIMED_EVENT_NAME: Symbol = symbol_short!("lp_claim");
+ pub const LP_REMOVED_EVENT_NAME: Symbol = symbol_short!("lp_rem");
+-pub const LP_ADDED_EVENT_NAME: Symbol = LIQUIDITY_ADDED_EVENT_NAME;
+-pub const LP_CLAIMED_EVENT_NAME: Symbol = REWARDS_CLAIMED_EVENT_NAME;
+ 
+ #[contracterror]
+ #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+@@ -62,16 +60,6 @@ pub struct LpPool {
+     pub total_rewards_claimed: i128,
+ }
+ 
+-#[derive(Clone, Debug, Eq, PartialEq)]
+-#[contracttype]
+-pub struct LiquidityAdded {
+-    pub lp_id: u64,
+-    pub key_id: Address,
+-    pub provider: Address,
+-    pub amount: i128,
+-    pub share: i128,
+-}
+-
+ #[derive(Clone, Debug, Eq, PartialEq)]
+ #[contracttype]
+ pub struct LPAdded {
+@@ -82,15 +70,6 @@ pub struct LPAdded {
+     pub share: i128,
+ }
+ 
+-#[derive(Clone, Debug, Eq, PartialEq)]
+-#[contracttype]
+-pub struct RewardsClaimed {
+-    pub lp_id: u64,
+-    pub provider: Address,
+-    pub key_id: Address,
+-    pub amount: i128,
+-}
+-
+ #[derive(Clone, Debug, Eq, PartialEq)]
+ #[contracttype]
+ pub struct LPRewardClaimed {
+@@ -229,16 +208,6 @@ impl LpRewardContract {
+             .set(&DataKey::TotalPositions, &(total_pos + 1));
+ 
+         // Emit LPAdded event
+-        env.events().publish(
+-            (LIQUIDITY_ADDED_EVENT_NAME, key_id.clone(), provider.clone()),
+-            LiquidityAdded {
+-                lp_id,
+-                key_id: key_id.clone(),
+-                provider: provider.clone(),
+-                amount,
+-                share: share_bps,
+-            },
+-        );
+         env.events().publish(
+             (LP_ADDED_EVENT_NAME, key_id.clone(), provider.clone()),
+             LPAdded {
+@@ -278,12 +247,7 @@ impl LpRewardContract {
+             return Err(LpRewardError::ZeroLiquidityPool);
+         }
+ 
+-        // Distribute 20% of swap fees pro-rata to LPs
+-        let reward_amount = (fee_amount
+-            .checked_mul(2000)
+-            .ok_or(LpRewardError::ArithmeticOverflow)?)
+-            / BPS_SCALE;
+-        let delta = (reward_amount
++        let delta = (fee_amount
+             .checked_mul(SCALE)
+             .ok_or(LpRewardError::ArithmeticOverflow)?)
+             / pool.total_liquidity;
+@@ -294,7 +258,7 @@ impl LpRewardContract {
+             .ok_or(LpRewardError::ArithmeticOverflow)?;
+         pool.total_rewards_collected = pool
+             .total_rewards_collected
+-            .checked_add(reward_amount)
++            .checked_add(fee_amount)
+             .ok_or(LpRewardError::ArithmeticOverflow)?;
+ 
+         write_pool(&env, &pool);
+@@ -342,19 +306,6 @@ impl LpRewardContract {
+         write_pool(&env, &pool);
+ 
+         if pending > 0 {
+-            env.events().publish(
+-                (
+-                    REWARDS_CLAIMED_EVENT_NAME,
+-                    position.key_id.clone(),
+-                    position.provider.clone(),
+-                ),
+-                RewardsClaimed {
+-                    lp_id,
+-                    provider: position.provider.clone(),
+-                    key_id: position.key_id.clone(),
+-                    amount: pending,
+-                },
+-            );
+             env.events().publish(
+                 (
+                     LP_CLAIMED_EVENT_NAME,
+@@ -429,19 +380,6 @@ impl LpRewardContract {
+         write_position(&env, &position);
+         write_pool(&env, &pool);
+ 
+-        env.events().publish(
+-            (
+-                REWARDS_CLAIMED_EVENT_NAME,
+-                position.key_id.clone(),
+-                position.provider.clone(),
+-            ),
+-            RewardsClaimed {
+-                lp_id,
+-                provider: position.provider.clone(),
+-                key_id: position.key_id.clone(),
+-                amount: pending,
+-            },
+-        );
+         env.events().publish(
+             (
+                 LP_CLAIMED_EVENT_NAME,
+@@ -509,26 +447,6 @@ impl LpRewardContract {
+         read_pool(&env, &key_id).total_rewards_collected
+     }
+ 
+-    /// Returns pending rewards for a given LP position.
+-    pub fn get_lp_rewards(env: Env, lp_id: u64) -> Result<i128, LpRewardError> {
+-        let position = read_position(&env, lp_id)?;
+-        if position.is_closed {
+-            return Ok(0);
+-        }
+-
+-        let pool = read_pool(&env, &position.key_id);
+-        let accumulated = (position
+-            .contribution
+-            .checked_mul(pool.acc_reward_per_share)
+-            .unwrap_or(0))
+-            / SCALE;
+-        let pending = position
+-            .accumulated_rewards
+-            .saturating_add(accumulated.saturating_sub(position.reward_debt));
+-
+-        Ok(pending)
+-    }
+-
+     /// Total LP positions ever created.
+     pub fn get_lp_count(env: Env) -> u64 {
+         env.storage()
+diff --git a/lp-reward-contract/src/test.rs b/lp-reward-contract/src/test.rs
+index 3ade276..8bbc2cf 100644
+--- a/lp-reward-contract/src/test.rs
++++ b/lp-reward-contract/src/test.rs
+@@ -1,9 +1,8 @@
+ #![cfg(test)]
+ 
+ use crate::{
+-    LPAdded, LPRewardClaimed, LiquidityAdded, LpRewardContract, LpRewardContractClient,
+-    LpRewardError, RewardsClaimed, LIQUIDITY_ADDED_EVENT_NAME, LP_ADDED_EVENT_NAME,
+-    LP_CLAIMED_EVENT_NAME, REWARDS_CLAIMED_EVENT_NAME,
++    LPAdded, LPRewardClaimed, LpRewardContract, LpRewardContractClient, LpRewardError,
++    LP_ADDED_EVENT_NAME, LP_CLAIMED_EVENT_NAME,
+ };
+ use soroban_sdk::{
+     testutils::{Address as _, Events},
+@@ -106,22 +105,20 @@ fn test_rewards_accrue_correctly_proportional_to_share_and_trading_volume() {
+     // Trading volume fee 1: 400 tokens
+     client.accrue_trading_fee(&key_id, &400);
+ 
+-    // 20% of 400 = 80 distributed; Alice 25% of 80 = 20, Bob 75% of 80 = 60
++    // Alice should accrue 25% of 400 = 100
++    // Bob should accrue 75% of 400 = 300
+     let pos_alice = client.get_lp_position(&lp_alice);
+     let pos_bob = client.get_lp_position(&lp_bob);
+-    assert_eq!(pos_alice.pending_rewards, 20);
+-    assert_eq!(client.get_lp_rewards(&lp_alice), 20);
+-    assert_eq!(pos_bob.pending_rewards, 60);
+-    assert_eq!(client.get_lp_rewards(&lp_bob), 60);
++    assert_eq!(pos_alice.pending_rewards, 100);
++    assert_eq!(pos_bob.pending_rewards, 300);
+ 
+-    // Additional trading volume fee 2: 800 tokens (20% = 160 distributed total)
++    // Additional trading volume fee 2: 800 tokens (Total fees = 1,200)
+     client.accrue_trading_fee(&key_id, &800);
+ 
+-    // Alice total pending: 25% of 160 = 40, Bob 75% of 160 = 120 (cumulative)
+-    assert_eq!(client.get_lp_position(&lp_alice).pending_rewards, 40);
+-    assert_eq!(client.get_lp_rewards(&lp_alice), 40);
+-    assert_eq!(client.get_lp_position(&lp_bob).pending_rewards, 120);
+-    assert_eq!(client.get_lp_rewards(&lp_bob), 120);
++    // Alice total pending: 25% of 1,200 = 300
++    // Bob total pending: 75% of 1,200 = 900
++    assert_eq!(client.get_lp_position(&lp_alice).pending_rewards, 300);
++    assert_eq!(client.get_lp_position(&lp_bob).pending_rewards, 900);
+ }
+ 
+ #[test]
+@@ -135,16 +132,16 @@ fn test_claim_lp_rewards_transfers_correct_pending_amount() {
+ 
+     client.accrue_trading_fee(&key_id, &200);
+ 
+-    // Alice claims rewards: 20% of 200 = 40 total, split 50-50 so Alice gets 20
++    // Alice claims rewards
+     let claimed_alice = client.claim_lp_rewards(&lp_alice);
+-    assert_eq!(claimed_alice, 20);
++    assert_eq!(claimed_alice, 100);
+ 
+     // Verify LPRewardClaimed event emitted immediately after claim
+     let claim_events: Vec<LPRewardClaimed> = get_events(&env, LP_CLAIMED_EVENT_NAME);
+     assert_eq!(claim_events.len(), 1);
+     let ev = claim_events.get(0).unwrap();
+     assert_eq!(ev.lp_id, lp_alice);
+-    assert_eq!(ev.amount, 20);
++    assert_eq!(ev.amount, 100);
+     assert_eq!(ev.provider, alice);
+ 
+     // Alice's pending rewards are reset to 0, contribution still intact
+@@ -152,18 +149,18 @@ fn test_claim_lp_rewards_transfers_correct_pending_amount() {
+     assert_eq!(pos_alice.pending_rewards, 0);
+     assert_eq!(pos_alice.contribution, 500);
+ 
+-    // Bob has not claimed, still has 20 pending
++    // Bob has not claimed, still has 100 pending
+     let pos_bob = client.get_lp_position(&lp_bob);
+-    assert_eq!(pos_bob.pending_rewards, 20);
++    assert_eq!(pos_bob.pending_rewards, 100);
+ 
+     // Calling claim again when zero pending returns 0
+     let claimed_again = client.claim_lp_rewards(&lp_alice);
+     assert_eq!(claimed_again, 0);
+ 
+-    // New fee accrues: 20% of 100 = 20 total, both get 10 each
++    // New fee accrues: both get 50 each
+     client.accrue_trading_fee(&key_id, &100);
+-    assert_eq!(client.get_lp_position(&lp_alice).pending_rewards, 10);
+-    assert_eq!(client.get_lp_position(&lp_bob).pending_rewards, 30);
++    assert_eq!(client.get_lp_position(&lp_alice).pending_rewards, 50);
++    assert_eq!(client.get_lp_position(&lp_bob).pending_rewards, 150);
+ }
+ 
+ #[test]
+@@ -177,11 +174,11 @@ fn test_remove_liquidity_returns_correct_principal_plus_rewards() {
+ 
+     client.accrue_trading_fee(&key_id, &800);
+ 
+-    // 20% of 800 = 160 distributed; Alice accrued 25% of 160 = 40 rewards.
++    // Alice accrued 25% of 800 = 200 rewards.
+     // Principal = 1,000.
+-    // Total returned should be 1,000 + 40 = 1,040.
++    // Total returned should be 1,000 + 200 = 1,200.
+     let returned = client.remove_liquidity(&lp_alice);
+-    assert_eq!(returned, 1_040);
++    assert_eq!(returned, 1_200);
+ 
+     // Total liquidity in pool decreases by 1,000 to 3,000
+     assert_eq!(client.get_total_liquidity(&key_id), 3_000);
+@@ -199,11 +196,11 @@ fn test_remove_liquidity_returns_correct_principal_plus_rewards() {
+     // Bob now owns 100% of remaining pool
+     let pos_bob = client.get_lp_position(&lp_bob);
+     assert_eq!(pos_bob.share, 10_000);
+-    assert_eq!(pos_bob.pending_rewards, 120);
++    assert_eq!(pos_bob.pending_rewards, 600);
+ 
+-    // Bob removes liquidity: 3,000 + 120 = 3,120
++    // Bob removes liquidity: 3,000 + 600 = 3,600
+     let bob_returned = client.remove_liquidity(&lp_bob);
+-    assert_eq!(bob_returned, 3_120);
++    assert_eq!(bob_returned, 3_600);
+     assert_eq!(client.get_total_liquidity(&key_id), 0);
+ }
+ 
+@@ -280,54 +277,3 @@ fn test_validation_errors() {
+     let err_fee_neg = client.try_accrue_trading_fee(&key_id, &-10);
+     assert_eq!(err_fee_neg, Err(Ok(LpRewardError::NotPositiveAmount)));
+ }
+-
+-#[test]
+-fn test_liquidity_added_event_emitted() {
+-    let (env, client, key_id) = setup_env();
+-    let provider = Address::generate(&env);
+-
+-    let lp_id = client.add_liquidity(&key_id, &provider, &5_000);
+-    let events: Vec<LiquidityAdded> = get_events(&env, LIQUIDITY_ADDED_EVENT_NAME);
+-
+-    assert_eq!(events.len(), 1);
+-    let event = events.get(0).unwrap();
+-    assert_eq!(event.lp_id, lp_id);
+-    assert_eq!(event.key_id, key_id);
+-    assert_eq!(event.provider, provider);
+-    assert_eq!(event.amount, 5_000);
+-    assert_eq!(event.share, 10_000);
+-}
+-
+-#[test]
+-fn test_rewards_claimed_event_emitted_on_claim() {
+-    let (env, client, key_id) = setup_env();
+-    let provider = Address::generate(&env);
+-
+-    let lp_id = client.add_liquidity(&key_id, &provider, &5_000);
+-    client.accrue_trading_fee(&key_id, &500);
+-
+-    let claimed = client.claim_lp_rewards(&lp_id);
+-    assert_eq!(claimed, 100); // 20% of 500 = 100
+-
+-    let events: Vec<RewardsClaimed> = get_events(&env, REWARDS_CLAIMED_EVENT_NAME);
+-    assert_eq!(events.len(), 1);
+-    let event = events.get(0).unwrap();
+-    assert_eq!(event.lp_id, lp_id);
+-    assert_eq!(event.provider, provider);
+-    assert_eq!(event.amount, 100);
+-}
+-
+-#[test]
+-fn test_get_lp_rewards_returns_pending_rewards() {
+-    let (env, client, key_id) = setup_env();
+-    let provider = Address::generate(&env);
+-
+-    let lp_id = client.add_liquidity(&key_id, &provider, &5_000);
+-    assert_eq!(client.get_lp_rewards(&lp_id), 0);
+-
+-    client.accrue_trading_fee(&key_id, &500);
+-    assert_eq!(client.get_lp_rewards(&lp_id), 100); // 20% of 500
+-
+-    client.claim_lp_rewards(&lp_id);
+-    assert_eq!(client.get_lp_rewards(&lp_id), 0);
+-}
