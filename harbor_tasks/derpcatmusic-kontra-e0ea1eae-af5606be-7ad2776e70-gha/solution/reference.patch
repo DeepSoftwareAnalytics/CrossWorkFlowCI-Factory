@@ -1,0 +1,275 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 7122030..28b422d 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -43,7 +43,8 @@ jobs:
+             libasound2-dev libjack-jackd2-dev
+       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+         with:
+-          save-if: ${{ github.ref == 'refs/heads/main' }}
++          save-if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
++          cache-on-failure: true
+       # The tree predates rustfmt enforcement: report, don't fail. Make this
+       # step required after a one-time `cargo fmt` with no branches open.
+       - name: rustfmt
+@@ -65,6 +66,7 @@ jobs:
+           toolchain: stable
+       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+         with:
+-          save-if: ${{ github.ref == 'refs/heads/main' }}
++          save-if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
++          cache-on-failure: true
+       - name: check
+         run: cargo check --release --all-targets --features library-access,standalone
+diff --git a/README.md b/README.md
+index 4038759..e1ed00e 100644
+--- a/README.md
++++ b/README.md
+@@ -37,7 +37,7 @@ xattr -dr com.apple.quarantine KONTRA.clap KONTRA.vst3 kontakto-standalone
+ | Effects and modulation | **Partial** | Selected group filters, EQ, effects, and modulation paths are imported and processed. | Some effect and modulation types are skipped or pass through. Parameter laws and sound have not been validated against Kontakt. |
+ | Convolution IR selection | **Partial** | Cotton's Vintage/Room menus, Size stretching and Distance predelay work through worker-built kernels. Selected IRs and requested controls survive DAW and JSON state reload, including a sample-rate change. | Unequal early/late sizes use a diagnosed uniform stretch; separate boundaries, filters, reverse and unknown saved flags remain unmapped. Other responses and Kontakt sound equivalence remain untested. |
+ | Articulations | **Partial** | Articulation mappings and channel-aware MIDI and script event routing are implemented. Scripted Channel mode tracks physical input separately, supports independent same-pitch releases, and honors release-callback group selection. | Library-specific transitions, scripts, and every articulation have not been exhaustively checked. |
+-| MIDI and pedals | **Partial** | Scripted and unscripted Channel mode release each physical channel's own voices, including identical pitches and channel stops. Sostenuto captures individual voices. Pedal-deferred releases retain each event's groups and velocity. Sound-off cancels delayed MIDI callbacks; Panic and host reset also clear pending alignment, held input and stale script pedal/bend/pressure state while preserving edited controls. Note-offs, pedal-up and stopping fades have reserved command storage; extreme stop overflow performs a counted, click-free channel cut. | Broader DAW/device behavior remains under review. UI, listener and asynchronous service callbacks remain active after Panic. |
++| MIDI and pedals | **Partial** | Scripted and unscripted Channel mode release each physical channel's own voices, including identical pitches and all-notes-off. Sostenuto captures individual voices. Pedal-deferred releases retain each event's groups and velocity. Aligned channel stops clear held-note bookkeeping and keep fresh notes behind queued stops. Sound-off cancels delayed MIDI callbacks; Panic and host reset also clear pending alignment, held input and stale script pedal/bend/pressure state while preserving edited controls. Note-offs, pedal-up and stopping fades have reserved command storage; extreme stop overflow performs a counted, click-free channel cut. | Channel-mode CC120 still cuts every physical channel sharing the engine's home channel. Broader DAW/device behavior remains under review. UI, listener and asynchronous service callbacks remain active after Panic. |
+ | MPE | **Partial** | Both zones support independent member expression through reuse, delayed releases and queued attacks. Initial pressure reaches scripts and raw modulation. Initial host gain/pan applies from the first rendered frame. Member CC74/pressure freeze at key-up; manager CC74 adds (clamped), pressure uses the maximum. Master pedals, common controllers and combined master/member bend work through scripts; common controllers run one callback. Member bend-range updates affect held notes. | Complete negotiation/master bend sensitivity, pressure fallback/mapping policy and combined MPE/channel articulation remain incomplete. |
+ | Release-event identity and timing | **Partial** | Script-transposed input notes and following-parent children retain physical ownership and live expression. Samples created in release callbacks inherit the parent's frozen expression. Following children freeze before delayed callbacks and retain that snapshot for release samples; freezing has independent command storage. Surviving attack events keep separate release-counter clocks; pedal-deferred samples retain duration at key-up. | Release-only/exhausted-voice clocks and pre-engine script delays remain under review. Libraries with pitch-indexed script state can still mix identical pitches from different articulation channels in one script instance. |
+ | REAPER project migration | **Experimental** | Explicit SavedMulti mappings replace selected Kontakt instances in a copied RPP. An isolated REAPER check verified state through save/reopen and retained two tracks, MIDI and a send. | Opaque Kontakt state, parameter automation and nested containers are not translated. Other DAWs, host versions and sonic parity remain unverified. |
+diff --git a/src/articulate.rs b/src/articulate.rs
+index 8b0896e..7aae870 100644
+--- a/src/articulate.rs
++++ b/src/articulate.rs
+@@ -493,6 +493,15 @@ impl Router {
+         self.route.by_channel()
+     }
+ 
++    /// Physical input channels stopped by a channel-mode message.
++    pub(crate) fn stop_channels(&self, channel: u8) -> u16 {
++        let mut channels = 1u16 << (channel & 15);
++        if let Some((master, members)) = self.route.zone() && channel == master {
++            for member in members { channels |= 1 << member; }
++        }
++        channels
++    }
++
+     /// The scripts' articulation may have changed some other way (a click):
+     /// switch again before the next note.
+     pub fn forget(&mut self) {
+@@ -709,14 +718,20 @@ impl Router {
+             }
+             In::Pressure(_, value) => out(Out::Pressure(to, value)),
+             In::PolyAt(_, note, value) => out(Out::PolyAt(to, self.key_of(channel, note), value)),
+-            In::Cc(_, 123, _) if r.by_channel() => {
+-                // Channel-mode scripts share a home channel, but a host stop
+-                // belongs to the physical channel that sent it.
+-                for (to, key) in std::mem::replace(&mut self.held[channel as usize], [(NONE, NONE); 128]) {
+-                    if key != NONE {
+-                        out(Out::NoteOffFrom(to, channel, key));
++            In::Cc(_, cc @ (120 | 123), value) => {
++                let channels = self.stop_channels(channel);
++                for owner in (0..16).filter(|owner| channels & (1 << owner) != 0) {
++                    let row = std::mem::replace(&mut self.held[owner], [(NONE, NONE); 128]);
++                    if cc == 123 && r.by_channel() {
++                        // Shared scripts still release only this physical input.
++                        for (to, key) in row {
++                            if key != NONE { out(Out::NoteOffFrom(to, owner as u8, key)); }
++                        }
+                     }
+                 }
++                // Selective Channel-mode CC120 requires engine event provenance;
++                // retain the existing engine-channel cut until that is available.
++                if cc == 120 || !r.by_channel() { out(Out::Cc(to, cc, value)); }
+             }
+             In::Cc(_, cc, value) => {
+                 if r.zone().is_some() && self.rpn_cc(channel, cc, value) {
+diff --git a/src/engine/bank.rs b/src/engine/bank.rs
+index b78874f..0609a71 100644
+--- a/src/engine/bank.rs
++++ b/src/engine/bank.rs
+@@ -443,13 +443,13 @@ impl Bank {
+         trace.mark("resolve");
+         // Progress runs on from where the caller left it: opening every
+         // sample takes the first tenth of the rest, reading them the others
+-        // by frames read. Only ever rises.
++        // by frames read. Only ever rises; completion waits for a finished bank.
+         let base = progress.load(Ordering::Relaxed).min(LOAD_DONE) as usize;
+         let reads_from = base + (LOAD_DONE as usize - base) / 10;
+         let advance = |done: &AtomicUsize, of: usize, add: usize, (from, to): (usize, usize)| {
+             let n = done.fetch_add(add, Ordering::Relaxed) + add;
+             let at = from + (to - from) * n.min(of) / of.max(1);
+-            progress.fetch_max(at as u32, Ordering::Relaxed);
++            progress.fetch_max(at.min(LOAD_DONE as usize - 1) as u32, Ordering::Relaxed);
+         };
+         let opens = AtomicUsize::new(0);
+         let opened = if let Some(headers) = cached.as_ref() {
+@@ -557,7 +557,6 @@ impl Bank {
+             },
+         );
+         check()?;
+-        progress.store(LOAD_DONE, Ordering::Relaxed);
+         trace.mark("read");
+         let mut samples = Vec::with_capacity(decoded.len());
+         let mut streamed = Vec::with_capacity(decoded.len());
+@@ -622,6 +621,8 @@ impl Bank {
+             None
+         };
+         audio::trim_heap();
++        check()?;
++        progress.store(LOAD_DONE, Ordering::Relaxed);
+         Ok(bank)
+     }
+ 
+diff --git a/src/timing.rs b/src/timing.rs
+index 5dbd02b..a43a4b5 100644
+--- a/src/timing.rs
++++ b/src/timing.rs
+@@ -266,6 +266,8 @@ pub struct Scheduler {
+     /// The latest note-on's, release's and controller's due frames.
+     last_on: [u64; 16],
+     last_off: [u64; 16],
++    /// A fresh note must not pass an earlier queued stop on its physical channel.
++    stop_due: [u64; 16],
+     last_ctl: u64,
+     /// Frames the latest note was held back: controllers go with it.
+     ctl_hold: u64,
+@@ -285,6 +287,7 @@ impl Default for Scheduler {
+             down: [0; 16],
+             last_on: [0; 16],
+             last_off: [0; 16],
++            stop_due: [0; 16],
+             last_ctl: 0,
+             ctl_hold: 0,
+             overflows: 0,
+@@ -345,7 +348,7 @@ impl Scheduler {
+                 let hold = frames(row, self.down[lane] > 0, velocity);
+                 // A legato script hears notes and releases in the order played.
+                 let after = if holds.1[row.min(LOADED)] { self.last_on[lane].max(self.last_off[lane]) } else { 0 };
+-                let due = (now + hold).max(after);
++                let due = (now + hold).max(after).max(self.stop_due[usize::from(channel & 15)]);
+                 self.last_on[lane] = self.last_on[lane].max(due);
+                 self.ctl_hold = due - now;
+                 let key = &mut self.held[usize::from(channel & 15)][usize::from(note & 127)];
+@@ -388,10 +391,21 @@ impl Scheduler {
+                 ((now + hold).max(self.last_ctl), NO_ART)
+             }
+             // All notes or sound off: after every note already waiting.
+-            In::Cc(_, 120.., _) => {
++            In::Cc(channel, cc @ 120.., _) => {
+                 let latest = if self.len > 0 { self.at(self.len - 1).due } else { 0 };
+                 let due = (now + self.ctl_hold).max(latest);
+                 self.last_ctl = due;
++                if matches!(cc, 120 | 123) {
++                    let channels = router.stop_channels(channel);
++                    for c in (0..16).filter(|c| channels & (1 << c) != 0) {
++                        self.held[c].fill(UP);
++                        self.stop_due[c] = self.stop_due[c].max(due);
++                    }
++                    self.down.fill(0);
++                    for (c, row) in self.held.iter().enumerate() {
++                        self.down[lane(c as u8)] += row.iter().filter(|&&held| held != UP && held != SWITCH).count() as u32;
++                    }
++                }
+                 (due, NO_ART)
+             }
+             In::Cc(..) | In::Bend(..) | In::Pressure(..) => {
+@@ -419,6 +433,7 @@ impl Scheduler {
+         self.head = 0;
+         self.held = [[UP; 128]; 16];
+         (self.down, self.last_on, self.last_off) = ([0; 16], [0; 16], [0; 16]);
++        self.stop_due.fill(0);
+         (self.last_ctl, self.ctl_hold) = (0, 0);
+     }
+ }
+@@ -1049,4 +1064,65 @@ mod tests {
+             [(200, In::NoteOn(0, 60, 100)), (230, In::NoteOn(1, 40, 100)), (500, In::NoteOn(0, 62, 100)), (730, In::NoteOff(1, 40))]
+         );
+     }
++
++    #[test]
++    fn channel_stops_clear_held_notes_and_fence_fresh_notes() {
++        use crate::articulate::{Articulate, Mode, Mpe, Route, Zone};
++        let r = Router::default();
++        let h = holds(50.0, 250.0, 250.0);
++        for cc in [120, 123] {
++            let mut s = Scheduler::default();
++            s.arrive(In::NoteOn(0, 60, 100), 0, &h, RATE, &r);
++            s.arrive(In::Cc(0, cc, 0), 500 * 48, &h, RATE, &r);
++            s.arrive(In::NoteOn(0, 62, 100), 1000 * 48, &h, RATE, &r);
++            assert_eq!(drain(&mut s), [(200, In::NoteOn(0, 60, 100)), (700, In::Cc(0, cc, 0)), (1200, In::NoteOn(0, 62, 100))]);
++
++            // A new polyphonic articulation with no hold still stays behind
++            // the queued stop, including when their due frames are equal.
++            let mut s = Scheduler::default();
++            s.arrive(In::NoteOn(0, 60, 100), 0, &h, RATE, &r);
++            s.arrive(In::Cc(0, cc, 0), 10 * 48, &h, RATE, &r);
++            s.arrive(In::NoteOn(0, 62, 100), 20 * 48, &holds(250.0, 250.0, 250.0), RATE, &r);
++            assert_eq!(drain(&mut s), [(200, In::NoteOn(0, 60, 100)), (210, In::Cc(0, cc, 0)), (210, In::NoteOn(0, 62, 100))]);
++        }
++
++        let mut a = Articulate::default();
++        a.sync("lib.nki", &[("Legato".into(), Some(12), None), ("Short".into(), Some(13), None)]);
++        a.mode = Mode::Channel;
++        let mut r = Router::default();
++        r.set_route(Route::new("lib.nki", &a, &Mpe::default()));
++        let mut t = Timing::default();
++        t.arts = vec![
++            Delay { name: "Legato".into(), first: [Some(50.0); 3], legato: [Some(250.0); 3] },
++            Delay { name: "Short".into(), first: [Some(250.0); 3], legato: [Some(250.0); 3] },
++        ];
++        let h = Holds::of(&t, &["Legato", "Short"], 250.0);
++        let mut s = Scheduler::default();
++        s.arrive(In::NoteOn(0, 60, 100), 0, &h, RATE, &r);
++        s.arrive(In::NoteOn(1, 65, 100), 0, &h, RATE, &r);
++        s.arrive(In::Cc(0, 123, 0), 10 * 48, &h, RATE, &r);
++        s.arrive(In::NoteOn(1, 67, 100), 20 * 48, &h, RATE, &r);
++        s.arrive(In::NoteOn(0, 62, 100), 20 * 48, &h, RATE, &r);
++        assert_eq!(s.down, [1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
++        assert_eq!(drain(&mut s), [(0, In::NoteOn(1, 65, 100)), (20, In::NoteOn(1, 67, 100)), (200, In::NoteOn(0, 60, 100)), (200, In::Cc(0, 123, 0)), (220, In::NoteOn(0, 62, 100))]);
++
++        // Manager stops forget all zone members; a member stop leaves the
++        // other member's keys down. The shared lane is counted from survivors.
++        r.set_route(Route::new("", &Articulate::default(), &Mpe { zone: Zone::Lower, members: 2, ..Mpe::default() }));
++        for (channel, remaining) in [(0, 0), (1, 1)] {
++            let mut s = Scheduler::default();
++            let h = holds(50.0, 250.0, 250.0);
++            for member in 1..=2 { s.arrive(In::NoteOn(member, 60, 100), 0, &h, RATE, &r); }
++            s.arrive(In::Cc(channel, 123, 0), 500 * 48, &h, RATE, &r);
++            assert_eq!(s.down[0], remaining);
++            assert_eq!(s.held[1][60], UP);
++            assert_eq!(s.held[2][60] == UP, channel == 0);
++            assert_eq!(s.stop_due[2] > 0, channel == 0);
++        }
++        let mut s = Scheduler::default();
++        s.arrive(In::NoteOn(1, 60, 100), 0, &h, RATE, &r);
++        s.arrive(In::Cc(1, 121, 0), 500 * 48, &h, RATE, &r);
++        assert_eq!(s.down[0], 1, "reset controllers keeps keys held");
++        assert_eq!(s.stop_due, [0; 16]);
++    }
+ }
+diff --git a/tests/playback.rs b/tests/playback.rs
+index d69c2dd..f563ab1 100644
+--- a/tests/playback.rs
++++ b/tests/playback.rs
+@@ -2113,6 +2113,23 @@ fn canceled_load_does_not_publish_a_partial_bank_or_completion() {
+     );
+     assert!(result.err().unwrap().to_string().contains("canceled"));
+     assert!(progress.load(Ordering::Relaxed) < kontakto::engine::LOAD_DONE);
++
++    let progress = AtomicU32::new(0);
++    let result = Bank::load_cancelable(
++        &i,
++        usize::MAX,
++        Streaming::RamOnly,
++        &[],
++        &progress,
++        &|| progress.load(Ordering::Relaxed) >= kontakto::engine::LOAD_DONE - 1,
++    );
++    assert!(result.err().unwrap().to_string().contains("canceled"));
++    assert!(progress.load(Ordering::Relaxed) < kontakto::engine::LOAD_DONE);
++
++    let progress = AtomicU32::new(0);
++    let bank = Bank::load_counting(&i, usize::MAX, Streaming::RamOnly, &[], &progress).unwrap();
++    assert_eq!(progress.load(Ordering::Relaxed), kontakto::engine::LOAD_DONE);
++    drop(bank);
+     std::fs::remove_file(path).unwrap();
+ }
+ 
