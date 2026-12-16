@@ -1,0 +1,239 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 097c3a2..445769c 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -100,6 +100,48 @@ jobs:
+         run: "cargo test -p jeikcode-capabilities --lib tools::read:: --locked"
+         env:
+           JEIKCODE_HOME: ${{ runner.temp }}/jeikcode-home
++      - name: Smoke persisted catalog timestamp units
++        shell: bash
++        env:
++          JEIKCODE_HOME: ${{ runner.temp }}/jeikcode-home
++          JEIKCODE_CATALOG_SMOKE_ROOT: ${{ runner.temp }}/catalog-timestamp-smoke
++        run: |
++          set -euo pipefail
++          smoke=crates/jeikcode-capabilities/examples/__catalog_timestamp_smoke.rs
++          mkdir -p "$(dirname "$smoke")"
++          trap 'rm -f "$smoke"' EXIT
++          cat > "$smoke" <<'RS'
++          use jeikcode_capabilities::session::{SessionManager, SessionMeta};
++          use std::{fs, path::PathBuf};
++
++          fn main() {
++              let root = PathBuf::from(std::env::var_os("JEIKCODE_CATALOG_SMOKE_ROOT").unwrap());
++              let bucket = root.join("0123456789abcdef");
++              let manager = SessionManager::with_root(&bucket);
++              let mut both = SessionMeta::new("both", "/native", 2_000);
++              both.updated_at = 4_000;
++              manager.write_meta(&both).unwrap();
++              manager.write_meta(&SessionMeta::new("native", "/native-only", 1_000)).unwrap();
++              for (id, updated) in [("both", 3), ("legacy", 2)] {
++                  let legacy = serde_json::json!({
++                      "id": id, "name": id, "working_dir": "/legacy",
++                      "created_at": 1, "updated_at": updated, "messages": []
++                  });
++                  fs::write(bucket.join(format!("{id}.json")), serde_json::to_vec(&legacy).unwrap()).unwrap();
++              }
++              let scan = SessionManager::scan_catalog(&root);
++              assert!(scan.diagnostics.is_empty(), "{:?}", scan.diagnostics);
++              assert_eq!(scan.latest().unwrap().id, "both");
++              for (id, created, updated) in [("both", 2_000, 4_000), ("native", 1_000, 1_000), ("legacy", 1_000, 2_000)] {
++                  let entry = scan.entries.iter().find(|entry| entry.id == id).unwrap();
++                  assert_eq!((entry.created_at_ms, entry.updated_at_ms), (created, updated), "{id}");
++                  println!("catalog smoke: {id} created_at_ms={} updated_at_ms={}", entry.created_at_ms, entry.updated_at_ms);
++              }
++              fs::remove_dir_all(root).unwrap();
++          }
++          RS
++          cargo run --quiet --locked -p jeikcode-capabilities --features session --example __catalog_timestamp_smoke
++          cargo test --locked -p jeikcode-capabilities --features session --lib session::manager::tests::catalog_scan_merges_physical_sources_and_keeps_diagnostics -- --exact
+       - name: Test capabilities integration suite
+         run: cargo test -p jeikcode-capabilities --test tools_integration --test http_mock --test anthropic_mock --test ollama_mock --test compaction_cache --test session_fixture_invariants --locked
+         env:
+diff --git a/crates/jeikcode-capabilities/src/cc_hooks.rs b/crates/jeikcode-capabilities/src/cc_hooks.rs
+index a65da2c..3c53008 100644
+--- a/crates/jeikcode-capabilities/src/cc_hooks.rs
++++ b/crates/jeikcode-capabilities/src/cc_hooks.rs
+@@ -323,9 +323,26 @@ async fn run_command_hook(
+         cmd.env("CLAUDE_PLUGIN_ROOT", root);
+         cmd.env("JEIKCODE_PLUGIN_ROOT", root);
+     }
++    // CI failures must distinguish deadline expiry from launch/path failures without
++    // changing the production fail-open contract or the parallel test harness.
++    #[cfg(all(test, windows))]
++    let started = std::time::Instant::now();
+ 
+     let fut = async {
+-        let mut child = cmd.spawn().ok()?;
++        let mut child = cmd
++            .spawn()
++            .map_err(|err| {
++                #[cfg(all(test, windows))]
++                eprintln!(
++                    "hook diagnostic: spawn failed, elapsed={:?}, command={:?}, cwd={:?}, error={err}",
++                    started.elapsed(),
++                    hook.command,
++                    std::env::current_dir(),
++                );
++                #[cfg(not(all(test, windows)))]
++                let _ = err;
++            })
++            .ok()?;
+         if let Some(mut stdin) = child.stdin.take() {
+             // BEST-EFFORT delivery: a hook that ignores its stdin (echo, a simple exit,
+             // an observation-only PostToolUse hook) may ALREADY have exited, so this
+@@ -337,7 +354,33 @@ async fn run_command_hook(
+             let _ = stdin.shutdown().await;
+             drop(stdin);
+         }
+-        let out = child.wait_with_output().await.ok()?;
++        let out = child
++            .wait_with_output()
++            .await
++            .map_err(|err| {
++                #[cfg(all(test, windows))]
++                eprintln!(
++                    "hook diagnostic: wait failed, elapsed={:?}, command={:?}, cwd={:?}, error={err}",
++                    started.elapsed(),
++                    hook.command,
++                    std::env::current_dir(),
++                );
++                #[cfg(not(all(test, windows)))]
++                let _ = err;
++            })
++            .ok()?;
++        #[cfg(all(test, windows))]
++        if !out.status.success() {
++            eprintln!(
++                "hook diagnostic: nonzero exit, elapsed={:?}, command={:?}, cwd={:?}, exit={:?}, stdout={:?}, stderr={:?}",
++                started.elapsed(),
++                hook.command,
++                std::env::current_dir(),
++                out.status.code(),
++                String::from_utf8_lossy(&out.stdout),
++                String::from_utf8_lossy(&out.stderr),
++            );
++        }
+         Some((
+             out.status.code(),
+             String::from_utf8_lossy(&out.stdout).into_owned(),
+@@ -345,13 +388,22 @@ async fn run_command_hook(
+         ))
+     };
+ 
+-    (tokio::time::timeout(
++    let result = tokio::time::timeout(
+         Duration::from_millis(hook_timeout_budget_ms(hook.timeout_ms)),
+         fut,
+     )
+-    .await)
+-        .ok()
+-        .flatten()
++    .await;
++    #[cfg(all(test, windows))]
++    if result.is_err() {
++        eprintln!(
++            "hook diagnostic: timeout, elapsed={:?}, command={:?}, cwd={:?}, requested_ms={}",
++            started.elapsed(),
++            hook.command,
++            std::env::current_dir(),
++            hook.timeout_ms,
++        );
++    }
++    result.ok().flatten()
+ }
+ 
+ /// Output of a diagnostic single-hook run (`jeikcode hooks test`).
+diff --git a/crates/jeikcode-capabilities/src/session/manager.rs b/crates/jeikcode-capabilities/src/session/manager.rs
+index 2952f9b..cbc432c 100644
+--- a/crates/jeikcode-capabilities/src/session/manager.rs
++++ b/crates/jeikcode-capabilities/src/session/manager.rs
+@@ -3568,34 +3568,22 @@ fn catalog_entry(
+     sources: CatalogAggregate,
+ ) -> Option<CatalogEntry> {
+     match (sources.native, sources.legacy) {
+-        (Some(native), legacy) => {
+-            let created_at_ms = if native.created_at > 0 && native.created_at < 100_000_000_000 {
+-                native.created_at.saturating_mul(1_000)
+-            } else {
+-                native.created_at
+-            };
+-            let updated_at_ms = if native.updated_at > 0 && native.updated_at < 100_000_000_000 {
+-                native.updated_at.saturating_mul(1_000)
++        (Some(native), legacy) => Some(CatalogEntry {
++            id,
++            fork_root_id: native.fork_info.as_ref().map(|fork| fork.root_id.clone()),
++            name: native.name,
++            project_bucket,
++            working_dir: PathBuf::from(native.working_dir),
++            created_at_ms: native.created_at,
++            updated_at_ms: native.updated_at,
++            message_count: native.message_count as usize,
++            turn_count: native.turn_count as usize,
++            presence: if legacy.is_some() {
++                CatalogPresence::Both
+             } else {
+-                native.updated_at
+-            };
+-            Some(CatalogEntry {
+-                id,
+-                fork_root_id: native.fork_info.as_ref().map(|fork| fork.root_id.clone()),
+-                name: native.name,
+-                project_bucket,
+-                working_dir: PathBuf::from(native.working_dir),
+-                created_at_ms,
+-                updated_at_ms,
+-                message_count: native.message_count as usize,
+-                turn_count: native.turn_count as usize,
+-                presence: if legacy.is_some() {
+-                    CatalogPresence::Both
+-                } else {
+-                    CatalogPresence::NativeOnly
+-                },
+-            })
+-        }
++                CatalogPresence::NativeOnly
++            },
++        }),
+         (None, Some(legacy)) => Some(CatalogEntry {
+             id,
+             name: legacy.name,
+@@ -5699,22 +5687,25 @@ mod tests {
+         assert_eq!(both.presence, CatalogPresence::Both);
+         assert_eq!(both.project_bucket, "0123456789abcdef");
+         assert_eq!(both.working_dir, PathBuf::from("/native"));
++        assert_eq!(both.created_at_ms, 2_000);
+         assert_eq!(both.updated_at_ms, 4_000);
++        let legacy = scan
++            .entries
++            .iter()
++            .find(|entry| entry.id == "legacy")
++            .unwrap();
+         assert_eq!(
+-            scan.entries
+-                .iter()
+-                .find(|entry| entry.id == "legacy")
+-                .unwrap()
+-                .presence,
+-            CatalogPresence::LegacyOnly
++            (legacy.presence, legacy.created_at_ms, legacy.updated_at_ms),
++            (CatalogPresence::LegacyOnly, 1_000, 2_000)
+         );
++        let native = scan
++            .entries
++            .iter()
++            .find(|entry| entry.id == "native")
++            .unwrap();
+         assert_eq!(
+-            scan.entries
+-                .iter()
+-                .find(|entry| entry.id == "native")
+-                .unwrap()
+-                .presence,
+-            CatalogPresence::NativeOnly
++            (native.presence, native.created_at_ms, native.updated_at_ms),
++            (CatalogPresence::NativeOnly, 1_000, 1_000)
+         );
+         assert_eq!(scan.diagnostics.len(), 3);
+         assert!(scan
