@@ -2699,11 +2699,19 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
             for running_key in set(running.keys()) | primary_active:
                 repo_name, _, span_part = running_key.partition("@")
                 active_repos[repo_name] = active_repos.get(repo_name, 0) + 1
+                if repo_name.casefold() != repo_name:
+                    active_repos[repo_name.casefold()] = active_repos.get(repo_name.casefold(), 0) + 1
                 is_run_heavy = _is_heavy_compile_repo(repo_name)
-                if not is_run_heavy and span_part and not _LIGHT_RUST_CLI_RE.search(repo_name):
-                    _rbdir = STORE / "builds" / repo_name.replace("/", "__") / span_part
-                    if _rbdir.is_dir():
-                        _, is_run_heavy = _classify_repo_build_fs(_rbdir, span_part.split("..", 1)[0])
+                if not is_run_heavy and span_part:
+                    _w_sha, _, _r_sha = span_part.partition("..")
+                    if _w_sha and _r_sha and _is_rust_or_slow_compile_row(
+                        {"repository": repo_name, "wrong": _w_sha, "right": _r_sha}
+                    ):
+                        is_run_heavy = True
+                    elif not _LIGHT_RUST_CLI_RE.search(repo_name):
+                        _rbdir = STORE / "builds" / repo_name.replace("/", "__") / span_part
+                        if _rbdir.is_dir():
+                            _, is_run_heavy = _classify_repo_build_fs(_rbdir, _w_sha)
                 if is_run_heavy:
                     active_heavy += 1
                 for cat_id in running_cats.get(running_key) or ():
@@ -2916,34 +2924,6 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                     item for item in pending_rows
                     if _is_slow_build_pool_row(item[0], sibling_ready_cache.get(item[0]["repository"], False))
                 ]
-                has_fast_pending = bool(fast_build_rows)
-                fast_main_quota = max(1, effective_workers - max_heavy_compile)
-                if max_heavy_compile <= 0:
-                    if not fast_build_rows:
-                        break
-                    eligible_now = fast_build_rows
-                elif active_heavy >= max_heavy_compile and fast_build_rows:
-                    eligible_now = fast_build_rows
-                elif slow_build_rows and active_heavy == 0 and len(running) >= fast_main_quota:
-                    eligible_now = slow_build_rows
-                elif fast_build_rows:
-                    eligible_now = fast_build_rows
-                else:
-                    if active_heavy >= max_heavy_compile and effective_workers > 1:
-                        break
-                    eligible_now = slow_build_rows
-                prio_set = hard_priority_repos(hard_policy)
-                max_non_prio = int(hard_policy.get("max_non_priority_build_slots", 0) or 0)
-                if max_non_prio > 0:
-                    active_non_prio = sum(
-                        cnt for rname, cnt in active_repos.items() if rname.casefold() not in prio_set
-                    )
-                    if active_non_prio >= max_non_prio:
-                        eligible_now = [
-                            item for item in eligible_now if item[0]["repository"].casefold() in prio_set
-                        ]
-                        if not eligible_now:
-                            break
                 max_per_repo_conc = int(
                     throttle.get(
                         "max_concurrent_builds_per_repo",
@@ -2951,16 +2931,49 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                     )
                     or 0
                 )
+                def _repo_act_cnt(rname: str) -> int:
+                    return max(active_repos.get(rname, 0), active_repos.get(rname.casefold(), 0))
+
                 if max_per_repo_conc > 0:
-                    non_dup_eligible = [
-                        item
-                        for item in eligible_now
-                        if active_repos.get(item[0]["repository"], 0) < max_per_repo_conc
+                    avail_fast_rows = [
+                        it for it in fast_build_rows if _repo_act_cnt(it[0]["repository"]) < max_per_repo_conc
                     ]
-                    if non_dup_eligible:
-                        eligible_now = non_dup_eligible
-                    elif running or primary_active:
+                    avail_slow_rows = [
+                        it for it in slow_build_rows if _repo_act_cnt(it[0]["repository"]) < max_per_repo_conc
+                    ]
+                else:
+                    avail_fast_rows = fast_build_rows
+                    avail_slow_rows = slow_build_rows
+                has_fast_pending = bool(avail_fast_rows)
+                fast_main_quota = max(1, effective_workers - max_heavy_compile)
+                if max_heavy_compile <= 0:
+                    if not avail_fast_rows:
                         break
+                    eligible_now = avail_fast_rows
+                elif active_heavy >= max_heavy_compile:
+                    if not avail_fast_rows:
+                        break
+                    eligible_now = avail_fast_rows
+                elif avail_slow_rows and active_heavy == 0 and len(running) >= fast_main_quota:
+                    eligible_now = avail_slow_rows
+                elif avail_fast_rows:
+                    eligible_now = avail_fast_rows
+                elif avail_slow_rows:
+                    eligible_now = avail_slow_rows
+                else:
+                    break
+                prio_set = hard_priority_repos(hard_policy)
+                max_non_prio = int(hard_policy.get("max_non_priority_build_slots", 0) or 0)
+                if max_non_prio > 0:
+                    active_non_prio = sum(
+                        cnt for rname, cnt in active_repos.items() if rname == rname.casefold() and rname not in prio_set
+                    )
+                    if active_non_prio >= max_non_prio:
+                        eligible_now = [
+                            item for item in eligible_now if item[0]["repository"].casefold() in prio_set
+                        ]
+                        if not eligible_now:
+                            break
                 has_idle_repo = any(active_repos.get(item[0]["repository"], 0) == 0 for item in eligible_now)
                 def _dispatch_sort_key(item):
                     r = item[0]
@@ -3203,7 +3216,9 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                 running_cats[key] = list(row.get("hard_categories") or ())
                 seen[key] = stamp
                 active_repos[row["repository"]] = active_repos.get(row["repository"], 0) + 1
-                if _is_heavy_compile_repo(row["repository"]):
+                if row["repository"].casefold() != row["repository"]:
+                    active_repos[row["repository"].casefold()] = active_repos.get(row["repository"].casefold(), 0) + 1
+                if _is_slow_build_pool_row(row, sibling_ready_cache.get(row["repository"], False)):
                     active_heavy += 1
                 for cat_id in running_cats[key]:
                     active_cats[cat_id] = active_cats.get(cat_id, 0) + 1
