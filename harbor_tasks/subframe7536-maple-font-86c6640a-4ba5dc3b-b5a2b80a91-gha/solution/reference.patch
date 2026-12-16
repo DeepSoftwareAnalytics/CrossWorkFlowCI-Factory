@@ -1,0 +1,1140 @@
+diff --git a/documentation/cli.md b/documentation/cli.md
+index 010a7281..963b40a7 100644
+--- a/documentation/cli.md
++++ b/documentation/cli.md
+@@ -8,11 +8,11 @@ usage: build.py [-h] [-v] [-d] [--debug] [-n] [--standard-zero]
+                 [--hinted | --no-hinted] [--liga | --no-liga]
+                 [--infinite-arrow | --no-infinite-arrow] [--remove-tag-liga]
+                 [--line-height LINE_HEIGHT] [--width {default,narrow,slim}]
+-                [--format FORMATS] [--least-styles] [--cache] [--archive]
+-                [--googlefonts] [--qa] [--nf | --no-nf] [--nf-mono]
+-                [--nf-propo] [--nf-variable] [--font-patcher] [--cjk CJK]
+-                [--cjk-variable] [--cjk-narrow] [--cjk-lang CJK_LANG]
+-                [--cjk-scale-factor CJK_SCALE_FACTOR]
++                [--format FORMATS] [--least-styles] [--cache | --no-cache]
++                [--archive] [--googlefonts] [--qa] [--nf | --no-nf]
++                [--nf-mono] [--nf-propo] [--nf-variable] [--font-patcher]
++                [--cjk CJK] [--cjk-variable] [--cjk-narrow]
++                [--cjk-lang CJK_LANG] [--cjk-scale-factor CJK_SCALE_FACTOR]
+                 [--cjk-scale-punctuation-factor CJK_SCALE_PUNCTUATION_FACTOR]
+                 [--cjk-both] [--cjk-hinted | --no-cjk-hinted] [--cn | --no-cn]
+                 [--cn-narrow] [--cn-scale-factor CN_SCALE_FACTOR] [--cn-both]
+@@ -60,8 +60,8 @@ Build Options:
+   --format FORMATS      Select requested output formats as a comma-separated
+                         list: variable,ttf,ttf-autohint,otf,woff2
+   --least-styles        Only build Regular / Bold / Italic / BoldItalic style
+-  --cache               Reuse valid cached pipeline stages under `fonts/` and
+-                        preserve existing unrelated outputs
++  --cache, --no-cache   Reuse valid stages automatically. Use --no-cache to
++                        rebuild all requested outputs.
+   --archive             Archive each existing non-JSON output directory with
+                         config and license
+   --googlefonts         Select Google Fonts outputs (variable,ttf,otf) and
+diff --git a/scripts/README.md b/scripts/README.md
+index 255014a5..1d12aa26 100644
+--- a/scripts/README.md
++++ b/scripts/README.md
+@@ -42,7 +42,7 @@ This directory implements `build.py` and `task.py`. The build pipeline is determ
+ 3. **Create the plan.** A normal build constructs `BuildPlan`, which maps explicit formats (`variable`, `ttf`, `ttf-autohint`, `otf`, `woff2`), target styles, Nerd Font, CJK profiles, internal-only upstream dependencies (`fonts/temp/internal/...`), QA, and archive policy once.
+ 4. **Prepare and compile base fonts.** `pipeline/sources.py` prepares Designspace/UFO sources (using committed canonical sources directly when no custom transform is needed); `pipeline/compile.py` and `pipeline/base.py` compile and post-process only requested or internally required formats.
+ 5. **Build derived outputs & QA.** `pipeline/derived.py` produces AutoHint and WOFF2. Nerd Font and CJK stages consume only the public or internal paths selected by `BuildPlan`. When `--qa` is enabled, `pipeline/qa.py` validates built or cached Variable fonts and writes `fonts/report.md`.
+-6. **Finalize.** Unrequested internal upstream artifacts under `fonts/temp/` are deleted in `finally`, while requested output directories remain untouched. `build-config.json` is written before work starts and rewritten on completion; `build-cache.json` refreshes only after full pipeline success. If `--archive` is enabled, every non-JSON/non-report output directory that exists at archive time is archived.
++6. **Finalize.** Unrequested internal upstream artifacts under `fonts/temp/` are deleted in `finally`, while requested output directories remain untouched. `build-config.json` is written before work starts and rewritten on completion; `build-cache.json` refreshes only after full pipeline success. If `--archive` is enabled, only the current plan's validated or rebuilt files are archived.
+ 
+ ## Output layout
+ 
+@@ -70,8 +70,8 @@ Everything under `fonts/` is generated output. Change sources, configuration, or
+ 
+ ## Cache contract
+ 
+-The main cache is opt-in and lives at `fonts/build-cache.json` (`CACHE_SCHEMA = 4`). A cache hit requires the recorded stage identity, exact expected output paths, file existence, and file digest to match. A stage miss invalidates that stage's record before rebuilding while preserving untouched valid stage records (so switching `--format` or adding CJK profiles does not discard valid cached stages).
++The main cache is enabled by default and lives at `fonts/build-cache.json` (`CACHE_SCHEMA = 5`). A cache hit requires the recorded stage identity, exact expected output paths, file existence, and file digest to match. A stage miss invalidates that stage's record before rebuilding while preserving untouched valid stage records (so switching `--format` or adding CJK profiles does not discard valid cached stages).
+ 
+-Stage identities capture the related resolved configuration, target styles, regular and italic Designspace/UFO inputs, generated feature files and includes, relevant transform/compiler module fingerprints, key tool versions (`fonttools`, `ufo2ft`, `fontmake`, `ttfautohint`), Nerd Font/CJK base asset fingerprints, and upstream stage identities. `qa` does not affect build artifact cache identities, allowing `--qa --cache` to reuse valid Variable outputs and still run QA checks.
++Stage identities capture the related resolved configuration, target styles, regular and italic Designspace/UFO inputs, generated feature files and includes, relevant transform/compiler module fingerprints, key tool versions (`fonttools`, `ufo2ft`, `fontmake`, `ttfautohint`), Nerd Font/CJK base asset fingerprints, and upstream stage identities. `qa` does not affect build artifact cache identities, allowing `--qa` to reuse valid Variable outputs and still run QA checks.
+ 
+-The CJK base cache under `sources/cjk/` is separate. `build.py --cache` controls final outputs under `fonts/`; `cjk.clean_cache` controls reuse of CJK variable or source fallback work, but it does not delete files and does not bypass a valid static directory digest.
++The CJK base cache under `sources/cjk/` is separate. `build.py --no-cache` forces a rebuild of final outputs under `fonts/`; `cjk.clean_cache` controls reuse of CJK variable or source fallback work, but it does not delete files and does not bypass a valid static directory digest.
+diff --git a/scripts/config/base.py b/scripts/config/base.py
+index e141f480..702b2162 100644
+--- a/scripts/config/base.py
++++ b/scripts/config/base.py
+@@ -255,7 +255,7 @@ def normalize_cjk_locale_list(value: Any) -> list[BuiltinCJKLocaleId]:
+ class BuildBehaviorConfig:
+     archive: bool = False
+     debug: bool = False
+-    cache: bool = False
++    cache: bool = True
+     least_styles: bool = False
+     apply_fea_file: bool = False
+     googlefonts: bool = False
+diff --git a/scripts/config/cli.py b/scripts/config/cli.py
+index 6a08ec56..8d40c6ef 100644
+--- a/scripts/config/cli.py
++++ b/scripts/config/cli.py
+@@ -151,8 +151,9 @@ def _add_build_arguments(parser: argparse.ArgumentParser) -> None:
+     )
+     build_group.add_argument(
+         "--cache",
+-        action="store_true",
+-        help="Reuse valid cached pipeline stages under `fonts/` and preserve existing unrelated outputs",
++        action=argparse.BooleanOptionalAction,
++        default=True,
++        help="Reuse valid stages automatically. Use --no-cache to rebuild all requested outputs.",
+     )
+     build_group.add_argument(
+         "--archive",
+diff --git a/scripts/pipeline/README.md b/scripts/pipeline/README.md
+index d970a68d..46248562 100644
+--- a/scripts/pipeline/README.md
++++ b/scripts/pipeline/README.md
+@@ -14,7 +14,7 @@ Read this document with [`scripts/README.md`](../README.md), which defines packa
+ | `BuildRuntimeContext` | `config/runtime.py` | Filesystem paths, resolved vertical metrics, and mutable upstream-output flags.                                                       |
+ | `CJKBaseResolver`     | `cjk/resolver.py`   | Resolves and validates local/remote static or variable CJK bases before source rebuild fallback.                                      |
+ | `BuildPlan`           | `pipeline/plan.py`  | Pure derived stage policy: explicit formats, target styles, public vs internal upstream dirs, NF/CJK/QA/archive selection.            |
+-| Cache record          | `pipeline/cache.py` | Per-stage identities (schema 4), exact output snapshots, and file digests persisted in `fonts/build-cache.json`.                      |
++| Cache record          | `pipeline/cache.py` | Per-stage identities (schema 5), exact output snapshots, and file digests persisted in `fonts/build-cache.json`.                      |
+ 
+ `BuildPlan` is derived once for a normal build. Dry-run resolves and prints the config/runtime view, then returns without creating one. Local dry-run stdout has two labeled JSON objects, while CI stdout is only the resolved config JSON; warnings are logged to stderr.
+ 
+@@ -59,7 +59,7 @@ The normal pipeline creates one shared executor for preparation, compilation, po
+ | CJK mode          | `None` when no locale is selected or `--googlefonts` is enabled; otherwise the configured `static` or `variable` mode.                                                   |
+ | CJK profiles      | NF is selected when the NF stage is available and `with_nerd_font` is true; plain is added when NF is unavailable or `cjk-both` is enabled.                              |
+ | Google Fonts QA   | When `--qa` is enabled, runs FontBakery Google Fonts validation on built or cached Variable artifacts in `fonts/Variable/` and writes `fonts/report.md`.                    |
+-| Archive           | Controlled only by the resolved archive flag; it processes every existing output directory (excluding `temp/` and files like `*.json` / `report.md`) at archive time.     |
++| Archive           | Controlled only by the resolved archive flag; it processes only validated or rebuilt files in the current plan.     |
+ 
+ ## Stage contracts
+ 
+@@ -79,16 +79,18 @@ AutoHint consumes static TTFs (from `fonts/TTF/` or `fonts/temp/internal/TTF/`)
+ 
+ ## Cache lifecycle and failure state
+ 
+-Caching is opt-in (`CACHE_SCHEMA = 4`). With `--cache`, `prepare_output_root` reads `fonts/build-cache.json` and preserves existing output files and valid stage records. It validates each stage using the recorded identity, exact relative output list, file existence, and content digest. Before rebuilding any missed stage, the pipeline removes that stage's stale record so partial failures cannot leave stale hits while untouched valid stage records remain reusable.
++Caching is enabled by default (`CACHE_SCHEMA = 5`). By default, `prepare_output_root` reads `fonts/build-cache.json` and preserves existing output files and valid stage records. It validates each stage using the recorded identity, exact relative output list, file existence, and content digest. Before rebuilding any missed stage, the pipeline removes that stage's stale record so partial failures cannot leave stale hits while untouched valid stage records remain reusable.
+ 
+ Each requested stage is validated after its task log section starts, then reports `Cache hit` or `Cache miss` (`missing-cache-record`, `build-identity-mismatch`, `stage-identity-mismatch`, etc.).
+ 
+-Without `--cache`, existing public output directories are cleared before the build. Regardless of `--cache`, `fonts/temp/` (including `fonts/temp/internal/...` and `fonts/temp/fontmake/`) is cleaned in `finally`.
++With `--no-cache`, existing public output directories are cleared before the build. Regardless of `--cache`, `fonts/temp/` (including `fonts/temp/internal/...` and `fonts/temp/fontmake/`) is cleaned in `finally`.
+ 
+ `build-config.json` is written before work starts and rewritten by successful finalization. `build-cache.json` is written only by successful `write_build_record()`. If compilation or a later stage fails, `build-config.json` can reflect the failed run while invalidated stage records stay absent from `build-cache.json`.
+ 
+-Stage identities hash the related resolved configuration, target styles, regular and italic Designspace/UFO files, generated feature files and includes, relevant transform/compiler module sources, key tool versions (`fonttools`, `ufo2ft`, `fontmake`, `ttfautohint`), Nerd Font/CJK base assets, and upstream stage identities. `qa` is excluded from build artifact cache identities so `--qa --cache` validates cached Variable artifacts without triggering recompilation.
++Stage identities hash the related resolved configuration, target styles, regular and italic Designspace/UFO files, generated feature files and includes, relevant transform/compiler module sources, key tool versions (`fonttools`, `ufo2ft`, `fontmake`, `ttfautohint`), Nerd Font/CJK base assets, and upstream stage identities. `qa` is excluded from build artifact cache identities so `--qa` validates cached Variable artifacts without triggering recompilation.
+ 
+ ## Executor and exception boundaries
+ 
+ Worker functions and job dataclasses stay at module scope so process spawning can pickle them. Pool size one uses `SynchronousExecutor`; larger pools use the process executor with thread fallback. Temporary workspaces are cleaned in `finally` blocks, while domain exceptions propagate so callers and tests can identify the failing stage. Only `BuildDependencyError` is converted by `main()` to a logged exit status.
++
++The scheduler walks `BuildPlan.dependencies` from requested outputs and stops at validated hits. Cache keys follow the same edges. A change to an AutoHint option therefore leaves plain TTF and WOFF2 reusable. Logs identify changed input groups and dependency keys. Private intermediates have separate snapshots under `fonts/.cache/<stage>/` and can be restored for later builds. The public manifest and ZIP files include only public outputs. The legacy `--cache` flag remains accepted.
+diff --git a/scripts/pipeline/artifacts.py b/scripts/pipeline/artifacts.py
+index fba5f1dc..2b14d8e7 100644
+--- a/scripts/pipeline/artifacts.py
++++ b/scripts/pipeline/artifacts.py
+@@ -1,13 +1,13 @@
+ from __future__ import annotations
+ 
+ import importlib.metadata
+-import re
+ import shutil
+ from os import makedirs
+ from pathlib import Path
+ from typing import TYPE_CHECKING, Any, Literal
+ 
+ from fontTools.designspaceLib import DesignSpaceDocument
++from fontTools.feaLib.lexer import Lexer
+ 
+ from scripts.feature.compiler import generate_fea_string
+ from scripts.utils.hashing import hash_bytes, hash_file, hash_files, hash_json
+@@ -39,7 +39,6 @@ DEFAULT_STATIC_STYLES: tuple[str, ...] = (
+     "ExtraBoldItalic",
+ )
+ 
+-_FEA_INCLUDE_PATTERN = re.compile(r"^\s*include\(([^)]+)\)\s*;", re.MULTILINE)
+ _SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+ _BASE_TRANSFORM_FILES: tuple[str, ...] = (
+     "feature/apply.py",
+@@ -282,10 +281,9 @@ def collect_fea_tree_hashes(entry_path: Path, root: Path) -> dict[str, str]:
+             continue
+         text = current.read_text(encoding="utf-8")
+         hashes[key] = hash_bytes(text.encode("utf-8"))
+-        for match in _FEA_INCLUDE_PATTERN.finditer(text):
+-            included = match.group(1).strip().strip("\"'")
+-            if included:
+-                stack.append(current.parent / included)
++        for kind, token, _ in Lexer(text, str(current)):
++            if kind == Lexer.FILENAME:
++                stack.append(entry_path.parent / str(token))
+     return dict(sorted(hashes.items()))
+ 
+ 
+@@ -406,6 +404,8 @@ def base_cache_identity(
+     behavior = record.get("behavior")
+     if isinstance(behavior, dict):
+         for key in (
++            "debug",
++            "least_styles",
+             "formats",
+             "archive",
+             "cache",
+@@ -424,7 +424,7 @@ def base_cache_identity(
+         for key in ("pool_size", "github_mirror", "ttfautohint_param"):
+             metrics.pop(key, None)
+     return {
+-        "schema": 4,
++        "schema": 5,
+         "config": record,
+         "sources": _sources_identity(Path(runtime_context.src_dir)),
+         "features": _base_feature_identity(font_config, runtime_context),
+diff --git a/scripts/pipeline/cache.py b/scripts/pipeline/cache.py
+index f9e1532f..de63b750 100644
+--- a/scripts/pipeline/cache.py
++++ b/scripts/pipeline/cache.py
+@@ -1,12 +1,17 @@
+ from __future__ import annotations
+ 
++import inspect
+ import json
++import shutil
+ from copy import deepcopy
+ from pathlib import Path
+ from typing import TYPE_CHECKING, Any, Literal
+ 
++from scripts.cjk.assets import static_base_dir
++from scripts.cjk.cache import variable_paths
+ from scripts.cjk.config import serialize_cjk_build_config
+ from scripts.feature.compiler import generate_fea_string
++from scripts.pipeline import derived
+ from scripts.pipeline.artifacts import (
+     base_cache_identity,
+     collect_fea_tree_hashes,
+@@ -25,7 +30,7 @@ if TYPE_CHECKING:
+     from scripts.config.runtime import BuildRuntimeContext
+     from scripts.pipeline.plan import BuildPlan
+ 
+-CACHE_SCHEMA = 4
++CACHE_SCHEMA = 5
+ CACHE_FILE_NAME = "build-cache.json"
+ 
+ _CACHE_STAGE_TASKS = {
+@@ -161,6 +166,7 @@ class StageCacheTracker:
+         self.plan = plan
+         self.should_use_cache = font_config.cache
+         self.target_styles = plan.target_styles
++        self._components: dict[str, dict[str, str]] = {}
+         self._cache_identity_checked = False
+         self._cache_identity_valid = True
+         self._cache_reuse_logged: set[str] = set()
+@@ -255,6 +261,19 @@ class StageCacheTracker:
+             paths,
+         )
+         if stage_record is None:
++            previous = (self._cache_record or {}).get("stages", {}).get(stage)
++            if isinstance(previous, dict) and isinstance(
++                previous.get("components"), dict
++            ):
++                changed = [
++                    name
++                    for name, key in self._components.get(stage, {}).items()
++                    if previous["components"].get(name) != key
++                ]
++                if changed:
++                    logger.info(
++                        "Changed inputs: stage=%s, fields=%s", stage, ", ".join(changed)
++                    )
+             return False
+         self._validated_stage_records[stage] = stage_record
+         return True
+@@ -336,6 +355,52 @@ class StageCacheTracker:
+             cjk_targets,
+         )
+ 
++    def internal_root(self, stage: str) -> Path:
++        return Path(self.runtime_context.output_root) / ".cache" / stage
++
++    def save_internal(self, stage: str, paths: list[Path]) -> None:
++        """Persist only complete private intermediates outside the temporary workspace."""
++        root = self.internal_root(stage)
++        root.mkdir(parents=True, exist_ok=True)
++        copies = []
++        for path in paths:
++            target = root / path.name
++            shutil.copyfile(path, target)
++            copies.append(target)
++        record = {
++            "key": self.stage_cache_identity(stage),
++            "snapshot": output_snapshot(root, stage, copies),
++        }
++        write_cache_record(root, {"schema": CACHE_SCHEMA, "stages": {stage: record}})
++
++    def restore_internal(self, stage: str, paths: list[Path]) -> bool:
++        root = self.internal_root(stage)
++        if not self.should_use_cache or not root.is_dir():
++            return False
++        copies = [root / path.name for path in paths]
++        if not validated_stage_record(
++            root,
++            read_cache_record(root),
++            stage,
++            self.stage_cache_identity(stage),
++            copies,
++        ):
++            return False
++        for source, target in zip(copies, paths, strict=True):
++            target.parent.mkdir(parents=True, exist_ok=True)
++            shutil.copyfile(source, target)
++        return True
++
++    def completed_paths(self, stage: str) -> list[Path]:
++        if stage in self._rebuilt_stage_paths:
++            return self._rebuilt_stage_paths[stage]
++        snapshot = self._validated_stage_records.get(stage, {}).get("snapshot")
++        if not isinstance(snapshot, dict):
++            return []
++        return [
++            Path(self.runtime_context.output_root) / name for name in snapshot["files"]
++        ]
++
+     def invalidate_recorded_stage(self, stage: str) -> None:
+         self._validated_stage_records.pop(stage, None)
+         self._rebuilt_stage_paths.pop(stage, None)
+@@ -363,10 +428,8 @@ class StageCacheTracker:
+     def _nf_asset_identity(self) -> dict[str, object]:
+         src_dir = Path(self.runtime_context.src_dir)
+         variant = self.font_config.get_nf_variant()
+-        base_assets = {
+-            path.name: hash_file(path)
+-            for path in sorted(src_dir.glob("MapleMono-NF-Base*.ttf"))
+-        }
++        asset = variant.base_path(src_dir)
++        base_assets = {asset.name: hash_file(asset) if asset.is_file() else "missing"}
+         use_patcher = should_use_font_patcher(self.font_config)
+         patcher_script = src_dir.parent / "FontPatcher" / "font-patcher"
+         return {
+@@ -433,7 +496,10 @@ class StageCacheTracker:
+         cjk_targets: list[tuple[str, ResolvedCJKBuildEntry, str]] | None = None,
+     ) -> str:
+         record = self.font_config.to_dict()
+-        dependencies: dict[str, str] = {}
++        dependencies = {
++            name: self.stage_cache_identity(name, cjk_targets)
++            for name in self.plan.dependencies(self.font_config, stage, cjk_targets)
++        }
+         target_styles = (
+             list(self.target_styles) if self.target_styles is not None else None
+         )
+@@ -445,29 +511,31 @@ class StageCacheTracker:
+             if stage == "variable":
+                 inputs["target_styles"] = None
+         elif stage == "ttf-autohint":
+-            dependencies["ttf"] = self.stage_cache_identity("ttf")
+             inputs = {
+                 "ttfautohint_param": self.font_config.ttfautohint_param,
+                 "target_styles": target_styles,
+-                "fallback_scaling_default": True,
+-                "transforms": module_files_digest(
+-                    ("font_ops/hinting.py", "pipeline/derived.py")
+-                ),
++                "implementation": [
++                    hash_bytes(inspect.getsource(func).encode())
++                    for func in (
++                        derived.MonoAutohintJob,
++                        derived.build_mono_autohint,
++                        derived.build_mono_autohint_job,
++                        derived.build_base_fonts,
++                    )
++                ],
++                "transforms": module_files_digest(("font_ops/hinting.py",)),
+                 "versions": package_version_map(("ttfautohint-py",)),
+             }
+         elif stage == "woff2":
+-            dependencies["ttf"] = self.stage_cache_identity("ttf")
+             inputs = {
+-                "format": "woff2",
+-                "target_styles": target_styles,
+-                "transforms": module_files_digest(
+-                    ("font_ops/conversion.py", "pipeline/derived.py")
++                "implementation": hash_bytes(
++                    inspect.getsource(derived.build_woff2_fonts).encode()
+                 ),
++                "target_styles": target_styles,
++                "transforms": module_files_digest(("font_ops/conversion.py",)),
+                 "versions": package_version_map(("fontTools", "brotli")),
+             }
+         elif stage == "nf":
+-            upstream = "ttf-autohint" if self.font_config.use_hinted else "ttf"
+-            dependencies[upstream] = self.stage_cache_identity(upstream)
+             inputs = {
+                 "nerd_font": record.get("nerd_font"),
+                 "width": self.font_config.width,
+@@ -476,10 +544,6 @@ class StageCacheTracker:
+                 "assets": self._nf_asset_identity(),
+             }
+         elif stage == "nf-variable":
+-            dependencies["variable"] = self.stage_cache_identity("variable")
+-            if should_use_font_patcher(self.font_config):
+-                upstream = "ttf-autohint" if self.font_config.use_hinted else "ttf"
+-                dependencies[upstream] = self.stage_cache_identity(upstream)
+             inputs = {
+                 "nerd_font": record.get("nerd_font"),
+                 "width": self.font_config.width,
+@@ -504,14 +568,15 @@ class StageCacheTracker:
+             )
+             if cjk_target is not None:
+                 entry, output_locale = cjk_target
+-                upstream = "ttf-autohint" if self.font_config.use_hinted else "ttf"
+-                if self.plan.cjk_mode == "variable":
+-                    upstream = "variable"
+-                dependencies[upstream] = self.stage_cache_identity(upstream)
+-                if output_locale.startswith(
++                config = entry.build_config
++                assets = (
++                    variable_paths(config)
++                    if self.plan.cjk_mode == "variable"
++                    else tuple(sorted(static_base_dir(config).glob("*.ttf")))
++                )
++                include_nf = output_locale.startswith(
+                     f"{self.font_config.get_nf_variant().directory_name}-"
+-                ):
+-                    dependencies["nf"] = self.stage_cache_identity("nf")
++                )
+                 cjk_source_path = Path(entry.build_config.source.path)
+                 if cjk_source_path.is_file():
+                     cjk_source_digest: object = hash_file(cjk_source_path)
+@@ -533,17 +598,37 @@ class StageCacheTracker:
+                     "target_styles": (
+                         target_styles if self.plan.cjk_mode == "static" else None
+                     ),
+-                    "ttfautohint_param": self.font_config.ttfautohint_param,
++                    "ttfautohint_param": self.font_config.ttfautohint_param
++                    if self.plan.cjk_mode == "static"
++                    and entry.common_options.use_hinted
++                    else None,
+                     "source": cjk_source_digest,
++                    "bases": {
++                        path.name: hash_file(path) if path.is_file() else "missing"
++                        for path in assets
++                    },
++                    "nf_assets": self._nf_asset_identity() if include_nf else None,
++                    "nf_config": record.get("nerd_font") if include_nf else None,
+                     "features": self._cjk_feature_identity(),
+                     "transforms": module_files_digest(
+-                        ("cjk/static.py", "cjk/variable.py", "pipeline/cjk_outputs.py")
++                        (
++                            "cjk/static.py",
++                            "cjk/variable.py",
++                            "pipeline/cjk_outputs.py",
++                            "font_ops/merge.py",
++                            "cjk/postprocess.py",
++                            "cjk/instances.py",
++                        )
+                     ),
+                 }
+             else:
+                 inputs = {"record": record}
+         else:
+             inputs = {"record": record}
++        self._components[stage] = {
++            **{name: hash_json(value) for name, value in inputs.items()},
++            **{f"dependency:{name}": key for name, key in dependencies.items()},
++        }
+         return stage_identity(inputs, stage, dependencies)
+ 
+     def write_cache_record(
+@@ -576,6 +661,7 @@ class StageCacheTracker:
+                     )
+                 stages[stage] = {
+                     "key": self.stage_cache_identity(stage, cjk_targets),
++                    "components": self._components.get(stage, {}),
+                     "snapshot": output_snapshot(
+                         root,
+                         stage,
+diff --git a/scripts/pipeline/orchestrator.py b/scripts/pipeline/orchestrator.py
+index b8fe4fb6..a984a2b5 100644
+--- a/scripts/pipeline/orchestrator.py
++++ b/scripts/pipeline/orchestrator.py
+@@ -14,7 +14,6 @@ from scripts.config.resolver import BuildConfigResolver
+ from scripts.config.runtime import BuildRuntimeContext
+ from scripts.font_ops.metrics import read_font_vertical_metric
+ from scripts.pipeline.artifacts import (
+-    IGNORED_OUTPUT_DIRS,
+     cleanup_unselected_base_formats,
+     ensure_base_output_dirs,
+     expected_base_stage_paths,
+@@ -73,6 +72,7 @@ class MapleBuildPipeline:
+         self.font_config = font_config
+         self.runtime_context = runtime_context
+         self.should_use_cache = font_config.cache
++        self._reused_bases: set[str] = set()
+         self.plan = BuildPlan.from_config(font_config)
+         self.target_styles = self.plan.target_styles
+         self.start_time = 0.0
+@@ -104,7 +104,7 @@ class MapleBuildPipeline:
+                     process_executor,
+                     stage_runtime_context=stage_runtime_context,
+                 )
+-                ran_autohint, ran_nf = self._build_derived_outputs(
++                self._build_derived_outputs(
+                     base_formats,
+                     process_executor,
+                     stage_runtime_context=stage_runtime_context,
+@@ -115,10 +115,18 @@ class MapleBuildPipeline:
+                     process_executor,
+                     stage_runtime_context=stage_runtime_context,
+                     reused_stages=reused_stages,
+-                    base_formats=base_formats,
+-                    ran_autohint=ran_autohint,
+-                    ran_nf=ran_nf,
+                 )
++                for stage in (
++                    *base_formats,
++                    *(("ttf-autohint",) if build_autohint else ()),
++                ):
++                    if stage not in self._requested_cache_stages():
++                        self._cache_tracker.save_internal(
++                            stage,
++                            self._base_stage_expected_paths(
++                                stage, stage_runtime_context
++                            ),
++                        )
+                 self.runtime_context.resolved_vertical_metric = (
+                     stage_runtime_context.resolved_vertical_metric
+                 )
+@@ -152,90 +160,70 @@ class MapleBuildPipeline:
+         dict[str, bool],
+     ]:
+         reused_stages: dict[str, bool] = {}
+-        cjk_targets = self._cjk_stage_targets()
+-        if self.should_use_cache:
+-            if self.plan.build_autohint:
+-                reused_stages["ttf-autohint"] = self._has_cached_hinted_ttf()
+-            if self.plan.build_woff2:
+-                reused_stages["woff2"] = self._validate_cached_stage(
+-                    "woff2", self._base_stage_expected_paths("woff2")
+-                )
+-            if self.plan.build_nerd_font:
+-                reused_stages["nf"] = self._validate_recorded_stage("nf")
+-            if self.plan.build_nerd_font_variable:
+-                reused_stages["nf-variable"] = self._validate_recorded_stage(
+-                    "nf-variable"
+-                )
+-            for stage, _entry, _locale in cjk_targets:
+-                reused_stages[stage] = self._validate_recorded_stage(stage)
++        pending: set[str] = set()
++        private: set[str] = set()
++        requested = self._requested_cache_stages()
++        internal_root = Path(self.runtime_context.output_dir) / "temp" / "internal"
+ 
+-        has_uncached_cjk = any(
+-            not reused_stages.get(stage, False)
+-            for stage, _entry, _locale in cjk_targets
+-        )
+-        need_variable = (
+-            self.plan.expose_variable
+-            or (
+-                self.plan.build_nerd_font_variable
+-                and not reused_stages.get("nf-variable", False)
+-            )
+-            or (self.plan.cjk_mode == "variable" and has_uncached_cjk)
+-        )
+-        need_static_downstream = (
+-            (self.plan.build_nerd_font and not reused_stages.get("nf", False))
+-            or (
+-                self.plan.build_nerd_font_variable
+-                and should_use_font_patcher(self.font_config)
+-                and not reused_stages.get("nf-variable", False)
+-            )
+-            or (self.plan.cjk_mode == "static" and has_uncached_cjk)
+-        )
+-        need_autohint = (
+-            self.plan.build_autohint
+-            and not reused_stages.get("ttf-autohint", False)
+-            and (
+-                self.plan.expose_ttf_autohint
+-                or (self.font_config.use_hinted and need_static_downstream)
+-            )
+-        )
+-        need_ttf = (
+-            self.plan.expose_ttf
+-            or need_autohint
+-            or (self.plan.build_woff2 and not reused_stages.get("woff2", False))
+-            or (not self.font_config.use_hinted and need_static_downstream)
++        def visit(stage: str) -> None:
++            if stage in reused_stages:
++                return
++            if stage in {"variable", "ttf", "otf", "ttf-autohint", "woff2"}:
++                hit = self._validate_cached_stage(
++                    stage, self._base_stage_expected_paths(stage)
++                )
++            else:
++                hit = self._validate_recorded_stage(stage)
++            if not hit and stage in {"ttf", "ttf-autohint", "variable"}:
++                paths = self._base_stage_expected_paths(stage)
++                if stage not in requested:
++                    private.add(stage)
++                    paths = [
++                        internal_root / path.parent.name / path.name for path in paths
++                    ]
++                if self._cache_tracker.restore_internal(stage, paths):
++                    hit = True
++                    if stage in requested:
++                        self._mark_stage_rebuilt(stage, paths)
++            if hit and stage in {"variable", "ttf", "otf", "ttf-autohint"}:
++                self._reused_bases.add(stage)
++            reused_stages[stage] = hit
++            if not hit:
++                pending.add(stage)
++                self._invalidate_recorded_stage(stage)
++                for dependency in self.plan.dependencies(self.font_config, stage):
++                    visit(dependency)
++
++        for target in requested:
++            visit(target)
++        base_formats = tuple(
++            fmt for fmt in self.plan.required_base_formats if fmt in pending
+         )
++        need_autohint = "ttf-autohint" in pending
+ 
+-        needed_base_formats: list[BaseCompileFormat] = []
+-        if need_variable:
+-            needed_base_formats.append("variable")
+-        if need_ttf:
+-            needed_base_formats.append("ttf")
+-        if self.plan.expose_otf:
+-            needed_base_formats.append("otf")
+-
+-        base_formats = self.base_formats_to_build(tuple(needed_base_formats))
+-        if need_autohint:
+-            self._invalidate_recorded_stage("ttf-autohint")
+-
+-        internal_root = Path(self.runtime_context.output_dir) / "temp" / "internal"
+         stage_runtime_context = replace(
+             self.runtime_context,
+             output_variable=(
+                 str(internal_root / "Variable")
+-                if "variable" in base_formats and not self.plan.expose_variable
++                if "variable" in private
+                 else self.runtime_context.output_variable
+             ),
+             output_ttf=(
+                 str(internal_root / "TTF")
+-                if "ttf" in base_formats and not self.plan.expose_ttf
++                if "ttf" in private
+                 else self.runtime_context.output_ttf
+             ),
+             output_ttf_hinted=(
+                 str(internal_root / "TTF-AutoHint")
+-                if need_autohint and not self.plan.expose_ttf_autohint
++                if "ttf-autohint" in private
+                 else self.runtime_context.output_ttf_hinted
+             ),
+         )
++        stage_runtime_context.ttf_base_dir = (
++            stage_runtime_context.output_ttf_hinted
++            if self.font_config.use_hinted
++            else stage_runtime_context.output_ttf
++        )
+         return base_formats, need_autohint, stage_runtime_context, reused_stages
+ 
+     def _build_base_outputs(
+@@ -322,15 +310,13 @@ class MapleBuildPipeline:
+         stage_runtime_context: BuildRuntimeContext | None = None,
+         build_autohint: bool | None = None,
+         reused_stages: dict[str, bool] | None = None,
+-    ) -> tuple[bool, bool]:
++    ) -> None:
+         context = stage_runtime_context or self.runtime_context
+         ttf_paths = self._base_stage_expected_paths("ttf", context)
+         hinted_paths = self._base_stage_expected_paths("ttf-autohint", context)
+-        ran_autohint = False
+-        ran_nf = False
+ 
+         should_run_autohint = (
+-            build_autohint or (self.plan.build_autohint and "ttf" in base_formats)
++            build_autohint
+             if build_autohint is not None
+             else self.should_build_hinted_ttf(base_formats)
+         )
+@@ -343,7 +329,6 @@ class MapleBuildPipeline:
+                 ttf_paths,
+                 process_executor,
+             )
+-            ran_autohint = True
+             if self.plan.expose_ttf_autohint:
+                 self._mark_stage_rebuilt(
+                     "ttf-autohint",
+@@ -358,7 +343,7 @@ class MapleBuildPipeline:
+ 
+         if self.plan.build_woff2:
+             should_run_woff2 = (
+-                "ttf" in base_formats or not reused_stages.get("woff2", False)
++                not reused_stages.get("woff2", False)
+                 if reused_stages is not None
+                 else self.should_build_woff2_outputs(base_formats)
+             )
+@@ -389,7 +374,7 @@ class MapleBuildPipeline:
+                 if reused_stages is not None
+                 else self._validate_recorded_stage("nf")
+             )
+-            if can_reuse_nf and "ttf" not in base_formats and not ran_autohint:
++            if can_reuse_nf:
+                 logger.info("Reuse cached NF outputs")
+                 context.is_nf_built = True
+             else:
+@@ -402,7 +387,6 @@ class MapleBuildPipeline:
+                     process_executor,
+                 )
+                 self._mark_stage_rebuilt("nf", self._nf_stage_expected_paths())
+-                ran_nf = True
+         else:
+             set_log_task("nerd-font")
+             logger.debug("Skip Nerd Font outputs because the stage is disabled")
+@@ -413,14 +397,7 @@ class MapleBuildPipeline:
+                 if reused_stages is not None
+                 else self._validate_recorded_stage("nf-variable")
+             )
+-            if (
+-                can_reuse_nf_var
+-                and "variable" not in base_formats
+-                and not (
+-                    should_use_font_patcher(self.font_config)
+-                    and ("ttf" in base_formats or ran_autohint)
+-                )
+-            ):
++            if can_reuse_nf_var:
+                 logger.info("Reuse cached variable NF outputs")
+             else:
+                 self._invalidate_recorded_stage("nf-variable")
+@@ -432,7 +409,12 @@ class MapleBuildPipeline:
+                     self.font_config,
+                     context,
+                     variable_paths,
+-                    static_source_paths
++                    [
++                        path
++                        for style in ("Regular", "Italic")
++                        for path in static_source_paths
++                        if path.stem.endswith(f"-{style}")
++                    ]
+                     if should_use_font_patcher(self.font_config)
+                     else None,
+                     process_executor,
+@@ -448,8 +430,6 @@ class MapleBuildPipeline:
+                 "Skip variable Nerd Font outputs because the stage is disabled"
+             )
+ 
+-        return ran_autohint, ran_nf
+-
+     def _cjk_stage_targets(
+         self,
+     ) -> list[tuple[str, ResolvedCJKBuildEntry, str]]:
+@@ -477,18 +457,10 @@ class MapleBuildPipeline:
+         *,
+         stage_runtime_context: BuildRuntimeContext | None = None,
+         reused_stages: dict[str, bool] | None = None,
+-        base_formats: tuple[BaseCompileFormat, ...] = (),
+-        ran_autohint: bool = False,
+-        ran_nf: bool = False,
+     ) -> None:
+         context = stage_runtime_context or self.runtime_context
+         if self.plan.cjk_mode:
+             built_any = False
+-            upstream_rebuilt = (
+-                ("variable" in base_formats)
+-                if self.plan.cjk_mode == "variable"
+-                else ("ttf" in base_formats or ran_autohint or ran_nf)
+-            )
+             stage_groups: list[tuple[ResolvedCJKBuildEntry, list[tuple[str, str]]]] = []
+             for stage, entry, output_locale in self._cjk_stage_targets():
+                 for grouped_entry, profiles in stage_groups:
+@@ -515,7 +487,7 @@ class MapleBuildPipeline:
+                 missing_profiles: list[tuple[str, str]] = []
+                 reused_count = 0
+                 for stage, output_locale in profiles:
+-                    can_reuse = not upstream_rebuilt and (
++                    can_reuse = (
+                         reused_stages.get(stage, False)
+                         if reused_stages is not None
+                         else self._validate_recorded_stage(stage)
+@@ -754,10 +726,10 @@ class MapleBuildPipeline:
+     ) -> None:
+         context = runtime_context or self.runtime_context
+         candidate_paths = [
+-            *self._base_stage_expected_paths("variable", context),
+-            *self._base_stage_expected_paths("ttf", context),
+-            *self._base_stage_expected_paths("otf", context),
+-            *self._base_stage_expected_paths("ttf-autohint", context),
++            path
++            for stage in ("variable", "ttf", "otf", "ttf-autohint")
++            if stage in self._reused_bases
++            for path in self._base_stage_expected_paths(stage, context)
+         ]
+         for candidate in candidate_paths:
+             if candidate.is_file():
+@@ -816,16 +788,12 @@ class MapleBuildPipeline:
+         makedirs(archive_dir, exist_ok=True)
+ 
+         archive_count = 0
+-        output_root = Path(self.runtime_context.output_dir)
+-        for output_path in sorted(output_root.iterdir(), key=lambda path: path.name):
++        groups: dict[Path, list[Path]] = {}
++        for stage in self._requested_cache_stages():
++            for path in self._cache_tracker.completed_paths(stage):
++                groups.setdefault(path.parent, []).append(path)
++        for output_path, files in sorted(groups.items()):
+             file_name = output_path.name
+-            if (
+-                not output_path.is_dir()
+-                or file_name == archive_dir_name
+-                or file_name in IGNORED_OUTPUT_DIRS
+-            ):
+-                continue
+-
+             suffix = ""
+             cjk_locale_names = {
+                 entry.locale_name
+@@ -848,6 +816,7 @@ class MapleBuildPipeline:
+                 family_name_compact=self.font_config.family_name_compact,
+                 suffix=suffix,
+                 source_file_or_dir_path=output_path,
++                files=files,
+                 build_config_path=join_path(
+                     self.runtime_context.output_dir,
+                     "build-config.json",
+diff --git a/scripts/pipeline/plan.py b/scripts/pipeline/plan.py
+index ee95d7cb..07c05870 100644
+--- a/scripts/pipeline/plan.py
++++ b/scripts/pipeline/plan.py
+@@ -114,6 +114,38 @@ class BuildPlan:
+                 targets.append((stage, entry, output_locale))
+         return targets
+ 
++    def dependencies(
++        self,
++        config: ResolvedConfig,
++        stage: str,
++        targets: list[tuple[str, ResolvedCJKBuildEntry, str]] | None = None,
++    ) -> tuple[str, ...]:
++        static = "ttf-autohint" if config.use_hinted else "ttf"
++        if stage in {"ttf-autohint", "woff2"}:
++            return ("ttf",)
++        if stage == "nf":
++            return (static,)
++        if stage == "nf-variable":
++            return (
++                ("variable", static)
++                if config.nerd_font.uses_font_patcher()
++                else ("variable",)
++            )
++        for name, _, locale in (
++            targets if targets is not None else self.cjk_stage_targets(config)
++        ):
++            if name == stage:
++                nf = locale.startswith(f"{config.get_nf_variant().directory_name}-")
++                if self.cjk_mode == "static":
++                    return ("nf" if nf else static,)
++                if nf and config.nerd_font.uses_font_patcher():
++                    return (
++                        "variable",
++                        static if self.build_nerd_font_variable else "nf",
++                    )
++                return ("variable",)
++        return ()
++
+     def requested_stages(self, config: ResolvedConfig) -> list[str]:
+         stages: list[str] = []
+         if self.expose_variable:
+diff --git a/scripts/task/fea.py b/scripts/task/fea.py
+index 270aea92..7a709f7b 100644
+--- a/scripts/task/fea.py
++++ b/scripts/task/fea.py
+@@ -78,6 +78,12 @@ def build_fea(output: str) -> None:
+         "italic.fea": generate_fea_string(is_italic=True, is_cn=False),
+         "cn.fea": generate_fea_string_cn_only(),
+     }
++    if output_dir.resolve() == Path("sources/features").resolve():
++        for ufo in output_dir.parent.glob("MapleMono-*.ufo"):
++            name = "italic.fea" if "Italic" in ufo.stem else "regular.fea"
++            (ufo / "features.fea").write_text(
++                files[name], encoding="utf-8", newline="\n"
++            )
+     for filename, content in files.items():
+         fea_path = output_dir / filename
+         fea_path.write_text(f"# {banner}\n\n{content}", encoding="utf-8", newline="\n")
+diff --git a/scripts/task/matrix.py b/scripts/task/matrix.py
+index 95ddcd01..6451ad44 100644
+--- a/scripts/task/matrix.py
++++ b/scripts/task/matrix.py
+@@ -273,7 +273,6 @@ def release_build_steps(
+                 "--format",
+                 "variable,ttf,ttf-autohint,otf,woff2",
+                 "--no-hinted",
+-                "--cache",
+             ),
+             (ReleaseArchiveSpec("NF", "-unhinted"),),
+         ),
+@@ -287,7 +286,6 @@ def release_build_steps(
+                 "--format",
+                 "variable,ttf,ttf-autohint,otf,woff2",
+                 "--no-hinted",
+-                "--cache",
+             ),
+             tuple(ReleaseArchiveSpec(directory) for directory in core_directories),
+         ),
+@@ -309,7 +307,6 @@ def release_build_steps(
+             *cjk,
+             "--no-hinted",
+             "--no-cjk-hinted",
+-            "--cache",
+         ),
+         tuple(
+             ReleaseArchiveSpec(directory, "-unhinted") for directory in cjk_directories
+@@ -321,7 +318,10 @@ def release_build_steps(
+     return (
+         *base_steps,
+         ReleaseBuildStep(
+-            (*cjk, "--hinted", "--cache"),
++            (
++                *cjk,
++                "--hinted",
++            ),
+             tuple(ReleaseArchiveSpec(directory) for directory in cjk_directories),
+         ),
+         cjk_unhinted_step,
+@@ -331,7 +331,6 @@ def release_build_steps(
+                 "--cjk-variable",
+                 "--no-hinted",
+                 "--no-cjk-hinted",
+-                "--cache",
+             ),
+             tuple(
+                 ReleaseArchiveSpec(f"Variable-{directory}")
+@@ -357,7 +356,6 @@ def _release_nf_variant_steps(
+                 "--format",
+                 "ttf",
+                 "--no-hinted",
+-                "--cache",
+             ),
+             (ReleaseArchiveSpec(variant.directory_name, "-unhinted"),),
+         )
+diff --git a/scripts/tests/test_cli_contract.py b/scripts/tests/test_cli_contract.py
+index 990bcd62..09fe904c 100644
+--- a/scripts/tests/test_cli_contract.py
++++ b/scripts/tests/test_cli_contract.py
+@@ -37,7 +37,7 @@ BUILD_OPTION_CONTRACT = {
+     ("--format",),
+     ("--ttf-only",),
+     ("--least-styles",),
+-    ("--cache",),
++    ("--cache", "--no-cache"),
+     ("--archive",),
+     ("--googlefonts",),
+     ("--qa",),
+@@ -86,6 +86,8 @@ VALID_BUILD_OPTION_CASES = (
+     (["--ttf-only"], "ttf_only", True),
+     (["--least-styles"], "least_styles", True),
+     (["--cache"], "cache", True),
++    (["--no-cache"], "cache", False),
++    ([], "cache", True),
+     (["--archive"], "archive", True),
+     (["--googlefonts"], "googlefonts", True),
+     (["--qa"], "qa", True),
+diff --git a/scripts/tests/test_pipeline_cache_policy.py b/scripts/tests/test_pipeline_cache_policy.py
+index 583f2ffc..fc4fe381 100644
+--- a/scripts/tests/test_pipeline_cache_policy.py
++++ b/scripts/tests/test_pipeline_cache_policy.py
+@@ -23,6 +23,94 @@ if TYPE_CHECKING:
+ 
+ 
+ class PipelineCachePolicyTest(unittest.TestCase):
++    def test_nested_include_uses_entry_directory(self) -> None:
++        from scripts.pipeline.artifacts import collect_fea_tree_hashes
++
++        with tempfile.TemporaryDirectory() as tmp:
++            root = Path(tmp)
++            (root / "sub").mkdir()
++            main = root / "main.fea"
++            main.write_text("include(sub/a.fea);")
++            (root / "sub/a.fea").write_text("include(b.fea);")
++            leaf = root / "b.fea"
++            leaf.write_text("@Test = [A];")
++            before = collect_fea_tree_hashes(main, root)
++            leaf.write_text("@Test = [B];")
++            self.assertNotEqual(before, collect_fea_tree_hashes(main, root))
++
++    def test_private_cjk_base_follows_hinting(self) -> None:
++        with tempfile.TemporaryDirectory() as tmp:
++            for hinted in (True, False):
++                config = make_font_config()
++                config.feature.hinted = hinted
++                config.behavior.formats = ["otf"]
++                config.cjk.entries = [make_builtin_entry("cn")]
++                pipeline = MapleBuildPipeline(config, make_runtime_context(Path(tmp)))
++                _, hint, context, _ = pipeline._prepare_execution_plan()
++                self.assertEqual(hint, hinted)
++                self.assertEqual(
++                    context.ttf_base_dir,
++                    context.output_ttf_hinted if hinted else context.output_ttf,
++                )
++                self.assertIn("internal", Path(context.ttf_base_dir).parts)
++
++    def test_cjk_base_change_only_affects_its_locale(self) -> None:
++        from dataclasses import replace
++
++        from scripts.cjk.cache import variable_paths
++
++        with tempfile.TemporaryDirectory() as tmp:
++            root = Path(tmp)
++            config = make_font_config()
++            config.behavior.cjk_output_format = "variable"
++            entry = make_builtin_entry("cn")
++            build = replace(
++                entry.build_config, output=replace(entry.build_config.output, dir=root)
++            )
++            config.cjk.entries = [
++                replace(entry, build_config=build),
++                make_builtin_entry("jp"),
++            ]
++            pipeline = MapleBuildPipeline(config, make_runtime_context(root))
++            asset = variable_paths(build)[0]
++            asset.write_bytes(b"first")
++            cn = pipeline._stage_cache_identity("cn-variable")
++            jp = pipeline._stage_cache_identity("jp-variable")
++            asset.write_bytes(b"second")
++            self.assertNotEqual(cn, pipeline._stage_cache_identity("cn-variable"))
++            self.assertEqual(jp, pipeline._stage_cache_identity("jp-variable"))
++
++    def test_private_ttf_restored_and_archive_excludes_old_outputs(self) -> None:
++        from zipfile import ZipFile
++
++        with tempfile.TemporaryDirectory() as tmp:
++            root = Path(tmp)
++            context = make_runtime_context(root)
++            config = make_font_config()
++            config.behavior.formats = ["ttf"]
++            config.behavior.debug = True
++            pipeline = MapleBuildPipeline(config, context)
++            paths = pipeline._base_stage_expected_paths("ttf")
++            internal = [root / "internal" / path.name for path in paths]
++            for path in internal:
++                write_test_font(path)
++            pipeline._cache_tracker.save_internal("ttf", internal)
++            write_test_font(Path(context.output_ttf) / "old.ttf")
++            write_test_font(Path(context.output_otf) / "old.otf")
++            self.assertEqual(pipeline._prepare_execution_plan()[0], ())
++            self.assertEqual(
++                [p.read_bytes() for p in internal], [p.read_bytes() for p in paths]
++            )
++            pipeline.write_build_record()
++            pipeline.archive_outputs()
++            archives = list((Path(context.output_root) / "archive").glob("*.zip"))
++            self.assertEqual(len(archives), 1)
++            with ZipFile(archives[0]) as archive:
++                self.assertEqual(
++                    {name for name in archive.namelist() if name.endswith(".ttf")},
++                    {path.name for path in paths},
++                )
++
+     def test_hinted_ttf_demand_matrix(self) -> None:
+         font_config = make_font_config()
+         font_config.nerd_font.enable = False
+diff --git a/scripts/utils/files.py b/scripts/utils/files.py
+index 87761de0..e0ff053c 100644
+--- a/scripts/utils/files.py
++++ b/scripts/utils/files.py
+@@ -138,6 +138,7 @@ def archive_fonts(
+     family_name_compact: str,
+     suffix: str,
+     build_config_path: str,
++    files: list[Path] | None = None,
+ ) -> tuple[str, str]:
+     source_path = Path(source_file_or_dir_path)
+     if not source_path.is_dir():
+@@ -150,7 +151,7 @@ def archive_fonts(
+ 
+     source_files = {
+         file_path.relative_to(source_path).as_posix(): file_path
+-        for file_path in source_path.rglob("*")
++        for file_path in (files if files is not None else source_path.rglob("*"))
+         if file_path.is_file()
+     }
+     source_files.pop("README.md", None)
+diff --git a/sources/MapleMono-ExtraBold.ufo/features.fea b/sources/MapleMono-ExtraBold.ufo/features.fea
+index 595e597d..7de3db94 100644
+--- a/sources/MapleMono-ExtraBold.ufo/features.fea
++++ b/sources/MapleMono-ExtraBold.ufo/features.fea
+@@ -2417,7 +2417,7 @@ feature cv47 {
+ 
+   cvParameters {
+     FeatUILabelNameID {
+-      name "CV47: [Italic Only] Alternative italic f";
++      name "CV47: [Italic Only] Alternative italic f in curly style";
+     };
+   };
+ 
+diff --git a/sources/MapleMono-ExtraBoldItalic.ufo/features.fea b/sources/MapleMono-ExtraBoldItalic.ufo/features.fea
+index b8a55ac5..bc19e8b4 100644
+--- a/sources/MapleMono-ExtraBoldItalic.ufo/features.fea
++++ b/sources/MapleMono-ExtraBoldItalic.ufo/features.fea
+@@ -2613,7 +2613,7 @@ feature cv47 {
+ 
+   cvParameters {
+     FeatUILabelNameID {
+-      name "CV47: Alternative italic f";
++      name "CV47: Alternative italic f in curly style";
+     };
+   };
+ 
+diff --git a/sources/MapleMono-Italic.ufo/features.fea b/sources/MapleMono-Italic.ufo/features.fea
+index b8a55ac5..bc19e8b4 100644
+--- a/sources/MapleMono-Italic.ufo/features.fea
++++ b/sources/MapleMono-Italic.ufo/features.fea
+@@ -2613,7 +2613,7 @@ feature cv47 {
+ 
+   cvParameters {
+     FeatUILabelNameID {
+-      name "CV47: Alternative italic f";
++      name "CV47: Alternative italic f in curly style";
+     };
+   };
+ 
+diff --git a/sources/MapleMono-Regular.ufo/features.fea b/sources/MapleMono-Regular.ufo/features.fea
+index 595e597d..7de3db94 100644
+--- a/sources/MapleMono-Regular.ufo/features.fea
++++ b/sources/MapleMono-Regular.ufo/features.fea
+@@ -2417,7 +2417,7 @@ feature cv47 {
+ 
+   cvParameters {
+     FeatUILabelNameID {
+-      name "CV47: [Italic Only] Alternative italic f";
++      name "CV47: [Italic Only] Alternative italic f in curly style";
+     };
+   };
+ 
+diff --git a/sources/MapleMono-Thin.ufo/features.fea b/sources/MapleMono-Thin.ufo/features.fea
+index 595e597d..7de3db94 100644
+--- a/sources/MapleMono-Thin.ufo/features.fea
++++ b/sources/MapleMono-Thin.ufo/features.fea
+@@ -2417,7 +2417,7 @@ feature cv47 {
+ 
+   cvParameters {
+     FeatUILabelNameID {
+-      name "CV47: [Italic Only] Alternative italic f";
++      name "CV47: [Italic Only] Alternative italic f in curly style";
+     };
+   };
+ 
+diff --git a/sources/MapleMono-ThinItalic.ufo/features.fea b/sources/MapleMono-ThinItalic.ufo/features.fea
+index b8a55ac5..bc19e8b4 100644
+--- a/sources/MapleMono-ThinItalic.ufo/features.fea
++++ b/sources/MapleMono-ThinItalic.ufo/features.fea
+@@ -2613,7 +2613,7 @@ feature cv47 {
+ 
+   cvParameters {
+     FeatUILabelNameID {
+-      name "CV47: Alternative italic f";
++      name "CV47: Alternative italic f in curly style";
+     };
+   };
+ 
