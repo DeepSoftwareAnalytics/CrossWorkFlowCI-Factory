@@ -1,0 +1,294 @@
+diff --git a/SkEditor.Tests/ChangeDetectFeatureTests.cs b/SkEditor.Tests/ChangeDetectFeatureTests.cs
+index 7e89701..9c488d9 100644
+--- a/SkEditor.Tests/ChangeDetectFeatureTests.cs
++++ b/SkEditor.Tests/ChangeDetectFeatureTests.cs
+@@ -248,10 +248,10 @@ public class ChangeDetectFeatureTests
+ 
+         FileTabViewModel tab = new(
+             TranslatableString.FromRawString(Path.GetFileName(path)),
++            localFile,
+             new AppSettings(),
+             new ExperimentsConfig())
+         {
+-            File = localFile,
+             Document =
+             {
+                 Text = content
+diff --git a/SkEditor.Tests/CrashServiceTests.cs b/SkEditor.Tests/CrashServiceTests.cs
+index 9d4fd69..9c12bf8 100644
+--- a/SkEditor.Tests/CrashServiceTests.cs
++++ b/SkEditor.Tests/CrashServiceTests.cs
+@@ -183,11 +183,9 @@ public class CrashServiceTests
+     {
+         return new FileTabViewModel(
+             TranslatableString.FromRawString(header),
++            file ?? new LocalFile(name: header),
+             new AppSettings(),
+-            new ExperimentsConfig())
+-        {
+-            File = file ?? new LocalFile(name: header)
+-        };
++            new ExperimentsConfig());
+     }
+ 
+     private static CrashService CreateSut(
+diff --git a/SkEditor.Tests/FileSaveTests.cs b/SkEditor.Tests/FileSaveTests.cs
+index b760ea7..3f6b7ab 100644
+--- a/SkEditor.Tests/FileSaveTests.cs
++++ b/SkEditor.Tests/FileSaveTests.cs
+@@ -28,10 +28,8 @@ public class FileSaveTests
+         MockFileSystem mockFileSystem = new();
+         mockFileSystem.AddFile("/path/to/file.txt", new MockFileData("Test"));
+ 
+-        FileTabViewModel fileTabViewModel = new("Test".ToTranslatable(), appSettings, experimentsConfig)
+-        {
+-            File = new LocalFile("/path/to/file.txt", fileSystem: mockFileSystem)
+-        };
++        LocalFile file = new("/path/to/file.txt", fileSystem: mockFileSystem);
++        FileTabViewModel fileTabViewModel = new("Test".ToTranslatable(), file, appSettings, experimentsConfig);
+ 
+         FileTabService fileTabService = CreateFileTabService();
+ 
+@@ -51,10 +49,8 @@ public class FileSaveTests
+         MockFileSystem mockFileSystem = new();
+         mockFileSystem.AddFile("/path/to/file.txt", new MockFileData("oldcontent"));
+ 
+-        FileTabViewModel fileTabViewModel = new("Test".ToTranslatable(), appSettings, experimentsConfig)
+-        {
+-            File = new LocalFile("/path/to/file.txt", fileSystem: mockFileSystem)
+-        };
++        LocalFile file = new("/path/to/file.txt", fileSystem: mockFileSystem);
++        FileTabViewModel fileTabViewModel = new("Test".ToTranslatable(), file, appSettings, experimentsConfig);
+ 
+         FileTabService fileTabService = CreateFileTabService();
+ 
+@@ -69,7 +65,7 @@ public class FileSaveTests
+         TabService tabService = new(
+             Substitute.For<IFileFeatureService>(),
+             new TabViewLocator(),
+-            fileTabService,
++            new Lazy<IFileTabService>(() => fileTabService),
+             dialogService,
+             Substitute.For<INotificationService>()
+         );
+diff --git a/SkEditor.Tests/SessionRestoreTests.cs b/SkEditor.Tests/SessionRestoreTests.cs
+index faaf0a9..2d2e7ab 100644
+--- a/SkEditor.Tests/SessionRestoreTests.cs
++++ b/SkEditor.Tests/SessionRestoreTests.cs
+@@ -251,11 +251,9 @@ public class SessionRestoreTests
+     {
+         return new FileTabViewModel(
+             TranslatableString.FromRawString(header),
++            file ?? new LocalFile(name: header),
+             new AppSettings(),
+-            new ExperimentsConfig())
+-        {
+-            File = file ?? new LocalFile(name: header)
+-        };
++            new ExperimentsConfig());
+     }
+ 
+     private static SessionRestoreService CreateSut(
+diff --git a/SkEditor/Editor/UI/Tabs/FileTabViewModel.cs b/SkEditor/Editor/UI/Tabs/FileTabViewModel.cs
+index 09f63cd..42daf64 100644
+--- a/SkEditor/Editor/UI/Tabs/FileTabViewModel.cs
++++ b/SkEditor/Editor/UI/Tabs/FileTabViewModel.cs
+@@ -1,5 +1,6 @@
+ ﻿using System;
+ using System.Collections.Generic;
++using System.Diagnostics.CodeAnalysis;
+ using System.IO;
+ using System.Linq;
+ using System.Threading.Tasks;
+@@ -21,40 +22,64 @@ using SkEditor.Workspace.Tabs.Capabilities;
+ 
+ namespace SkEditor.Editor.UI.Tabs;
+ 
+-public partial class FileTabViewModel(
+-    TranslatableString header,
+-    AppSettings appSettings,
+-    ExperimentsConfig experiments)
+-    : TabViewModelBase(header, Symbol.Document), ITextEditorTab, IFocusableTab, IFeatureTab,
+-        IFileTab, ISaveStateTab, IDiagnosticsTab
++public sealed partial class FileTabViewModel : TabViewModelBase, ITextEditorTab, IFocusableTab, IFeatureTab,
++    IFileTab, ISaveStateTab, IDiagnosticsTab, IDisposable
+ {
+-    public AppSettings AppSettings { get; } = appSettings;
++    private readonly SerialDisposable _fileSubscription = new();
++
++    private readonly Subject<string?> _pathChanged = new();
++    private DisposableBag _disposables;
++    public AppSettings AppSettings { get; }
+ 
+     [ObservableProperty]
+     public partial int CaretOffset { get; set; } = 0;
+-    
++
+     public Dictionary<int, AnalyzerError> DiagnosticDictionary { get; } = [];
+ 
+     public ObservableList<AnalyzerError> Diagnostics { get; } = [];
+     public TextDocument Document { get; } = new();
+-    public ExperimentsConfig Experiments { get; } = experiments;
+-    public required BaseFile File { get; init; }
++    public ExperimentsConfig Experiments { get; }
++    public BaseFile File { get; private set; }
+ 
+     [ObservableProperty]
+-    public partial double FontSize { get; set; } = appSettings.EditorFontSize;
++    public partial double FontSize { get; set; }
+ 
+     public override bool IsCacheable => true;
+ 
+     public string? Path => File.Path;
+ 
++    public Observable<string?> PathChanged => _pathChanged;
++
+     [ObservableProperty]
+     public partial Vector ScrollOffset { get; set; } = Vector.Zero;
+ 
+     public override string? ToolTip => Path;
+ 
+-    public BindableReactiveProperty<bool> WordWrap { get; } = appSettings
+-        .ObservePropertyChanged(x => x.IsWordWrapEnabled)
+-        .ToBindableReactiveProperty(appSettings.IsWordWrapEnabled);
++    public BindableReactiveProperty<bool> WordWrap { get; }
++
++    public FileTabViewModel(TranslatableString header, BaseFile file,
++        AppSettings appSettings,
++        ExperimentsConfig experiments) : base(header, Symbol.Document)
++    {
++        AppSettings = appSettings;
++        Experiments = experiments;
++        FontSize = appSettings.EditorFontSize;
++        WordWrap = appSettings
++            .ObservePropertyChanged(x => x.IsWordWrapEnabled)
++            .ToBindableReactiveProperty(appSettings.IsWordWrapEnabled);
++
++        ChangeFile(file);
++    }
++
++    [MemberNotNull(nameof(File))]
++    public void ChangeFile(BaseFile file)
++    {
++        File = file;
++        _fileSubscription.Disposable = file.PathChanged.Subscribe(p => _pathChanged.OnNext(p));
++        
++        UpdateHeader();
++        _pathChanged.OnNext(file.Path);
++    }
+ 
+     public async Task UpdateDocumentText(string text)
+     {
+@@ -98,8 +123,6 @@ public partial class FileTabViewModel(
+     {
+         RequestFocus();
+     }
+-    
+-    public event Func<Task>? ClosingAsync;
+ 
+     public async Task<bool> CanCloseAsync()
+     {
+@@ -115,4 +138,14 @@ public partial class FileTabViewModel(
+ 
+         return true;
+     }
++
++    public void Dispose()
++    {
++        _fileSubscription.Dispose();
++        _pathChanged.Dispose();
++        WordWrap.Dispose();
++        _disposables.Dispose();
++    }
++
++    public event Func<Task>? ClosingAsync;
+ }
+\ No newline at end of file
+diff --git a/SkEditor/Workspace/Tabs/Capabilities/IFileTab.cs b/SkEditor/Workspace/Tabs/Capabilities/IFileTab.cs
+index 4d68c60..5585b21 100644
+--- a/SkEditor/Workspace/Tabs/Capabilities/IFileTab.cs
++++ b/SkEditor/Workspace/Tabs/Capabilities/IFileTab.cs
+@@ -1,15 +1,18 @@
+ ﻿using System.IO;
+ using System.Threading.Tasks;
++using R3;
+ using SkEditor.Workspace.Files.Types;
+ 
+ namespace SkEditor.Workspace.Tabs.Capabilities;
+ 
+ public interface IFileTab : ITab, ISaveableTab, IClosableTab
+ {
+-    BaseFile File { get; init; }
++    BaseFile File { get; }
+     string? Path { get; }
+ 
+     bool? HasPath => !string.IsNullOrEmpty(Path);
++    Observable<string?> PathChanged { get; }
++    void ChangeFile(BaseFile file);
+ 
+     Task UpdateDocumentText(string text);
+     void UpdateHeader();
+diff --git a/SkEditor/Workspace/Tabs/FileTabFactory.cs b/SkEditor/Workspace/Tabs/FileTabFactory.cs
+index 1d1f292..c6e8a8d 100644
+--- a/SkEditor/Workspace/Tabs/FileTabFactory.cs
++++ b/SkEditor/Workspace/Tabs/FileTabFactory.cs
+@@ -23,10 +23,7 @@ public class FileTabFactory(
+ 
+         TranslatableString header = TranslatableString.FromRawString(file.Name);
+ 
+-        return new FileTabViewModel(header, appSettings, experiments)
+-        {
+-            File = file
+-        };
++        return new FileTabViewModel(header, file, appSettings, experiments);
+     }
+ 
+     public FileTabViewModel CreateFromSession(SessionStateFile file)
+@@ -58,9 +55,8 @@ public class FileTabFactory(
+             throw new InvalidOperationException("The saved state file is missing both header and path!");
+         }
+ 
+-        return new FileTabViewModel(translatableHeader, appSettings, experiments)
++        return new FileTabViewModel(translatableHeader, new LocalFile(path, header), appSettings, experiments)
+         {
+-            File = new LocalFile(path, header),
+             IsSaved = isSaved
+         };
+     }
+@@ -69,9 +65,8 @@ public class FileTabFactory(
+     {
+         TranslatableString header = TranslatableString.FromRawString(name);
+ 
+-        return new FileTabViewModel(header, appSettings, experiments)
++        return new FileTabViewModel(header, new LocalFile(name: name), appSettings, experiments)
+         {
+-            File = new LocalFile(name: name),
+             IsSaved = true
+         };
+     }
+diff --git a/SkEditor/Workspace/Tabs/FileTabService.cs b/SkEditor/Workspace/Tabs/FileTabService.cs
+index 7a085ed..658ea70 100644
+--- a/SkEditor/Workspace/Tabs/FileTabService.cs
++++ b/SkEditor/Workspace/Tabs/FileTabService.cs
+@@ -112,7 +112,11 @@ public class FileTabService(
+             return false;
+         }
+ 
+-        fileTab.File.Path = path;
++        BaseFile oldFile = fileTab.File;
++        BaseFile newFile = fileTab.File is SftpFile ? new LocalFile(path) : fileTab.File;
++        newFile.Path = path;
++
++        fileTab.ChangeFile(newFile);
+ 
+         bool success = await files.PerformSaveAsync(fileTab);
+ 
+@@ -123,7 +127,7 @@ public class FileTabService(
+         }
+         else
+         {
+-            fileTab.File.Path = oldPath;
++            fileTab.ChangeFile(oldFile);
+         }
+ 
+         return success;
