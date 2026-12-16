@@ -123,9 +123,12 @@ def collect_tag_sets(done_tasks: set[str]) -> tuple[set[str], set[str], set[str]
             tslug = lock_p.parent.name
             adms = list((eroot / tslug / "evaluations").glob("*/admission.json")) if eroot.is_dir() else []
             if not adms:
-                # Awaiting evaluation: protect if lock < 5h old
-                if (time.time() - lock_p.stat().st_mtime) < 5 * 3600:
+                # Awaiting evaluation: protect fresh locks (<1.5h under tight disk on 236, <5h otherwise)
+                await_ttl = 5400 if (not IS_205 and free_gb(DISK_PATH) < 68.0) else 5 * 3600
+                if (time.time() - lock_p.stat().st_mtime) < await_ttl:
                     protected.add(tag)
+                else:
+                    rejected.add(tag)
                 continue
             statuses = []
             newest_mt = 0.0
@@ -140,6 +143,9 @@ def collect_tag_sets(done_tasks: set[str]) -> tuple[set[str], set[str], set[str]
             elif "accepted" in statuses:
                 if tslug in done_tasks or tag in archived_pub:
                     archived_pub.add(tag)
+                elif not (REPO / "harbor_tasks" / tslug).is_dir() and (time.time() - newest_mt) > 900:
+                    # Skipped by publisher (e.g. per-repo cap reached); safe to reclaim once >15m old
+                    rejected.add(tag)
                 else:
                     protected.add(tag)
             elif (time.time() - newest_mt) < (120 if free_gb(DISK_PATH) < (260.0 if IS_205 else 130.0) else 1200):
