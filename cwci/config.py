@@ -390,25 +390,29 @@ def mirror_settings() -> dict[str, Any]:
         docker_mirrors = []
     if profile == "cn":
         apt_cmd = (
-            "sed -i 's|http://deb.debian.org/debian-security|http://mirrors.aliyun.com/debian-security|g; "
-            "s|http://deb.debian.org/debian|http://mirrors.aliyun.com/debian|g; "
-            "s|https://deb.debian.org/debian-security|http://mirrors.aliyun.com/debian-security|g; "
-            "s|https://deb.debian.org/debian|http://mirrors.aliyun.com/debian|g' "
+            "sed -i 's|http://deb.debian.org/debian-security|http://mirrors.nju.edu.cn/debian-security|g; "
+            "s|http://deb.debian.org/debian|http://mirrors.nju.edu.cn/debian|g; "
+            "s|https://deb.debian.org/debian-security|http://mirrors.nju.edu.cn/debian-security|g; "
+            "s|https://deb.debian.org/debian|http://mirrors.nju.edu.cn/debian|g' "
             "/etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list 2>/dev/null || true"
         )
         has_outbound_proxy = bool(
             (os.environ.get("CWCI_GHA_RECORD_PROXY") or os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY") or "").strip()
         )
         default_npm = "https://registry.npmjs.org" if has_outbound_proxy else "https://registry.npmmirror.com"
-        default_pip = "https://pypi.org/simple" if has_outbound_proxy else "https://pypi.tuna.tsinghua.edu.cn/simple"
-        default_pip_extra = "" if has_outbound_proxy else "https://mirrors.aliyun.com/pypi/simple/"
+        default_pip = "https://mirrors.nju.edu.cn/pypi/web/simple"
+        default_pip_extra = "https://pypi.org/simple" if has_outbound_proxy else "https://mirrors.aliyun.com/pypi/simple/"
+        pip_idx = os.environ.get("HARDCI_PIP_INDEX_URL", default_pip)
+        pip_extra = os.environ.get("HARDCI_PIP_EXTRA_INDEX_URL", default_pip_extra)
         return {
             "profile": "cn",
             "docker_mirrors": docker_mirrors,
             "npm_registry": os.environ.get("HARDCI_NPM_REGISTRY", default_npm),
             "goproxy": os.environ.get("HARDCI_GOPROXY", "https://goproxy.cn,https://proxy.golang.org,direct"),
-            "pip_index_url": os.environ.get("HARDCI_PIP_INDEX_URL", default_pip),
-            "pip_extra_index_url": os.environ.get("HARDCI_PIP_EXTRA_INDEX_URL", default_pip_extra),
+            "pip_index_url": pip_idx,
+            "pypi_index": pip_idx,
+            "pip_extra_index_url": pip_extra,
+            "pypi_extra_index": pip_extra,
             "maven_mirror_url": os.environ.get("HARDCI_MAVEN_MIRROR_URL", "https://maven.aliyun.com/repository/public"),
             "apt_mirror_cmd": os.environ.get("HARDCI_APT_MIRROR_CMD", apt_cmd),
         }

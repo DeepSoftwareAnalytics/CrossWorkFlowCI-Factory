@@ -1722,6 +1722,9 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
     if ms.get("pypi_index"):
         lines.append(f'export PIP_INDEX_URL={shlex.quote(ms["pypi_index"])}')
         lines.append(f'export UV_DEFAULT_INDEX={shlex.quote(ms["pypi_index"])}')
+    if ms.get("pypi_extra_index"):
+        lines.append(f'export PIP_EXTRA_INDEX_URL={shlex.quote(ms["pypi_extra_index"])}')
+        lines.append(f'export UV_EXTRA_INDEX_URL={shlex.quote(ms["pypi_extra_index"])}')
     if ms.get("npm_registry"):
         lines.append(f'export YARN_NPM_REGISTRY_SERVER={shlex.quote(ms["npm_registry"])}')
     if ms.get("cargo_mirror"):
@@ -4870,6 +4873,8 @@ def _warm_no_proxy(existing: str) -> str:
         "mirrors.cloud.tencent.com",
         ".myqcloud.com",
         ".tencent.com",
+        "mirrors.nju.edu.cn",
+        ".nju.edu.cn",
         "mirrors.ustc.edu.cn",
         ".ustc.edu.cn",
         ".huaweicloud.com",
@@ -5383,6 +5388,8 @@ def record_once_freeze_image(
                 docker_cmd.extend(["-e", f"JAVA_TOOL_OPTIONS={java_opts}"])
         if ms.get("pypi_index"):
             docker_cmd.extend(["-e", f"PIP_INDEX_URL={ms['pypi_index']}", "-e", f"UV_DEFAULT_INDEX={ms['pypi_index']}", "-e", "UV_HTTP_TIMEOUT=120"])
+        if ms.get("pypi_extra_index"):
+            docker_cmd.extend(["-e", f"PIP_EXTRA_INDEX_URL={ms['pypi_extra_index']}", "-e", f"UV_EXTRA_INDEX_URL={ms['pypi_extra_index']}"])
         if ms.get("npm_registry"):
             docker_cmd.extend([
                 "-e", f"npm_config_registry={ms['npm_registry']}",
@@ -8432,6 +8439,8 @@ def build_gha_incremental_overlay(
                 docker_cmd.extend(["-e", f"JAVA_TOOL_OPTIONS={java_opts}"])
         if ms.get("pypi_index"):
             docker_cmd.extend(["-e", f"PIP_INDEX_URL={ms['pypi_index']}", "-e", f"UV_DEFAULT_INDEX={ms['pypi_index']}", "-e", "UV_HTTP_TIMEOUT=120"])
+        if ms.get("pypi_extra_index"):
+            docker_cmd.extend(["-e", f"PIP_EXTRA_INDEX_URL={ms['pypi_extra_index']}", "-e", f"UV_EXTRA_INDEX_URL={ms['pypi_extra_index']}"])
         if ms.get("npm_registry"):
             docker_cmd.extend(["-e", f"npm_config_registry={ms['npm_registry']}", "-e", f"NPM_CONFIG_REGISTRY={ms['npm_registry']}"])
         docker_cmd.extend([prev_tag, "sleep", str(max(14400, timeout_sec + 7200))])
