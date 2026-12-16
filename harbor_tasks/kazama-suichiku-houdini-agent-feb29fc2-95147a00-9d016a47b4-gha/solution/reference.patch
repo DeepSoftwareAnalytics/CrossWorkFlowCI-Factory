@@ -1,0 +1,322 @@
+diff --git a/houdini_agent/subscription/__init__.py b/houdini_agent/subscription/__init__.py
+index a84f8e1..13ed9de 100644
+--- a/houdini_agent/subscription/__init__.py
++++ b/houdini_agent/subscription/__init__.py
+@@ -18,5 +18,7 @@ from .cpa import (  # noqa: F401
+     CPA_VERSION,
+     CODEX_MODELS,
+     CODEX_CONTEXT,
++    codex_efforts,
++    codex_default_effort,
+     manager,
+ )
+diff --git a/houdini_agent/subscription/cpa.py b/houdini_agent/subscription/cpa.py
+index e6fa068..cc18d01 100644
+--- a/houdini_agent/subscription/cpa.py
++++ b/houdini_agent/subscription/cpa.py
+@@ -57,6 +57,25 @@ CODEX_MODELS = ["gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna",
+ # Codex 渠道的上下文窗口与 API 直连不同（同名模型直连多为 1M），单独维护
+ CODEX_CONTEXT = {"gpt-6.1-sol": 500000}
+ CODEX_DEFAULT_CONTEXT = 272000
++
++# 各模型支持的推理强度与默认档（CPA 内置 Codex 目录的 supported_reasoning_levels / default_reasoning_level）
++_EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max", "ultra"]
++CODEX_EFFORTS = {
++    "gpt-6.1-sol": _EFFORT_ORDER, "gpt-6-astra": _EFFORT_ORDER, "gpt-6-sol": _EFFORT_ORDER,
++    "gpt-5.6-sol": _EFFORT_ORDER, "gpt-5.6-terra": _EFFORT_ORDER,
++    "gpt-6-luna": _EFFORT_ORDER[:5], "gpt-5.6-luna": _EFFORT_ORDER[:5],
++    "gpt-5.5": _EFFORT_ORDER[:4],
++}
++CODEX_DEFAULT_EFFORT = {"gpt-6.1-sol": "low", "gpt-5.6-sol": "low"}
++
++
++def codex_efforts(model) -> list:
++    """模型支持的推理强度（目录外的新模型保守给 low / medium / high）。"""
++    return list(CODEX_EFFORTS.get(str(model or ""), _EFFORT_ORDER[:3]))
++
++
++def codex_default_effort(model) -> str:
++    return CODEX_DEFAULT_EFFORT.get(str(model or ""), "medium")
+ _HIDDEN_MODELS = {"gpt-reserve", "codex-auto-review"}
+ 
+ 
+diff --git a/houdini_agent/ui_qml/controller.py b/houdini_agent/ui_qml/controller.py
+index 9544a1f..6885921 100644
+--- a/houdini_agent/ui_qml/controller.py
++++ b/houdini_agent/ui_qml/controller.py
+@@ -249,6 +249,8 @@ UI_EN = {
+     "ChatGPT 订阅": "ChatGPT plan", "订阅登录": "Sign in", "浏览器登录": "Sign in with browser",
+     "设备码登录": "Sign in with code", "退出登录": "Sign out", "取消登录": "Cancel sign-in",
+     "刷新模型": "Refresh models", "复制": "Copy",
++    "推理": "Effort", "低": "Low", "中": "Medium", "高": "High", "很高": "Very high",
++    "最高": "Max", "极限": "Ultra", "默认": "default",
+     "请求次数": "Requests", "输入 token": "Input tokens", "输出 token": "Output tokens",
+     "推理 token": "Reasoning tokens", "缓存命中": "Cache read", "缓存写入": "Cache write",
+     "总计": "Total", "平均/请求": "Avg/request", "上下文": "Context",
+@@ -533,6 +535,7 @@ _TPL_HOU = [
+ class Controller(QObject):
+     providerChanged = Signal()
+     modelChanged = Signal()
++    effortChanged = Signal()       # 推理强度可选项 / 当前值变化（换供应商、换模型、手动选择）
+     sceneChanged = Signal()
+     showThinkingChanged = Signal()
+     runningChanged = Signal()
+@@ -764,6 +767,16 @@ class Controller(QObject):
+         self._sigInfo.connect(self._info)
+         self._sigUpdateDialog.connect(self._show_update_dialog)
+         self._sigSub.connect(self._on_sub_event)
++        self.providerChanged.connect(self.effortChanged)
++        self.modelChanged.connect(self.effortChanged)
++        self._effort_by_model = {}      # model -> 用户选的推理强度（QSettings 持久化）
++        try:
++            _raw = QSettings("HoudiniAI", "Assistant").value("reasoning_effort", "")
++            _d = json.loads(_raw) if _raw else {}
++            if isinstance(_d, dict):
++                self._effort_by_model = {str(k): str(v) for k, v in _d.items()}
++        except Exception:
++            pass
+         self._sub = {"busy": False, "phase": "", "message": "", "progress": 0,
+                      "loginUrl": "", "deviceUrl": "", "deviceCode": ""}
+         self._sigCtxRefresh.connect(self.refreshContext)
+@@ -943,6 +956,58 @@ class Controller(QObject):
+     def _get_show_thinking(self): return self._show_thinking
+     showThinking = Property(bool, _get_show_thinking, notify=showThinkingChanged)
+ 
++    # ---- 推理强度（目前只有 ChatGPT 订阅渠道支持选择） ----
++    _EFFORT_LABELS = {"low": "低", "medium": "中", "high": "高", "xhigh": "很高", "max": "最高", "ultra": "极限"}
++
++    def _effort_levels(self):
++        if self._provider != "codex":
++            return []
++        from houdini_agent.subscription import codex_efforts
++        return codex_efforts(self._model_name)
++
++    def _current_effort(self):
++        levels = self._effort_levels()
++        if not levels:
++            return ""
++        from houdini_agent.subscription import codex_default_effort
++        v = self._effort_by_model.get(self._model_name) or codex_default_effort(self._model_name)
++        return v if v in levels else (levels[1] if len(levels) > 1 else levels[0])
++
++    def _get_reasoning_effort(self):
++        return self._current_effort()
++
++    def _get_reasoning_effort_label(self):
++        v = self._current_effort()
++        return ("%s · %s" % (self.tr("推理"), self.tr(self._EFFORT_LABELS.get(v, v)))) if v else ""
++
++    reasoningEffort = Property(str, _get_reasoning_effort, notify=effortChanged)
++    reasoningEffortLabel = Property(str, _get_reasoning_effort_label, notify=effortChanged)
++
++    @Slot(result="QVariantList")
++    def effortItems(self):
++        from houdini_agent.subscription import codex_default_effort
++        cur = self._current_effort()
++        dflt = codex_default_effort(self._model_name)
++        out = []
++        for v in self._effort_levels():
++            label = self.tr(self._EFFORT_LABELS.get(v, v)) + "  " + v
++            if v == dflt:
++                label += "（%s）" % self.tr("默认")
++            out.append({"label": label, "val": v, "checked": v == cur})
++        return out
++
++    @Slot(str)
++    def setReasoningEffort(self, v):
++        if v not in self._effort_levels():
++            return
++        self._effort_by_model[self._model_name] = v
++        try:
++            QSettings("HoudiniAI", "Assistant").setValue("reasoning_effort",
++                                                         json.dumps(self._effort_by_model))
++        except Exception:
++            pass
++        self.effortChanged.emit()
++
+     def _get_running(self): return self._running
+     running = Property(bool, _get_running, notify=runningChanged)
+ 
+@@ -3110,6 +3175,11 @@ class Controller(QObject):
+         if self._is_custom_key(self._provider):
+             self._apply_custom_provider(self._custom_provider(self._provider))
+             prov_arg = "custom"
++        if self._provider == "codex":
++            try:
++                self._session.client.set_reasoning(self._current_effort(), summary=self._show_thinking)
++            except Exception as e:
++                print("[controller] set reasoning failed:", e)
+         ctx_limit = self._active_model_context()
+         threading.Thread(
+             target=self._worker,
+diff --git a/houdini_agent/ui_qml/qml/HAgent/Header.qml b/houdini_agent/ui_qml/qml/HAgent/Header.qml
+index 2fa97f2..2a634e4 100644
+--- a/houdini_agent/ui_qml/qml/HAgent/Header.qml
++++ b/houdini_agent/ui_qml/qml/HAgent/Header.qml
+@@ -49,6 +49,19 @@ Rectangle {
+         anchors.right: parent.right; anchors.rightMargin: 15
+         anchors.verticalCenter: parent.verticalCenter
+         spacing: 9
++        // 推理强度：只在当前模型支持选择时出现（目前为 ChatGPT 订阅）
++        Pill {
++            id: effortPill
++            visible: !!controller && controller.reasoningEffort.length > 0
++            label: controller ? controller.reasoningEffortLabel : ""
++            caret: true
++            onClicked: {
++                if (controller) effortMenu.items = controller.effortItems()
++                effortMenu.x = header.menuX(effortPill, effortMenu.menuWidth)
++                effortMenu.y = header.menuY(effortPill)
++                effortMenu.open()
++            }
++        }
+         Pill {
+             label: "Think"
+             active: controller ? controller.showThinking : true
+@@ -159,6 +172,12 @@ Rectangle {
+         menuWidth: 230
+         onPicked: function(val) { if (controller) controller.setModel(val) }
+     }
++    MenuPopup {
++        id: effortMenu
++        checkable: true
++        menuWidth: 190
++        onPicked: function(val) { if (controller) controller.setReasoningEffort(val) }
++    }
+     MenuPopup {
+         id: moreMenu
+         checkable: false
+diff --git a/houdini_agent/utils/ai_client_providers.py b/houdini_agent/utils/ai_client_providers.py
+index 6133c0a..9158800 100644
+--- a/houdini_agent/utils/ai_client_providers.py
++++ b/houdini_agent/utils/ai_client_providers.py
+@@ -38,6 +38,10 @@ class AIClientProvidersMixin:
+     # 统一走 OpenAI 协议，此集合留空（协议适配层仍供 Custom provider 使用）
+     _DUOJIE_ANTHROPIC_MODELS = frozenset()
+ 
++    # ChatGPT 订阅（codex）推理设置：由 UI 在每轮开始前写入（set_reasoning）
++    _REASONING_EFFORT: str = ''
++    _REASONING_SUMMARY: bool = True
++
+     # Custom provider 运行时配置
+     _CUSTOM_API_URL: str = ''
+     _CUSTOM_SUPPORTS_FC: bool = True
+@@ -225,6 +229,12 @@ class AIClientProvidersMixin:
+         }
+         return names.get(provider, provider)
+ 
++    def set_reasoning(self, effort: str = '', summary: bool = True):
++        """ChatGPT 订阅的推理强度（low / medium / high / xhigh / max / ultra，空 = medium）
++        与是否请求推理摘要（关闭 Think 时不请求，省掉生成摘要的开销）。"""
++        self._REASONING_EFFORT = (effort or '').strip().lower()
++        self._REASONING_SUMMARY = bool(summary)
++
+     def set_custom_provider(self, api_url: str, api_key: str = '', supports_fc: bool = True,
+                             anthropic_protocol: bool = False):
+         """设置 Custom Provider 的运行时配置
+diff --git a/houdini_agent/utils/ai_client_streaming.py b/houdini_agent/utils/ai_client_streaming.py
+index 751210f..d367151 100644
+--- a/houdini_agent/utils/ai_client_streaming.py
++++ b/houdini_agent/utils/ai_client_streaming.py
+@@ -621,11 +621,13 @@ class AIClientStreamingMixin:
+             if tools:
+                 payload['tool_stream'] = True
+ 
+-        # ChatGPT 订阅（Codex via 本机 CPA）：只有带上推理强度，CPA 才会向 Codex 请求推理摘要；
+-        # 摘要级别 auto 时 gpt-6.1-sol 等几乎不返回，detailed 才会稳定流式返回（→ reasoning_content）
+-        if provider == 'codex' and enable_thinking:
+-            payload['reasoning_effort'] = 'medium'
+-            payload['reasoning'] = {'summary': 'detailed'}
++        # ChatGPT 订阅（Codex via 本机 CPA）：推理强度由用户在顶栏选择（set_reasoning）。
++        # CPA 只有在请求带推理强度时才向 Codex 请求摘要；auto 级别下 gpt-6.1-sol 等几乎不返回，
++        # detailed 才会稳定流式返回（→ reasoning_content）。关闭 Think 时显式不要摘要。
++        if provider == 'codex':
++            payload['reasoning_effort'] = self._REASONING_EFFORT or 'medium'
++            want_summary = enable_thinking and self._REASONING_SUMMARY
++            payload['reasoning'] = {'summary': 'detailed' if want_summary else 'none'}
+ 
+         # DeepSeek V4 thinking 参数（v4-flash / v4-pro 显式启用思考）
+         if provider == 'deepseek' and enable_thinking and 'deepseek-v4' in model.lower():
+diff --git a/tests/test_subscription_cpa.py b/tests/test_subscription_cpa.py
+index 669112e..0970bd8 100644
+--- a/tests/test_subscription_cpa.py
++++ b/tests/test_subscription_cpa.py
+@@ -171,7 +171,7 @@ class _CapturePost:
+         raise RuntimeError("stop after capture")
+ 
+ 
+-def _capture_payload(provider, model, enable_thinking, monkeypatch, mgr):
++def _capture_payload(provider, model, enable_thinking, monkeypatch, mgr, effort=None, summary=True):
+     from houdini_agent.utils.ai_client import AIClient
+     import houdini_agent.subscription as sub
+     monkeypatch.setattr(sub, "manager", mgr)
+@@ -179,6 +179,8 @@ def _capture_payload(provider, model, enable_thinking, monkeypatch, mgr):
+     monkeypatch.setattr(mgr, "ensure_running", lambda timeout=20.0: True)
+     c = AIClient()
+     c._api_keys["deepseek"] = "sk-test"
++    if effort is not None:
++        c.set_reasoning(effort, summary=summary)
+     cap = _CapturePost()
+     c._http_session = cap
+     c._max_retries = 1
+@@ -187,28 +189,43 @@ def _capture_payload(provider, model, enable_thinking, monkeypatch, mgr):
+     return cap.payloads[0] if cap.payloads else {}
+ 
+ 
+-def test_codex_requests_detailed_reasoning_summary_when_thinking(monkeypatch, mgr):
++def test_codex_requests_detailed_reasoning_summary_by_default(monkeypatch, mgr):
+     p = _capture_payload("codex", "gpt-6.1-sol", True, monkeypatch, mgr)
+     assert p.get("reasoning_effort") == "medium"
+     assert p.get("reasoning") == {"summary": "detailed"}
+ 
+ 
+-def test_no_summary_request_when_thinking_off_or_other_provider(monkeypatch, mgr):
+-    p = _capture_payload("codex", "gpt-6.1-sol", False, monkeypatch, mgr)
+-    assert "reasoning" not in p and "reasoning_effort" not in p
+-    p = _capture_payload("deepseek", "deepseek-v4-flash", True, monkeypatch, mgr)
+-    assert "reasoning" not in p
++def test_codex_uses_user_effort_and_skips_summary_when_think_off(monkeypatch, mgr):
++    p = _capture_payload("codex", "gpt-6.1-sol", True, monkeypatch, mgr, effort="xhigh", summary=False)
++    assert p.get("reasoning_effort") == "xhigh"
++    assert p.get("reasoning") == {"summary": "none"}
++    p = _capture_payload("codex", "gpt-6.1-sol", False, monkeypatch, mgr, effort="high")
++    assert p.get("reasoning_effort") == "high" and p.get("reasoning") == {"summary": "none"}
++
++
++def test_other_providers_unaffected(monkeypatch, mgr):
++    p = _capture_payload("deepseek", "deepseek-v4-flash", True, monkeypatch, mgr, effort="xhigh")
++    assert "reasoning" not in p and p.get("reasoning_effort") != "xhigh"
++
++
++def test_effort_levels_per_model():
++    assert cpa.codex_efforts("gpt-6.1-sol") == ["low", "medium", "high", "xhigh", "max", "ultra"]
++    assert cpa.codex_efforts("gpt-6-luna")[-1] == "max"
++    assert cpa.codex_efforts("gpt-5.5")[-1] == "xhigh"
++    assert cpa.codex_efforts("some-new-model") == ["low", "medium", "high"]
++    assert cpa.codex_default_effort("gpt-6.1-sol") == "low"
++    assert cpa.codex_default_effort("gpt-6-astra") == "medium"
++    assert all(m in cpa.CODEX_EFFORTS for m in cpa.CODEX_MODELS)
+ 
+ 
+ def test_sessions_can_skip_think_tag_prompt_and_controller_does_for_codex():
+-    import inspect
+-    from houdini_agent.ui_qml import controller as ctl
+-    for mod in ("agent_session", "bridge_session"):
+-        try:
+-            m = __import__("houdini_agent.ui_qml." + mod, fromlist=["x"])
+-        except Exception:
+-            continue
+-        cls = [v for v in vars(m).values() if inspect.isclass(v) and hasattr(v, "build_messages")]
+-        assert cls and "think_tags" in inspect.signature(cls[0].run).parameters
+-    src = inspect.getsource(ctl.Controller._worker)
+-    assert 'think_tags=(provider != "codex")' in src
++    # 纯文本检查：controller / 会话依赖 PySide6，CI 没装，不能 import
++    import os
++    import re
++    root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "houdini_agent", "ui_qml")
++    for mod in ("agent_session.py", "bridge_session.py"):
++        src = open(os.path.join(root, mod), encoding="utf-8").read()
++        assert re.search(r"def run\([^)]*think_tags=True", src, re.S), mod
++        assert "self.build_messages(enable_thinking and think_tags)" in src, mod
++    ctl = open(os.path.join(root, "controller.py"), encoding="utf-8").read()
++    assert 'think_tags=(provider != "codex")' in ctl
