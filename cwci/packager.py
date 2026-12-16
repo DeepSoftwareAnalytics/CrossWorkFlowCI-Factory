@@ -3494,6 +3494,7 @@ def cleanup_orphaned_containers(active_keys, grace_sec=180):
 
 _ASYNC_ARCHIVING_LOCK = threading.Lock()
 _ASYNC_ARCHIVING_TAGS: set[str] = set()
+_ASYNC_ARCHIVE_SEM = threading.Semaphore(1)
 
 
 def _sha256_file(p: Path) -> str:
@@ -5172,7 +5173,8 @@ def run_eval_queue(cli, follow, workers=6):
                         _ASYNC_ARCHIVING_TAGS.add(rec_tag)
                     def _bg_archive(_c=rec_cfg, _i=rec_id, _a=rec_acc, _u=set(in_use_ids), _t=rec_tag):
                         try:
-                            archive_and_reclaim_image(_c, _i, _a, _u)
+                            with _ASYNC_ARCHIVE_SEM:
+                                archive_and_reclaim_image(_c, _i, _a, _u)
                         finally:
                             with _ASYNC_ARCHIVING_LOCK:
                                 _ASYNC_ARCHIVING_TAGS.discard(_t)
