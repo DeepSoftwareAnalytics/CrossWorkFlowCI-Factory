@@ -1952,9 +1952,9 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
                 "if [ -z \"$_pmv\" ] && [ -d .github/workflows ]; then _pmv=$(grep -rh -A 6 'pnpm/action-setup' .github/workflows 2>/dev/null | sed -n \"s/^[[:space:]]*version:[[:space:]]*[\\\"']\\?v\\?\\([0-9][0-9.]*\\).*/\\1/p\" | head -n1 || true); fi; "
                 "case \"$_pmv\" in 8) _pmv=8.15.9 ;; 9) _pmv=9.15.9 ;; 10|\"\") _pmv=10.27.0 ;; 11) _pmv=11.7.0 ;; 12) _pmv=12.28.0 ;; esac; "
                 "mkdir -p /usr/local/lib/node_modules/pnpm /opt/eco-cache/pnpm; "
-                "((env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy curl -fsSL --retry 2 -m 45 \"https://registry.npmmirror.com/pnpm/-/pnpm-${_pmv}.tgz\" | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm) || "
-                "(curl -fsSL --retry 2 -m 45 \"__CWCI_NPM_REGISTRY__/pnpm/-/pnpm-${_pmv}.tgz\" | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm) || "
-                "(curl -fsSL --retry 2 -m 45 \"https://registry.npmjs.org/pnpm/-/pnpm-${_pmv}.tgz\" | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm)) && "
+                "((curl -fsSL --retry 2 -m 35 \"https://registry.npmjs.org/pnpm/-/pnpm-${_pmv}.tgz\" -o /tmp/_cwci_pnpm.tgz && tar -xzf /tmp/_cwci_pnpm.tgz --strip-components=1 -C /usr/local/lib/node_modules/pnpm) || "
+                "(curl -fsSL --retry 2 -m 35 \"__CWCI_NPM_REGISTRY__/pnpm/-/pnpm-${_pmv}.tgz\" -o /tmp/_cwci_pnpm.tgz && tar -xzf /tmp/_cwci_pnpm.tgz --strip-components=1 -C /usr/local/lib/node_modules/pnpm) || "
+                "(env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy curl -fsSL --retry 1 -m 25 \"https://registry.npmmirror.com/pnpm/-/pnpm-${_pmv}.tgz\" -o /tmp/_cwci_pnpm.tgz && tar -xzf /tmp/_cwci_pnpm.tgz --strip-components=1 -C /usr/local/lib/node_modules/pnpm)); rm -f /tmp/_cwci_pnpm.tgz; "
                 "[ -f /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs ] && "
                 "chmod +x /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs /usr/local/lib/node_modules/pnpm/bin/pnpx.cjs && "
                 "ln -sfn /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs /usr/local/bin/pnpm && "
@@ -1966,7 +1966,6 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
                 "for _pl in $(find . -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort | head -n 16); do "
                 "_pdir=$(dirname \"$_pl\"); "
                 "(cd \"$_pdir\" && { "
-                "env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 75 pnpm fetch --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmmirror.com --network-concurrency=8 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || "
                 "timeout 360 pnpm fetch --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmjs.org --network-concurrency=6 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false; _pfc=$?; "
                 "[ \"$_pfc\" -eq 124 ] && exit 124; "
                 "if [ \"$_pfc\" -ne 0 ]; then timeout 360 pnpm fetch --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmjs.org --network-concurrency=6 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false; _pfc2=$?; [ \"$_pfc2\" -eq 124 ] && exit 124; fi; } && "
@@ -2235,7 +2234,9 @@ REPAIR_NPM_LOCK
                             [[ $_pf_rc -eq 0 ]] || exit 1 ;;
                         pnpm:repair)
                             if ! command -v pnpm >/dev/null 2>&1; then
-                                npm install -g pnpm@10.27.0 --cache /opt/npm-cache --registry=https://registry.npmjs.org || corepack enable || true
+                                _pmv=$(sed -n 's/.*"packageManager"[[:space:]]*:[[:space:]]*"pnpm@\([0-9][0-9.]*\).*/\1/p' package.json 2>/dev/null | head -n1 || true)
+                                [[ -n "$_pmv" ]] || _pmv=10.27.0
+                                (mkdir -p /usr/local/lib/node_modules/pnpm && curl -fsSL --retry 2 -m 35 "https://registry.npmjs.org/pnpm/-/pnpm-${_pmv}.tgz" -o /tmp/_cwci_pnpm.tgz && tar -xzf /tmp/_cwci_pnpm.tgz --strip-components=1 -C /usr/local/lib/node_modules/pnpm && rm -f /tmp/_cwci_pnpm.tgz && chmod +x /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs && ln -sfn /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs /usr/local/bin/pnpm) || npm install -g "pnpm@${_pmv}" --cache /opt/npm-cache --registry=https://registry.npmjs.org || corepack enable || true
                             fi
                             (pnpm fetch --frozen-lockfile --store-dir=/opt/npm-cache/pnpm-store --config.fetch-timeout=25000 --config.fetch-retries=1 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false ||
                              pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.fetch-timeout=25000 --config.fetch-retries=1 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false)
@@ -2251,10 +2252,10 @@ REPAIR_NPM_LOCK
                                 if (( ${#pins[@]} )); then env -u UV_PYTHON -u VIRTUAL_ENV uv python install "${pins[@]}" || true; else env -u UV_PYTHON -u VIRTUAL_ENV uv python install || true; fi
                                 if [[ -f uv.lock ]]; then
                                     _uv_tmp=$(mktemp -d /tmp/cwci-uv-rep-XXXXXX)
-                                    (env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --locked --all-packages --all-groups --no-install-project ||
-                                     env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --locked --all-groups --no-install-project ||
+                                    (env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --frozen --all-packages --all-groups --no-install-project ||
+                                     env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --frozen --all-groups --no-install-project ||
                                      env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --no-install-project) || true
-                                    timeout 270 env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --locked --all-packages --all-extras --all-groups --no-install-project || true
+                                    timeout 270 env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --frozen --all-packages --all-extras --all-groups --no-install-project || true
                                     rm -rf "$_uv_tmp"
                                 fi
                             else
@@ -2266,10 +2267,10 @@ REPAIR_NPM_LOCK
                                 if [[ -f uv.lock ]]; then
                                     _uv_tmp=$(mktemp -d /tmp/cwci-uv-pf-XXXXXX)
                                     _uv_rc=0
-                                    (env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=1 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --offline --locked --all-packages --all-extras --all-groups --no-install-project ||
-                                     env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=1 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --offline --locked --all-extras --all-groups --no-install-project ||
-                                     env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=1 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --offline --locked --all-packages --all-groups --no-install-project ||
-                                     env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=1 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --offline --locked --all-groups --no-install-project ||
+                                    (env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=1 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --offline --frozen --all-packages --all-extras --all-groups --no-install-project ||
+                                     env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=1 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --offline --frozen --all-extras --all-groups --no-install-project ||
+                                     env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=1 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --offline --frozen --all-packages --all-groups --no-install-project ||
+                                     env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=1 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --offline --frozen --all-groups --no-install-project ||
                                      env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=1 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --offline --no-install-project) || _uv_rc=$?
                                     rm -rf "$_uv_tmp"
                                     [[ $_uv_rc -eq 0 ]] || exit 1
