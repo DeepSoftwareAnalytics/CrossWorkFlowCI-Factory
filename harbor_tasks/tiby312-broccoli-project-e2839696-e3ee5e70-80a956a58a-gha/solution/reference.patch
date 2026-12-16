@@ -1,0 +1,558 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 4867405..97cf61a 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,3 +1,4 @@
+ 
+ [workspace]
+ members = [ "broccoli","broccoli-ext","broccoli-rayon","broccoli-util"]
++resolver = "3"
+diff --git a/README.md b/README.md
+index 44242d4..e4d47dc 100644
+--- a/README.md
++++ b/README.md
+@@ -39,10 +39,10 @@ fn main() {
+     // Find all colliding aabbs.
+     tree.find_colliding_pairs(|a, b| {
+         // We aren't given &mut T reference, but instead of AabbPin<&mut T>.
+-        // We call unpack_inner() to extract the portion that we are allowed to mutate.
++        // We call unpack() to extract the portion that we are allowed to mutate.
+         // (We are not allowed to change the bounding box while in the tree)
+-        **a.unpack_inner() += 1;
+-        **b.unpack_inner() += 1;
++        **a.unpack() += 1;
++        **b.unpack() += 1;
+     });
+ 
+     assert_eq!(inner1, 1);
+@@ -51,27 +51,6 @@ fn main() {
+ }
+ ```
+ 
+-### Cached Key Example
+-
+-For more convinience you can use the cached_key interface:
+-
+-```rust
+-fn main() {
+-    let mut inner = [0, 4, 8];
+-
+-    broccoli::from_cached_key!(tree, &mut inner, |&a| broccoli::rect(a, a + 5, 0, 10));
+-
+-    tree.find_colliding_pairs(|a, b| {
+-        broccoli::unpack!(a, b);
+-        *a += 1;
+-        *b += 1;
+-    });
+-
+-    // bboxes 1st and 2nd intersect, as well as 2nd and 3rd.
+-    assert_eq!(inner, [0 + 1, 4 + 2, 8 + 1]);
+-}
+-```
+-
+ 
+  ### Size of `T` in `Tree`
+ 
+diff --git a/broccoli-ext/Cargo.toml b/broccoli-ext/Cargo.toml
+index 02dad8d..2d3412e 100644
+--- a/broccoli-ext/Cargo.toml
++++ b/broccoli-ext/Cargo.toml
+@@ -1,7 +1,7 @@
+ [package]
+ name = "broccoli-ext"
+ version = "0.8.0"
+-edition = "2021"
++edition = "2024"
+ authors = ["Ken Reed <kenakioreed@gmail.com>"]
+ description = "broadphase collision detection algorithms"
+ license = "MIT"
+diff --git a/broccoli-rayon/Cargo.toml b/broccoli-rayon/Cargo.toml
+index 4ac46d4..1b38e15 100644
+--- a/broccoli-rayon/Cargo.toml
++++ b/broccoli-rayon/Cargo.toml
+@@ -1,7 +1,7 @@
+ [package]
+ name = "broccoli-rayon"
+ version = "0.4.0"
+-edition = "2021"
++edition = "2024"
+ authors = ["Ken Reed <kenakioreed@gmail.com>"]
+ description = "broadphase collision detection algorithms"
+ license = "MIT"
+diff --git a/broccoli-util/Cargo.toml b/broccoli-util/Cargo.toml
+index 40feed3..268f554 100644
+--- a/broccoli-util/Cargo.toml
++++ b/broccoli-util/Cargo.toml
+@@ -1,7 +1,7 @@
+ [package]
+ name = "broccoli-util"
+ version = "0.1.0"
+-edition = "2021"
++edition = "2024"
+ 
+ # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+ 
+diff --git a/broccoli/Cargo.toml b/broccoli/Cargo.toml
+index 04b0fa4..a2bf3ef 100644
+--- a/broccoli/Cargo.toml
++++ b/broccoli/Cargo.toml
+@@ -7,7 +7,7 @@ license = "MIT"
+ repository = "https://github.com/tiby312/broccoli-project"
+ keywords = ["tree", "kdtree","broadphase","space-partitioning"]
+ readme = "../README.md"
+-edition = "2021"
++edition = "2024"
+ include = ["src/**/*"]
+ 
+ 
+diff --git a/broccoli/src/aabb/mod.rs b/broccoli/src/aabb/mod.rs
+index aa22867..28c30b9 100644
+--- a/broccoli/src/aabb/mod.rs
++++ b/broccoli/src/aabb/mod.rs
+@@ -5,7 +5,6 @@
+ pub mod pin;
+ 
+ use super::*;
+-use pin::*;
+ 
+ pub use axgeom::Range;
+ pub use axgeom::Rect;
+diff --git a/broccoli/src/aabb/pin.rs b/broccoli/src/aabb/pin.rs
+index 0cf893a..8c24836 100644
+--- a/broccoli/src/aabb/pin.rs
++++ b/broccoli/src/aabb/pin.rs
+@@ -15,7 +15,7 @@
+ //! //core::mem::swap(ap,bb);
+ //!
+ //! //This is allowed.
+-//! core::mem::swap(ap.unpack_inner(),bp.unpack_inner());
++//! core::mem::swap(ap.unpack(),bp.unpack());
+ //!
+ //!
+ //! ```
+@@ -65,7 +65,7 @@ pub struct NodeRef<'a, T, N> {
+ impl<'b, T, N> Node<'b, T, N> {
+     /// Destructure a node into its three parts.
+     #[inline(always)]
+-    pub fn into_node_ref(&mut self) -> NodeRef<T, N> {
++    pub fn into_node_ref(&mut self) -> NodeRef<'_, T, N> {
+         NodeRef {
+             div: &self.div,
+             cont: &self.cont,
+diff --git a/broccoli/src/build.rs b/broccoli/src/build.rs
+index 0782c2c..2473254 100644
+--- a/broccoli/src/build.rs
++++ b/broccoli/src/build.rs
+@@ -154,7 +154,7 @@ impl<'a, T: Aabb + ManySwap> TreeBuildVisitor<'a, T> {
+             fn construct_non_leaf<T: Aabb>(
+                 div_axis: impl Axis,
+                 bots: &mut [T],
+-            ) -> (NodeFinisher<T>, &mut [T], &mut [T]) {
++            ) -> (NodeFinisher<'_, T>, &mut [T], &mut [T]) {
+                 if bots.is_empty() {
+                     return (
+                         NodeFinisher {
+diff --git a/broccoli/src/lib.rs b/broccoli/src/lib.rs
+index dcefd36..732b245 100644
+--- a/broccoli/src/lib.rs
++++ b/broccoli/src/lib.rs
+@@ -9,17 +9,8 @@
+ )]
+ #![forbid(unsafe_code)]
+ 
+-#[cfg(doctest)]
+-mod test_readme {
+-    macro_rules! external_doc_test {
+-        ($x:expr) => {
+-            #[doc = $x]
+-            extern "C" {}
+-        };
+-    }
+ 
+-    external_doc_test!(include_str!("../../README.md"));
+-}
++#![doc = include_str!("../../README.md")]
+ 
+ #[macro_use]
+ extern crate alloc;
+@@ -58,7 +49,7 @@ pub fn bbox<N, T>(rect: axgeom::Rect<N>, inner: T) -> BBox<N, T> {
+ ///Shorthand constructor of [`BBoxMut`]
+ #[inline(always)]
+ #[must_use]
+-pub fn bbox_mut<N, T>(rect: axgeom::Rect<N>, inner: &mut T) -> BBoxMut<N, T> {
++pub fn bbox_mut<N, T>(rect: axgeom::Rect<N>, inner: &mut T) -> BBoxMut<'_, N, T> {
+     BBoxMut::new(rect, inner)
+ }
+ 
+@@ -160,13 +151,13 @@ impl<'a, T: Aabb + 'a> Tree<'a, T> {
+     }
+ 
+     #[inline(always)]
+-    pub fn vistr_mut(&mut self) -> VistrMutPin<Node<'a, T, T::Num>> {
++    pub fn vistr_mut(&mut self) -> VistrMutPin<'_, Node<'a, T, T::Num>> {
+         let tree = compt::dfs_order::CompleteTreeMut::from_preorder_mut(&mut self.nodes).unwrap();
+         VistrMutPin::new(tree.vistr_mut())
+     }
+ 
+     #[inline(always)]
+-    pub fn vistr(&self) -> Vistr<Node<'a, T, T::Num>> {
++    pub fn vistr(&self) -> Vistr<'_, Node<'a, T, T::Num>> {
+         let tree = compt::dfs_order::CompleteTree::from_preorder(&self.nodes).unwrap();
+ 
+         tree.vistr()
+diff --git a/broccoli/src/node.rs b/broccoli/src/node.rs
+index 7d83fb1..99ca50b 100644
+--- a/broccoli/src/node.rs
++++ b/broccoli/src/node.rs
+@@ -28,14 +28,14 @@ mod vistr_mut {
+         /// It is safe to borrow the iterator and then produce mutable references from that
+         /// as long as by the time the borrow ends, all the produced references also go away.
+         #[inline(always)]
+-        pub fn borrow_mut(&mut self) -> VistrMutPin<N> {
++        pub fn borrow_mut(&mut self) -> VistrMutPin<'_, N> {
+             VistrMutPin {
+                 inner: self.inner.borrow_mut(),
+             }
+         }
+ 
+         #[inline(always)]
+-        pub fn borrow(&self) -> Vistr<N> {
++        pub fn borrow(&self) -> Vistr<'_, N> {
+             self.inner.borrow()
+         }
+ 
+diff --git a/broccoli/src/queries/colfind/build.rs b/broccoli/src/queries/colfind/build.rs
+index 86a14b5..ca5e339 100644
+--- a/broccoli/src/queries/colfind/build.rs
++++ b/broccoli/src/queries/colfind/build.rs
+@@ -37,15 +37,15 @@ where
+ 
+ // }
+ 
+-pub struct MyCollider<F>(pub F);
+-impl<T: Unpack + Aabb, F> InnerCollider<T> for MyCollider<F>
+-where
+-    F: for<'b> FnMut(T::Inner<'b>, T::Inner<'b>),
+-{
+-    fn collide(&mut self, a: &mut T, b: &mut T) {
+-        (self.0)(a.inner(), b.inner());
+-    }
+-}
++// pub struct MyCollider<F>(pub F);
++// impl<T: Unpack + Aabb, F> InnerCollider<T> for MyCollider<F>
++// where
++//     F: for<'b> FnMut(T::Inner<'b>, T::Inner<'b>),
++// {
++//     fn collide(&mut self, a: &mut T, b: &mut T) {
++//         (self.0)(a.inner(), b.inner());
++//     }
++// }
+ // impl<'a, T: Aabb> Collision<'a, T> {
+ //     pub fn rects(&self)->(  &Rect<T::Num>, &Rect<T::Num>) {
+ //         (self.a.get(), self.b.get())
+diff --git a/broccoli/src/queries/colfind/mod.rs b/broccoli/src/queries/colfind/mod.rs
+index 227b55d..24cc56c 100644
+--- a/broccoli/src/queries/colfind/mod.rs
++++ b/broccoli/src/queries/colfind/mod.rs
+@@ -8,7 +8,9 @@ pub mod build;
+ use build::*;
+ 
+ mod assert {
+-    use super::*;
++    
++
++use super::*;
+     impl<'a, T: Aabb> Assert<'a, T> {
+         ///Panics if a disconnect is detected between all colfind methods.
+         pub fn assert_query(&mut self) {
+@@ -52,9 +54,9 @@ mod assert {
+                 let mut cc = CollisionPtr::new();
+ 
+                 Tree::new(bots).find_colliding_pairs(
+-                    (|a, b| {
++                    |a, b| {
+                         cc.add_pair(*a.unpack(), *b.unpack());
+-                    }),
++                    },
+                 );
+                 cc.finish();
+                 cc
+@@ -71,8 +73,11 @@ mod assert {
+             // };
+ 
+             // let sweep_res = {
++                
++            //     crate::util::sweeper_update(axgeom::XAXIS, &mut bots);
++
+             //     let mut cc = CollisionPtr::new();
+-            //     SweepAndPrune::new(bots).find_colliding_pairs(|a, b| {
++            //     sweep_and_prune(&mut vec!(),XAXIS,bots,|a, b| {
+             //         cc.add_pair(a.0 .1, b.0 .1);
+             //     });
+             //     cc.finish();
+@@ -82,7 +87,8 @@ mod assert {
+             //assert_eq!(naive_res.inner.len(), sweep_res.inner.len());
+             assert_eq!(naive_res.inner.len(), tree_res.inner.len());
+             //assert_eq!(naive_res.inner.len(), notsort_res.inner.len());
+-
++            //assert_eq!(sweep_res, naive_res);
++            
+             assert_eq!(naive_res, tree_res);
+             //assert_eq!(naive_res, sweep_res);
+             //assert_eq!(naive_res, notsort_res);
+diff --git a/broccoli/src/queries/colfind/oned.rs b/broccoli/src/queries/colfind/oned.rs
+index 27bba70..f659207 100644
+--- a/broccoli/src/queries/colfind/oned.rs
++++ b/broccoli/src/queries/colfind/oned.rs
+@@ -1,4 +1,3 @@
+-use axgeom::num_traits::One;
+ use twounordered::TwoUnorderedVecs;
+ 
+ //use super::CollisionHandler;
+@@ -23,9 +22,10 @@ struct CheckAxis<A, C> {
+ }
+ impl<A: Axis, T: Aabb, C: InnerCollider<T>> InnerCollider<T> for CheckAxis<A, C> {
+     fn collide(&mut self, a: &mut T, b: &mut T) {
++        let x=self.axis.next();
+         if a
+-            .range(self.axis)
+-            .intersects(b.range(self.axis))
++            .range(x)
++            .intersects(b.range(x))
+         {
+             self.collider.collide(a, b);
+         }
+@@ -56,7 +56,7 @@ impl<A: Axis, T: Aabb, C: InnerCollider<T>> InnerCollider<T> for CheckAxis<A, C>
+ //     }
+ // }
+ 
+-pub fn sweep_and_prune<'a, A: Axis, T: Aabb + Unpack, F: InnerCollider<T>>(
++pub fn sweep_and_prune<'a, A: Axis, T: Aabb + Unpack, F: FnMut(AabbPin<&mut T>, AabbPin<&mut T>)>(
+     buffer: &mut Vec<&'a mut T>,
+     axis: A,
+     bots: &'a mut [T],
+@@ -65,7 +65,7 @@ pub fn sweep_and_prune<'a, A: Axis, T: Aabb + Unpack, F: InnerCollider<T>>(
+     assert!(buffer.is_empty());
+     //let k=OneDCollidier(func);
+     let mut b = CheckAxis {
+-        collider: func,
++        collider: UserCollider(func),
+         axis,
+     };
+     self::find_iter(buffer, axis, bots, &mut b);
+@@ -143,7 +143,7 @@ fn find_iter<'a, A: Axis, T: Aabb + 'a, F: InnerCollider<T>>(
+     active: &mut Vec<&'a mut T>,
+     axis: A,
+     collision_botids: &'a mut [T],
+-    mut func: &mut F,
++    func: &mut F,
+ ) {
+     use twounordered::RetainMutUnordered;
+     //    Create a new temporary list called “activeList”.
+@@ -160,7 +160,7 @@ fn find_iter<'a, A: Axis, T: Aabb + 'a, F: InnerCollider<T>>(
+     //    Add the new item itself to the activeList and continue with the next item
+     //     in the axisList.
+ 
+-    collision_botids.iter_mut().for_each(|mut curr_bot| {
++    collision_botids.iter_mut().for_each(|curr_bot| {
+         active.retain_mut_unordered(|that_bot| {
+             let crr = curr_bot.range(axis);
+ 
+@@ -367,7 +367,7 @@ fn find_other_parallel4<'a, A: Axis, T: Aabb, F: InnerCollider<T>>(
+         };
+ 
+         match val {
+-            NextP::X(mut x) => {
++            NextP::X(x) => {
+                 active_lists.second().retain_mut_unordered(|y| {
+                     if y.range(axis).end >= x.range(axis).start {
+                         func.collide(x, y);
+@@ -389,7 +389,7 @@ fn find_other_parallel4<'a, A: Axis, T: Aabb, F: InnerCollider<T>>(
+ 
+                 active_lists.first().push(x);
+             }
+-            NextP::Y(mut y) => {
++            NextP::Y(y) => {
+                 active_lists.first().retain_mut_unordered(|x| {
+                     if x.range(axis).end >= y.range(axis).start {
+                         func.collide(x, y);
+@@ -599,7 +599,7 @@ impl<'a, T: Aabb, C: InnerCollider<T>> InnerRecurser<'a, T, T::Num, C> {
+     fn recurse(&mut self, this_axis: AxisDyn, m: VistrMutPin<Node<T, T::Num>>, is_left: bool) {
+         let anchor_axis = self.anchor_axis;
+ 
+-        let (mut nn, rest) = m.next();
++        let (nn, rest) = m.next();
+ 
+         handle_children(
+             &mut self.handler.prevec,
+@@ -654,7 +654,7 @@ struct DNode<'a, T, N> {
+     pub range: &'a mut [T],
+ }
+ impl<'a, T, N: Copy> DNode<'a, T, N> {
+-    fn borrow(&mut self) -> DNode<T, N> {
++    fn borrow(&mut self) -> DNode<'_, T, N> {
+         DNode {
+             div: self.div,
+             cont: self.cont,
+diff --git a/broccoli/src/queries/knearest.rs b/broccoli/src/queries/knearest.rs
+index a076db3..06337d6 100644
+--- a/broccoli/src/queries/knearest.rs
++++ b/broccoli/src/queries/knearest.rs
+@@ -25,8 +25,8 @@ impl<'a, T: Aabb + Unpack> Tree<'a, T> {
+         &mut self,
+         point: Vec2<T::Num>,
+         num: usize,
+-        mut knear: &mut impl Knearest<T>,
+-    ) -> KResult<T> {
++        knear: &mut impl Knearest<T>,
++    ) -> KResult<'_, T> {
+         let dt = self.vistr_mut().with_depth(Depth(0));
+ 
+         //let knear = &mut ktrait;
+@@ -223,7 +223,7 @@ impl<'a, T: Aabb + Unpack> ClosestCand<'a, T> {
+         &mut self,
+         point: &Vec2<T::Num>,
+         knear: &mut K,
+-        mut curr_bot: &'a mut T,
++        curr_bot: &'a mut T,
+     ) {
+         if let Some(long_dis) = knear.distance_to_broad(*point, AabbPin { inner: curr_bot }) {
+             if self.curr_num == self.num {
+@@ -424,8 +424,8 @@ mod assert {
+             &mut self,
+             point: Vec2<T::Num>,
+             num: usize,
+-            mut ktrait: &mut impl Knearest<T>,
+-        ) -> KResult<T> {
++            ktrait: &mut impl Knearest<T>,
++        ) -> KResult<'_, T> {
+             let mut closest = ClosestCand::new(num);
+ 
+             for b in self.inner.iter_mut() {
+@@ -464,7 +464,7 @@ mod assert {
+             &mut self,
+             point: Vec2<T::Num>,
+             num: usize,
+-            mut knear: &mut impl Knearest<T>,
++            knear: &mut impl Knearest<T>,
+         ) {
+             let mut tree = Tree::new(self.inner);
+             let r = tree.find_knearest(point, num, knear);
+diff --git a/broccoli/src/queries/raycast.rs b/broccoli/src/queries/raycast.rs
+index eef508d..d0e0d9f 100644
+--- a/broccoli/src/queries/raycast.rs
++++ b/broccoli/src/queries/raycast.rs
+@@ -65,13 +65,13 @@ where
+     }
+ }
+ 
+-pub fn raycast_build<T: Aabb>(
++pub fn raycast_build<'b,T: Aabb>(
+     _: &Tree<T>,
+-    broad: impl FnMut(&Ray<T::Num>, AabbPin<&mut T>) -> Option<CastResult<T::Num>>,
+-    fine: impl FnMut(&Ray<T::Num>, AabbPin<&mut T>) -> CastResult<T::Num>,
+-    xline: impl FnMut(&Ray<T::Num>, T::Num) -> CastResult<T::Num>,
+-    yline: impl FnMut(&Ray<T::Num>, T::Num) -> CastResult<T::Num>,
+-) -> impl RayCast<T> {
++    broad: impl FnMut(&Ray<T::Num>, AabbPin<&mut T>) -> Option<CastResult<T::Num>> + 'b,
++    fine: impl FnMut(&Ray<T::Num>, AabbPin<&mut T>) -> CastResult<T::Num> + 'b,
++    xline: impl FnMut(&Ray<T::Num>, T::Num) -> CastResult<T::Num> + 'b,
++    yline: impl FnMut(&Ray<T::Num>, T::Num) -> CastResult<T::Num> + 'b,
++) -> impl RayCast<T>+'b {
+     RayCastClosure {
+         broad,
+         fine,
+@@ -154,7 +154,7 @@ impl<'a, T: Aabb> Tree<'a, T> {
+     pub fn cast_ray<'b, R: RayCast<T>>(
+         &'b mut self,
+         ray: Ray<T::Num>,
+-        mut rtrait: &mut R,
++        rtrait: &mut R,
+     ) -> axgeom::CastResult<CastAnswer<'b, T>> {
+         struct Recurser<'a, 'b, T: Aabb, R: RayCast<T>> {
+             rtrait: &'b mut R,
+@@ -347,7 +347,7 @@ mod assert {
+         pub fn cast_ray<'b, R: RayCast<T>>(
+             &'b mut self,
+             ray: Ray<T::Num>,
+-            mut ar: &mut R,
++            ar: &mut R,
+         ) -> axgeom::CastResult<CastAnswer<'b, T>> {
+             let mut closest = Closest { closest: None };
+ 
+diff --git a/broccoli/src/queries/rect.rs b/broccoli/src/queries/rect.rs
+index e927629..2b97296 100644
+--- a/broccoli/src/queries/rect.rs
++++ b/broccoli/src/queries/rect.rs
+@@ -20,7 +20,7 @@ impl<'a, T: Aabb> crate::Tree<'a, T> {
+         >(
+             axis: A,
+             it: VistrMutPin<'a, Node<'b, T, T::Num>>,
+-            mut rect: &K,
++            rect: &K,
+             closure: &mut F,
+         ) {
+             let (nn, rest) = it.next();
+@@ -98,7 +98,7 @@ use super::tools::get_section_mut;
+ fn rect_recurse<'a, A: Axis, T: Aabb, F: FnMut(AabbPin<&'a mut T>), K: Aabb<Num = T::Num>>(
+     this_axis: A,
+     m: VistrMutPin<'a, Node<T, T::Num>>,
+-    mut rect: &K,
++    rect: &K,
+     func: &mut F,
+ ) {
+     let (nn, rest) = m.next();
+@@ -149,7 +149,7 @@ mod assert {
+             self.assert_for_all_in_rect_mut(rect)
+         }
+ 
+-        fn assert_for_all_not_in_rect_mut(&mut self, mut rect: axgeom::Rect<T::Num>) {
++        fn assert_for_all_not_in_rect_mut(&mut self, rect: axgeom::Rect<T::Num>) {
+             let mut tree = Tree::new(self.inner);
+             let mut res_dino = Vec::new();
+             tree.find_all_not_in_rect(&rect, |a| {
+@@ -168,7 +168,7 @@ mod assert {
+             assert!(res_naive.iter().eq(res_dino.iter()));
+         }
+ 
+-        fn assert_for_all_intersect_rect_mut(&mut self, mut rect: axgeom::Rect<T::Num>) {
++        fn assert_for_all_intersect_rect_mut(&mut self, rect: axgeom::Rect<T::Num>) {
+             let mut tree = Tree::new(self.inner);
+             let mut res_dino = Vec::new();
+             tree.find_all_intersect_rect(&rect, |a| {
+@@ -186,7 +186,7 @@ mod assert {
+             assert!(res_naive.iter().eq(res_dino.iter()));
+         }
+ 
+-        fn assert_for_all_in_rect_mut(&mut self, mut rect: axgeom::Rect<T::Num>) {
++        fn assert_for_all_in_rect_mut(&mut self, rect: axgeom::Rect<T::Num>) {
+             let mut tree = Tree::new(self.inner);
+             let mut res_dino = Vec::new();
+             tree.find_all_in_rect(&rect, |a| {
+@@ -208,7 +208,7 @@ mod assert {
+     impl<'a, T: Aabb> Naive<'a, T> {
+         pub fn find_all_not_in_rect<'b, K: Aabb<Num = T::Num>>(
+             &'b mut self,
+-            mut rect: &K,
++            rect: &K,
+             mut closure: impl FnMut(AabbPin<&'b mut T>),
+         ) {
+             for b in self.iter_mut() {
+@@ -219,7 +219,7 @@ mod assert {
+         }
+         pub fn find_all_in_rect<'b, K: Aabb<Num = T::Num>>(
+             &'b mut self,
+-            mut rect: &K,
++            rect: &K,
+             mut closure: impl FnMut(AabbPin<&'b mut T>),
+         ) {
+             for b in self.iter_mut() {
+@@ -230,7 +230,7 @@ mod assert {
+         }
+         pub fn find_all_intersect_rect<'b, K: Aabb<Num = T::Num>>(
+             &'b mut self,
+-            mut rect: &K,
++            rect: &K,
+             mut closure: impl FnMut(AabbPin<&'b mut T>),
+         ) {
+             for b in self.iter_mut() {
