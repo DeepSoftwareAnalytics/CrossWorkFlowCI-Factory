@@ -2116,15 +2116,76 @@ def _has_heavy_ml_deps(bdir: Path, wrong_sha: str = "HEAD") -> bool:
     return False
 
 
+_PUBLISHED_REPO_PATCH_CACHE: tuple[int, set[tuple[str, str]], set[str]] = (0, set(), set())
+
+
+def _published_harbor_repo_patches() -> tuple[set[tuple[str, str]], set[str]]:
+    global _PUBLISHED_REPO_PATCH_CACHE
+    ht_root = Path(__file__).resolve().parents[1] / "harbor_tasks"
+    if not ht_root.is_dir():
+        return set(), set()
+    try:
+        mt = ht_root.stat().st_mtime_ns
+    except OSError:
+        return _PUBLISHED_REPO_PATCH_CACHE[1], _PUBLISHED_REPO_PATCH_CACHE[2]
+    if mt == _PUBLISHED_REPO_PATCH_CACHE[0]:
+        return _PUBLISHED_REPO_PATCH_CACHE[1], _PUBLISHED_REPO_PATCH_CACHE[2]
+    from cwci.publisher import normalized_patch_hash
+    pairs: set[tuple[str, str]] = set()
+    repos: set[str] = set()
+    for lk_p in ht_root.glob("*/environment.lock.json"):
+        try:
+            lk = read(lk_p)
+            rcf = str(lk.get("repository") or "").strip().casefold()
+            if not rcf:
+                continue
+            repos.add(rcf)
+            pf = lk_p.parent / "solution" / "reference.patch"
+            if pf.is_file():
+                ph = normalized_patch_hash(pf.read_text(encoding="utf-8", errors="replace"))
+                if ph:
+                    pairs.add((rcf, ph))
+        except Exception:
+            continue
+    _PUBLISHED_REPO_PATCH_CACHE = (mt, pairs, repos)
+    return pairs, repos
+
+
+def is_task_patch_published_in_harbor_tasks(repo: str, task_dir: Path) -> bool:
+    rcf = str(repo or "").strip().casefold()
+    pf = Path(task_dir) / "solution" / "reference.patch"
+    if not rcf or not pf.is_file():
+        return False
+    try:
+        from cwci.publisher import normalized_patch_hash
+        ph = normalized_patch_hash(pf.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return False
+    if not ph:
+        return False
+    pub_patches, _ = _published_harbor_repo_patches()
+    return (rcf, ph) in pub_patches
+
+
+def _is_non_transient_eval_failure(status: str) -> bool:
+    st = str(status or "").strip()
+    if not st or st in ("accepted", "evaluating", "skipped_repo_offline_circuit_breaker", "skipped_duplicate_published_patch"):
+        return False
+    if st.endswith("_execution_error"):
+        return False
+    return True
+
+
 def _collect_eval_repo_health(campaign: Path) -> tuple[dict[str, int], set[str]]:
-    """Return (non_accepted_counts_by_repo_cf, accepted_repos_cf) from campaign evidence & accepted dirs."""
-    accepted_repos: set[str] = set()
+    """Return (non_transient_fail_counts_by_repo_cf, accepted_repos_cf) from campaign evidence, accepted & harbor_tasks."""
+    _, pub_repos = _published_harbor_repo_patches()
+    accepted_repos: set[str] = set(pub_repos)
     acc_dir = campaign / "accepted"
     if acc_dir.is_dir():
         try:
-            accepted_repos = {p.parent.name.replace("__", "/", 1).casefold() for p in acc_dir.glob("*/*.json")}
+            accepted_repos |= {p.parent.name.replace("__", "/", 1).casefold() for p in acc_dir.glob("*/*.json")}
         except OSError:
-            accepted_repos = set()
+            pass
     failed_counts: dict[str, int] = {}
     ev_dir = campaign / "evidence"
     if ev_dir.is_dir():
@@ -2136,7 +2197,7 @@ def _collect_eval_repo_health(campaign: Path) -> tuple[dict[str, int], set[str]]
             try:
                 adm_d = read(adm_p)
                 st = str(adm_d.get("status") or "")
-                if st and st not in ("accepted", "evaluating"):
+                if _is_non_transient_eval_failure(st):
                     rk = str(adm_d.get("repository") or "").casefold()
                     if rk:
                         failed_counts[rk] = failed_counts.get(rk, 0) + 1
@@ -2737,6 +2798,22 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                 if pending_rows
                 else ({}, set())
             )
+            if pending_rows and eval_fail_repo_counts:
+                _pzero_build = proven_zero_reward_repos(hard_policy)
+                _kept_pending = []
+                for _it in pending_rows:
+                    _rcf = _it[0]["repository"].casefold()
+                    _kp = int(_it[0].get("kickoff_priority", 1000) or 1000)
+                    if (
+                        _kp >= 0
+                        and _rcf not in eval_accepted_repos
+                        and _rcf not in _pzero_build
+                        and eval_fail_repo_counts.get(_rcf, 0) >= 1
+                    ):
+                        seen[_it[1]] = _it[2]
+                        continue
+                    _kept_pending.append(_it)
+                pending_rows = _kept_pending
             while not proxy_guard.paused and len(running) < effective_workers and pending_rows:
                 # Dual-Pool Build Scheduler (`v917`):
                 #   - Main force (`effective_workers - max_heavy_compile` slots): Fast-Env High-Difficulty builds
@@ -2979,7 +3056,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                         not is_rescue_priority
                         and not is_proven_zero
                         and repo_name.casefold() not in eval_accepted_repos
-                        and eval_fail_repo_counts.get(repo_name.casefold(), 0) >= 2
+                        and eval_fail_repo_counts.get(repo_name.casefold(), 0) >= 1
                     )
                     is_heavy_ml_dep = (not is_rescue_priority) and (build_eco_tier >= 3)
                     is_light_000_front = (
@@ -5128,10 +5205,13 @@ def run_eval_queue(cli, follow, workers=6):
                             if hb_rm:
                                 subprocess.run(["docker", "image", "rm", "-f", *hb_rm], capture_output=True)
                 last_builder_prune = now
-            accepted_repos = {
-                p.parent.name.replace("__", "/", 1).casefold()
-                for p in (campaign / "accepted").glob("*/*.json")
-            } if (campaign / "accepted").is_dir() else set()
+            _, _pub_acc_repos = _published_harbor_repo_patches()
+            accepted_repos = set(_pub_acc_repos)
+            if (campaign / "accepted").is_dir():
+                accepted_repos |= {
+                    p.parent.name.replace("__", "/", 1).casefold()
+                    for p in (campaign / "accepted").glob("*/*.json")
+                }
             failed_repo_counts = {}
             try:
                 all_adm_paths = list((campaign / "evidence").glob("[!.]*/evaluations/*/admission.json")) if (campaign / "evidence").is_dir() else []
@@ -5145,12 +5225,14 @@ def run_eval_queue(cli, follow, workers=6):
                         if not (old_lock.is_file() and read(old_lock).get("engine_v6")):
                             continue
                     adm_d = read(adm_p)
-                    if adm_d.get("status") != "accepted":
+                    if _is_non_transient_eval_failure(str(adm_d.get("status") or "")):
                         rk = str(adm_d.get("repository", "")).casefold()
-                        failed_repo_counts[rk] = failed_repo_counts.get(rk, 0) + 1
+                        if rk:
+                            failed_repo_counts[rk] = failed_repo_counts.get(rk, 0) + 1
                 except Exception:
                     pass
             repo_load = {}
+            active_repo_jobs: dict[str, set[Path]] = {}
             for jobs_dir, _ in set(active) | inherited:
                 repo = task_repo.get(jobs_dir)
                 if not repo:
@@ -5158,6 +5240,7 @@ def run_eval_queue(cli, follow, workers=6):
                     repo = read(lock).get("repository", "") if lock.is_file() else ""
                 if repo:
                     repo_load[repo] = repo_load.get(repo, 0) + 1
+                    active_repo_jobs.setdefault(repo.casefold(), set()).add(jobs_dir)
             default_slow_eval = 0
             max_slow_eval_slots = max(
                 0,
@@ -5285,6 +5368,38 @@ def run_eval_queue(cli, follow, workers=6):
                     or (jdir, "oracle") in inherited
                 )
 
+            if candidates:
+                _pzero_eval = proven_zero_reward_repos()
+                _filtered_cands = []
+                for _c in candidates:
+                    _rcf = _c[0].casefold()
+                    _tdir = Path(_c[4])
+                    _jdir = _c[6]
+                    if not _sibling_started(_c):
+                        if is_task_patch_published_in_harbor_tasks(_c[0], _tdir):
+                            _lk = read(_tdir / "environment.lock.json") if (_tdir / "environment.lock.json").is_file() else {}
+                            save(_jdir / "admission.json", dict(
+                                repository=_c[0], wrong=_lk.get("fault", ""), right=_lk.get("repair", ""),
+                                status="skipped_duplicate_published_patch", task=str(_tdir), controls=str(_jdir),
+                                image=_lk.get("image", ""), coverage=_lk.get("coverage", {}),
+                            ))
+                            continue
+                        if (
+                            task_priorities.get(_c[2], 1000) >= 0
+                            and _rcf not in accepted_repos
+                            and _rcf not in _pzero_eval
+                            and failed_repo_counts.get(_rcf, 0) >= 1
+                        ):
+                            _lk = read(_tdir / "environment.lock.json") if (_tdir / "environment.lock.json").is_file() else {}
+                            save(_jdir / "admission.json", dict(
+                                repository=_c[0], wrong=_lk.get("fault", ""), right=_lk.get("repair", ""),
+                                status="skipped_repo_offline_circuit_breaker", task=str(_tdir), controls=str(_jdir),
+                                image=_lk.get("image", ""), coverage=_lk.get("coverage", {}),
+                            ))
+                            continue
+                    _filtered_cands.append(_c)
+                candidates = _filtered_cands
+
             while len(active) + len(inherited) < effective_workers and candidates:
                 proven_zero_set = proven_zero_reward_repos()
                 candidates.sort(key=lambda item: (
@@ -5341,18 +5456,20 @@ def run_eval_queue(cli, follow, workers=6):
                 else:
                     pool_cands = slow_cands
 
-                chosen = pool_cands[0]
-                if any(c[5] != "nop" or repo_load.get(c[0], 0) < 2 for c in pool_cands):
-                    for cand in pool_cands:
-                        if cand[5] != "nop" or repo_load.get(cand[0], 0) < 2:
-                            chosen = cand
-                            break
+                non_dup_pool = [
+                    c for c in pool_cands
+                    if _sibling_started(c) or not active_repo_jobs.get(c[0].casefold())
+                ]
+                if not non_dup_pool:
+                    break
+                chosen = non_dup_pool[0]
                 candidates.remove(chosen)
                 repo, est_j, _, key, target, agent, jobs = chosen
                 if _is_slow_eval_pool_candidate(repo, Path(target), jobs, est_j):
                     active_slow_eval += 1
                 active[key] = pool.submit(execute, target, agent, jobs, cli, expected_image=task_images.get(jobs))
                 repo_load[repo] = repo_load.get(repo, 0) + 1
+                active_repo_jobs.setdefault(repo.casefold(), set()).add(jobs)
             save(campaign/"evaluation-status.json", dict(updated=time.time(), workers=workers,
                  effective_workers=effective_workers, iowait_pct=iowait_pct, load_per_cpu=lpc,
                  accepted=accepted_task_count(STORE), target_reached=target_reached,

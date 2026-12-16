@@ -1952,13 +1952,15 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
                 "if [ -z \"$_pmv\" ] && [ -d .github/workflows ]; then _pmv=$(grep -rh -A 6 'pnpm/action-setup' .github/workflows 2>/dev/null | sed -n \"s/^[[:space:]]*version:[[:space:]]*[\\\"']\\?v\\?\\([0-9][0-9.]*\\).*/\\1/p\" | head -n1 || true); fi; "
                 "case \"$_pmv\" in 8) _pmv=8.15.9 ;; 9) _pmv=9.15.9 ;; 10|\"\") _pmv=10.27.0 ;; 11) _pmv=11.7.0 ;; 12) _pmv=12.28.0 ;; esac; "
                 "mkdir -p /usr/local/lib/node_modules/pnpm /opt/eco-cache/pnpm; "
-                "((curl -fsSL -m 25 \"__CWCI_NPM_REGISTRY__/pnpm/-/pnpm-${_pmv}.tgz\" | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm) || "
-                "(curl -fsSL -m 25 \"https://registry.npmjs.org/pnpm/-/pnpm-${_pmv}.tgz\" | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm)) && "
+                "((env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy curl -fsSL --retry 2 -m 45 \"https://registry.npmmirror.com/pnpm/-/pnpm-${_pmv}.tgz\" | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm) || "
+                "(curl -fsSL --retry 2 -m 45 \"__CWCI_NPM_REGISTRY__/pnpm/-/pnpm-${_pmv}.tgz\" | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm) || "
+                "(curl -fsSL --retry 2 -m 45 \"https://registry.npmjs.org/pnpm/-/pnpm-${_pmv}.tgz\" | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm)) && "
+                "[ -f /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs ] && "
                 "chmod +x /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs /usr/local/lib/node_modules/pnpm/bin/pnpx.cjs && "
                 "ln -sfn /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs /usr/local/bin/pnpm && "
                 "ln -sfn /usr/local/lib/node_modules/pnpm/bin/pnpx.cjs /usr/local/bin/pnpx && "
                 "ln -sfn /usr/local/bin/pnpm /opt/eco-cache/pnpm/pnpm || "
-                "corepack enable || true; fi; "
+                "npm install -g \"pnpm@${_pmv}\" --cache /opt/npm-cache || corepack enable || true; fi; "
                 "export PATH=\"/opt/eco-cache/pnpm:$PATH\"; "
                 "if [ \"${CWCI_PNPM_ALREADY_WARMED:-0}\" != \"1\" ] || [ \"${CWCI_WARM_DELTA:-0}\" = \"1\" ]; then "
                 "for _pl in $(find . -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort | head -n 16); do "
@@ -2178,7 +2180,44 @@ else legacy(lock.dependencies);
 CHECK_NPM_LOCK
                             fi
                             npm ci --offline --dry-run --ignore-scripts --no-audit --cache /opt/npm-cache ;;
-                        npm:repair) npm ci --ignore-scripts --no-audit --cache /opt/npm-cache --registry=https://registry.npmjs.org ;;
+                        npm:repair)
+                            (npm ci --workspaces --include-workspace-root --ignore-scripts --no-audit --cache /opt/npm-cache --registry=https://registry.npmjs.org ||
+                             npm ci --ignore-scripts --no-audit --cache /opt/npm-cache --registry=https://registry.npmjs.org || true)
+                            node - /opt/npm-cache/_cacache/content-v2 <<'REPAIR_NPM_LOCK'
+const fs = require('fs');
+const path = require('path');
+const cp = require('child_process');
+const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'));
+function accepts(constraint, value) {
+    const values = [].concat(constraint || []);
+    return !values.includes('!' + value) && (values.every(v => v.startsWith('!')) || values.includes(value));
+}
+const libc = process.platform === 'linux' && process.report.getReport().header.glibcVersionRuntime ? 'glibc' : 'musl';
+const missing = [];
+function collect(pkg) {
+    if (!pkg || pkg.inBundle || pkg.bundled || !/^https?:/.test(pkg.resolved || '')) return;
+    if (!accepts(pkg.os, process.platform) || !accepts(pkg.cpu, process.arch) || !accepts(pkg.libc, libc)) return;
+    if (pkg.optional || pkg.devOptional) return;
+    const sri = (pkg.integrity || '').split(/\s+/).map(s => /^(sha(?:1|256|384|512))-([A-Za-z0-9+/=]+)$/.exec(s)).filter(Boolean);
+    if (sri.length && !sri.some(([, algo, base64]) => {
+        const hex = Buffer.from(base64, 'base64').toString('hex');
+        return fs.existsSync(path.join(process.argv[2], algo, hex.slice(0, 2), hex.slice(2, 4), hex.slice(4)));
+    })) {
+        missing.push(pkg.resolved);
+    }
+}
+function legacy(deps) {
+    for (const pkg of Object.values(deps || {})) { collect(pkg); legacy(pkg.dependencies); }
+}
+if (lock.packages) Object.values(lock.packages).forEach(collect);
+else legacy(lock.dependencies);
+const uniq = [...new Set(missing)];
+for (let i = 0; i < uniq.length; i += 20) {
+    const batch = uniq.slice(i, i + 20);
+    cp.spawnSync('npm', ['cache', 'add', '--cache', '/opt/npm-cache', '--registry=https://registry.npmjs.org', ...batch], {stdio: 'inherit'});
+}
+REPAIR_NPM_LOCK
+                            ;;
                         pnpm:check)
                             command -v pnpm >/dev/null || exit 1
                             for _pvd in /root/.cache/pnpm/v* "${XDG_CACHE_HOME:-/root/.cache}"/pnpm/v*; do
@@ -2195,6 +2234,9 @@ CHECK_NPM_LOCK
                             rm -rf "$_pf_tmp"
                             [[ $_pf_rc -eq 0 ]] || exit 1 ;;
                         pnpm:repair)
+                            if ! command -v pnpm >/dev/null 2>&1; then
+                                npm install -g pnpm@10.27.0 --cache /opt/npm-cache --registry=https://registry.npmjs.org || corepack enable || true
+                            fi
                             (pnpm fetch --frozen-lockfile --store-dir=/opt/npm-cache/pnpm-store --config.fetch-timeout=25000 --config.fetch-retries=1 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false ||
                              pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.fetch-timeout=25000 --config.fetch-retries=1 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false)
                             (NPM_CONFIG_OFFLINE=true npm_config_offline=true pnpm install -r --include-workspace-root --offline --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false ||
@@ -11620,8 +11662,42 @@ def build_gha_image(
         save(receipt, out)
         return out
 
+    # Pre-Build Raw External Git URL Dependency & Rebase Duplicate Patch Gate
+    _ext_git_dep_re = re.compile(r"(?:git\+https?://|git\+ssh://)", re.I)
+    for _dep_rel in ("pyproject.toml", "requirements.txt", "requirements-dev.txt", "requirements-test.txt"):
+        _dep_f = dest / "wrong" / _dep_rel
+        if _dep_f.is_file():
+            _dep_txt = _dep_f.read_text(encoding="utf-8", errors="replace")[:65536]
+            _m_gd = _ext_git_dep_re.search(_dep_txt)
+            if _m_gd:
+                out = dict(
+                    pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
+                    recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
+                    reason=f"prebuild_external_git_dependency ({_dep_rel}: {_m_gd.group(0)})",
+                    updated=time.time(),
+                )
+                save(receipt, out)
+                return out
+
     # Pre-Build Timing-Assertion Flake Elimination (#46 early filter: 0s wasted on sub-second wall-clock race flakes)
     _pre_patch_txt = (dest / "developer.patch").read_text(encoding="utf-8", errors="replace") if (dest / "developer.patch").is_file() else ""
+    if _pre_patch_txt:
+        try:
+            from cwci import packager as _pkg_mod
+            from cwci.publisher import normalized_patch_hash as _norm_ph
+            _ph_val = _norm_ph(_pre_patch_txt)
+            _pub_ph_set, _ = _pkg_mod._published_harbor_repo_patches()
+            if _ph_val and (str(row.get("repository") or "").casefold(), _ph_val) in _pub_ph_set:
+                out = dict(
+                    pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
+                    recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
+                    reason="duplicate_published_normalized_patch",
+                    updated=time.time(),
+                )
+                save(receipt, out)
+                return out
+        except Exception:
+            pass
     _flake_re = re.compile(
         r"(?:\.elapsed\(\)\s*<=?\s*Duration::from_(?:millis|micros)\s*\(\s*\d+\s*\)|"
         r"performance\.now\(\)[^\n]{0,80}toBeLessThan|"

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import logging
 import os
@@ -22,6 +23,18 @@ RECIPE_FILES = (
     "harbor-sudo",
     "service-runner.sh",
 )
+
+
+def normalized_patch_hash(patch_text: str) -> str:
+    """Hash unified diff body stripping git commit/index header lines to catch rebase/force-push clones."""
+    lines = [
+        ln.rstrip()
+        for ln in (patch_text or "").splitlines()
+        if ln.strip() and not ln.startswith(("diff --git ", "index ", "--- ", "+++ ", "@@ "))
+    ]
+    if not lines:
+        return ""
+    return hashlib.sha256("\n".join(lines).encode("utf-8", errors="replace")).hexdigest()
 
 
 def is_single_job_non_sidecar_task(task_dir: Path) -> bool:
@@ -437,14 +450,21 @@ def publish_once(
         tasks_out = repo_dir / "harbor_tasks"
         tasks_out.mkdir(parents=True, exist_ok=True)
         existing_pairs: set[tuple[str, str, str]] = set()
+        existing_repo_patch_hashes: set[tuple[str, str]] = set()
         for lk_p in tasks_out.glob("*/environment.lock.json"):
             try:
                 lk = json.loads(lk_p.read_bytes())
+                r_cf = str(lk.get("repository") or "").casefold()
                 existing_pairs.add((
-                    str(lk.get("repository") or "").casefold(),
+                    r_cf,
                     str(lk.get("fault") or "")[:12],
                     str(lk.get("repair") or "")[:12],
                 ))
+                p_ref = lk_p.parent / "solution" / "reference.patch"
+                if r_cf and p_ref.is_file():
+                    ph = normalized_patch_hash(p_ref.read_text(encoding="utf-8", errors="replace"))
+                    if ph:
+                        existing_repo_patch_hashes.add((r_cf, ph))
             except Exception:
                 continue
         policy_path = state_dir / "harbor-intake" / "policy.json"
@@ -475,6 +495,13 @@ def publish_once(
             if pair_sig[0] and pair_sig in existing_pairs:
                 logging.info("Skipping duplicate pair publish %s (%s)", slug, pair_sig[0])
                 continue
+            src_patch_file = src_task / "solution" / "reference.patch"
+            src_patch_hash = ""
+            if pair_sig[0] and src_patch_file.is_file():
+                src_patch_hash = normalized_patch_hash(src_patch_file.read_text(encoding="utf-8", errors="replace"))
+                if src_patch_hash and (pair_sig[0], src_patch_hash) in existing_repo_patch_hashes:
+                    logging.info("Skipping rebase/force-push duplicate patch publish %s (%s)", slug, pair_sig[0])
+                    continue
             effective_repo_cap = hard_repo_max_accepted(pair_sig[0], policy) if repo_cap else 0
             if effective_repo_cap and sum(sig[0] == pair_sig[0] for sig in existing_pairs) >= effective_repo_cap:
                 continue
@@ -506,6 +533,8 @@ def publish_once(
                     continue
                 tmp_dst.rename(dst_task)
                 existing_pairs.add(pair_sig)
+                if pair_sig[0] and src_patch_hash:
+                    existing_repo_patch_hashes.add((pair_sig[0], src_patch_hash))
                 newly_added.append((slug, str(doc.get("repository") or "")))
             except Exception:
                 shutil.rmtree(tmp_dst, ignore_errors=True)

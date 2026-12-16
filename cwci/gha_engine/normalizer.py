@@ -340,6 +340,25 @@ def check_workflow_offline_infeasible(
         if m_upd:
             reasons.append(f"online_floating_dep_update:{jid}:{m_upd.group(0)}")
             continue
+        m_browser = re.search(
+            r"\b(?:npx\s+playwright\s+(?:install|test)|playwright\s+install\b|cypress\s+run\b|cypress-io/github-action|puppeteer\s+browsers\s+install)\b",
+            blob,
+            re.I,
+        )
+        if m_browser:
+            reasons.append(f"heavy_browser_e2e:{jid}:{m_browser.group(0)}")
+            continue
+        m_weights = re.search(
+            r"\b(?:huggingface-cli\s+download|hf_hub_download|snapshot_download\s*\(|torch\.hub\.load)\b",
+            blob,
+            re.I,
+        )
+        if m_weights:
+            reasons.append(f"runtime_model_weight_download:{jid}:{m_weights.group(0)}")
+            continue
+        if re.search(r"docker/build-push-action@", blob, re.I) and re.search(r"(?m)^\s*push:\s*(?:true|'true'|\"true\")\b", blob, re.I):
+            reasons.append(f"remote_registry_push:{jid}:build-push-action")
+            continue
     if inspected_blobs and len(reasons) == len(inspected_blobs):
         return reasons[0]
     if target_lows and reasons:
