@@ -1,0 +1,920 @@
+diff --git a/internal/server/playground.md b/internal/server/playground.md
+index 8531888..dd95830 100644
+--- a/internal/server/playground.md
++++ b/internal/server/playground.md
+@@ -55,6 +55,12 @@ API key injected. See `turns_design.md` for the full design.
+ - **Repeat tool calls are deduped per turn** (`doneCalls`, keyed name+args): the second identical
+   call gets the first result back with a note, re-executes nothing and paints no second card — weak
+   models re-issue the same channel listing round after round.
++- **A turn that only repeats stops calling tools.** The repeat guard re-executes nothing, so no
++  per-tool cap ever counts a repeat, and a model that ignores the note loops forever (2026-11-19:
++  one `calculate` call about a hundred times, a round a second, until the model was unloaded).
++  After `turnMaxDupRounds` (2) rounds in a row made only of repeats, or `turnMaxRounds` (64)
++  rounds of any kind, the runner appends `toolLoopNudge` at the tail (KV prefix kept) and sends
++  `tool_choice: "none"`. A model that calls a tool anyway ends the turn with `toolLoopMarker`.
+ - Search-card `kind` distinguishes the three YouTube tools (`youtube` = transcript,
+   `youtube-search`, `youtube-comments`), because one shared kind labelled a metadata listing as if
+   the video had been watched.
+@@ -168,11 +174,30 @@ the last user message, and only when the turn opted in (`turnStart.DigestAt`, th
+   `<task>...</task>` or `<task>NONE</task>`. Every part is then read FOR that request, because a
+   blind summary keeps the gist and drops the one line the question was about. Each part's prompt
+   also asks the model to copy out any request it meets, which catches one buried mid-text; those
+-  are used only when the probe found none.
++  are used only when the probe found none. The probe also sees the conversation BEFORE the message
++  (`priorTurns`: up to ~2k tokens, newest first, each turn cut to its start and end, no reasoning
++  or tool messages), because "I'll paste my book, summarise it" usually comes a turn before a
++  message that is only the book. Without it that book got `NONE`, every note was written blind
++  ("preserve every fact"), and each came out as a ~38% retelling of its part that no note size
++  could hold.
+ - **Map, then reduce.** Parts (`splitChunks`: paragraph > line > sentence > space, UTF-8 safe)
+   are ~45% of the window each and read independently. Only if the notes together overflow are
+   neighbours merged, at most `digestMaxReduce` (3) times. Rolling refine ("summary so far + next
+   part") was rejected: it re-summarizes part 1 once per part.
++- **Note size comes from the room, not a constant** (`noteTarget`, `noteMaxTokens`). Each note is
++  asked for two thirds of an even share of the free room, capped at a sixth of its part
++  (`digestMinCompression`), floored at 256. `max_tokens` is the target plus half again, because
++  models overrun a stated length and a note cut at `max_tokens` loses its END, which is the end of
++  its part. A flat 3000-token cap did exactly that to a 4-part book on a 151k window: 12k of ~115k
++  tokens of room used, every note cut, and the answer listed the chapters it never saw. The cost is
++  decode time: three notes near 11k each is ~12.5 minutes of decode at ~45 t/s, against ~4.5 before.
++- **A cut note is continued, not lost** (`digestMaxContinues`, `continueNotes`). A part note that
++  ends on `finish_reason: length` is asked for the rest: same part, then the notes so far, "continue
++  from where they stop". The part leads both prompts, so its KV is reused and the extra prefill is
++  only the notes; re-reading the part in halves would throw the first note's decode away. Every
++  part prompt also carries `digestPacing` ("cover the whole part evenly"): a note is written front
++  to back with no sense of its remaining room, and one spent 59% of itself on the first 44% of its
++  part.
+ - **The ending stays verbatim** (`tailCut`, up to 4k tokens): the likeliest place for the
+   question, and paraphrasing the question is the worst loss there is.
+ - **Tokens are estimated from bytes**, starting at 3.5 bytes/token and recalibrated from the
+diff --git a/internal/server/turns.go b/internal/server/turns.go
+index 2f49ada..82d175a 100644
+--- a/internal/server/turns.go
++++ b/internal/server/turns.go
+@@ -932,6 +932,11 @@ func (tm *turnManager) runLoop(ctx context.Context, at *activeTurn, start turnSt
+ 	ytToolUsed := false
+ 	doneCalls := map[string]string{} // name+args → result, for the repeat-call guard
+ 	round := 0
++	// dupRounds counts consecutive rounds whose every call was a repeat. Once a
++	// model is in that rut it does not leave (see turnMaxDupRounds), and
++	// noTools then takes the tools away so it has to answer.
++	dupRounds := 0
++	noTools := false
+ 
+ 	for {
+ 		think := baseThink
+@@ -952,11 +957,37 @@ func (tm *turnManager) runLoop(ctx context.Context, at *activeTurn, start turnSt
+ 		if forceTools && round == 0 {
+ 			toolChoice = "required"
+ 		}
++		if useTools && !noTools && (dupRounds >= turnMaxDupRounds || round >= turnMaxRounds) {
++			// Appended at the tail like the no-answer nudge, so the prefix and
++			// its KV stay as they are.
++			noTools = true
++			apiTail = append(apiTail, mustJSON(map[string]any{
++				"role": "user", "content": toolLoopNudge,
++			}))
++			msgs = append(msgs, apiTail[len(apiTail)-1])
++			if tm.log != nil {
++				tm.log.Warnf("turn: %s stopped calling tools after %d rounds (%d in a row repeated earlier calls); asking for the answer", start.ChatID, round, dupRounds)
++			}
++		}
++		if noTools {
++			toolChoice = "none"
++		}
+ 		round++
+ 		roundContent, roundReasoning, calls, _, err := tm.streamRound(ctx, at, start, msgs, maxTokens, think, toolChoice)
+ 		if err != nil {
+ 			return err
+ 		}
++		if noTools && len(calls) > 0 {
++			// tool_choice "none" is a request, not a guarantee: a template can
++			// still render the tools and the model still call one. Nothing more
++			// is run; the turn ends here with what it has.
++			at.mu.Lock()
++			at.closeInline()
++			at.emitContent(toolLoopMarker)
++			at.mu.Unlock()
++			final = assistantRound(roundContent, roundReasoning, nil)
++			return nil
++		}
+ 
+ 		// No tool calls (or tools off) → the turn is complete.
+ 		if !useTools || len(calls) == 0 {
+@@ -1015,6 +1046,7 @@ func (tm *turnManager) runLoop(ctx context.Context, at *activeTurn, start turnSt
+ 		// Label for the silence AFTER this round's tools return: the model has
+ 		// to prefill whatever they produced before it can write a token.
+ 		digest := ""
++		fresh := 0 // calls this round that were not repeats
+ 		for _, tc := range calls {
+ 			// Models re-issue a call they already made — the same channel listing
+ 			// twice in one round, or again next round after ignoring the result.
+@@ -1030,6 +1062,7 @@ func (tm *turnManager) runLoop(ctx context.Context, at *activeTurn, start turnSt
+ 				}))
+ 				continue
+ 			}
++			fresh++
+ 
+ 			citesBefore := citeOffset
+ 			query := parseToolQuery(tc.Args)
+@@ -1467,6 +1500,11 @@ func (tm *turnManager) runLoop(ctx context.Context, at *activeTurn, start turnSt
+ 		// next tool's own label.
+ 		at.setBusy(digest)
+ 		tm.flush("", at, false, "") // checkpoint after the tool round
++		if fresh == 0 {
++			dupRounds++
++		} else {
++			dupRounds = 0
++		}
+ 	}
+ }
+ 
+@@ -1696,8 +1734,11 @@ func (tm *turnManager) watchQueue(model string, onStatus func(string, int)) *que
+ 		return nil
+ 	}
+ 	q := &queueWatch{stopCh: make(chan struct{})}
++	// Read once here: the goroutine can outlive the round by a poll, and tests
++	// set these.
++	delay, every := queueLabelDelay, queuePollEvery
+ 	go func() {
+-		t := time.NewTimer(queueLabelDelay)
++		t := time.NewTimer(delay)
+ 		defer t.Stop()
+ 		for {
+ 			select {
+@@ -1717,7 +1758,7 @@ func (tm *turnManager) watchQueue(model string, onStatus func(string, int)) *que
+ 			if stop {
+ 				return
+ 			}
+-			t.Reset(queuePollEvery)
++			t.Reset(every)
+ 		}
+ 	}()
+ 	return q
+diff --git a/internal/server/turnsdigest.go b/internal/server/turnsdigest.go
+index 9e87e0b..e56f491 100644
+--- a/internal/server/turnsdigest.go
++++ b/internal/server/turnsdigest.go
+@@ -8,6 +8,7 @@ import (
+ 	"math"
+ 	"net/http"
+ 	"regexp"
++	"slices"
+ 	"strconv"
+ 	"strings"
+ 	"unicode/utf8"
+@@ -55,10 +56,24 @@ const (
+ 	digestTailMaxTokens = 4000
+ 	// How much of the beginning and of the end the task probe sees.
+ 	digestProbeTokens = 2000
+-	// Per-part note size bounds. Below the minimum the notes say nothing, so
+-	// many parts are reduced in a second pass instead of starved.
++	// How much of the conversation BEFORE the long message the probe sees, and
++	// how much of any one earlier message. The request is often made there:
++	// "I'll paste my book, summarise it", then a message that is only the book.
++	// 2026-11-19: without it the probe answered NONE for exactly that, every
++	// note was written blind ("preserve every fact"), and each came out as a
++	// retelling at ~38% of its part that no note limit could hold.
++	digestPriorTokens   = 2000
++	digestPriorMsgBytes = 2400
++	// Per-part note size floor. Below it the notes say nothing, so many parts
++	// are reduced in a second pass instead of starved.
+ 	digestMinNoteTokens = 256
+-	digestMaxNoteTokens = 3000
++	// A note's ceiling is its part's size over this. The window's free room is
++	// what sizes a note; this only stops a few parts in a big window from
++	// asking for notes that are nearly a copy, whose decode (~45 t/s on a 27B)
++	// costs more than the detail is worth. It replaced a flat 3000-token cap
++	// that, on a 151k window, used 12k of ~115k tokens of note room and cut
++	// every note of a 4-part book short: the answer named the missing chapters.
++	digestMinCompression = 6
+ 	// The digest's own framing (the explanatory header, tags).
+ 	digestFrameTokens = 400
+ 	// Hard stops: a message needing more parts than this is refused with a
+@@ -67,8 +82,22 @@ const (
+ 	digestMaxParts  = 64
+ 	digestMaxReduce = 3
+ 	digestMaxSplits = 8
++	// How many times a cut-off part note is asked to continue.
++	digestMaxContinues = 2
+ )
+ 
++// digestPacing goes before every part's length line. A note is written front to
++// back with no sense of its remaining room: 2026-11-19, a part note spent 59%
++// of itself on the first 44% of its part and never reached the last third.
++const digestPacing = "Cover the whole part evenly, through to its last line: the end matters as much as the start. "
++
++// continueNotes asks for the rest of a part note that ran out of room.
++func continueNotes(sofar string) string {
++	return "Your notes on this part so far are below. They were cut off before the end of the part. " +
++		"Continue them from exactly where they stop, through to the end of the part, in the same style. Do not repeat what they already cover.\n\n" +
++		"<notes_so_far>\n" + sofar + "\n</notes_so_far>\n\n"
++}
++
+ var (
+ 	taskTagRe       = regexp.MustCompile(`(?is)<task>(.*?)</task>`)
+ 	nPromptTokensRe = regexp.MustCompile(`"n_prompt_tokens"\s*:\s*(\d+)`)
+@@ -158,7 +187,10 @@ func (tm *turnManager) digestOversize(ctx context.Context, user string, at *acti
+ 	}
+ 	probe := "<beginning>\n" + head + "\n</beginning>\n\n[... about " + fmtK(tok(tailFrom-len(head))) +
+ 		" tokens omitted ...]\n\n<end>\n" + text[tailFrom:] + "\n</end>"
+-	out, promptTok, err := tm.digestComplete(ctx, at, *start, digestTaskSys, probe, 512)
++	if before := priorTurns(msgs[:ui], int(digestPriorTokens*ratio)); before != "" {
++		probe = "<conversation_before>\n" + before + "\n</conversation_before>\n\n<long_message>\n" + probe + "\n</long_message>"
++	}
++	out, promptTok, _, err := tm.digestComplete(ctx, at, *start, digestTaskSys, probe, 512)
+ 	if err != nil {
+ 		return false, fmt.Errorf("reading the long message: %w", err)
+ 	}
+@@ -182,7 +214,9 @@ func (tm *turnManager) digestOversize(ctx context.Context, user string, at *acti
+ 	notesBudget := available - tok(len(tail)) - tok(len(task))
+ 
+ 	sys := digestPartSys(task)
+-	chunkTok := int(float64(start.ctxTokens)*digestChunkShare) - tok(len(sys)) - digestMaxNoteTokens
++	// One call holds a part (digestChunkShare of the window) and its note, which
++	// noteMaxTokens keeps under a quarter of the part: both fit with room.
++	chunkTok := int(float64(start.ctxTokens)*digestChunkShare) - tok(len(sys))
+ 	if chunkTok < 1024 {
+ 		return false, errors.New("this model's context window is too small to read the message in parts")
+ 	}
+@@ -190,14 +224,26 @@ func (tm *turnManager) digestOversize(ctx context.Context, user string, at *acti
+ 	if len(parts) > digestMaxParts {
+ 		return false, fmt.Errorf("the message is about %s tokens: reading it would take %d parts, over the limit of %d. Use a model with a larger context, or send less text", fmtK(tok(len(text))), len(parts), digestMaxParts)
+ 	}
+-	perNote := clampInt(notesBudget/max(1, len(parts)), digestMinNoteTokens, digestMaxNoteTokens)
++	noteCap := chunkTok / digestMinCompression
++	perNote := noteTarget(notesBudget, len(parts), noteCap)
+ 
+ 	notes := make([]string, 0, len(parts))
+ 	var found []string
+ 	splits := 0
+ 	for i := 0; i < len(parts); i++ {
+ 		at.setBusy(fmt.Sprintf("Reading part %d of %d", i+1, len(parts)))
+-		out, _, err := tm.digestComplete(ctx, at, *start, sys, fmt.Sprintf("<part n=\"%d\" of=\"%d\">\n%s\n</part>\n\n%s", i+1, len(parts), parts[i], noteLength(perNote)), perNote)
++		part := fmt.Sprintf("<part n=\"%d\" of=\"%d\">\n%s\n</part>\n\n", i+1, len(parts), parts[i])
++		out, _, cut, err := tm.digestComplete(ctx, at, *start, sys, part+digestPacing+noteLength(perNote), noteMaxTokens(perNote))
++		// A note that ran into max_tokens lost the END of its part. Ask for the
++		// rest rather than re-reading the part in halves: the same part leads
++		// the prompt, so its KV is reused and only the notes so far are new,
++		// where a split would throw away minutes of decode.
++		for c := 0; err == nil && cut && c < digestMaxContinues; c++ {
++			at.setBusy(fmt.Sprintf("Reading part %d of %d (finishing its notes)", i+1, len(parts)))
++			var more string
++			more, _, cut, err = tm.digestComplete(ctx, at, *start, sys, part+continueNotes(out)+noteLength(perNote), noteMaxTokens(perNote))
++			out += "\n" + more
++		}
+ 		if err != nil {
+ 			if isContextOverflow(err) && splits < digestMaxSplits && len(parts[i]) > 4096 {
+ 				// The ratio was off for this stretch (code, CJK): halve it and retry.
+@@ -225,12 +271,12 @@ func (tm *turnManager) digestOversize(ctx context.Context, user string, at *acti
+ 			return false, fmt.Errorf("the notes on this message (about %s tokens) still do not fit the context window after %d merges; use a model with a larger context, or send less text", fmtK(tok(totalLen(notes))), digestMaxReduce)
+ 		}
+ 		groups := groupNotes(notes, int(float64(chunkTok)*ratio))
+-		target := clampInt(notesBudget/len(groups), digestMinNoteTokens, digestMaxNoteTokens)
++		target := noteTarget(notesBudget, len(groups), noteCap)
+ 		rsys := digestMergeSys(task)
+ 		merged := make([]string, 0, len(groups))
+ 		for gi, g := range groups {
+ 			at.setBusy(fmt.Sprintf("Merging notes %d of %d", gi+1, len(groups)))
+-			out, _, err := tm.digestComplete(ctx, at, *start, rsys, g+"\n\n"+noteLength(target), target)
++			out, _, _, err := tm.digestComplete(ctx, at, *start, rsys, g+"\n\n"+noteLength(target), noteMaxTokens(target))
+ 			if err != nil {
+ 				return false, fmt.Errorf("merging notes: %w", err)
+ 			}
+@@ -258,8 +304,9 @@ func (tm *turnManager) digestOversize(ctx context.Context, user string, at *acti
+ // digestComplete is one non-streamed, thinking-off call to the turn's model,
+ // under the chat's digest conversation id so the parts share a KV prefix
+ // (identical system message) without displacing the chat's own slot entry.
+-// Returns the answer and the measured prompt size.
+-func (tm *turnManager) digestComplete(ctx context.Context, at *activeTurn, start turnStart, sys, user string, maxTokens int) (string, int, error) {
++// Returns the answer, the measured prompt size, and whether the answer ran into
++// maxTokens and was cut.
++func (tm *turnManager) digestComplete(ctx context.Context, at *activeTurn, start turnStart, sys, user string, maxTokens int) (string, int, bool, error) {
+ 	body := map[string]any{
+ 		"model": start.Model,
+ 		"messages": []map[string]string{
+@@ -273,19 +320,19 @@ func (tm *turnManager) digestComplete(ctx context.Context, at *activeTurn, start
+ 	}
+ 	req, err := tm.selfCompletionRequest(ctx, body, start.ChatID+"#digest", at.authKey)
+ 	if err != nil {
+-		return "", 0, err
++		return "", 0, false, err
+ 	}
+ 	// Hold the model between parts: without tools selfCompletionRequest asks
+ 	// for no hold, and a swap between part 3 and part 4 reloads the model.
+ 	req.Header.Set("X-QM-Hold-Ms", strconv.Itoa(playgroundHoldMs))
+ 	resp, err := tm.client.Do(req)
+ 	if err != nil {
+-		return "", 0, err
++		return "", 0, false, err
+ 	}
+ 	defer resp.Body.Close()
+ 	if resp.StatusCode != http.StatusOK {
+ 		snippet, _ := readLimited(resp.Body, 1<<12)
+-		return "", 0, fmt.Errorf("upstream %s: %s", resp.Status, snippet)
++		return "", 0, false, fmt.Errorf("upstream %s: %s", resp.Status, snippet)
+ 	}
+ 	var r struct {
+ 		Choices []struct {
+@@ -299,17 +346,18 @@ func (tm *turnManager) digestComplete(ctx context.Context, at *activeTurn, start
+ 		} `json:"usage"`
+ 	}
+ 	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
+-		return "", 0, err
++		return "", 0, false, err
+ 	}
+ 	if len(r.Choices) == 0 {
+-		return "", r.Usage.PromptTokens, errors.New("empty completion")
++		return "", r.Usage.PromptTokens, false, errors.New("empty completion")
+ 	}
+-	if r.Choices[0].FinishReason == "length" {
+-		// The note ran into max_tokens and lost its end. noteLength asks for
+-		// less than the cap, so this means the model ignored the target.
++	cut := r.Choices[0].FinishReason == "length"
++	if cut {
++		// max_tokens is half again the target noteLength asks for, so the model
++		// ignored the target badly. The part loop asks for the rest.
+ 		tm.log.Warnf("turn: a digest note on %s hit its %d-token cap and was cut short", start.Model, maxTokens)
+ 	}
+-	return strings.TrimSpace(answerOnly(r.Choices[0].Message.Content)), r.Usage.PromptTokens, nil
++	return strings.TrimSpace(answerOnly(r.Choices[0].Message.Content)), r.Usage.PromptTokens, cut, nil
+ }
+ 
+ // persistDigest stores the digest on the session's user message, so the client
+@@ -340,9 +388,41 @@ func (tm *turnManager) persistDigest(user, chatID, digest string, info digestInf
+ // --- prompts ---------------------------------------------------------------
+ 
+ const digestTaskSys = "You are a preprocessing step for an assistant. You are shown the BEGINNING and the END of a very long message a user sent; the middle is omitted. " +
+-	"Identify what the user wants the assistant to do with the message: a question, an instruction or a request, including any constraints on the form of the answer. " +
++	"You may also be shown the conversation before it, shortened. " +
++	"Identify what the user wants the assistant to do with the long message: a question, an instruction or a request, including any constraints on the form of the answer. " +
++	"The request may be in the long message itself or earlier in the conversation (for example: the user said what they want, then sent the material). If both have one, the one in the long message wins. " +
+ 	"Reply with exactly one line: <task>the request, quoted or closely restated</task>. " +
+-	"If the visible parts contain no request (the message is only material), reply <task>NONE</task>."
++	"If neither contains a request for this material, reply <task>NONE</task>."
++
++// priorTurns renders the conversation before the long message for the task
++// probe, newest kept first, within budget bytes. Each message is shortened to
++// its start and end, where a request and a plan usually sit. Tool messages and
++// reasoning are left out: neither says what the user wants.
++func priorTurns(msgs []json.RawMessage, budget int) string {
++	var out []string
++	for i := len(msgs) - 1; i >= 0 && budget > 0; i-- {
++		var m map[string]any
++		if json.Unmarshal(msgs[i], &m) != nil {
++			continue
++		}
++		role, _ := m["role"].(string)
++		if role != "user" && role != "assistant" {
++			continue
++		}
++		text, _ := splitContent(m["content"])
++		text = strings.TrimSpace(thinkTagStripper.Replace(answerOnly(text)))
++		if text == "" {
++			continue
++		}
++		if keep := min(digestPriorMsgBytes, budget); len(text) > keep {
++			text = text[:cutAt(text, keep/2)] + "\n[...]\n" + text[tailCut(text, keep/2):]
++		}
++		budget -= len(text)
++		out = append(out, "["+role+"]\n"+text)
++	}
++	slices.Reverse(out)
++	return strings.Join(out, "\n\n")
++}
+ 
+ func digestPartSys(task string) string {
+ 	lead := "You are reading one part of a long message a user sent to an assistant. The message is too long to read at once, so it is read in parts and notes are taken on each part. The assistant will answer from the notes alone and will never see this part again.\n\n"
+@@ -370,6 +450,20 @@ func noteLength(maxTokens int) string {
+ 	return fmt.Sprintf("Keep the notes under about %d words.", max(100, maxTokens*6/10))
+ }
+ 
++// noteTarget is the length each of n notes is asked for. Two thirds of an even
++// share of the room, so that notes which all run to noteMaxTokens still fit it
++// together and an overrun never forces a merge pass, which costs detail.
++func noteTarget(room, n, ceiling int) int {
++	return clampInt(room*2/3/max(1, n), digestMinNoteTokens, ceiling)
++}
++
++// noteMaxTokens is the hard stop for a note aimed at target tokens. Models
++// overrun a stated length (the 27B overran its target on every part of a
++// book), and a note cut at max_tokens loses its END, which is the end of the
++// part it covers: whole chapters went missing that way. With headroom the note
++// finishes instead.
++func noteMaxTokens(target int) int { return target + target/2 }
++
+ func digestMergeSys(task string) string {
+ 	s := "You are merging notes taken on consecutive parts of a long message a user sent to an assistant. The assistant will answer from the merged notes alone. "
+ 	if task != "" {
+diff --git a/internal/server/turnsdigest_run_test.go b/internal/server/turnsdigest_run_test.go
+new file mode 100644
+index 0000000..d5c3d8c
+--- /dev/null
++++ b/internal/server/turnsdigest_run_test.go
+@@ -0,0 +1,100 @@
++package server
++
++import (
++	"context"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync"
++	"testing"
++)
++
++// digestUpstream answers the digest's non-streamed calls: the task probe, then
++// part notes. The first part's note is cut off (finish_reason length) once.
++type digestUpstream struct {
++	mu        sync.Mutex
++	probe     string
++	partCalls []string
++	cutDone   bool
++}
++
++func (u *digestUpstream) serve(t *testing.T) *httptest.Server {
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		var body struct {
++			Messages []struct{ Content string } `json:"messages"`
++		}
++		_ = json.NewDecoder(r.Body).Decode(&body)
++		user := body.Messages[len(body.Messages)-1].Content
++		u.mu.Lock()
++		answer, finish := "", "stop"
++		switch {
++		case strings.Contains(user, "<beginning>"):
++			u.probe = user
++			answer = "<task>Summarise the story's arcs.</task>"
++		case strings.Contains(user, "<notes_so_far>"):
++			u.partCalls = append(u.partCalls, user)
++			answer = "NOTES-REST"
++		default:
++			u.partCalls = append(u.partCalls, user)
++			answer = "NOTES-PART"
++			if !u.cutDone {
++				u.cutDone = true
++				answer, finish = "NOTES-START", "length"
++			}
++		}
++		u.mu.Unlock()
++		_ = json.NewEncoder(w).Encode(map[string]any{
++			"choices": []map[string]any{{"message": map[string]string{"content": answer}, "finish_reason": finish}},
++		})
++	}))
++	t.Cleanup(srv.Close)
++	return srv
++}
++
++// 2026-11-19: the request ("summarise my book") was made two turns before the
++// message that was only the book. The probe now sees those turns; and a part
++// note that runs out of room is continued instead of losing the part's end.
++func TestDigest_ProbeSeesPriorTurnsAndCutNoteContinues(t *testing.T) {
++	up := &digestUpstream{}
++	srv := up.serve(t)
++	tm := newTurnTestManager(t)
++	tm.pg.SelfBase = srv.URL
++
++	book := strings.Repeat("The camp lay quiet under the snow, and nobody spoke of the night before.\n\n", 800)
++	msgs, _ := json.Marshal([]map[string]any{
++		{"role": "user", "content": "Read my book and summarise the red thread so I can keep writing."},
++		{"role": "assistant", "content": "Sure, send it over."},
++		{"role": "user", "content": book},
++	})
++	start := &turnStart{ChatID: "c1", Model: "m", Messages: msgs, DigestAt: 0.8, ctxTokens: 8192}
++	at := &activeTurn{user: "u", chatID: "c1"}
++	ok, err := tm.digestOversize(context.Background(), "u", at, start, true, 0)
++	if err != nil || !ok {
++		t.Fatalf("digestOversize = %v, %v", ok, err)
++	}
++
++	if !strings.Contains(up.probe, "summarise the red thread") || !strings.Contains(up.probe, "<conversation_before>") {
++		t.Errorf("probe did not see the earlier request:\n%.400s", up.probe)
++	}
++	if len(up.partCalls) < 3 {
++		t.Fatalf("want at least 2 parts + 1 continuation, got %d calls", len(up.partCalls))
++	}
++	if !strings.Contains(up.partCalls[0], digestPacing) {
++		t.Error("part call must carry the pacing line")
++	}
++	cont := up.partCalls[1]
++	if !strings.Contains(cont, "<notes_so_far>\nNOTES-START\n</notes_so_far>") || !strings.Contains(cont, `<part n="1"`) {
++		t.Errorf("second call must continue part 1 from its notes so far:\n%.300s", cont)
++	}
++
++	var out []map[string]any
++	_ = json.Unmarshal(start.Messages, &out)
++	digest, _ := out[len(out)-1]["content"].(string)
++	if !strings.Contains(digest, "NOTES-START\nNOTES-REST") {
++		t.Errorf("part 1's note must be the start plus its continuation:\n%.600s", digest)
++	}
++	if !strings.Contains(digest, "Summarise the story's arcs.") {
++		t.Error("digest must carry the task the probe found")
++	}
++}
+diff --git a/internal/server/turnsdigest_test.go b/internal/server/turnsdigest_test.go
+index 33a0a65..23bb833 100644
+--- a/internal/server/turnsdigest_test.go
++++ b/internal/server/turnsdigest_test.go
+@@ -357,3 +357,68 @@ func TestDigest_BuildDigest(t *testing.T) {
+ 		}
+ 	})
+ }
++
++// Isabella's book on a 151k window: ~115k tokens of note room over parts of
++// ~68k. The old flat 3000-token cap used 12k of it. Now each note may have a
++// sixth of its part, and the hard stop leaves room for the model's overrun.
++func TestDigest_NoteSizing(t *testing.T) {
++	const room, chunk = 115000, 67700
++	noteCap := chunk / digestMinCompression
++	if got := noteTarget(room, 4, noteCap); got != noteCap {
++		t.Errorf("4 parts: target %d, want the part ceiling %d", got, noteCap)
++	}
++	// Many parts share the room; notes that all overrun to the hard stop
++	// still fit it, so an overrun never forces a merge pass.
++	for _, n := range []int{9, 16, 40} {
++		target := noteTarget(room, n, noteCap)
++		if total := n * noteMaxTokens(target); target > digestMinNoteTokens && total > room {
++			t.Errorf("%d parts: %d notes at max_tokens %d = %d, over the room %d", n, n, noteMaxTokens(target), total, room)
++		}
++	}
++	if got := noteTarget(1000, 40, noteCap); got != digestMinNoteTokens {
++		t.Errorf("starved room: target %d, want the floor %d", got, digestMinNoteTokens)
++	}
++	// One call holds a part and its longest note inside the window.
++	if part, note := chunk, noteMaxTokens(noteCap); float64(part+note) > float64(chunk)/digestChunkShare {
++		t.Errorf("part %d + note %d overflows the window", part, note)
++	}
++}
++
++// The request made turns before the material must reach the probe: newest kept
++// first, long messages cut to start and end, reasoning and tool messages left out.
++func TestDigest_PriorTurns(t *testing.T) {
++	raw := func(m map[string]any) json.RawMessage { b, _ := json.Marshal(m); return b }
++	long := "Please summarise my story and its arcs. " + strings.Repeat("plan ", 2000) + "Send chunk 1 next."
++	msgs := []json.RawMessage{
++		raw(map[string]any{"role": "system", "content": "sys prompt"}),
++		raw(map[string]any{"role": "user", "content": "Read my book and summarise the red thread."}),
++		raw(map[string]any{"role": "assistant", "content": "<think>secret reasoning</think>Sure, send it."}),
++		raw(map[string]any{"role": "tool", "content": "tool output"}),
++		raw(map[string]any{"role": "assistant", "content": long}),
++	}
++	got := priorTurns(msgs, 8000)
++	for _, want := range []string{"[user]\nRead my book", "summarise the red thread", "Sure, send it.", "Please summarise my story", "Send chunk 1 next.", "[...]"} {
++		if !strings.Contains(got, want) {
++			t.Errorf("missing %q in:\n%s", want, got)
++		}
++	}
++	for _, bad := range []string{"secret reasoning", "tool output", "sys prompt"} {
++		if strings.Contains(got, bad) {
++			t.Errorf("must leave out %q", bad)
++		}
++	}
++	if strings.Index(got, "Read my book") > strings.Index(got, "Please summarise my story") {
++		t.Error("turns must be in conversation order")
++	}
++	if len(got) > 8000+200 {
++		t.Errorf("len %d over budget", len(got))
++	}
++	// A tight budget keeps the NEWEST turns.
++	tight := priorTurns(msgs, 300)
++	if !strings.Contains(tight, "Send chunk 1 next.") || strings.Contains(tight, "Read my book") {
++		t.Errorf("tight budget must keep the newest turn only, got:\n%s", tight)
++	}
++	if priorTurns(nil, 1000) != "" {
++		t.Error("no prior turns must render empty")
++	}
++}
+diff --git a/internal/server/turnsloop_test.go b/internal/server/turnsloop_test.go
+new file mode 100644
+index 0000000..f115c3c
+--- /dev/null
++++ b/internal/server/turnsloop_test.go
+@@ -0,0 +1,114 @@
++package server
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync"
++	"testing"
++)
++
++// loopUpstream is a model stuck in a rut: every round it makes a tool call
++// (the same one, or a new one each round when vary is set) until a request
++// arrives with tool_choice "none", which it answers, or ignores when stubborn.
++func loopUpstream(t *testing.T, vary, stubborn bool) (*httptest.Server, func() (rounds int, choices []string)) {
++	var mu sync.Mutex
++	rounds := 0
++	var choices []string
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		var body map[string]any
++		b, _ := io.ReadAll(r.Body)
++		_ = json.Unmarshal(b, &body)
++		choice, _ := body["tool_choice"].(string)
++		mu.Lock()
++		rounds++
++		n := rounds
++		choices = append(choices, choice)
++		mu.Unlock()
++
++		w.Header().Set("Content-Type", "text/event-stream")
++		if choice == "none" && !stubborn {
++			fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"camp 17"},"finish_reason":"stop"}]}`+"\n\n")
++			fmt.Fprint(w, "data: [DONE]\n\n")
++			return
++		}
++		expr := "143+17"
++		if vary {
++			expr = fmt.Sprintf("%d+1", n)
++		}
++		args, _ := json.Marshal(map[string]string{"expression": expr})
++		call, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"delta": map[string]any{
++			"tool_calls": []any{map[string]any{"index": 0, "id": fmt.Sprintf("c%d", n), "type": "function",
++				"function": map[string]any{"name": "calculate", "arguments": string(args)}}},
++		}, "finish_reason": "tool_calls"}}})
++		fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", call)
++	}))
++	t.Cleanup(srv.Close)
++	return srv, func() (int, []string) { mu.Lock(); defer mu.Unlock(); return rounds, append([]string(nil), choices...) }
++}
++
++func runLoopAgainst(t *testing.T, url string) (*activeTurn, error) {
++	t.Helper()
++	tm := newTurnTestManager(t)
++	tm.pg.SelfBase = url
++	at := &activeTurn{user: "u", chatID: "c1"}
++	start := turnStart{
++		ChatID:   "c1",
++		Model:    "m",
++		Messages: json.RawMessage(`[{"role":"user","content":"which camp appears most often?"}]`),
++		Tools:    json.RawMessage(`[{"type":"function","function":{"name":"calculate","parameters":{}}}]`),
++	}
++	return at, tm.runLoop(context.Background(), at, start)
++}
++
++// 2026-11-19: a model re-issued one calculate call about a hundred times; the
++// repeat guard answered each from cache and the loop never ended. Two rounds of
++// nothing but repeats now take the tools away, and the model answers.
++func TestRunLoop_RepeatedCallRutEnds(t *testing.T) {
++	srv, stats := loopUpstream(t, false, false)
++	at, err := runLoopAgainst(t, srv.URL)
++	if err != nil {
++		t.Fatalf("runLoop: %v", err)
++	}
++	rounds, choices := stats()
++	// Round 1 runs the call, rounds 2-3 repeat it, round 4 has no tools.
++	if rounds != 2+turnMaxDupRounds {
++		t.Errorf("rounds = %d, want %d (choices %q)", rounds, 2+turnMaxDupRounds, choices)
++	}
++	if last := choices[len(choices)-1]; last != "none" {
++		t.Errorf("final round tool_choice = %q, want none", last)
++	}
++	if got := at.answerText(); !strings.Contains(got, "camp 17") {
++		t.Errorf("answer = %q, want the model's answer", got)
++	}
++}
++
++// New calls each round never trip the repeat check; the round cap does.
++func TestRunLoop_RoundCapEndsVaryingCalls(t *testing.T) {
++	srv, stats := loopUpstream(t, true, false)
++	if _, err := runLoopAgainst(t, srv.URL); err != nil {
++		t.Fatalf("runLoop: %v", err)
++	}
++	if rounds, _ := stats(); rounds != turnMaxRounds+1 {
++		t.Errorf("rounds = %d, want %d", rounds, turnMaxRounds+1)
++	}
++}
++
++// A model that calls a tool even with tool_choice "none" gets no more rounds.
++func TestRunLoop_ToolCallAfterToolsOffEndsTurn(t *testing.T) {
++	srv, stats := loopUpstream(t, false, true)
++	at, err := runLoopAgainst(t, srv.URL)
++	if err != nil {
++		t.Fatalf("runLoop: %v", err)
++	}
++	if rounds, _ := stats(); rounds != 2+turnMaxDupRounds {
++		t.Errorf("rounds = %d, want %d", rounds, 2+turnMaxDupRounds)
++	}
++	if got := at.answerText(); !strings.Contains(got, toolLoopMarker) {
++		t.Errorf("answer = %q, want the stop marker", got)
++	}
++}
+diff --git a/internal/server/turnstools.go b/internal/server/turnstools.go
+index 08b4119..455b379 100644
+--- a/internal/server/turnstools.go
++++ b/internal/server/turnstools.go
+@@ -198,6 +198,26 @@ const (
+ 	nudgeThoughtMax = 6000
+ )
+ 
++// Runaway tool loops. The per-tool caps stop a model that keeps making NEW
++// calls; these stop one that keeps making the SAME call, which the repeat
++// guard answers from cache, so no cap ever counts it. 2026-11-19: a 27B
++// counting 1200 log lines by hand ran past its thinking budget, then re-issued
++// one calculate call about a hundred times, a round a second, until the model
++// was unloaded.
++const (
++	// turnMaxDupRounds is how many rounds in a row may consist only of repeats.
++	// One is a slip the cached result's note usually corrects; a model that
++	// repeats again after reading that note is looping.
++	turnMaxDupRounds = 2
++	// turnMaxRounds bounds a turn that varies its calls. Above any legitimate
++	// use: the per-tool caps add up to fewer rounds than this.
++	turnMaxRounds = 64
++	// toolLoopNudge is appended when the tools are taken away.
++	toolLoopNudge = "Tools are now off for this turn: you have been repeating tool calls without making progress. Write your answer to the user from what you already have. If the task cannot be finished that way, say what is missing."
++	// toolLoopMarker ends a turn whose model called a tool even after that.
++	toolLoopMarker = "_(stopped: the model kept calling tools without answering)_"
++)
++
+ var thinkTagStripper = strings.NewReplacer("<think>", "", "</think>", "")
+ 
+ // noAnswerNudge builds the synthetic user turn that hands the model its own
+diff --git a/ui-svelte/src/components/InferenceFeedback.svelte b/ui-svelte/src/components/InferenceFeedback.svelte
+index e375b1b..5f6d08d 100644
+--- a/ui-svelte/src/components/InferenceFeedback.svelte
++++ b/ui-svelte/src/components/InferenceFeedback.svelte
+@@ -11,6 +11,7 @@
+ </script>
+ 
+ <script lang="ts">
++  import { untrack } from "svelte";
+   import { tip } from "../lib/tooltip";
+   import { inFlightRequests, metrics, liveTokens, upstreamLogs, backendMetrics } from "../stores/api";
+   import { persistentStore } from "../stores/persistent";
+@@ -162,48 +163,71 @@
+     return ((lt.output_tokens - 1) / decodeMs) * 1000;
+   });
+ 
+-  // ---- Prompt-processing progress ----
+-  // Prefill is the one generation phase with a determinate progress signal:
+-  // llama-server logs "...prompt processing... progress = 0.46..." to stderr as it
+-  // chews through the prompt (captured into upstreamLogs). Decode (token streaming)
+-  // has no such signal. Parse the latest value from the log tail and surface it in
+-  // the header while prefilling; -1 => unknown/indeterminate.
+-  const PROMPT_PROGRESS_RE = /progress\s*=\s*([01](?:\.\d+)?)/g;
+-  let promptProgress = $state(-1);
+-  let prevBusyForProg = false;
++  // ---- Phase and rates from llama-server's own timing lines ----
++  // llama-server logs a timing line for the running task every ~2-3 s, in BOTH
++  // phases (captured into upstreamLogs):
++  //   prefill: "task 1857 | prompt processing, n_tokens = 22902, progress = 0.35, t = 24.42 s / 937.78 tokens per second"
++  //   decode:  "task 1857 | n_gen = 1150, tg = 47.53 t/s, tg_3s = 52.13 t/s"
++  // This is the only live signal a NON-streamed request gives (the playground's
++  // digest notes, most API clients): liveTokens stays empty for those, so without
++  // it the box sat on "prompt 100%" through minutes of generation, every readout "-".
++  // It is also the only live prefill rate: /metrics averages finished requests.
++  const TIMING_RE =
++    /task\s+(\d+)\s*\|\s*(?:prompt processing, n_tokens\s*=\s*(\d+), progress\s*=\s*([\d.]+), t\s*=\s*([\d.]+)\s*s\s*\/\s*([\d.]+) tokens per second|n_gen\s*=\s*(\d+), tg\s*=\s*([\d.]+) t\/s)/g;
++  type Timing = {
++    task: number;
++    phase: "prefill" | "decode";
++    prompt: { tokens: number; progress: number; ms: number; tps: number } | null;
++    gen: { tokens: number; tps: number } | null;
++  };
++  let timing = $state<Timing | null>(null);
++  // The newest timing line when this active window began. It belongs to an
++  // earlier request, so nothing is shown until a different line arrives.
++  let staleLine: string | null = null;
++  let prevBusyForTiming = false;
+   $effect(() => {
+     const logs = $upstreamLogs; // tracked: re-run as new log lines stream in
+-    const decoding = ($liveTokens?.output_tokens ?? 0) > 0; // first token => prefill done
+     if (!busy) {
+-      promptProgress = -1;
+-      prevBusyForProg = false;
++      timing = null;
++      prevBusyForTiming = false;
+       return;
+     }
+-    if (!prevBusyForProg) {
+-      promptProgress = -1; // new active window: drop any stale value until a fresh line lands
+-      prevBusyForProg = true;
++    const matches = [...logs.slice(-24000).matchAll(TIMING_RE)];
++    const newest = matches.length ? matches[matches.length - 1] : null;
++    if (!prevBusyForTiming) {
++      prevBusyForTiming = true;
++      staleLine = newest?.[0] ?? null;
++      timing = null;
+     }
+-    if (decoding) {
+-      promptProgress = -1; // no determinate progress once tokens are flowing
+-      return;
+-    }
+-    const tail = logs.slice(-4000);
+-    const matches = tail.match(PROMPT_PROGRESS_RE);
+-    if (matches && matches.length) {
+-      const v = parseFloat(matches[matches.length - 1].split("=")[1]);
+-      if (!Number.isNaN(v)) promptProgress = v;
++    if (!newest || newest[0] === staleLine) return;
++    staleLine = null;
++    const task = Number(newest[1]);
++    // A long decode scrolls the task's prompt lines out of the window: keep what
++    // was read while they were still in it.
++    // untrack: this effect writes timing, and must not re-run on its own write.
++    const prev = untrack(() => timing);
++    let prompt = prev?.task === task ? prev.prompt : null;
++    let gen: Timing["gen"] = null;
++    for (const m of matches) {
++      if (Number(m[1]) !== task) continue;
++      if (m[2] !== undefined) {
++        prompt = { tokens: Number(m[2]), progress: Number(m[3]), ms: Number(m[4]) * 1000, tps: Number(m[5]) };
++      } else {
++        gen = { tokens: Number(m[6]), tps: Number(m[7]) };
++      }
+     }
++    timing = { task, phase: newest[2] !== undefined ? "prefill" : "decode", prompt, gen };
+   });
++  // Determinate prefill progress for the header and the fire; -1 => none.
++  const promptProgress = $derived(
++    busy && timing?.phase === "prefill" && ($liveTokens?.output_tokens ?? 0) === 0 ? (timing.prompt?.progress ?? -1) : -1,
++  );
+ 
+-  // Unified stat readout: always show all six values. While generating, the
+-  // metrics we can observe live (gen rate, output tokens, duration) are pulled
+-  // from the live stream and rendered in the accent colour; everything else
+-  // falls back to the last completed request. Idle => all from `last`, neutral.
+-  // The six stats are fixed and always rendered — only their values and colour
+-  // change. The three we can observe mid-stream (Gen rate, Duration, Out) glow
+-  // accent and update live; the rest we can't see until completion, so they show
+-  // "-" while generating (never a stale value from the previous request) and the
+-  // final figure once idle. Idle => all neutral, all from the last request.
++  // Unified stat readout: the six stats are fixed and always rendered, only
++  // their values and colour change. While busy, each reads live (the token
++  // stream, else llama-server's timing lines) and glows accent; one not known yet
++  // shows "-", never a stale value from the previous request. Idle => all
++  // neutral, all from the last completed request.
+   // Time-to-first-token: live = the measured TTFT pushed once the first token
+   // lands; final = the backend's prompt-eval time (prefill finishes right before
+   // the first token, so it's the accurate TTFT). -1 => not yet known.
+@@ -221,23 +245,34 @@
+     const [v, u] = fmtDur(ms).match(/^([\d.]+)(\D+)$/)!.slice(1);
+     return { value: v, unit: u };
+   }
++  // Live figures: the streamed counts where there are any, else the timing lines.
++  // The timing line's tg is decode-only like liveTps; its prefill t is the
++  // prompt's processing time, which is all of TTFT but the queue wait.
++  const liveOut = $derived(($liveTokens?.output_tokens ?? 0) || (timing?.gen?.tokens ?? 0));
++  const liveGenTps = $derived(liveTps || (timing?.gen?.tps ?? 0));
+   const stats = $derived.by(() => {
+-    const lt = $liveTokens;
+     const t = last?.tokens;
++    const tp = timing?.prompt;
+     return {
+       // The three the operator watches: decode rate (the hero), TTFT, prefill rate.
+-      gen: speed(busy ? liveTps : (t?.tokens_per_second ?? -1)),
+-      ttft: busy ? dur(liveTtftMs) : t ? dur(t.time_to_first_ms) : NONE,
+-      prompt: speed(busy ? (activeBackend?.prompt_tokens_seconds ?? -1) : (t?.prompt_per_second ?? -1)),
++      gen: speed(busy ? liveGenTps : (t?.tokens_per_second ?? -1)),
++      ttft: busy ? (liveTtftMs >= 0 ? dur(liveTtftMs) : decoding && tp ? dur(Math.round(tp.ms)) : NONE) : t ? dur(t.time_to_first_ms) : NONE,
++      prompt: speed(busy ? (tp?.tps ?? activeBackend?.prompt_tokens_seconds ?? -1) : (t?.prompt_per_second ?? -1)),
+       duration: busy ? (elapsedMs > 0 ? fmtDur(elapsedMs) : "-") : last ? fmtDur(last.duration_ms) : "-",
+-      input: busy ? (activeBackend?.prompt_tokens ? activeBackend.prompt_tokens.toLocaleString() : "-") : (t?.input_tokens ?? 0).toLocaleString(),
+-      output: (busy ? (lt?.output_tokens ?? 0) : (t?.output_tokens ?? 0)).toLocaleString(),
++      input: busy
++        ? tp
++          ? tp.tokens.toLocaleString()
++          : activeBackend?.prompt_tokens
++            ? activeBackend.prompt_tokens.toLocaleString()
++            : "-"
++        : (t?.input_tokens ?? 0).toLocaleString(),
++      output: (busy ? liveOut : (t?.output_tokens ?? 0)).toLocaleString(),
+     };
+   });
+ 
+-  // What the fire is doing. Prefill ends at the first token, which is also where
+-  // the determinate prompt progress stops being reported.
+-  const decoding = $derived(($liveTokens?.output_tokens ?? 0) > 0);
++  // What the fire is doing. Prefill ends at the first token (streamed) or at the
++  // first decode timing line (not streamed).
++  const decoding = $derived(($liveTokens?.output_tokens ?? 0) > 0 || timing?.phase === "decode");
+   const fireMode = $derived<FireMode>(loading ? "loading" : !busy ? "idle" : decoding ? "generating" : "prefill");
+   const fireProgress = $derived(loading ? (loadPct >= 0 ? loadPct / 100 : -1) : promptProgress);
+ 
+@@ -274,7 +309,10 @@
+   }
+ 
+   // Header status + animated ellipsis (0–3 dots, 450ms/step) for active states.
+-  const statusText = $derived(loading ? "Loading" : busy ? "Inferencing" : "Idle");
++  // "Inferencing" only until the first timing line or token says which phase.
++  const statusText = $derived(
++    loading ? "Loading" : !busy ? "Idle" : decoding ? "Generating" : timing?.phase === "prefill" ? "Processing prompt" : "Inferencing",
++  );
+   const dots = $derived(".".repeat(Math.floor(phase / 2) % 4));
+ 
+   // Promote the unit once the count would hit triple digits: ms -> s -> m -> h,
+@@ -320,7 +358,7 @@
+ 
+   <!-- The fire (lib/fireField.ts): takes whatever height the band has left, so
+        the numbers below stay put and the animation absorbs the slack. -->
+-  <FireField mode={fireMode} progress={fireProgress} tps={liveTps} tokens={$liveTokens?.output_tokens ?? 0} class="flex-1 min-h-10 my-1" />
++  <FireField mode={fireMode} progress={fireProgress} tps={liveGenTps} tokens={liveOut} class="flex-1 min-h-10 my-1" />
+ 
+   <div class="grid grid-cols-[1.3fr_1fr_1fr] gap-x-4 shrink-0">
+     {@render hero("Generation", stats.gen, "text-3xl", "Decode speed: live while generating, else the last request")}
