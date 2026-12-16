@@ -1,0 +1,332 @@
+diff --git a/src/io/dwg/dwg_document_builder.rs b/src/io/dwg/dwg_document_builder.rs
+index 609395b..dc9eb65 100644
+--- a/src/io/dwg/dwg_document_builder.rs
++++ b/src/io/dwg/dwg_document_builder.rs
+@@ -6724,36 +6724,18 @@ impl DwgDocumentBuilder {
+                     }
+                 }
+                 OBJ_PROXY_OBJECT => {
+-                    let class_id = reader.read_bit_long();
+-                    let dxf_subclass = if self.obj_reader.dxf_version()
+-                        > crate::types::DxfVersion::AC1015
+-                    {
+-                        reader.read_variable_text()
+-                    } else {
+-                        String::new()
+-                    };
+-                    let (version, dwg_version, maintenance_version) = if self
+-                        .obj_reader
+-                        .version()
+-                        .r2018_plus(self.obj_reader.dxf_version())
+-                    {
+-                        let dwg_version = reader.read_bit_long();
+-                        let maintenance_version = reader.read_bit_long();
+-                        (
+-                            (maintenance_version << 16)
+-                                | (dwg_version & 0xffff),
+-                            dwg_version,
+-                            maintenance_version,
+-                        )
+-                    } else {
+-                        let version = reader.read_bit_long();
+-                        (version, version & 0xffff, version >> 16)
+-                    };
+-                    let from_dxf = if self.obj_reader.version().r2000_plus() {
+-                        reader.read_bit()
+-                    } else {
+-                        false
+-                    };
++                    let entities::ProxyFields {
++                        class_id,
++                        dxf_subclass,
++                        version,
++                        dwg_version,
++                        maintenance_version,
++                        from_dxf,
++                    } = entities::read_proxy_fields(
++                        &mut reader,
++                        self.obj_reader.version(),
++                        self.obj_reader.dxf_version(),
++                    );
+                     let object_data_bits = reader.main_remaining_bits() as u32;
+                     let mut object_data =
+                         vec![0u8; object_data_bits.div_ceil(8) as usize];
+diff --git a/src/io/dwg/dwg_stream_readers/object_reader/entities.rs b/src/io/dwg/dwg_stream_readers/object_reader/entities.rs
+index 893df52..4dfec50 100644
+--- a/src/io/dwg/dwg_stream_readers/object_reader/entities.rs
++++ b/src/io/dwg/dwg_stream_readers/object_reader/entities.rs
+@@ -824,13 +824,39 @@ pub fn read_layout_print_config(reader: &mut DwgMergedReader) -> ExtendedEntityD
+     })
+ }
+ 
+-pub fn read_proxy_entity(
++/// Fields of a proxy entity or object (ACAD_PROXY_ENTITY, ACAD_PROXY_OBJECT)
++/// that come before its data.
++pub(crate) struct ProxyFields {
++    pub class_id: i32,
++    pub dxf_subclass: String,
++    pub version: i32,
++    pub dwg_version: i32,
++    pub maintenance_version: i32,
++    pub from_dxf: bool,
++}
++
++/// Reads the fields of a proxy record before its data (ODA specification
++/// 20.4.90). From R2000 they are the class number (DXF 91), the R2004+ class
++/// name, the data format (DXF 95; version and maintenance version apart from
++/// R2018) and the origin bit (DXF 70). R13 and R14 store the record type
++/// (DXF 90, 498 or 499) and the class number: their data has no format of its
++/// own and no origin bit, so these are left 0 and `false`.
++pub(crate) fn read_proxy_fields(
+     reader: &mut DwgMergedReader,
+     version: DwgVersion,
+     dxf_version: DxfVersion,
+-    proxy_data: Vec<u8>,
+-    current_handle: u64,
+-) -> ExtendedEntityData {
++) -> ProxyFields {
++    if !version.r2000_plus() {
++        let _record_type = reader.read_bit_long();
++        return ProxyFields {
++            class_id: reader.read_bit_long(),
++            dxf_subclass: String::new(),
++            version: 0,
++            dwg_version: 0,
++            maintenance_version: 0,
++            from_dxf: false,
++        };
++    }
+     let class_id = reader.read_bit_long();
+     let dxf_subclass = if dxf_version > DxfVersion::AC1015 {
+         reader.read_variable_text()
+@@ -845,11 +871,31 @@ pub fn read_proxy_entity(
+         let combined = reader.read_bit_long();
+         (combined, combined & 0xffff, combined >> 16)
+     };
+-    let from_dxf = if version.r2000_plus() {
+-        reader.read_bit()
+-    } else {
+-        false
+-    };
++    ProxyFields {
++        class_id,
++        dxf_subclass,
++        version: version_value,
++        dwg_version,
++        maintenance_version,
++        from_dxf: reader.read_bit(),
++    }
++}
++
++pub fn read_proxy_entity(
++    reader: &mut DwgMergedReader,
++    version: DwgVersion,
++    dxf_version: DxfVersion,
++    proxy_data: Vec<u8>,
++    current_handle: u64,
++) -> ExtendedEntityData {
++    let ProxyFields {
++        class_id,
++        dxf_subclass,
++        version: version_value,
++        dwg_version,
++        maintenance_version,
++        from_dxf,
++    } = read_proxy_fields(reader, version, dxf_version);
+     let (payload, text_payload, object_ids) = read_proxy_payload(reader, current_handle);
+     if let Some(envelope) =
+         crate::objects::semantic_property::decode_registered_class_envelope(&payload)
+diff --git a/src/io/dwg/dwg_stream_writers/object_writer/entities.rs b/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
+index 917ca02..2c81ee7 100644
+--- a/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
++++ b/src/io/dwg/dwg_stream_writers/object_writer/entities.rs
+@@ -465,31 +465,14 @@ impl<'a> DwgObjectWriter<'a> {
+                 self.write_point_cloud_ex_data(data);
+             }
+             ExtendedEntityData::Proxy(data) => {
+-                self.writer.write_bit_long(data.class_id);
+-                if self.dxf_version > crate::types::DxfVersion::AC1015 {
+-                    let dxf_subclass = if data.dxf_subclass.is_empty() {
+-                        self.document
+-                            .classes
+-                            .iter()
+-                            .find(|class| i32::from(class.class_number) == data.class_id)
+-                            .map(|class| class.dxf_name.as_str())
+-                            .unwrap_or("")
+-                    } else {
+-                        &data.dxf_subclass
+-                    };
+-                    self.writer.write_variable_text(dxf_subclass);
+-                }
+-                if self.version.r2018_plus(self.dxf_version) {
+-                    self.writer.write_bit_long(data.dwg_version);
+-                    self.writer.write_bit_long(data.maintenance_version);
+-                } else {
+-                    self.writer.write_bit_long(
+-                        (data.maintenance_version << 16) | (data.dwg_version & 0xffff),
+-                    );
+-                }
+-                if self.version.r2000_plus() {
+-                    self.writer.write_bit(data.from_dxf);
+-                }
++                self.write_proxy_fields(
++                    common::OBJ_PROXY_ENTITY,
++                    data.class_id,
++                    &data.dxf_subclass,
++                    data.dwg_version,
++                    data.maintenance_version,
++                    data.from_dxf,
++                );
+                 let payload = data.payload.data();
+                 for bit_index in 0..data.payload.bit_count as usize {
+                     let byte = payload.get(bit_index / 8).copied().unwrap_or(0);
+@@ -549,20 +532,15 @@ impl<'a> DwgObjectWriter<'a> {
+                 } else {
+                     // The proxy names the record's class; 498 is the proxy
+                     // type code, not a class.
+-                    self.writer
+-                        .write_bit_long(i32::from(self.class_type_code(&data.dxf_name, 0)));
+-                    if self.dxf_version > crate::types::DxfVersion::AC1015 {
+-                        self.writer.write_variable_text(&data.dxf_name);
+-                    }
+-                    if self.version.r2018_plus(self.dxf_version) {
+-                        self.writer.write_bit_long(0);
+-                        self.writer.write_bit_long(0);
+-                    } else {
+-                        self.writer.write_bit_long(0);
+-                    }
+-                    if self.version.r2000_plus() {
+-                        self.writer.write_bit(true);
+-                    }
++                    let class_id = i32::from(self.class_type_code(&data.dxf_name, 0));
++                    self.write_proxy_fields(
++                        common::OBJ_PROXY_ENTITY,
++                        class_id,
++                        &data.dxf_name,
++                        0,
++                        0,
++                        true,
++                    );
+                     let payload =
+                         crate::objects::semantic_property::encode_registered_class_envelope(
+                             &data.dxf_name,
+diff --git a/src/io/dwg/dwg_stream_writers/object_writer/objects.rs b/src/io/dwg/dwg_stream_writers/object_writer/objects.rs
+index 92c3a5b..7293200 100644
+--- a/src/io/dwg/dwg_stream_writers/object_writer/objects.rs
++++ b/src/io/dwg/dwg_stream_writers/object_writer/objects.rs
+@@ -518,20 +518,15 @@ impl<'a> DwgObjectWriter<'a> {
+             );
+             // The proxy names the record's class; 499 is the proxy type
+             // code, not a class.
+-            self.writer
+-                .write_bit_long(i32::from(self.class_type_code(&value.dxf_name, 0)));
+-            if self.dxf_version > crate::types::DxfVersion::AC1015 {
+-                self.writer.write_variable_text(&value.dxf_name);
+-            }
+-            if self.version.r2018_plus(self.dxf_version) {
+-                self.writer.write_bit_long(0);
+-                self.writer.write_bit_long(0);
+-            } else {
+-                self.writer.write_bit_long(0);
+-            }
+-            if self.version.r2000_plus() {
+-                self.writer.write_bit(true);
+-            }
++            let class_id = i32::from(self.class_type_code(&value.dxf_name, 0));
++            self.write_proxy_fields(
++                common::OBJ_PROXY_OBJECT,
++                class_id,
++                &value.dxf_name,
++                0,
++                0,
++                true,
++            );
+             self.write_registered_payload(&payload, &value.object_ids);
+             self.register_object(value.handle);
+             return;
+@@ -743,38 +738,67 @@ impl<'a> DwgObjectWriter<'a> {
+         }
+     }
+ 
+-    fn write_proxy_object(&mut self, value: &ProxyObject) {
+-        self.write_common_non_entity_data(
+-            common::OBJ_PROXY_OBJECT,
+-            value.handle,
+-            value.owner,
+-            &value.reactors,
+-            &value.xdictionary_handle,
+-        );
+-        self.writer.write_bit_long(value.class_id);
++    /// Writes the fields of a proxy record (ACAD_PROXY_ENTITY or
++    /// ACAD_PROXY_OBJECT, `record_type`) before its data (ODA specification
++    /// 20.4.90). From R2000: the class number (DXF 91), the R2004+ class name
++    /// (from the class table when `dxf_subclass` is empty), the data format
++    /// (DXF 95) and the origin bit (DXF 70). R13 and R14 store the record type
++    /// (DXF 90) and the class number only, as ODA does: it reads the second BL
++    /// as the class.
++    pub(super) fn write_proxy_fields(
++        &mut self,
++        record_type: i16,
++        class_id: i32,
++        dxf_subclass: &str,
++        dwg_version: i32,
++        maintenance_version: i32,
++        from_dxf: bool,
++    ) {
++        if !self.version.r2000_plus() {
++            self.writer.write_bit_long(i32::from(record_type));
++            self.writer.write_bit_long(class_id);
++            return;
++        }
++        self.writer.write_bit_long(class_id);
+         if self.dxf_version > crate::types::DxfVersion::AC1015 {
+-            let dxf_subclass = if value.dxf_subclass.is_empty() {
++            let dxf_subclass = if dxf_subclass.is_empty() {
+                 self.document
+                     .classes
+                     .iter()
+-                    .find(|class| i32::from(class.class_number) == value.class_id)
++                    .find(|class| i32::from(class.class_number) == class_id)
+                     .map(|class| class.dxf_name.as_str())
+                     .unwrap_or("")
+             } else {
+-                &value.dxf_subclass
++                dxf_subclass
+             };
+             self.writer.write_variable_text(dxf_subclass);
+         }
+         if self.version.r2018_plus(self.dxf_version) {
+-            self.writer.write_bit_long(value.dwg_version);
+-            self.writer.write_bit_long(value.maintenance_version);
++            self.writer.write_bit_long(dwg_version);
++            self.writer.write_bit_long(maintenance_version);
+         } else {
+             self.writer
+-                .write_bit_long((value.maintenance_version << 16) | (value.dwg_version & 0xffff));
+-        }
+-        if self.version.r2000_plus() {
+-            self.writer.write_bit(value.from_dxf);
++                .write_bit_long((maintenance_version << 16) | (dwg_version & 0xffff));
+         }
++        self.writer.write_bit(from_dxf);
++    }
++
++    fn write_proxy_object(&mut self, value: &ProxyObject) {
++        self.write_common_non_entity_data(
++            common::OBJ_PROXY_OBJECT,
++            value.handle,
++            value.owner,
++            &value.reactors,
++            &value.xdictionary_handle,
++        );
++        self.write_proxy_fields(
++            common::OBJ_PROXY_OBJECT,
++            value.class_id,
++            &value.dxf_subclass,
++            value.dwg_version,
++            value.maintenance_version,
++            value.from_dxf,
++        );
+         let payload = value.payload.data();
+         for bit_index in 0..value.payload.bit_count as usize {
+             let byte = payload.get(bit_index / 8).copied().unwrap_or(0);
