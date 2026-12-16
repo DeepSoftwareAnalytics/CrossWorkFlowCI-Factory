@@ -1,0 +1,1309 @@
+diff --git a/crates/funput-cli/src/dev/command.rs b/crates/funput-cli/src/dev/command.rs
+index 0f362e0..f6bfb4a 100644
+--- a/crates/funput-cli/src/dev/command.rs
++++ b/crates/funput-cli/src/dev/command.rs
+@@ -24,6 +24,9 @@ pub fn run(args: DevArgs) -> CliResult {
+             method,
+             noise,
+             seed,
++            seeds,
++            faults,
++            fault,
+             known_only,
+             max_edits,
+             prior,
+@@ -49,6 +52,11 @@ pub fn run(args: DevArgs) -> CliResult {
+                 known_only,
+                 max_edits,
+                 seed,
++                seeds,
++                faults: typos::Rates {
++                    overall: faults,
++                    only: fault,
++                },
+                 limit,
+                 show,
+                 json,
+diff --git a/crates/funput-cli/src/dev/mod.rs b/crates/funput-cli/src/dev/mod.rs
+index f0b8abf..2e28771 100644
+--- a/crates/funput-cli/src/dev/mod.rs
++++ b/crates/funput-cli/src/dev/mod.rs
+@@ -56,6 +56,17 @@ pub enum DevCommand {
+         /// Seed for the touch noise, so a run is reproducible.
+         #[arg(long, default_value_t = 1)]
+         seed: u64,
++        /// Run this many seeds from `--seed` up and sum them, for a corpus too
++        /// small to settle in one.
++        #[arg(long, default_value_t = 1)]
++        seeds: u64,
++        /// The share of words given one typing fault — a doubled, dropped or
++        /// swapped key, or a stray tone or shape key — before the finger wanders.
++        #[arg(long, default_value_t = 0.0)]
++        faults: f32,
++        /// Make every injected fault this kind, instead of one of each in turn.
++        #[arg(long, value_enum)]
++        fault: Option<typos::Fault>,
+         /// Only offer candidates the word store recognizes.
+         #[arg(long)]
+         known_only: bool,
+diff --git a/crates/funput-cli/src/dev/typos/attempt/mod.rs b/crates/funput-cli/src/dev/typos/attempt/mod.rs
+index 781bcd9..5516330 100644
+--- a/crates/funput-cli/src/dev/typos/attempt/mod.rs
++++ b/crates/funput-cli/src/dev/typos/attempt/mod.rs
+@@ -7,25 +7,38 @@ mod word;
+ use funput_engine::{Action, Engine, ImeResult};
+ 
+ use super::Options;
++use super::inject::{Fault, inject};
+ use super::noise::{Rng, aim};
+ use super::report::{Miss, Outcome};
+ use super::store::{Store, ballots};
+ pub(in crate::dev) use keep::run_keep;
+ use word::same_word;
+ 
+-/// Type `keys` — meant to produce `word` — with a wandering finger, and report what
+-/// correction made of it.
++/// What one typing of a word came to.
++pub(super) struct Attempt {
++    pub(super) outcome: Outcome,
++    /// The fault the keys were given before typing, if any.
++    pub(super) fault: Option<Fault>,
++    /// The keys as actually pressed — `keys` with its fault in, before touch noise.
++    pub(super) keys: String,
++}
++
++/// Give `keys` — meant to produce `word` — at most one typing fault, type them with
++/// a wandering finger, and report what correction made of it.
+ ///
+ /// `store` stands in for the platform's word store, and is used exactly the way a
+-/// keyboard uses it: veto first, then weigh the candidates.
++/// keyboard uses it: veto first, then weigh the candidates. `faults` is a stream of
++/// its own, so the touches `rng` produces for a seed never depend on the fault rate.
+ pub(super) fn attempt(
+     word: &str,
+     keys: &str,
+     options: &Options,
+     store: &Store,
+     rng: &mut Rng,
+-) -> Outcome {
++    faults: &mut Rng,
++) -> Attempt {
+     let (method, noise) = (options.method, options.noise);
++    let (keys, fault) = inject(keys, method, &options.faults, faults);
+     let mut engine = Engine::new();
+     engine.update_config(|config| {
+         config.method = method;
+@@ -48,7 +61,9 @@ pub(super) fn attempt(
+         .map(|candidate| candidate.text().to_owned());
+     apply(&mut app, &engine.apply_correction(answer.ok()), ' ');
+ 
+-    match (slipped, corrected, answer) {
++    // A fault is a mistake the same as a slip: the word is not what was meant.
++    let perturbed = slipped || fault.is_some();
++    let outcome = match (perturbed, corrected, answer) {
+         (false, None, _) => Outcome::Typed,
+         (false, Some(_), _) => Outcome::Rewritten,
+         (true, Some(fixed), _) if same_word(&fixed, word) => Outcome::Fixed,
+@@ -58,6 +73,11 @@ pub(super) fn attempt(
+         (true, None, _) if funput_core::is_complete_syllable(app.trim_end()) => Outcome::Homophone,
+         (true, None, Err(miss)) => Outcome::Missed(miss),
+         (true, None, Ok(_)) => unreachable!("an answer always names a candidate"),
++    };
++    Attempt {
++        outcome,
++        fault,
++        keys,
+     }
+ }
+ 
+diff --git a/crates/funput-cli/src/dev/typos/inject.rs b/crates/funput-cli/src/dev/typos/inject.rs
+new file mode 100644
+index 0000000..593ec07
+--- /dev/null
++++ b/crates/funput-cli/src/dev/typos/inject.rs
+@@ -0,0 +1,119 @@
++//! The faults a fast typist makes that a wandering finger does not.
++//!
++//! Touch noise only ever swaps a key for its neighbour. Real fast typing also
++//! doubles a key (`chơii`), drops one, swaps two (`chwoi`) and lands a tone or
++//! shape key where none belongs (`chowis`). This file does one of those to a
++//! word's canonical key sequence *before* the finger wanders, so the harness can
++//! say, per kind of fault, how much of it the engine repairs.
++//!
++//! At most one fault per word: the question is which single faults are repaired,
++//! not how deep the hole can get.
++
++use funput_core::{InputMethod, KeyRole, key_role};
++
++use super::noise::Rng;
++
++/// A single editing fault applied to a key sequence.
++#[derive(Clone, Copy, PartialEq, Eq, Debug, clap::ValueEnum)]
++pub(crate) enum Fault {
++    /// A key pressed twice (`chowii`).
++    Duplicate,
++    /// A key not pressed at all (`chwi`).
++    Drop,
++    /// Two neighbouring keys in the wrong order (`chwoi`).
++    Transpose,
++    /// A tone or shape key that was never meant (`chowis`).
++    ExtraModifier,
++}
++
++impl Fault {
++    pub(in crate::dev) const ALL: [Fault; 4] = [
++        Fault::Duplicate,
++        Fault::Drop,
++        Fault::Transpose,
++        Fault::ExtraModifier,
++    ];
++
++    pub(in crate::dev) fn name(self) -> &'static str {
++        match self {
++            Fault::Duplicate => "duplicate",
++            Fault::Drop => "drop",
++            Fault::Transpose => "transpose",
++            Fault::ExtraModifier => "extra-modifier",
++        }
++    }
++}
++
++/// How often a word gets a fault, and whether every fault is of one kind.
++#[derive(Clone, Copy, PartialEq, Debug)]
++pub(in crate::dev) struct Rates {
++    /// The share of words that get one fault, in `0.0..=1.0`.
++    pub(in crate::dev) overall: f32,
++    /// Only this kind, or every kind equally likely.
++    pub(in crate::dev) only: Option<Fault>,
++}
++
++/// The tone and shape keys of `method`, read off `key_role` rather than listed by
++/// hand, so an extra modifier is always one the method would actually take.
++pub(super) fn modifier_keys(method: InputMethod) -> Vec<char> {
++    ('0'..='9')
++        .chain('a'..='z')
++        .filter(|&key| matches!(key_role(method, key), KeyRole::Tone | KeyRole::Shape))
++        .collect()
++}
++
++/// `keys` with at most one fault in it, and which one, drawing only from `rng`.
++pub(super) fn inject(
++    keys: &str,
++    method: InputMethod,
++    rates: &Rates,
++    rng: &mut Rng,
++) -> (String, Option<Fault>) {
++    let chars: Vec<char> = keys.chars().collect();
++    if rates.overall <= 0.0 || chars.is_empty() || rng.uniform() > rates.overall {
++        return (keys.to_owned(), None);
++    }
++    let fault = rates
++        .only
++        .unwrap_or_else(|| Fault::ALL[rng.below(Fault::ALL.len())]);
++    match apply(fault, &chars, method, rng) {
++        Some(faulty) => (faulty.into_iter().collect(), Some(fault)),
++        None => (keys.to_owned(), None),
++    }
++}
++
++/// `fault` done to `chars`, or `None` where the word is too short to take it.
++fn apply(fault: Fault, chars: &[char], method: InputMethod, rng: &mut Rng) -> Option<Vec<char>> {
++    let mut out = chars.to_vec();
++    match fault {
++        Fault::Duplicate => {
++            let at = rng.below(chars.len());
++            out.insert(at, chars[at]);
++        }
++        Fault::Drop => {
++            if chars.len() < 2 {
++                return None;
++            }
++            out.remove(rng.below(chars.len()));
++        }
++        Fault::Transpose => {
++            // Swapping two equal keys changes nothing, so only a differing pair counts.
++            let pairs: Vec<usize> = (0..chars.len().saturating_sub(1))
++                .filter(|&i| chars[i] != chars[i + 1])
++                .collect();
++            if pairs.is_empty() {
++                return None;
++            }
++            let at = pairs[rng.below(pairs.len())];
++            out.swap(at, at + 1);
++        }
++        Fault::ExtraModifier => {
++            let modifiers = modifier_keys(method);
++            let key = modifiers[rng.below(modifiers.len())];
++            // Never first: a modifier before any letter is a different kind of
++            // nonsense, and the methods simply pass it through.
++            out.insert(1 + rng.below(chars.len()), key);
++        }
++    }
++    Some(out)
++}
+diff --git a/crates/funput-cli/src/dev/typos/mod.rs b/crates/funput-cli/src/dev/typos/mod.rs
+index 9b3247e..f626f71 100644
+--- a/crates/funput-cli/src/dev/typos/mod.rs
++++ b/crates/funput-cli/src/dev/typos/mod.rs
+@@ -13,11 +13,13 @@
+ //!
+ //! - this file — the run loop.
+ //! - `attempt` — typing one word and naming what became of it; `--keep` mode.
++//! - `inject` — the faults a fast typist makes before the finger even wanders.
+ //! - `noise` — the key grid and the finger that misses it.
+ //! - `report` — what is counted, and the human and JSON renderings.
+ //! - `store` — the platform's word store, or the absence of one.
+ 
+ mod attempt;
++mod inject;
+ mod noise;
+ mod report;
+ mod store;
+@@ -30,6 +32,7 @@ use super::coverage::corpus::load_syllables;
+ use super::encode;
+ use attempt::attempt;
+ pub(in crate::dev) use attempt::run_keep;
++pub(in crate::dev) use inject::{Fault, Rates};
+ use noise::Rng;
+ use report::{Outcome, Tally};
+ pub(in crate::dev) use store::Prior;
+@@ -46,6 +49,10 @@ pub(super) struct Options {
+     /// How many substituted keys a candidate may carry.
+     pub(super) max_edits: usize,
+     pub(super) seed: u64,
++    /// How many seeds to run, from `seed` up, summing the tallies.
++    pub(super) seeds: u64,
++    /// How often a word gets one typing fault, and of which kind.
++    pub(super) faults: Rates,
+     pub(super) limit: Option<usize>,
+     pub(super) show: usize,
+     pub(super) json: bool,
+@@ -74,16 +81,36 @@ fn measure(syllables: &[String], options: &Options) -> Tally {
+     measure_typed(syllables, &keys, options)
+ }
+ 
+-/// Type each word through its keys and tally the outcomes.
++/// Type each word through its keys, once per seed, and tally the outcomes.
+ fn measure_typed(words: &[String], keys: &[String], options: &Options) -> Tally {
+-    let mut rng = Rng::new(options.seed);
+     let store = Store::learn(words, options.prior);
+     let mut tally = Tally::default();
++    for seed in options.seed..options.seed + options.seeds.max(1) {
++        tally.merge(measure_seed(words, keys, options, &store, seed));
++    }
++    tally.samples.truncate(options.show);
++    tally
++}
++
++fn measure_seed(
++    words: &[String],
++    keys: &[String],
++    options: &Options,
++    store: &Store,
++    seed: u64,
++) -> Tally {
++    let mut rng = Rng::new(seed);
++    // Faults draw from their own stream, so a seed types the same touches it
++    // always did — the numbers pinned in the docs stay reproducible.
++    let mut faults = rng.derived(0xFA17);
++    let mut tally = Tally::default();
+     for (word, keys) in words.iter().zip(keys) {
+-        let outcome = attempt(word, keys, options, &store, &mut rng);
+-        tally.add(outcome);
+-        if tally.samples.len() < options.show && outcome != Outcome::Typed {
+-            tally.samples.push((word.clone(), keys.clone(), outcome));
++        let typed = attempt(word, keys, options, store, &mut rng, &mut faults);
++        tally.add(typed.outcome, typed.fault);
++        if tally.samples.len() < options.show && typed.outcome != Outcome::Typed {
++            tally
++                .samples
++                .push((word.clone(), typed.keys, typed.outcome));
+         }
+     }
+     tally
+diff --git a/crates/funput-cli/src/dev/typos/noise.rs b/crates/funput-cli/src/dev/typos/noise.rs
+index 0c71d28..9e105d2 100644
+--- a/crates/funput-cli/src/dev/typos/noise.rs
++++ b/crates/funput-cli/src/dev/typos/noise.rs
+@@ -100,6 +100,15 @@ impl Rng {
+         }
+     }
+ 
++    /// A second stream, independent of this one, for draws added after the touch
++    /// stream was pinned. Every number in the docs was measured from `--seed` alone;
++    /// a draw taken from the touch stream itself would shift every touch after it
++    /// and silently change those numbers. Fault injection draws from here instead,
++    /// so an old seed still types exactly the same touches, fault or no fault.
++    pub(super) fn derived(&self, salt: u64) -> Self {
++        Self::new(self.state.rotate_left(32) ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15))
++    }
++
+     fn next_u64(&mut self) -> u64 {
+         self.state ^= self.state >> 12;
+         self.state ^= self.state << 25;
+@@ -108,10 +117,15 @@ impl Rng {
+     }
+ 
+     /// A uniform sample in (0, 1]; never zero, which `ln` below could not take.
+-    fn uniform(&mut self) -> f32 {
++    pub(super) fn uniform(&mut self) -> f32 {
+         ((self.next_u64() >> 40) as f32 + 1.0) / 16_777_216.0
+     }
+ 
++    /// A uniform index in `0..n`. `n` must be non-zero.
++    pub(super) fn below(&mut self, n: usize) -> usize {
++        (self.next_u64() % n as u64) as usize
++    }
++
+     /// One standard normal sample, Box–Muller.
+     pub(super) fn gaussian(&mut self) -> f32 {
+         let (u1, u2) = (self.uniform(), self.uniform());
+diff --git a/crates/funput-cli/src/dev/typos/report/faults.rs b/crates/funput-cli/src/dev/typos/report/faults.rs
+new file mode 100644
+index 0000000..cea9ef6
+--- /dev/null
++++ b/crates/funput-cli/src/dev/typos/report/faults.rs
+@@ -0,0 +1,93 @@
++//! The tally split by what went wrong with the word.
++//!
++//! The headline numbers answer "how much does correction help?"; this table
++//! answers "help with *what*?". A touch slip is one row; each kind of injected
++//! fault is another, so a change to the engine shows exactly which mistakes it
++//! learned to repair — and which it started to break.
++
++use super::Outcome;
++use crate::dev::typos::Fault;
++
++/// What correction did with the words of one row.
++#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
++pub(in crate::dev::typos) struct Cell {
++    /// Put back to the word that was meant.
++    pub(in crate::dev::typos) repaired: usize,
++    /// Replaced with some other word.
++    pub(in crate::dev::typos) wrong: usize,
++    /// Left as it came out: no candidate, vetoed, within Δ, as typed, refused, or
++    /// another real syllable.
++    pub(in crate::dev::typos) untouched: usize,
++}
++
++impl Cell {
++    pub(super) fn add(&mut self, outcome: Outcome) {
++        match outcome {
++            Outcome::Fixed => self.repaired += 1,
++            Outcome::Wrong => self.wrong += 1,
++            Outcome::Missed(_) | Outcome::Homophone => self.untouched += 1,
++            // Nothing was wrong with the word, so there is nothing to repair.
++            Outcome::Typed | Outcome::Rewritten => {}
++        }
++    }
++
++    pub(super) fn merge(&mut self, other: Cell) {
++        self.repaired += other.repaired;
++        self.wrong += other.wrong;
++        self.untouched += other.untouched;
++    }
++
++    pub(in crate::dev::typos) fn n(&self) -> usize {
++        self.repaired + self.wrong + self.untouched
++    }
++}
++
++/// The row a word lands in: a touch slip alone first, then the faults in order.
++pub(super) fn index(fault: Option<Fault>) -> usize {
++    fault.map_or(0, |fault| fault as usize + 1)
++}
++
++/// What each row is called, in [`index`] order.
++pub(super) fn label(row: usize) -> &'static str {
++    match row.checked_sub(1) {
++        None => "touch slip only",
++        Some(fault) => Fault::ALL[fault].name(),
++    }
++}
++
++/// The human table: one row per kind, with how many words there were and what
++/// became of them, repaired and wrong as a share of the row.
++pub(super) fn print_table(by_fault: &[Cell; 5]) {
++    println!("\n  By fault kind        n  repaired         wrong    untouched");
++    for (row, cell) in by_fault.iter().enumerate() {
++        println!(
++            "    {:<16}{:>7}  {:>7} ({:>5.1}%)  {:>5} ({:>5.1}%)  {:>7}",
++            label(row),
++            cell.n(),
++            cell.repaired,
++            super::print::pct(cell.repaired, cell.n()),
++            cell.wrong,
++            super::print::pct(cell.wrong, cell.n()),
++            cell.untouched
++        );
++    }
++}
++
++/// The same table as one JSON object, keyed by row label.
++pub(super) fn json(by_fault: &[Cell; 5]) -> String {
++    let rows: Vec<String> = by_fault
++        .iter()
++        .enumerate()
++        .map(|(row, cell)| {
++            format!(
++                "\"{}\": {{\"n\": {}, \"repaired\": {}, \"wrong\": {}, \"untouched\": {}}}",
++                label(row),
++                cell.n(),
++                cell.repaired,
++                cell.wrong,
++                cell.untouched
++            )
++        })
++        .collect();
++    format!("{{{}}}", rows.join(", "))
++}
+diff --git a/crates/funput-cli/src/dev/typos/report/json.rs b/crates/funput-cli/src/dev/typos/report/json.rs
+new file mode 100644
+index 0000000..e7a3cd7
+--- /dev/null
++++ b/crates/funput-cli/src/dev/typos/report/json.rs
+@@ -0,0 +1,46 @@
++//! The machine-readable rendering of a [`Tally`].
++
++use std::path::Path;
++
++use super::{Tally, faults, print::pct};
++use crate::dev::typos::Options;
++
++pub(in crate::dev::typos) fn print_json(
++    corpus: &Path,
++    syllables: &[String],
++    tally: &Tally,
++    options: &Options,
++) {
++    println!("{{");
++    println!("  \"corpus\": \"{}\",", corpus.display());
++    println!("  \"syllables\": {},", syllables.len());
++    println!("  \"noise\": {:.2},", options.noise);
++    println!("  \"seed\": {},", options.seed);
++    println!("  \"seeds\": {},", options.seeds.max(1));
++    println!(
++        "  \"faults\": {{\"rate\": {:.2}, \"only\": {}}},",
++        options.faults.overall,
++        options
++            .faults
++            .only
++            .map_or("null".to_owned(), |fault| format!("\"{}\"", fault.name()))
++    );
++    println!("  \"typed\": {},", tally.typed);
++    println!("  \"slips\": {},", tally.slips());
++    println!("  \"fixed\": {},", tally.fixed);
++    println!("  \"wrong\": {},", tally.wrong);
++    println!("  \"missed\": {},", tally.missed());
++    println!("  \"missed_by_reason\": {:?},", tally.missed);
++    println!("  \"rewritten\": {},", tally.rewritten);
++    println!("  \"another_word\": {},", tally.homophone);
++    println!("  \"by_fault\": {},", faults::json(&tally.by_fault));
++    println!(
++        "  \"fixed_pct_of_slips\": {:.2},",
++        pct(tally.fixed, tally.slips())
++    );
++    println!(
++        "  \"wrong_pct_of_corrections\": {:.2}",
++        pct(tally.wrong, tally.corrections())
++    );
++    println!("}}");
++}
+diff --git a/crates/funput-cli/src/dev/typos/report/mod.rs b/crates/funput-cli/src/dev/typos/report/mod.rs
+index da87d51..f317346 100644
+--- a/crates/funput-cli/src/dev/typos/report/mod.rs
++++ b/crates/funput-cli/src/dev/typos/report/mod.rs
+@@ -3,9 +3,14 @@
+ //! The one number that decides the feature is `wrong`: a correction that rewrites a
+ //! word into something the user never typed is worse than leaving a broken one alone.
+ 
++mod faults;
++mod json;
+ mod print;
+ 
+-pub(in crate::dev::typos) use print::{print_human, print_json};
++use super::inject::Fault;
++pub(in crate::dev::typos) use faults::Cell;
++pub(in crate::dev::typos) use json::print_json;
++pub(in crate::dev::typos) use print::print_human;
+ 
+ /// What became of one word.
+ #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+@@ -51,11 +56,14 @@ pub(super) struct Tally {
+     pub(super) missed: [usize; 5],
+     pub(super) homophone: usize,
+     pub(super) rewritten: usize,
++    /// The same outcomes again, split by what went wrong with the word: index 0 is
++    /// a touch slip with no injected fault, then one row per [`Fault`] in order.
++    pub(super) by_fault: [Cell; 5],
+     pub(super) samples: Vec<(String, String, Outcome)>,
+ }
+ 
+ impl Tally {
+-    pub(super) fn add(&mut self, outcome: Outcome) {
++    pub(super) fn add(&mut self, outcome: Outcome, fault: Option<Fault>) {
+         match outcome {
+             Outcome::Typed => self.typed += 1,
+             Outcome::Fixed => self.fixed += 1,
+@@ -64,9 +72,27 @@ impl Tally {
+             Outcome::Homophone => self.homophone += 1,
+             Outcome::Rewritten => self.rewritten += 1,
+         }
++        self.by_fault[faults::index(fault)].add(outcome);
+     }
+ 
+-    /// Words where a key actually missed — everything the feature could act on.
++    /// Fold another run's counts into this one — the per-seed tallies of one run.
++    pub(super) fn merge(&mut self, other: Tally) {
++        self.typed += other.typed;
++        self.fixed += other.fixed;
++        self.wrong += other.wrong;
++        self.homophone += other.homophone;
++        self.rewritten += other.rewritten;
++        for (mine, theirs) in self.missed.iter_mut().zip(other.missed) {
++            *mine += theirs;
++        }
++        for (mine, theirs) in self.by_fault.iter_mut().zip(other.by_fault) {
++            mine.merge(theirs);
++        }
++        self.samples.extend(other.samples);
++    }
++
++    /// Words that were not typed as meant — a key missed, or a fault was injected —
++    /// which is everything the feature could act on.
+     pub(super) fn slips(&self) -> usize {
+         self.fixed + self.wrong + self.missed() + self.homophone
+     }
+diff --git a/crates/funput-cli/src/dev/typos/report/print.rs b/crates/funput-cli/src/dev/typos/report/print.rs
+index 8c913c2..7017a13 100644
+--- a/crates/funput-cli/src/dev/typos/report/print.rs
++++ b/crates/funput-cli/src/dev/typos/report/print.rs
+@@ -1,8 +1,8 @@
+-//! The human and JSON renderings of a [`Tally`].
++//! The human rendering of a [`Tally`].
+ 
+ use std::path::Path;
+ 
+-use super::{Outcome, Tally};
++use super::{Outcome, Tally, faults};
+ use crate::dev::typos::Options;
+ 
+ pub(in crate::dev::typos) fn print_human(
+@@ -12,17 +12,29 @@ pub(in crate::dev::typos) fn print_human(
+     options: &Options,
+ ) {
+     println!(
+-        "Funput typo correction — {} syllables, finger noise {:.2} pitches, seed {} (corpus: {})",
++        "Funput typo correction — {} syllables, finger noise {:.2} pitches, {} (corpus: {})",
+         syllables.len(),
+         options.noise,
+-        options.seed,
++        seeds(options),
+         corpus.display()
+     );
++    if options.faults.overall > 0.0 {
++        println!(
++            "  one typing fault in {:.0}% of words{}",
++            options.faults.overall * 100.0,
++            options
++                .faults
++                .only
++                .map_or(String::new(), |fault| format!(", always {}", fault.name()))
++        );
++    }
++    // Every seed types the whole corpus once more.
++    let words = syllables.len() * options.seeds.max(1) as usize;
+     println!("  typed clean   {:>7}", tally.typed);
+     println!(
+         "  slips         {:>7}  ({:.1}% of words)",
+         tally.slips(),
+-        pct(tally.slips(), syllables.len())
++        pct(tally.slips(), words)
+     );
+     println!(
+         "    fixed       {:>7}  ({:.1}% of slips)",
+@@ -52,6 +64,7 @@ pub(in crate::dev::typos) fn print_human(
+         "  rewritten     {:>7}  (typed right, changed anyway)",
+         tally.rewritten
+     );
++    faults::print_table(&tally.by_fault);
+     if !tally.samples.is_empty() {
+         println!("\nSamples: syllable → keys → outcome");
+         for (syllable, keys, outcome) in &tally.samples {
+@@ -60,36 +73,6 @@ pub(in crate::dev::typos) fn print_human(
+     }
+ }
+ 
+-pub(in crate::dev::typos) fn print_json(
+-    corpus: &Path,
+-    syllables: &[String],
+-    tally: &Tally,
+-    options: &Options,
+-) {
+-    println!("{{");
+-    println!("  \"corpus\": \"{}\",", corpus.display());
+-    println!("  \"syllables\": {},", syllables.len());
+-    println!("  \"noise\": {:.2},", options.noise);
+-    println!("  \"seed\": {},", options.seed);
+-    println!("  \"typed\": {},", tally.typed);
+-    println!("  \"slips\": {},", tally.slips());
+-    println!("  \"fixed\": {},", tally.fixed);
+-    println!("  \"wrong\": {},", tally.wrong);
+-    println!("  \"missed\": {},", tally.missed());
+-    println!("  \"missed_by_reason\": {:?},", tally.missed);
+-    println!("  \"rewritten\": {},", tally.rewritten);
+-    println!("  \"another_word\": {},", tally.homophone);
+-    println!(
+-        "  \"fixed_pct_of_slips\": {:.2},",
+-        pct(tally.fixed, tally.slips())
+-    );
+-    println!(
+-        "  \"wrong_pct_of_corrections\": {:.2}",
+-        pct(tally.wrong, tally.corrections())
+-    );
+-    println!("}}");
+-}
+-
+ fn label(outcome: Outcome) -> &'static str {
+     match outcome {
+         Outcome::Typed => "typed clean",
+@@ -101,7 +84,14 @@ fn label(outcome: Outcome) -> &'static str {
+     }
+ }
+ 
+-fn pct(part: usize, whole: usize) -> f64 {
++fn seeds(options: &Options) -> String {
++    match options.seeds {
++        0 | 1 => format!("seed {}", options.seed),
++        n => format!("seeds {}..{}", options.seed, options.seed + n - 1),
++    }
++}
++
++pub(super) fn pct(part: usize, whole: usize) -> f64 {
+     if whole == 0 {
+         return 0.0;
+     }
+diff --git a/crates/funput-cli/src/dev/typos/tests.rs b/crates/funput-cli/src/dev/typos/tests.rs
+index fade377..5fd53b6 100644
+--- a/crates/funput-cli/src/dev/typos/tests.rs
++++ b/crates/funput-cli/src/dev/typos/tests.rs
+@@ -4,6 +4,7 @@ use std::path::PathBuf;
+ 
+ use funput_core::InputMethod;
+ 
++use super::report::Cell;
+ use super::*;
+ 
+ fn sample_path() -> PathBuf {
+@@ -18,6 +19,11 @@ fn options(noise: f32, prior: Prior) -> Options {
+         known_only: false,
+         max_edits: 2,
+         seed: 1,
++        seeds: 1,
++        faults: Rates {
++            overall: 0.0,
++            only: None,
++        },
+         limit: None,
+         show: 0,
+         json: false,
+@@ -270,3 +276,249 @@ fn known_only_under_the_shipped_prior_reads_the_list() {
+     assert!(store.knows("ko"), "the keep list is still the veto");
+     assert!(!store.knows("là"), "the list is a prior, not the veto");
+ }
++
++/// The faults a fast typist makes, and the harness's bookkeeping of them.
++mod faults {
++    use super::*;
++    use crate::dev::typos::inject::{Fault, Rates, inject, modifier_keys};
++    use crate::dev::typos::noise::Rng;
++
++    fn always(only: Fault) -> Rates {
++        Rates {
++            overall: 1.0,
++            only: Some(only),
++        }
++    }
++
++    /// Every word of the sample corpus as keys, in both methods.
++    fn corpus_keys() -> Vec<(InputMethod, String)> {
++        let syllables = load_syllables(&sample_path()).expect("load sample corpus");
++        [InputMethod::Telex, InputMethod::Vni]
++            .into_iter()
++            .flat_map(|method| {
++                syllables
++                    .iter()
++                    .map(move |syllable| (method, encode::encode(syllable, method)))
++            })
++            .collect()
++    }
++
++    /// Each word faulted with `fault` under a handful of seeds: the original, the
++    /// faulty keys, and the method.
++    fn faulted(fault: Fault) -> Vec<(InputMethod, Vec<char>, Vec<char>)> {
++        let mut out = Vec::new();
++        for seed in 1..=5 {
++            let mut rng = Rng::new(seed).derived(0xFA17);
++            for (method, keys) in corpus_keys() {
++                let (faulty, got) = inject(&keys, method, &always(fault), &mut rng);
++                if got.is_some() {
++                    out.push((method, keys.chars().collect(), faulty.chars().collect()));
++                } else {
++                    assert_eq!(faulty, keys, "a fault that did not happen changes nothing");
++                }
++            }
++        }
++        assert!(out.len() > 200, "the corpus must actually take faults");
++        out
++    }
++
++    /// Where `longer` first differs from `shorter`, or the end — the one index
++    /// whose removal is expected to give `shorter` back.
++    fn inserted_at(shorter: &[char], longer: &[char]) -> usize {
++        (0..shorter.len())
++            .find(|&i| shorter[i] != longer[i])
++            .unwrap_or(shorter.len())
++    }
++
++    #[test]
++    fn injection_is_deterministic_per_seed() {
++        let rates = Rates {
++            overall: 0.5,
++            only: None,
++        };
++        let run = |seed: u64| -> Vec<(String, Option<Fault>)> {
++            let mut rng = Rng::new(seed).derived(0xFA17);
++            corpus_keys()
++                .iter()
++                .map(|(method, keys)| inject(keys, *method, &rates, &mut rng))
++                .collect()
++        };
++        assert_eq!(run(7), run(7));
++        assert_ne!(run(7), run(8), "another seed faults other words");
++        let faulted = run(7).iter().filter(|(_, fault)| fault.is_some()).count();
++        let total = corpus_keys().len();
++        assert!(
++            (total / 3..=total * 2 / 3).contains(&faulted),
++            "{faulted} of {total} words faulted at rate 0.5"
++        );
++    }
++
++    #[test]
++    fn no_rate_means_no_fault() {
++        let mut rng = Rng::new(1).derived(0xFA17);
++        let rates = Rates {
++            overall: 0.0,
++            only: None,
++        };
++        for (method, keys) in corpus_keys() {
++            assert_eq!(
++                inject(&keys, method, &rates, &mut rng),
++                (keys.clone(), None)
++            );
++        }
++    }
++
++    #[test]
++    fn a_duplicate_presses_one_key_twice() {
++        for (_, keys, faulty) in faulted(Fault::Duplicate) {
++            assert_eq!(faulty.len(), keys.len() + 1, "{keys:?} → {faulty:?}");
++            let at = inserted_at(&keys, &faulty);
++            let mut back = faulty.clone();
++            let extra = back.remove(at);
++            assert_eq!(back, keys, "{keys:?} → {faulty:?}");
++            let twin = at.checked_sub(1).map(|i| faulty[i]) == Some(extra)
++                || faulty.get(at + 1) == Some(&extra);
++            assert!(
++                twin,
++                "{keys:?} → {faulty:?}: the extra key must repeat a neighbour"
++            );
++        }
++    }
++
++    #[test]
++    fn a_drop_loses_exactly_one_key() {
++        for (_, keys, faulty) in faulted(Fault::Drop) {
++            assert!(keys.len() >= 2, "a one-key word cannot lose its key");
++            assert_eq!(faulty.len(), keys.len() - 1, "{keys:?} → {faulty:?}");
++            let at = inserted_at(&faulty, &keys);
++            let mut back = keys.clone();
++            back.remove(at);
++            assert_eq!(back, faulty, "{keys:?} → {faulty:?}");
++        }
++    }
++
++    #[test]
++    fn a_transpose_swaps_two_neighbouring_keys() {
++        for (_, keys, faulty) in faulted(Fault::Transpose) {
++            assert_eq!(faulty.len(), keys.len(), "{keys:?} → {faulty:?}");
++            let differ: Vec<usize> = (0..keys.len()).filter(|&i| keys[i] != faulty[i]).collect();
++            assert_eq!(differ.len(), 2, "{keys:?} → {faulty:?}");
++            let (i, j) = (differ[0], differ[1]);
++            assert_eq!(j, i + 1, "{keys:?} → {faulty:?}: not neighbours");
++            assert_eq!((faulty[i], faulty[j]), (keys[j], keys[i]));
++        }
++    }
++
++    #[test]
++    fn an_extra_modifier_is_one_of_the_methods_own() {
++        for (method, keys, faulty) in faulted(Fault::ExtraModifier) {
++            assert_eq!(faulty.len(), keys.len() + 1, "{keys:?} → {faulty:?}");
++            let at = inserted_at(&keys, &faulty);
++            let mut back = faulty.clone();
++            let extra = back.remove(at);
++            assert_eq!(back, keys, "{keys:?} → {faulty:?}");
++            assert!(at >= 1, "{keys:?} → {faulty:?}: never before the first key");
++            assert!(
++                modifier_keys(method).contains(&extra),
++                "{keys:?} → {faulty:?}: {extra:?} is no {method:?} modifier"
++            );
++        }
++    }
++
++    #[test]
++    fn modifier_keys_are_read_off_key_role() {
++        assert_eq!(
++            modifier_keys(InputMethod::Telex),
++            vec!['f', 'j', 'r', 's', 'w', 'x']
++        );
++        assert_eq!(
++            modifier_keys(InputMethod::Vni),
++            ('1'..='8').collect::<Vec<_>>()
++        );
++    }
++
++    /// The numbers in the docs were measured before faults existed, from `--seed`
++    /// alone. A fault draws from a stream of its own, so with faults off a seed
++    /// types the very same touches it always did — pinned here, so a future draw
++    /// slipped into the touch stream shows up as a failure and not as a mystery
++    /// shift in the next calibration.
++    #[test]
++    fn old_seeds_reproduce_the_touch_stream() {
++        let (_, tally) = run(0.25);
++        assert_eq!(
++            (
++                tally.typed,
++                tally.fixed,
++                tally.wrong,
++                tally.missed,
++                tally.homophone
++            ),
++            (98, 22, 0, [8, 0, 2, 0, 0], 7)
++        );
++        let (_, tally) = run_with(0.3, Prior::Uniform);
++        assert_eq!(
++            (
++                tally.typed,
++                tally.fixed,
++                tally.wrong,
++                tally.missed,
++                tally.homophone
++            ),
++            (65, 30, 0, [12, 0, 13, 6, 0], 11)
++        );
++    }
++
++    fn with_faults(seed: u64, seeds: u64, rates: Rates) -> Tally {
++        let syllables: Vec<String> = load_syllables(&sample_path())
++            .expect("load sample corpus")
++            .into_iter()
++            .collect();
++        measure(
++            &syllables,
++            &Options {
++                seed,
++                seeds,
++                faults: rates,
++                ..options(0.25, Prior::Shipped)
++            },
++        )
++    }
++
++    fn counts(tally: &Tally) -> (usize, usize, usize, [usize; 5], usize, usize, [Cell; 5]) {
++        (
++            tally.typed,
++            tally.fixed,
++            tally.wrong,
++            tally.missed,
++            tally.homophone,
++            tally.rewritten,
++            tally.by_fault,
++        )
++    }
++
++    #[test]
++    fn several_seeds_are_the_sum_of_the_single_runs() {
++        let rates = Rates {
++            overall: 0.3,
++            only: None,
++        };
++        let mut summed = Tally::default();
++        for seed in 1..=3 {
++            summed.merge(with_faults(seed, 1, rates));
++        }
++        assert_eq!(counts(&with_faults(1, 3, rates)), counts(&summed));
++        assert!(summed.slips() > 100, "three seeds must exercise slips");
++    }
++
++    /// A faulted word is a word not typed as meant, whatever the finger did, and
++    /// lands in its own row of the table — never in the touch-slip one.
++    #[test]
++    fn every_fault_is_counted_in_its_own_row() {
++        let tally = with_faults(1, 1, always(Fault::Duplicate));
++        assert_eq!(tally.typed, 0, "every word took a fault");
++        assert_eq!(tally.by_fault[0].n(), 0);
++        assert_eq!(tally.by_fault[1].n(), tally.slips());
++        let rows: usize = tally.by_fault.iter().map(Cell::n).sum();
++        assert_eq!(rows, tally.slips());
++    }
++}
+diff --git a/crates/funput-core/src/input_method/mod.rs b/crates/funput-core/src/input_method/mod.rs
+index 9c71256..b853fb2 100644
+--- a/crates/funput-core/src/input_method/mod.rs
++++ b/crates/funput-core/src/input_method/mod.rs
+@@ -8,9 +8,12 @@
+ //! Classifiers take the current syllable buffer because Telex digraphs (`aa`,
+ //! `dd`, `w` after a vowel) depend on context; VNI ignores the buffer.
+ 
++mod role;
+ pub mod telex;
+ pub mod vni;
+ 
++pub use role::{KeyRole, key_role};
++
+ use crate::unicode::marks::Tone;
+ use crate::unicode::shapes::VowelShape;
+ 
+diff --git a/crates/funput-core/src/input_method/role.rs b/crates/funput-core/src/input_method/role.rs
+new file mode 100644
+index 0000000..619486e
+--- /dev/null
++++ b/crates/funput-core/src/input_method/role.rs
+@@ -0,0 +1,135 @@
++//! The role a key plays in a method, read off the key alone.
++//!
++//! [`key_role`] answers "is this key a letter or a modifier?" without looking at
++//! the syllable buffer, which is the question a *typo* model asks: a modifier
++//! that lands where none belongs (`chowii`, `cho7ii`) is a cheap, likely slip,
++//! and the model has to know which keys those are for each method without
++//! carrying its own copy of the tables.
++//!
++//! Context-free on purpose. The context-sensitive Telex keys — `a`, `e`, `o`
++//! and `d`, which become a circumflex or a stroke only when doubled — are
++//! [`KeyRole::Letter`]: a caller that cares about the pair looks at the pair.
++//! The answer is therefore not what [`crate::apply`] will do with the key; it is
++//! what the key *could* mean, and it never changes how the pipeline composes.
++
++use crate::input_method::{telex, vni};
++use crate::options::InputMethod;
++
++/// What a key can mean in a method, independent of what precedes it.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
++pub enum KeyRole {
++    /// An ordinary letter, including the Telex vowels that only shape when doubled.
++    Letter,
++    /// A tone mark (Telex `s f r x j`, VNI `1`–`5`).
++    Tone,
++    /// A vowel shape (Telex `w`, Advanced `[` `]`, VNI `6`–`8`).
++    Shape,
++    /// The `đ` stroke, where a method has a dedicated key for it (VNI `9`).
++    Stroke,
++    /// Remove the tone mark (Telex `z`, VNI `0`).
++    Remove,
++    /// Anything else: digits in Telex, punctuation, space.
++    Other,
++}
++
++/// The role `key` plays in `method`, case-insensitively and with no buffer in
++/// sight. See the module doc for what "context-free" leaves out.
++pub fn key_role(method: InputMethod, key: char) -> KeyRole {
++    match method {
++        InputMethod::Vni => vni_role(key),
++        InputMethod::Telex => telex_role(key),
++        InputMethod::TelexAdvanced => match key {
++            '[' | ']' => KeyRole::Shape,
++            _ => telex_role(key),
++        },
++    }
++}
++
++fn vni_role(key: char) -> KeyRole {
++    match key {
++        '9' => KeyRole::Stroke,
++        '0' => KeyRole::Remove,
++        _ if vni::tone_from_digit(key).is_some() => KeyRole::Tone,
++        _ if vni::shape_from_digit(key).is_some() => KeyRole::Shape,
++        _ if key.is_ascii_alphabetic() => KeyRole::Letter,
++        _ => KeyRole::Other,
++    }
++}
++
++fn telex_role(key: char) -> KeyRole {
++    match key.to_ascii_lowercase() {
++        'w' => KeyRole::Shape,
++        'z' => KeyRole::Remove,
++        _ if telex::tone_from_key(key).is_some() => KeyRole::Tone,
++        _ if key.is_ascii_alphabetic() => KeyRole::Letter,
++        _ => KeyRole::Other,
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use InputMethod::{Telex, TelexAdvanced, Vni};
++    use KeyRole::*;
++
++    #[test]
++    fn telex_modifiers_by_role() {
++        for key in ['s', 'f', 'r', 'x', 'j'] {
++            assert_eq!(key_role(Telex, key), Tone, "{key}");
++        }
++        assert_eq!(key_role(Telex, 'w'), Shape);
++        assert_eq!(key_role(Telex, 'z'), Remove);
++    }
++
++    /// The doubled vowels and `dd` need a buffer to mean anything; alone they are
++    /// letters, and the caller that cares about the pair looks at the pair.
++    #[test]
++    fn telex_context_keys_are_letters() {
++        for key in ['a', 'e', 'o', 'd'] {
++            assert_eq!(key_role(Telex, key), Letter, "{key}");
++            assert_eq!(key_role(TelexAdvanced, key), Letter, "{key}");
++        }
++        assert_eq!(key_role(Telex, 'n'), Letter);
++    }
++
++    #[test]
++    fn brackets_shape_only_in_advanced_telex() {
++        assert_eq!(key_role(TelexAdvanced, '['), Shape);
++        assert_eq!(key_role(TelexAdvanced, ']'), Shape);
++        assert_eq!(key_role(Telex, '['), Other);
++        assert_eq!(key_role(Telex, ']'), Other);
++        assert_eq!(key_role(Vni, '['), Other);
++    }
++
++    #[test]
++    fn vni_digits_by_role() {
++        for key in ['1', '2', '3', '4', '5'] {
++            assert_eq!(key_role(Vni, key), Tone, "{key}");
++        }
++        for key in ['6', '7', '8'] {
++            assert_eq!(key_role(Vni, key), Shape, "{key}");
++        }
++        assert_eq!(key_role(Vni, '9'), Stroke);
++        assert_eq!(key_role(Vni, '0'), Remove);
++        assert_eq!(key_role(Vni, 's'), Letter, "VNI letters never modify");
++        assert_eq!(key_role(Telex, '1'), Other, "Telex digits never modify");
++    }
++
++    #[test]
++    fn case_does_not_matter() {
++        assert_eq!(key_role(Telex, 'S'), Tone);
++        assert_eq!(key_role(Telex, 'W'), Shape);
++        assert_eq!(key_role(Telex, 'Z'), Remove);
++        assert_eq!(key_role(Telex, 'A'), Letter);
++        assert_eq!(key_role(Vni, 'A'), Letter);
++    }
++
++    #[test]
++    fn punctuation_and_space_are_other() {
++        for method in [Telex, TelexAdvanced, Vni] {
++            for key in [' ', '.', ',', '-', '\'', 'đ'] {
++                assert_eq!(key_role(method, key), Other, "{method:?} {key:?}");
++            }
++        }
++    }
++}
+diff --git a/crates/funput-core/src/lib.rs b/crates/funput-core/src/lib.rs
+index 9af5bf4..8556f01 100644
+--- a/crates/funput-core/src/lib.rs
++++ b/crates/funput-core/src/lib.rs
+@@ -28,6 +28,10 @@
+ //! re-export nothing here, so the engine's view of this crate is the same with
+ //! either feature on or off.
+ //!
++//! [`key_role`] / [`KeyRole`] are likewise additive and read-only: the role a key
++//! plays in a method, read off the key alone, for callers that model typing
++//! errors. It consults the same tables as [`apply`] and has no effect on it.
++//!
+ //! [`sentence`] alone is not feature-gated. Where a sentence begins is asked by the
+ //! keyboards, which link this crate without [`textcase`], and keeping one copy of
+ //! that answer is the whole point of it being here — see its module doc.
+@@ -52,6 +56,7 @@ pub mod textcase;
+ mod unicode;
+ mod validation;
+ 
++pub use input_method::{KeyRole, key_role};
+ pub use options::{ComposeOptions, InputMethod, ToneStyle};
+ 
+ /// Result kind for a single keystroke transform.
+diff --git a/crates/funput-engine/src/correction/score/choose.rs b/crates/funput-engine/src/correction/score/choose.rs
+index 19a7b53..02538a2 100644
+--- a/crates/funput-engine/src/correction/score/choose.rs
++++ b/crates/funput-engine/src/correction/score/choose.rs
+@@ -65,6 +65,9 @@ impl CorrectionRanking {
+ 
+ /// Rank `candidates` with the platform's `uses` and `allowed` (both parallel, both
+ /// read as "0" and "permitted" past their ends) against the typed word's score.
++///
++/// A candidate's score is its prior minus its cost; the word as typed scores
++/// `as_typed`, with its own cost being zero by definition.
+ pub(crate) fn choose(
+     candidates: &[CorrectionCandidate],
+     uses: &[u32],
+@@ -76,7 +79,7 @@ pub(crate) fn choose(
+     // The strongest rival of `best`, refused candidates included.
+     let mut runner_up = f32::NEG_INFINITY;
+     for (i, candidate) in candidates.iter().enumerate() {
+-        let score = candidate.touch_score() + word_prior(uses.get(i).copied().unwrap_or(0));
++        let score = word_prior(uses.get(i).copied().unwrap_or(0)) - candidate.cost();
+         // A refused candidate cannot win, but it still competes for the margin.
+         // Measured: letting it drop out entirely is what makes an *incomplete*
+         // dictionary dangerous rather than merely unhelpful — the word the host does
+@@ -124,17 +127,12 @@ mod tests {
+     use super::*;
+     use crate::correction::score::{consider, to_milli};
+ 
+-    fn ranked(scores: &[f32]) -> Vec<CorrectionCandidate> {
+-        let mut candidates = vec![CorrectionCandidate::default(); scores.len()];
++    /// Candidates at the given costs, in nats, in slot order.
++    fn ranked(costs: &[f32]) -> Vec<CorrectionCandidate> {
++        let mut candidates = vec![CorrectionCandidate::default(); costs.len()];
+         let mut len = 0;
+-        for (i, &score) in scores.iter().enumerate() {
+-            consider(
+-                &mut candidates,
+-                &mut len,
+-                &i.to_string(),
+-                to_milli(score),
+-                1,
+-            );
++        for (i, &cost) in costs.iter().enumerate() {
++            consider(&mut candidates, &mut len, &i.to_string(), to_milli(cost), 1);
+         }
+         candidates
+     }
+@@ -149,11 +147,11 @@ mod tests {
+ 
+     #[test]
+     fn a_pair_inside_the_margin_is_ambiguous() {
+-        let candidates = ranked(&[-2.0, -2.5]);
++        let candidates = ranked(&[2.0, 2.5]);
+         let ranking = choose(&candidates, &[], &[], f32::NEG_INFINITY);
+         assert_eq!(ranking.verdict, CorrectionVerdict::Ambiguous);
+         assert_eq!((ranking.best, ranking.second), (Some(0), Some(1)));
+-        let candidates = ranked(&[-2.0, -3.5]);
++        let candidates = ranked(&[2.0, 3.5]);
+         let ranking = choose(&candidates, &[], &[], f32::NEG_INFINITY);
+         assert_eq!(ranking.verdict, CorrectionVerdict::Apply);
+         assert_eq!((ranking.best, ranking.second), (Some(0), Some(1)));
+@@ -161,7 +159,7 @@ mod tests {
+ 
+     #[test]
+     fn a_lone_candidate_still_has_to_beat_the_word_as_typed() {
+-        let candidates = ranked(&[-3.0]);
++        let candidates = ranked(&[3.0]);
+         assert_eq!(verdict(&candidates, &[], -2.0), CorrectionVerdict::AsTyped);
+         assert_eq!(verdict(&candidates, &[], -5.0), CorrectionVerdict::Apply);
+         assert_eq!(choose(&candidates, &[], &[], -5.0).second, None);
+@@ -169,7 +167,7 @@ mod tests {
+ 
+     #[test]
+     fn nothing_to_choose_when_every_candidate_is_refused() {
+-        let candidates = ranked(&[-1.0]);
++        let candidates = ranked(&[1.0]);
+         assert_eq!(
+             choose(&candidates, &[], &[false], f32::NEG_INFINITY),
+             CorrectionRanking::REFUSED
+@@ -182,9 +180,9 @@ mod tests {
+ 
+     #[test]
+     fn the_prior_can_reorder_what_the_touches_ranked() {
+-        // Touch scores put 0 first; a word the user types all the time swaps them,
+-        // and `second` follows the new order rather than the slot order.
+-        let candidates = ranked(&[-2.0, -2.5, -6.0]);
++        // Costs put 0 first; a word the user types all the time swaps them, and
++        // `second` follows the new order rather than the slot order.
++        let candidates = ranked(&[2.0, 2.5, 6.0]);
+         let ranking = choose(&candidates, &[0, 40, 0], &[], f32::NEG_INFINITY);
+         assert_eq!((ranking.best, ranking.second), (Some(1), Some(0)));
+         assert_eq!(ranking.verdict, CorrectionVerdict::Apply);
+@@ -192,7 +190,7 @@ mod tests {
+ 
+     #[test]
+     fn a_refused_candidate_never_becomes_second() {
+-        let candidates = ranked(&[-2.0, -2.5, -2.6]);
++        let candidates = ranked(&[2.0, 2.5, 2.6]);
+         let ranking = choose(&candidates, &[], &[true, false, true], f32::NEG_INFINITY);
+         assert_eq!((ranking.best, ranking.second), (Some(0), Some(2)));
+         assert_eq!(ranking.verdict, CorrectionVerdict::Ambiguous);
+diff --git a/docs/features/typo-correction.md b/docs/features/typo-correction.md
+index cd1a043..ddac01a 100644
+--- a/docs/features/typo-correction.md
++++ b/docs/features/typo-correction.md
+@@ -887,6 +887,55 @@ Xếp theo thứ tự giá trị trên mỗi đơn vị rủi ro:
+    VNI 0,25 vá 51,8%, sai 3,92%; mọi ô ngang hoặc tốt hơn prior đều về sửa sai, VNI 0,174 mất
+    1,9 điểm sửa đúng vì vài ca từ hiếm giờ rơi vào "vướng Δ" thay vì được áp dụng. Viet74K có
+    mục sai chính tả; số sửa sai gồm cả những ca engine đúng mà kho từ sai, không truy về 0.
++
++   **Đợt 4 (16/10/2026, nền): lỗi gõ nhanh, đo trước khi có engine sửa theo từ.** Tới đây bộ đo
++   chỉ mô phỏng một loại lỗi — ngón trượt sang *phím kề* — trong khi lỗi thật khi gõ nhanh là
++   **đúp phím** (`chowii`), **thiếu phím** (`chwi`), **đảo hai phím** (`chwoi`) và **dư phím dấu**
++   (`chowis`). `funput dev typos --faults <tỉ lệ>` (D1) tiêm **tối đa một** lỗi như vậy vào chuỗi
++   phím chuẩn của một phần từ, *trước* khi ngón trượt; `--fault <loại>` ép mọi lỗi về một loại,
++   `--seeds n` chạy n seed liên tiếp và cộng dồn. Bảng `By fault kind` tách mọi kết quả theo
++   chuyện gì đã xảy ra với từ: hàng "trượt chạm" là từ chỉ trượt phím kề, bốn hàng còn lại là bốn
++   loại lỗi (từ vừa có lỗi vừa trượt tính vào hàng lỗi). Phím dấu dư lấy từ `key_role` của
++   `funput-core` (C0), không viết tay. Lỗi rút từ một luồng ngẫu nhiên riêng, nên `--seed` cũ vẫn
++   gõ đúng những điểm chạm của Đợt 1–3 (test `old_seeds_reproduce_the_touch_stream` ghim số seed 1);
++   `--keep --faults 0`, 20 seed, ra lại đúng **5,8% / 4,4%** (142 / 2 469 Telex, 109 / 2 467 VNI).
++
++   Số nền **trước mọi thay đổi engine** — E2 phải chạy lại đúng các lệnh này. Viet74K, `--prior
++   shipped --faults 0.3 --seeds 8` (30% số từ nhận một lỗi, loại chọn đều; 8 955 × 8 lượt gõ). Mỗi
++   ô theo loại: số từ · sửa đúng · sửa sai, tính trên số từ của hàng đó:
++
++   | Kiểu gõ · nhiễu | Từ có lỗi | Sửa đúng | Sửa sai (trên số lần sửa) | Trượt chạm | Đúp phím | Thiếu phím | Đảo phím | Dư phím dấu |
++   |---|---|---|---|---|---|---|---|---|
++   | Telex 0,174 | 22 994 | 4,0% | 1 299 (**58,8%**) | 1 546 · 50,9% · 0,1% | 5 331 · 0,8% · 6,7% | 5 383 · 0,0% · 6,1% | 5 398 · 0,7% · 7,2% | 5 336 · 0,8% · 4,2% |
++   | Telex 0,25 | 37 375 | 18,9% | 2 398 (25,4%) | 15 927 · 41,1% · 1,8% | 5 331 · 1,6% · 8,5% | 5 383 · 0,2% · 13,4% | 5 398 · 4,7% · 8,8% | 5 336 · 2,9% · 8,9% |
++   | VNI 0,174 | 22 893 | 4,3% | 997 (**50,4%**) | 1 443 · 59,6% · 0,2% | 5 331 · 0,6% · 4,6% | 5 381 · 0,2% · 5,5% | 5 402 · 0,8% · 4,0% | 5 336 · 0,7% · 4,5% |
++   | VNI 0,25 | 36 386 | 22,6% | 1 957 (19,2%) | 14 936 · 51,9% · 2,2% | 5 331 · 0,5% · 5,5% | 5 381 · 0,5% · 11,1% | 5 402 · 5,1% · 5,1% | 5 336 · 2,7% · 8,7% |
++
++   Từng loại tách riêng (`--fault <loại> --faults 0.3 --seeds 8`, ~21 600 từ có lỗi mỗi ô): sửa đúng /
++   sửa sai / để nguyên:
++
++   | Loại lỗi | Telex 0,174 | Telex 0,25 | VNI 0,174 | VNI 0,25 |
++   |---|---|---|---|---|
++   | Đúp phím | 207 (1,0%) / 1 507 (7,0%) / 19 901 | 371 (1,7%) / 1 881 (8,7%) / 19 363 | 130 (0,6%) / 994 (4,6%) / 20 491 | 225 (1,0%) / 1 172 (5,4%) / 20 218 |
++   | Thiếu phím | 14 (0,1%) / 1 334 (6,2%) / 20 229 | 62 (0,3%) / 2 719 (12,6%) / 18 796 | 47 (0,2%) / 1 263 (5,9%) / 20 267 | 91 (0,4%) / 2 729 (12,6%) / 18 757 |
++   | Đảo phím | 125 (0,6%) / 1 556 (7,2%) / 19 893 | 1 075 (5,0%) / 1 954 (9,1%) / 18 545 | 136 (0,6%) / 792 (3,7%) / 20 649 | 1 016 (4,7%) / 993 (4,6%) / 19 568 |
++   | Dư phím dấu | 195 (0,9%) / 1 034 (4,8%) / 20 208 | 668 (3,1%) / 2 038 (9,5%) / 18 731 | 168 (0,8%) / 888 (4,1%) / 20 381 | 545 (2,5%) / 1 829 (8,5%) / 19 063 |
++
++   Ba điều đọc được:
++
++   - **Bốn loại lỗi gần như toàn "để nguyên"** (87–95%), đúng như dự đoán: engine v2 chỉ biết thay
++     phím kề, nên `chowii` không có đường nào về `chơi`. Phần sửa đúng 0–5% là những ca hai phép
++     thay phím kề tình cờ bù được lỗi — đảo hai phím cạnh nhau trên lưới (`io`, `er`) chính là hai
++     phép thay như thế, nên hàng "đảo" nhỉnh hơn ở 0,25 khi mỗi phím có nhiều phím kề hơn.
++   - **Nhưng không vô hại.** 4–13% từ có lỗi bị **sửa sai**: v2 thấy từ chết, thay một phím kề và
++     rơi vào một từ khác (`cây` → `acay` → từ khác). Ở nhiễu thật 0,174, lỗi gõ nhanh (21 400 từ)
++     nhiều hơn hẳn trượt chạm (1 500), nên trong lượt chạy trộn **hơn nửa số lần sửa là sửa sai**
++     (58,8% Telex, 50,4% VNI) dù hàng trượt chạm vẫn ở 0,1–0,2%. Thiếu phím tệ nhất (12,6% ở 0,25):
++     bỏ một phím thường để lại một chuỗi cách từ khác đúng một phím. Cổng E2 vì thế không chỉ là
++     "sửa đúng ≥ 60 / 60 / 40 / 25%" mà còn phải **kéo cột sửa sai của bốn hàng này xuống** — đưa
++     ứng viên lên thanh và để Space chỉ tự áp dụng khi hơn ứng viên kế ≥ Δ là chỗ để làm việc đó.
++   - **Hàng trượt chạm khớp Đợt 3** (50,9 / 41,1 / 59,6 / 51,9% so với 51,2 / 41,2 / 61,9 / 51,8%
++     ở 20 seed): bộ đo mới không đổi gì ở phần đã đo, chỉ thêm phần chưa đo.
+ 2. **Bất biến**: mọi âm tiết hợp lệ gõ đúng phím không bao giờ bị đổi (property test toàn tập).
+    ✅ `tests/correction_property.rs`, cùng với: không ứng viên nào trùng chữ đang hiển thị, ứng
+    viên luôn xếp giảm dần, sửa rồi Xoá trả lại đúng tài liệu cũ, và **từ chối thì ra đúng kết
+@@ -956,6 +1005,8 @@ lời từ chối được tôn trọng, không phải từ không có ứng vi
+ | C2 ✅ | `funput dev typos --prior shipped` dùng bảng bậc, đo lại `INVALID_COST` / Δ / trọng số bậc | Bảng số §12 đợt 3 |
+ | B1 ✅ | iOS: thanh gợi ý hiện chữ gốc + ứng viên, bấm để giữ / sửa / hoàn tác, chính sách ô nhập, điểm chạm lúc đặt ngón (#575) | Test đơn vị + `check-swift-loc.sh` |
+ | B2 ✅ | iOS: `FunputComposer` conform `CorrectionPreviewing` (preview / rank / refuse thật), `syllableWeight` thật, `suppressed`, UI test bốn ca trên thanh gợi ý | `FunputCorrectionPreviewTests` + `TypoCorrectionBarUITests` §12.6 |
++| C0 ✅ | `funput_core::key_role`: vai trò phím theo kiểu gõ, không nhìn buffer, chỉ đọc (#583) | Test inline, API frozen giữ nguyên |
++| D1 ✅ | `funput dev typos --faults / --fault / --seeds`: tiêm lỗi gõ nhanh, bảng theo loại lỗi, số nền Đợt 4 | `--faults 0` tái lập seed cũ, mỗi loại lỗi đúng một phép, `--seeds` = tổng các seed |
+ | 5 | Android: cùng lõi, batch edit | Instrumented test |
+ | 6 | Chỉnh `σ`, `λ`, `Δ` theo kho lỗi và phản hồi TestFlight | Số liệu §13 |
+ 
