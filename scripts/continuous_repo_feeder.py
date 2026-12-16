@@ -318,6 +318,14 @@ def _ge50_199_deep_orthogonal_queries(pushed_cutoff: str) -> list[tuple[str, str
         for st in ("200..499", "500..1999", "2000..350000", "100..199", "70..99", "50..69"):
             for lg in newly_unlocked_langs:
                 queries.append((f'language:"{lg}" stars:{st} size:100..350000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "desc", pg))
+    # Fine 2-star slices across 50..199* for high-density HTML (7,157 repos!) & Jupyter Notebook (1,971 repos!) & CSS/Dart so zero repos get truncated!
+    for lo in range(50, 200, 2):
+        hi = min(199, lo + 1)
+        for pg in (1, 2):
+            queries.append((f'language:"HTML" stars:{lo}..{hi} size:100..350000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "desc", pg))
+            if pg == 1:
+                for lg in ("Jupyter Notebook", "CSS", "SCSS", "Dart", "Julia", "R", "Nix", "Perl"):
+                    queries.append((f'language:"{lg}" stars:{lo}..{hi} size:100..350000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "desc", 1))
 
     # Wave E (BACKFALL LIGHT-RUST <=32MB, strictly ranked behind all fast languages in queue dispatcher so idle slots stay utilized):
     for s in range(50, 200):
