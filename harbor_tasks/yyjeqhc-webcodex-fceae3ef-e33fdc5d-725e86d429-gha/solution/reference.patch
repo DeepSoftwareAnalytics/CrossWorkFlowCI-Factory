@@ -1,0 +1,3654 @@
+diff --git a/crates/webcodex-store/src/lib.rs b/crates/webcodex-store/src/lib.rs
+index 4596aa5..c482118 100644
+--- a/crates/webcodex-store/src/lib.rs
++++ b/crates/webcodex-store/src/lib.rs
+@@ -113,8 +113,9 @@ pub use self::memory::{
+ };
+ pub use self::oauth::RotateResult;
+ pub use self::peer_collaboration::{
+-    NewPeerMessage, PeerAttentionBatch, PeerMessageRecord, PeerProjectionRollback,
+-    RecentProjectPeerRecord, MAX_PEER_DISCOVERY_LIMIT, MAX_PEER_MESSAGE_LIMIT,
++    NewPeerMessage, PeerAttentionBatch, PeerMessageDelivery, PeerMessageDeliveryOutcome,
++    PeerMessageRecord, PeerProjectionRollback, RecentProjectPeerRecord, MAX_PEER_DISCOVERY_LIMIT,
++    MAX_PEER_MESSAGE_LIMIT,
+ };
+ pub use self::project_reference::{ProjectReferenceRecord, ProjectReferenceStoreError};
+ pub use self::server_instance::ServerInstanceGuard;
+diff --git a/crates/webcodex-store/src/peer_collaboration.rs b/crates/webcodex-store/src/peer_collaboration.rs
+index df21faa..29ef12c 100644
+--- a/crates/webcodex-store/src/peer_collaboration.rs
++++ b/crates/webcodex-store/src/peer_collaboration.rs
+@@ -1,6 +1,7 @@
+ use crate::Database;
+ use rusqlite::{params, OptionalExtension};
+ use serde::Serialize;
++use sha2::{Digest, Sha256};
+ 
+ pub const MAX_PEER_MESSAGE_LIMIT: usize = 8;
+ pub const MAX_PEER_DISCOVERY_LIMIT: usize = 8;
+@@ -42,6 +43,21 @@ pub struct PeerMessageRecord {
+     pub first_ack_observed_at_ms: Option<i64>,
+ }
+ 
++#[derive(Debug, Clone)]
++pub struct PeerMessageDelivery {
++    pub delivery_key: String,
++}
++
++#[derive(Debug, Clone)]
++pub enum PeerMessageDeliveryOutcome {
++    Delivered {
++        message: PeerMessageRecord,
++        replayed: bool,
++        state_changed: bool,
++    },
++    DeliveryKeyConflict,
++}
++
+ #[derive(Debug, Clone, Default)]
+ pub struct PeerAttentionBatch {
+     pub messages: Vec<PeerMessageRecord>,
+@@ -108,9 +124,65 @@ impl Database {
+     }
+ 
+     pub fn post_peer_message(&self, input: NewPeerMessage) -> anyhow::Result<PeerMessageRecord> {
++        match self.post_peer_message_with_delivery(input, None)? {
++            PeerMessageDeliveryOutcome::Delivered { message, .. } => Ok(message),
++            PeerMessageDeliveryOutcome::DeliveryKeyConflict => {
++                unreachable!("legacy Peer message delivery has no replay key")
++            }
++        }
++    }
++
++    pub fn post_peer_message_with_delivery(
++        &self,
++        input: NewPeerMessage,
++        delivery: Option<PeerMessageDelivery>,
++    ) -> anyhow::Result<PeerMessageDeliveryOutcome> {
+         let tags_json = serde_json::to_string(&input.tags)?;
+         let mut conn = self.lock_connection(crate::StoreDomain::Communication);
+         let tx = conn.transaction()?;
++        let delivery_identity = delivery
++            .as_ref()
++            .map(|delivery| peer_delivery_identity(&input, delivery))
++            .transpose()?;
++        if let Some((delivery_key_hash, payload_hash)) = delivery_identity.as_ref() {
++            let existing = tx
++                .query_row(
++                    "SELECT message_id, sender_peer_id, recipient_peer_id,
++                            kind, priority, message, tags_json, requires_ack,
++                            created_at_ms, first_projected_at_ms, last_projected_at_ms,
++                            projection_count, first_ack_observed_at_ms,
++                            delivery_payload_hash
++                     FROM window_peer_messages
++                     WHERE principal_kind = ?1
++                       AND principal_id = ?2
++                       AND sender_window_key = ?3
++                       AND delivery_key_hash = ?4",
++                    params![
++                        input.principal_kind,
++                        input.principal_id,
++                        input.sender_window_key,
++                        delivery_key_hash,
++                    ],
++                    |row| {
++                        Ok((
++                            peer_message_from_row(row)?,
++                            row.get::<_, Option<String>>(13)?,
++                        ))
++                    },
++                )
++                .optional()?;
++            if let Some((message, existing_payload_hash)) = existing {
++                if existing_payload_hash.as_deref() != Some(payload_hash.as_str()) {
++                    return Ok(PeerMessageDeliveryOutcome::DeliveryKeyConflict);
++                }
++                tx.commit()?;
++                return Ok(PeerMessageDeliveryOutcome::Delivered {
++                    message,
++                    replayed: true,
++                    state_changed: false,
++                });
++            }
++        }
+         let message_id = loop {
+             let candidate = format!("wc_msg_{}", webcodex_core::compact::random_suffix::<12>());
+             let exists = tx
+@@ -133,10 +205,11 @@ impl Database {
+                 kind, priority, message, tags_json, requires_ack,
+                 created_at_ms, sender_session_id, sender_project,
+                 first_projected_at_ms, last_projected_at_ms,
+-                projection_count, first_ack_observed_at_ms
++                projection_count, first_ack_observed_at_ms,
++                delivery_key_hash, delivery_payload_hash
+              ) VALUES (
+                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+-                ?13, ?14, ?15, NULL, NULL, 0, NULL
++                ?13, ?14, ?15, NULL, NULL, 0, NULL, ?16, ?17
+              )",
+             params![
+                 message_id,
+@@ -154,6 +227,12 @@ impl Database {
+                 input.created_at_ms,
+                 input.sender_session_id,
+                 input.sender_project,
++                delivery_identity
++                    .as_ref()
++                    .map(|identity| identity.0.as_str()),
++                delivery_identity
++                    .as_ref()
++                    .map(|identity| identity.1.as_str()),
+             ],
+         )?;
+         tx.execute(
+@@ -187,7 +266,11 @@ impl Database {
+             first_ack_observed_at_ms: None,
+         };
+         tx.commit()?;
+-        Ok(record)
++        Ok(PeerMessageDeliveryOutcome::Delivered {
++            message: record,
++            replayed: false,
++            state_changed: true,
++        })
+     }
+ 
+     pub fn take_peer_attention(
+@@ -476,6 +559,44 @@ impl Database {
+     }
+ }
+ 
++fn peer_delivery_identity(
++    input: &NewPeerMessage,
++    delivery: &PeerMessageDelivery,
++) -> anyhow::Result<(String, String)> {
++    let delivery_key = delivery.delivery_key.trim();
++    anyhow::ensure!(
++        !delivery_key.is_empty() && delivery_key.chars().count() <= 128,
++        "delivery_key must contain 1..=128 characters"
++    );
++    let mut key = Sha256::new();
++    key.update(b"webcodex.peer-message-delivery-key.v1\0");
++    key.update(delivery_key.as_bytes());
++
++    fn hash_field(hasher: &mut Sha256, value: &[u8]) {
++        hasher.update((value.len() as u64).to_be_bytes());
++        hasher.update(value);
++    }
++    let mut payload = Sha256::new();
++    payload.update(b"webcodex.peer-message-delivery-payload.v1\0");
++    for field in [
++        input.recipient_peer_id.as_str(),
++        input.kind.as_str(),
++        input.priority.as_str(),
++        input.message.as_str(),
++    ] {
++        hash_field(&mut payload, field.as_bytes());
++    }
++    payload.update((input.tags.len() as u64).to_be_bytes());
++    for tag in &input.tags {
++        hash_field(&mut payload, tag.as_bytes());
++    }
++    payload.update([u8::from(input.requires_ack)]);
++    Ok((
++        format!("{:x}", key.finalize()),
++        format!("{:x}", payload.finalize()),
++    ))
++}
++
+ fn peer_message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PeerMessageRecord> {
+     let tags_json = row.get::<_, String>(6)?;
+     let tags = serde_json::from_str::<Vec<String>>(&tags_json).unwrap_or_default();
+@@ -495,3 +616,84 @@ fn peer_message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PeerMessag
+         first_ack_observed_at_ms: row.get(12)?,
+     })
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn peer_delivery_key_replays_conflicts_and_survives_restart() {
++        let temp = tempfile::tempdir().unwrap();
++        let path = temp.path().join("peer-delivery.db");
++        let input = |body: &str| NewPeerMessage {
++            principal_kind: "managed_user".to_string(),
++            principal_id: "alice".to_string(),
++            sender_window_key: "a".repeat(64),
++            recipient_window_key: "b".repeat(64),
++            sender_peer_id: format!("wc_peer_{}", "a".repeat(32)),
++            recipient_peer_id: format!("wc_peer_{}", "b".repeat(32)),
++            kind: "progress".to_string(),
++            priority: "normal".to_string(),
++            message: body.to_string(),
++            tags: vec!["parser".to_string()],
++            requires_ack: false,
++            sender_session_id: None,
++            sender_project: None,
++            created_at_ms: 10,
++        };
++        let delivery = || PeerMessageDelivery {
++            delivery_key: "stable-delivery".to_string(),
++        };
++        let db = Database::open(&path).unwrap();
++        let first = db
++            .post_peer_message_with_delivery(input("review complete"), Some(delivery()))
++            .unwrap();
++        let PeerMessageDeliveryOutcome::Delivered {
++            message: first,
++            replayed: false,
++            state_changed: true,
++        } = first
++        else {
++            panic!("first delivery must create one message")
++        };
++        let replay = db
++            .post_peer_message_with_delivery(input("review complete"), Some(delivery()))
++            .unwrap();
++        let PeerMessageDeliveryOutcome::Delivered {
++            message: replay,
++            replayed: true,
++            state_changed: false,
++        } = replay
++        else {
++            panic!("exact retry must replay")
++        };
++        assert_eq!(replay.message_id, first.message_id);
++        assert!(matches!(
++            db.post_peer_message_with_delivery(input("different"), Some(delivery()))
++                .unwrap(),
++            PeerMessageDeliveryOutcome::DeliveryKeyConflict
++        ));
++        drop(db);
++
++        let restored = Database::open(&path).unwrap();
++        let replay = restored
++            .post_peer_message_with_delivery(input("review complete"), Some(delivery()))
++            .unwrap();
++        let PeerMessageDeliveryOutcome::Delivered {
++            message: replay,
++            replayed: true,
++            state_changed: false,
++        } = replay
++        else {
++            panic!("restart retry must replay")
++        };
++        assert_eq!(replay.message_id, first.message_id);
++        let count: i64 = restored
++            .conn_for_tests()
++            .query_row("SELECT COUNT(*) FROM window_peer_messages", [], |row| {
++                row.get(0)
++            })
++            .unwrap();
++        assert_eq!(count, 1);
++    }
++}
+diff --git a/crates/webcodex-store/src/schema.rs b/crates/webcodex-store/src/schema.rs
+index 962585a..ac74478 100644
+--- a/crates/webcodex-store/src/schema.rs
++++ b/crates/webcodex-store/src/schema.rs
+@@ -517,7 +517,9 @@ impl Database {
+                 first_projected_at_ms INTEGER,
+                 last_projected_at_ms INTEGER,
+                 projection_count INTEGER NOT NULL DEFAULT 0,
+-                first_ack_observed_at_ms INTEGER
++                first_ack_observed_at_ms INTEGER,
++                delivery_key_hash TEXT,
++                delivery_payload_hash TEXT
+             );
+             CREATE INDEX IF NOT EXISTS idx_window_peer_messages_recipient
+                 ON window_peer_messages(
+@@ -554,6 +556,28 @@ impl Database {
+         }
+         tx.execute_batch(CHILD_SCHEMA)
+             .context("create ActionAudit Window correlation schema")?;
++        let mut peer_columns = table_columns(&tx, "window_peer_messages")?;
++        for (name, definition) in [
++            ("delivery_key_hash", "TEXT"),
++            ("delivery_payload_hash", "TEXT"),
++        ] {
++            if peer_columns.iter().any(|column| column == name) {
++                continue;
++            }
++            tx.execute_batch(&format!(
++                "ALTER TABLE window_peer_messages ADD COLUMN {name} {definition};"
++            ))
++            .with_context(|| format!("add Peer message replay column {name}"))?;
++            peer_columns.push(name.to_string());
++        }
++        tx.execute_batch(
++            "CREATE UNIQUE INDEX IF NOT EXISTS idx_window_peer_messages_delivery
++                 ON window_peer_messages(
++                    principal_kind, principal_id, sender_window_key, delivery_key_hash
++                 )
++                 WHERE delivery_key_hash IS NOT NULL;",
++        )
++        .context("create Peer message delivery replay index")?;
+         tx.commit()
+             .context("commit ActionAudit Window schema migration")?;
+         Ok(())
+diff --git a/crates/webcodex-tool-contracts/src/registry/output_schemas/sessions.rs b/crates/webcodex-tool-contracts/src/registry/output_schemas/sessions.rs
+index a65b4f3..f3e81a8 100644
+--- a/crates/webcodex-tool-contracts/src/registry/output_schemas/sessions.rs
++++ b/crates/webcodex-tool-contracts/src/registry/output_schemas/sessions.rs
+@@ -12,6 +12,40 @@ use super::common::{
+     session_mode_schema, task_outcome_schema, validation_delta_schema, wrapped_output_schema,
+ };
+ 
++fn external_observation_schema(description: &str) -> Value {
++    json!({
++        "type": "object",
++        "additionalProperties": false,
++        "description": description,
++        "properties": {
++            "adapter_id": {
++                "type": "string",
++                "pattern": "^[0-9a-f]{64}$",
++                "maxLength": 64
++            },
++            "event_id": {
++                "type": "string",
++                "pattern": "^[0-9a-f]{64}$",
++                "maxLength": 64
++            },
++            "tool": {
++                "type": "string",
++                "pattern": "^[A-Za-z0-9_.:-]{1,64}$",
++                "maxLength": 64
++            },
++            "exit_code": {
++                "anyOf": [{"type": "integer"}, {"type": "null"}]
++            },
++            "recorded_at": {"type": "integer"},
++            "status": {
++                "type": "string",
++                "enum": ["unknown", "reported_success", "reported_failure"]
++            }
++        },
++        "required": ["adapter_id", "event_id", "tool", "exit_code", "recorded_at", "status"]
++    })
++}
++
+ pub(super) fn output_schema_for_tool(name: &str) -> Option<Value> {
+     match name {
+         "record_external_observation" => Some(wrapped_output_schema(vec![
+@@ -19,13 +53,29 @@ pub(super) fn output_schema_for_tool(name: &str) -> Option<Value> {
+             ("project", schema_type("string", "Exact authorized Project.")),
+             ("provenance", schema_type("string", "Always external_report; not native execution evidence.")),
+             ("inserted", schema_type("boolean", "False for an identical retained replay.")),
+-            ("observation", open_object_schema("Bounded external claim; missing exit_code produces unknown.")),
++            ("observation", external_observation_schema("Bounded external claim; missing exit_code produces unknown.")),
+         ])),
+         "list_external_observations" => Some(wrapped_output_schema(vec![
+             ("session_id", schema_type("string", "Exact Workflow Session.")),
+             ("project", schema_type("string", "Exact authorized Project.")),
+             ("provenance", schema_type("string", "Always external_report; not native execution evidence.")),
+-            ("observations", array_schema(open_object_schema("Untrusted external report."), "At most 256 retained reports.")),
++            ("coverage", json!({
++                "type": "object",
++                "additionalProperties": false,
++                "description": "Capture/ordering truth for this external-report projection. The first adapter has no durable source sequence, so completeness cannot be proven.",
++                "properties": {
++                    "complete": {"type": "boolean", "const": false},
++                    "reason": {"type": "string", "enum": ["source_sequence_unavailable"]},
++                    "ordering": {"type": "string", "enum": ["server_recorded_at_then_identity"]}
++                },
++                "required": ["complete", "reason", "ordering"]
++            })),
++            ("observations", json!({
++                "type": "array",
++                "maxItems": 256,
++                "items": external_observation_schema("Untrusted external report."),
++                "description": "At most 256 retained reports. Ordering is server recorded-at plus identity, not proven source execution order."
++            })),
+         ])),
+         "start_session" => Some(wrapped_output_schema(vec![
+             (
+@@ -279,9 +329,11 @@ pub(super) fn output_schema_for_tool(name: &str) -> Option<Value> {
+             ),
+             (
+                 "message_id",
+-                schema_type("string", "Created wc_msg_* message id."),
++                schema_type("string", "Created or replayed wc_msg_* message id."),
+             ),
+             ("message", open_object_schema("Created session message.")),
++            ("replayed", schema_type("boolean", "True for an exact delivery_key retry that returned the original message.")),
++            ("state_changed", schema_type("boolean", "True only when this call created the message.")),
+         ])),
+         "post_peer_message" => Some(wrapped_output_schema(vec![
+             ("success", schema_type("boolean", "Always true on success.")),
+@@ -289,6 +341,8 @@ pub(super) fn output_schema_for_tool(name: &str) -> Option<Value> {
+             ("sender_peer_id", schema_type("string", "Principal-scoped sender window identity.")),
+             ("recipient_peer_id", schema_type("string", "Principal-scoped recipient window identity.")),
+             ("requires_ack", schema_type("boolean", "Whether omission of the request-scoped ACK causes re-projection.")),
++            ("replayed", schema_type("boolean", "True for an exact delivery_key retry that returned the original message.")),
++            ("state_changed", schema_type("boolean", "True only when this call created the message.")),
+         ])),
+         "list_session_messages" => Some(wrapped_output_schema(vec![
+             ("success", schema_type("boolean", "Always true on success.")),
+diff --git a/crates/webcodex-tool-contracts/src/tests/tool_call_contracts.rs b/crates/webcodex-tool-contracts/src/tests/tool_call_contracts.rs
+index 7e9f846..e73bd93 100644
+--- a/crates/webcodex-tool-contracts/src/tests/tool_call_contracts.rs
++++ b/crates/webcodex-tool-contracts/src/tests/tool_call_contracts.rs
+@@ -1990,10 +1990,10 @@ fn guidance_profile_code_mode_fails_closed_when_feature_is_unavailable() {
+ #[test]
+ fn external_observation_contract_uses_explicit_identities_and_no_raw_payload() {
+     let mut value = json!({"project":"agent:r:p", "session_id":format!("wc_sess_{}","1".repeat(32)),
+-        "adapter_id":"a".repeat(64),"event_id":"b".repeat(64),"tool":"Bash"});
++        "adapter_id":"a".repeat(64),"event_id":"b".repeat(64),"observed_tool":"Bash"});
+     let call = ToolCall::from_tool_name("record_external_observation", value.clone()).unwrap();
+     assert_eq!(call.project(), Some("agent:r:p"));
+-    assert_eq!(call.session_id(), value["session_id"].as_str());
++    assert_eq!(call.session_id(), None);
+     assert!(matches!(
+         call,
+         ToolCall::RecordExternalObservation {
+@@ -2003,18 +2003,51 @@ fn external_observation_contract_uses_explicit_identities_and_no_raw_payload() {
+     ));
+     value["command"] = json!("must not be accepted");
+     assert!(ToolCall::from_tool_name("record_external_observation", value).is_err());
++    assert!(!crate::is_model_visible_tool_name(
++        "record_external_observation"
++    ));
++    assert!(crate::is_model_visible_tool_name(
++        "list_external_observations"
++    ));
++    assert!(registered_tool_specs()
++        .into_iter()
++        .all(|spec| spec.name != "record_external_observation"));
++
+     for name in ["record_external_observation", "list_external_observations"] {
+-        let spec = registered_tool_specs()
+-            .into_iter()
+-            .find(|s| s.name == name)
+-            .unwrap();
+-        assert!(spec.input_schema["required"]
+-            .as_array()
+-            .unwrap()
+-            .contains(&json!("session_id")));
+-        assert!(spec.input_schema["required"]
++        let activity = crate::runtime_tool_activity_semantics(name);
++        assert_eq!(activity.presentation.as_str(), "support");
++        assert!(!activity.interaction.is_meaningful());
++    }
++
++    let list_spec = registered_tool_specs()
++        .into_iter()
++        .find(|spec| spec.name == "list_external_observations")
++        .unwrap();
++    for field in ["session_id", "project"] {
++        assert!(list_spec.input_schema["required"]
+             .as_array()
+             .unwrap()
+-            .contains(&json!("project")));
++            .contains(&json!(field)));
+     }
++
++    let record_schema = crate::registry::output_schema_for_tool("record_external_observation");
++    let record_output = &record_schema["properties"]["output"]["properties"];
++    let observation = &record_output["observation"];
++    assert_eq!(observation["additionalProperties"], false);
++    assert_eq!(
++        observation["properties"]["status"]["enum"],
++        json!(["unknown", "reported_success", "reported_failure"])
++    );
++
++    let list_output = &list_spec.output_schema["properties"]["output"]["properties"];
++    let observations = &list_output["observations"];
++    assert_eq!(observations["maxItems"], 256);
++    assert_eq!(observations["items"]["additionalProperties"], false);
++    let coverage = &list_output["coverage"];
++    assert_eq!(coverage["additionalProperties"], false);
++    assert_eq!(coverage["properties"]["complete"]["const"], false);
++    assert_eq!(
++        coverage["properties"]["reason"]["enum"],
++        json!(["source_sequence_unavailable"])
++    );
+ }
+diff --git a/crates/webcodex-tool-contracts/src/tests/tool_call_test_support.rs b/crates/webcodex-tool-contracts/src/tests/tool_call_test_support.rs
+index 13b9648..cf0abf6 100644
+--- a/crates/webcodex-tool-contracts/src/tests/tool_call_test_support.rs
++++ b/crates/webcodex-tool-contracts/src/tests/tool_call_test_support.rs
+@@ -117,7 +117,7 @@ fn sample_field_value(field: &str) -> Value {
+         "query" => json!("ToolRuntime"),
+         "diff" => json!("diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-a\n+b\n"),
+         "adapter_id" | "event_id" => json!("a".repeat(64)),
+-        "tool" => json!("Bash"),
++        "observed_tool" => json!("Bash"),
+         "job_id" => json!("job_123"),
+         "idempotency_key" => json!("sample-detached-key"),
+         "handle" => json!("reviewer"),
+diff --git a/crates/webcodex-tool-contracts/src/tool_call.rs b/crates/webcodex-tool-contracts/src/tool_call.rs
+index 5cab41b..662ad85 100644
+--- a/crates/webcodex-tool-contracts/src/tool_call.rs
++++ b/crates/webcodex-tool-contracts/src/tool_call.rs
+@@ -1577,16 +1577,13 @@ pub enum ToolCall {
+         event_id: String,
+         /// Tool name only; no command, argument, output or transcript text.
+         #[schemars(length(min = 1, max = 64), regex(pattern = "^[A-Za-z0-9_.:-]+$"))]
+-        tool: String,
++        observed_tool: String,
+         /// External receipt claim only. Omit when no trustworthy execution receipt is available.
+         #[serde(default)]
+         exit_code: Option<i32>,
+     },
+     /// Read external claims separately from native Session/Job evidence.
+-    ListExternalObservations {
+-        project: String,
+-        session_id: String,
+-    },
++    ListExternalObservations { project: String, session_id: String },
+ 
+     /// Post a bounded session-local ledger message for collaboration, progress,
+     /// guidance, or design discussion. This is session metadata only.
+@@ -1616,6 +1613,12 @@ pub enum ToolCall {
+         /// context-scoped and never resolves, accepts, executes, or gates work.
+         #[serde(default)]
+         requires_ack: bool,
++        /// Optional stable sender-scoped replay key. While the keyed message/replay metadata remains
++        /// retained, exact retries with the same canonical payload return the original message and survive
++        /// Server restart; reusing the key with a different retained payload fails closed.
++        #[schemars(length(min = 1, max = 128))]
++        #[serde(default)]
++        delivery_key: Option<String>,
+     },
+ 
+     /// Send a bounded collaboration message to another recent ChatGPT/host window owned by the
+@@ -1645,6 +1648,12 @@ pub enum ToolCall {
+         /// again. ACK never grants authority, resolves the message, or requires a reply.
+         #[serde(default)]
+         requires_ack: bool,
++        /// Optional stable sender-window-scoped replay key. While the keyed peer message remains
++        /// retained, exact retries return the original message and survive Server restart; reusing the key
++        /// with a different retained payload fails closed.
++        #[schemars(length(min = 1, max = 128))]
++        #[serde(default)]
++        delivery_key: Option<String>,
+     },
+ 
+     /// List session-local ledger messages in stable newest-first order.
+@@ -5510,8 +5519,11 @@ impl ToolCall {
+ 
+     pub fn session_id(&self) -> Option<&str> {
+         match self {
+-            Self::RecordExternalObservation { session_id, .. }
+-            | Self::ListExternalObservations { session_id, .. } => Some(session_id),
++            // External-observation ingress/read carries an exact business Session
++            // that is independently re-authorized by the runtime method. Keep it
++            // out of this generic recorder projection so adapter traffic cannot
++            // become native Session evidence or consume the bounded event tail.
++            Self::RecordExternalObservation { .. } | Self::ListExternalObservations { .. } => None,
+             #[cfg(feature = "experimental-code-mode")]
+             Self::CodeModeExec { session_id, .. }
+             | Self::CodeModeExecEffectful { session_id, .. }
+diff --git a/crates/webcodex-tool-contracts/src/tool_catalog.rs b/crates/webcodex-tool-contracts/src/tool_catalog.rs
+index ccbbeae..d711093 100644
+--- a/crates/webcodex-tool-contracts/src/tool_catalog.rs
++++ b/crates/webcodex-tool-contracts/src/tool_catalog.rs
+@@ -265,6 +265,7 @@ pub const TOOL_DISCOVERY_GROUPS: &[ToolDiscoveryGroup] = &[
+             "complete_session_message",
+             "session_discussion_summary",
+             "session_handoff_summary",
++            "list_external_observations",
+             #[cfg(feature = "workspace-checkpoints")]
+             "workspace_checkpoint_create",
+             #[cfg(feature = "workspace-checkpoints")]
+diff --git a/crates/webcodex-tool-contracts/src/tool_definition/sessions.rs b/crates/webcodex-tool-contracts/src/tool_definition/sessions.rs
+index a64581c..2f55f58 100644
+--- a/crates/webcodex-tool-contracts/src/tool_definition/sessions.rs
++++ b/crates/webcodex-tool-contracts/src/tool_definition/sessions.rs
+@@ -10,25 +10,36 @@ use crate::metadata::{
+ };
+ 
+ pub(super) const DEFINITIONS: &[ToolDefinition] = &[
+-    requires_explicit_business_session(model_spec(
++    requires_explicit_business_session(
+         def(
+             "record_external_observation",
+             super::ToolAuditPolicy::typed_fields(&[
+                 super::ToolAuditResultField::value("session_id"),
+                 super::ToolAuditResultField::value("error_kind"),
+             ]),
+-            ModelVisible, TOOL_CATEGORY_SESSION, None, TOOL_PROVIDER_CONTROL,
++            ModelHidden,
++            TOOL_CATEGORY_SESSION,
++            None,
++            TOOL_PROVIDER_CONTROL,
+             super::ToolSemanticContract {
+                 effect: super::ToolEffect::Mutate,
+                 risk: super::ToolRisk::SessionCollaborate,
+                 approval: super::ToolApprovalPolicy::None,
+                 idempotency: super::ToolIdempotency::FencedReplay,
+             },
+-            Some(SESSION_COLLABORATE), true, NoPath, false, false,
+-            super::ToolSessionEvidencePolicy::NONE.lifecycle(super::ToolSessionLifecycleEffect::Mutation),
+-        ).with_gpt_action_description("Record an untrusted external report. Exact Session/Project required. Reuse event identity after uncertain acknowledgement; never rerun work. This is not native execution or validation evidence."),
+-        "Record one bounded untrusted external tool report in an exact Session/Project. Replay the same adapter/event IDs to reconcile an uncertain recording response; changed payloads conflict. This never executes work or proves native Job/validation success. Missing exit_code remains unknown. Capacity errors require reconciliation, not a new event ID.",
+-    )),
++            Some(SESSION_COLLABORATE),
++            true,
++            NoPath,
++            false,
++            false,
++            super::ToolSessionEvidencePolicy::NONE
++                .lifecycle(super::ToolSessionLifecycleEffect::Mutation),
++        )
++        .with_activity(
++            super::ToolActivityPresentation::Support,
++            super::ToolActivityInteraction::NonMeaningful,
++        ),
++    ),
+ 
+     requires_explicit_business_session(model_spec(
+         def(
+@@ -46,8 +57,13 @@ pub(super) const DEFINITIONS: &[ToolDefinition] = &[
+             },
+             Some(RUNTIME_READ), true, NoPath, false, false,
+             super::ToolSessionEvidencePolicy::NONE,
+-        ).with_gpt_action_description("Read retained external reports for an exact Session/Project. These are untrusted adapter claims, not native execution or validation evidence."),
+-        "Read all retained external reports for an exact Session/Project (at most 256). Reports are untrusted adapter claims, separate from native Job and validation evidence. They never establish task completion or authorize replaying work.",
++        )
++        .with_activity(
++            super::ToolActivityPresentation::Support,
++            super::ToolActivityInteraction::NonMeaningful,
++        )
++        .with_gpt_action_description("Read retained external reports for an exact Session/Project. These are untrusted adapter claims, not native execution or validation evidence; current capture completeness and source order are unproven."),
++        "Read all retained external reports for an exact Session/Project (at most 256). Reports are untrusted adapter claims, separate from native Job and validation evidence. They never establish task completion or authorize replaying work. coverage remains incomplete until a durable source sequence can prove gaps/order.",
+     )),
+ 
+     def(
+@@ -351,7 +367,7 @@ pub(super) const DEFINITIONS: &[ToolDefinition] = &[
+             false,
+             super::ToolSessionEvidencePolicy::NONE.lifecycle(super::ToolSessionLifecycleEffect::Mutation),
+         ),
+-        "Post a bounded collaboration message (todo, question, progress, guidance, risk, or decision). Any message may request request-scoped ACK; ACK proves only current model-context retention and neither resolves nor gates work. Use complete_session_message to atomically answer and resolve a finished todo.",
++        "Post a bounded collaboration message (todo, question, progress, guidance, risk, or decision). Optional delivery_key provides bounded restart-safe sender-scoped replay while the keyed message metadata remains retained; exact retries return the original message and conflicting retained key reuse fails closed. Any message may request request-scoped ACK; ACK proves only current model-context retention and neither resolves nor gates work. Use complete_session_message to atomically answer and resolve a finished todo.",
+     )),
+     model_spec(
+         def(
+@@ -380,7 +396,7 @@ pub(super) const DEFINITIONS: &[ToolDefinition] = &[
+             false,
+             super::ToolSessionEvidencePolicy::NONE,
+         ),
+-        "Send a bounded message to a principal-scoped peer window discovered through peer_awareness. Routing does not require Project equality, so a Project/worktree change alone does not invalidate the retained route; it grants no access to the recipient's Project, Workflow Session, files, or assignment authority. Ordinary messages are projected once; requires_ack messages repeat while retained whenever the recipient omits the request-scoped ACK.",
++        "Send a bounded message to a principal-scoped peer window discovered through peer_awareness. Optional delivery_key provides bounded restart-safe principal-and-sender-Window replay while the keyed peer message remains retained; exact retries return the original message and conflicting retained key reuse fails closed. Routing does not require Project equality, so a Project/worktree change alone does not invalidate the retained route; it grants no access to the recipient's Project, Workflow Session, files, or assignment authority. Ordinary messages are projected once; requires_ack messages repeat while retained whenever the recipient omits the request-scoped ACK.",
+     ),
+     requires_explicit_business_session(model_spec(
+         def(
+diff --git a/crates/webcodex-tool-runtime-contracts/src/tool_audit.rs b/crates/webcodex-tool-runtime-contracts/src/tool_audit.rs
+index 3cd1970..7d5ead3 100644
+--- a/crates/webcodex-tool-runtime-contracts/src/tool_audit.rs
++++ b/crates/webcodex-tool-runtime-contracts/src/tool_audit.rs
+@@ -5529,6 +5529,7 @@ impl ToolCallAuditProjection for ToolCall {
+                 reply_to,
+                 priority,
+                 requires_ack,
++                delivery_key: _,
+             } => serde_json::json!({
+                 "session_id": session_id,
+                 "kind": kind,
+@@ -5546,6 +5547,7 @@ impl ToolCallAuditProjection for ToolCall {
+                 tags,
+                 priority,
+                 requires_ack,
++                delivery_key: _,
+             } => serde_json::json!({
+                 "peer_id": peer_id,
+                 "kind": kind,
+diff --git a/crates/webcodex-workflow-session/src/collaboration_tests.rs b/crates/webcodex-workflow-session/src/collaboration_tests.rs
+index 2764494..07b2f9b 100644
+--- a/crates/webcodex-workflow-session/src/collaboration_tests.rs
++++ b/crates/webcodex-workflow-session/src/collaboration_tests.rs
+@@ -472,6 +472,137 @@ async fn observe_session_messages_duplicate_persisted_positive_revisions_fail_cl
+     assert_eq!(delta.messages[0].message_id, after_restore.message_id);
+ }
+ 
++#[test]
++fn session_message_delivery_key_replays_conflicts_and_survives_restart() {
++    let temp = tempfile::tempdir().unwrap();
++    let ledger = temp.path().join("session-message-delivery.json");
++    let store = SessionStore::with_persistence(&ledger, 10, 50);
++    let session = store.start_session(None, Some("delivery replay".to_string()));
++    let input = |body: &str| PostSessionMessageInput {
++        session_id: session.session_id.clone(),
++        kind: SessionMessageKind::Progress,
++        message: body.to_string(),
++        tags: vec!["runtime".to_string()],
++        reply_to: None,
++        priority: SessionMessagePriority::Normal,
++    };
++    let delivery = || SessionMessageDelivery {
++        sender_scope: "a".repeat(64),
++        delivery_key: "stable-delivery".to_string(),
++    };
++
++    let first = store
++        .post_message_with_ack_and_delivery(
++            input("parser review complete"),
++            false,
++            Some(delivery()),
++        )
++        .unwrap();
++    assert!(!first.replayed);
++    assert!(first.state_changed);
++    let replay = store
++        .post_message_with_ack_and_delivery(
++            input("parser review complete"),
++            false,
++            Some(delivery()),
++        )
++        .unwrap();
++    assert_eq!(replay.message.message_id, first.message.message_id);
++    assert!(replay.replayed);
++    assert!(!replay.state_changed);
++    assert_eq!(
++        store
++            .list_messages(&session.session_id, Default::default())
++            .unwrap()
++            .len(),
++        1
++    );
++    assert!(matches!(
++        store.post_message_with_ack_and_delivery(
++            input("different payload"),
++            false,
++            Some(delivery())
++        ),
++        Err(SessionMessageError::DeliveryKeyConflict)
++    ));
++
++    store.flush_persistence();
++    let restored = SessionStore::with_persistence(&ledger, 10, 50);
++    let replay_after_restart = restored
++        .post_message_with_ack_and_delivery(
++            input("parser review complete"),
++            false,
++            Some(delivery()),
++        )
++        .unwrap();
++    assert_eq!(
++        replay_after_restart.message.message_id,
++        first.message.message_id
++    );
++    assert!(replay_after_restart.replayed);
++    assert!(!replay_after_restart.state_changed);
++    assert_eq!(
++        restored
++            .list_messages(&session.session_id, Default::default())
++            .unwrap()
++            .len(),
++        1
++    );
++}
++
++#[test]
++fn session_message_delivery_retry_reestablishes_durable_barrier_after_persist_failure() {
++    let root = tempfile::tempdir().unwrap();
++    let ledger_dir = root.path().join("ledger");
++    std::fs::create_dir_all(&ledger_dir).unwrap();
++    let ledger = ledger_dir.join("sessions.json");
++    let store = SessionStore::with_persistence(&ledger, 10, 50);
++    let session = store.start_session(None, Some("delivery persistence retry".to_string()));
++    store.flush_persistence();
++
++    let input = || PostSessionMessageInput {
++        session_id: session.session_id.clone(),
++        kind: SessionMessageKind::Progress,
++        message: "durable retry".to_string(),
++        tags: vec!["runtime".to_string()],
++        reply_to: None,
++        priority: SessionMessagePriority::Normal,
++    };
++    let delivery = || SessionMessageDelivery {
++        sender_scope: "b".repeat(64),
++        delivery_key: "persist-retry".to_string(),
++    };
++
++    std::fs::remove_dir_all(&ledger_dir).unwrap();
++    std::fs::write(&ledger_dir, b"block directory recreation").unwrap();
++    assert!(matches!(
++        store.post_message_with_ack_and_delivery(input(), false, Some(delivery())),
++        Err(SessionMessageError::DeliveryPersistenceUncertain)
++    ));
++    let in_memory = store
++        .list_messages(&session.session_id, Default::default())
++        .unwrap();
++    assert_eq!(in_memory.len(), 1);
++    let message_id = in_memory[0].message_id.clone();
++
++    std::fs::remove_file(&ledger_dir).unwrap();
++    std::fs::create_dir_all(&ledger_dir).unwrap();
++    let replay = store
++        .post_message_with_ack_and_delivery(input(), false, Some(delivery()))
++        .unwrap();
++    assert!(replay.replayed);
++    assert!(!replay.state_changed);
++    assert_eq!(replay.message.message_id, message_id);
++
++    drop(store);
++    let restored = SessionStore::with_persistence(&ledger, 10, 50);
++    let restored_messages = restored
++        .list_messages(&session.session_id, Default::default())
++        .unwrap();
++    assert_eq!(restored_messages.len(), 1);
++    assert_eq!(restored_messages[0].message_id, message_id);
++}
++
+ #[tokio::test]
+ async fn observe_session_messages_unexplained_persisted_revision_gap_reports_history_loss() {
+     let dir = tempfile::tempdir().unwrap();
+diff --git a/crates/webcodex-workflow-session/src/lib.rs b/crates/webcodex-workflow-session/src/lib.rs
+index 2119f84..f51b52e 100644
+--- a/crates/webcodex-workflow-session/src/lib.rs
++++ b/crates/webcodex-workflow-session/src/lib.rs
+@@ -63,18 +63,20 @@ pub use model::{
+     SessionAckObservation, SessionCloseError, SessionCreateOptions, SessionDiscussionCounts,
+     SessionDiscussionSummary, SessionEvent, SessionExecutionContext,
+     SessionExecutionContextUpdateError, SessionGuardDenial, SessionGuards, SessionLifecycle,
+-    SessionLifecycleDenial, SessionMessage, SessionMessageError, SessionMessageKind,
++    SessionLifecycleDenial, SessionMessage, SessionMessageDelivery, SessionMessageDeliveryOutcome,
++    SessionMessageDeliveryReplay, SessionMessageError, SessionMessageKind,
+     SessionMessageObservationError, SessionMessagePriority, SessionMessageStatus, SessionSummary,
+     SessionTransport, ToolCallExpectation, ToolCallRecorderMetadata,
+     ToolCallSessionMessageResolution, ToolCallStart, DEFAULT_MAX_EVENTS_PER_SESSION,
+     DEFAULT_MAX_SESSIONS, MAX_CODING_INSTRUCTION_CHARS, MAX_MESSAGE_CHARS,
+-    MAX_MESSAGE_COMPLETION_KEY_CHARS, MAX_MESSAGE_LIST_LIMIT, MAX_MESSAGE_RESOLUTION_CHARS,
+-    MAX_MESSAGE_TAGS, MAX_MESSAGE_TAG_CHARS, MAX_MODEL_VALIDATION_ASSERTION_NAME_CHARS,
+-    MAX_TOOL_CALL_ACK_MESSAGE_IDS, SESSION_INBOX_ACK_REQUIRED_ATTENTION_INSTRUCTION,
+-    SESSION_INBOX_ACK_REQUIRED_ATTENTION_REASON, TOOL_ACCEPTED_EXIT_CODES_FIELD,
+-    TOOL_ASSERTION_NAME_FIELD, TOOL_CALL_ACK_SESSION_MESSAGE_IDS_FIELD,
+-    TOOL_CALL_RECORDING_SESSION_ID_FIELD, TOOL_CALL_SESSION_MESSAGE_RESOLUTION_FIELD,
+-    TOOL_EXPECTATION_RESULT_UNEXPECTED_FAILURE, TOOL_RESULT_EXPECTATION_FIELD,
++    MAX_MESSAGE_COMPLETION_KEY_CHARS, MAX_MESSAGE_DELIVERY_KEY_CHARS, MAX_MESSAGE_LIST_LIMIT,
++    MAX_MESSAGE_RESOLUTION_CHARS, MAX_MESSAGE_TAGS, MAX_MESSAGE_TAG_CHARS,
++    MAX_MODEL_VALIDATION_ASSERTION_NAME_CHARS, MAX_TOOL_CALL_ACK_MESSAGE_IDS,
++    SESSION_INBOX_ACK_REQUIRED_ATTENTION_INSTRUCTION, SESSION_INBOX_ACK_REQUIRED_ATTENTION_REASON,
++    TOOL_ACCEPTED_EXIT_CODES_FIELD, TOOL_ASSERTION_NAME_FIELD,
++    TOOL_CALL_ACK_SESSION_MESSAGE_IDS_FIELD, TOOL_CALL_RECORDING_SESSION_ID_FIELD,
++    TOOL_CALL_SESSION_MESSAGE_RESOLUTION_FIELD, TOOL_EXPECTATION_RESULT_UNEXPECTED_FAILURE,
++    TOOL_RESULT_EXPECTATION_FIELD,
+ };
+ pub use store::SessionStore;
+ pub use util::redact_and_bound_instruction;
+diff --git a/crates/webcodex-workflow-session/src/messages.rs b/crates/webcodex-workflow-session/src/messages.rs
+index f5e8256..3347c2f 100644
+--- a/crates/webcodex-workflow-session/src/messages.rs
++++ b/crates/webcodex-workflow-session/src/messages.rs
+@@ -7,10 +7,10 @@ use super::model::{
+     CompleteSessionMessageInput, CompleteSessionMessageOutcome, ListSessionMessagesFilter,
+     PostSessionMessageInput, ReplaceSessionMessageInput, ReplaceSessionMessageOutcome,
+     SessionAckObservation, SessionAssignmentSnapshot, SessionAttentionSnapshot,
+-    SessionDiscussionSummary, SessionInboxHint, SessionMessage, SessionMessageError,
+-    SessionMessageObservationError, SessionMessageObservationOutcome, SessionMessageStatus,
+-    WithdrawSessionMessageOutcome, DEFAULT_MESSAGE_LIST_LIMIT, MAX_MESSAGE_LIST_LIMIT,
+-    MAX_SESSION_MESSAGE_OBSERVATION_TOKEN_LEN,
++    SessionDiscussionSummary, SessionInboxHint, SessionMessage, SessionMessageDelivery,
++    SessionMessageDeliveryOutcome, SessionMessageError, SessionMessageObservationError,
++    SessionMessageObservationOutcome, SessionMessageStatus, WithdrawSessionMessageOutcome,
++    DEFAULT_MESSAGE_LIST_LIMIT, MAX_MESSAGE_LIST_LIMIT, MAX_SESSION_MESSAGE_OBSERVATION_TOKEN_LEN,
+ };
+ use super::query::{build_discussion_summary, build_inbox_hint};
+ use super::store::SessionStore;
+@@ -31,15 +31,42 @@ impl SessionStore {
+         input: PostSessionMessageInput,
+         requires_ack: bool,
+     ) -> Result<SessionMessage, SessionMessageError> {
+-        let (message, changed) = {
++        Ok(self
++            .post_message_with_ack_and_delivery(input, requires_ack, None)?
++            .message)
++    }
++
++    pub fn post_message_with_ack_and_delivery(
++        &self,
++        input: PostSessionMessageInput,
++        requires_ack: bool,
++        delivery: Option<SessionMessageDelivery>,
++    ) -> Result<SessionMessageDeliveryOutcome, SessionMessageError> {
++        let durable = delivery.is_some();
++        let outcome = {
+             let mut inner = self.inner.lock().expect("session store mutex poisoned");
+-            inner.post_message(input, requires_ack)?
++            inner.post_message(input, requires_ack, delivery)?
+         };
+-        self.persist_after_mutation();
+-        if changed {
++        if durable {
++            // A keyed delivery promises restart-safe replay on every successful
++            // return, including an exact retry after an earlier persistence
++            // failure. Re-run the durable barrier even when the in-memory
++            // mutation is already a replay; otherwise a recovered same-process
++            // retry could return success while the message/replay key is still
++            // absent from the ledger.
++            if self.persist_after_mutation_durable().is_err() {
++                if outcome.state_changed {
++                    self.notify_message_observation();
++                }
++                return Err(SessionMessageError::DeliveryPersistenceUncertain);
++            }
++        } else if outcome.state_changed {
++            self.persist_after_mutation();
++        }
++        if outcome.state_changed {
+             self.notify_message_observation();
+         }
+-        Ok(message)
++        Ok(outcome)
+     }
+ 
+     pub fn list_messages(
+diff --git a/crates/webcodex-workflow-session/src/model.rs b/crates/webcodex-workflow-session/src/model.rs
+index 3fea724..36974ec 100644
+--- a/crates/webcodex-workflow-session/src/model.rs
++++ b/crates/webcodex-workflow-session/src/model.rs
+@@ -63,6 +63,7 @@ pub const MAX_MESSAGE_TAGS: usize = 16;
+ pub const MAX_MESSAGE_TAG_CHARS: usize = 64;
+ pub const MAX_MESSAGE_RESOLUTION_CHARS: usize = 8000;
+ pub const MAX_MESSAGE_COMPLETION_KEY_CHARS: usize = 128;
++pub const MAX_MESSAGE_DELIVERY_KEY_CHARS: usize = 128;
+ pub const MESSAGE_COMPLETION_FINGERPRINT_HEX_CHARS: usize = 64;
+ pub const MAX_MESSAGE_SUMMARY_CHARS: usize = 240;
+ pub const SUMMARY_MESSAGE_GROUP_LIMIT: usize = 5;
+@@ -164,6 +165,10 @@ pub struct SessionRecord {
+     /// deque so event FIFO eviction cannot resurrect an authoritative Job.
+     pub materialized_validation_job_ids: VecDeque<String>,
+     pub messages: VecDeque<Arc<SessionMessage>>,
++    /// Durable replay identity for optional message delivery keys. Both map keys
++    /// and payload fingerprints are domain-separated SHA-256 digests; raw keys,
++    /// principals, Window metadata, and message bodies are never retained here.
++    pub message_delivery_replays: BTreeMap<String, SessionMessageDeliveryReplay>,
+     /// Durable Session-local monotonic message-state revision. This is never
+     /// exposed as a public cursor; callers receive an opaque Session-bound token.
+     pub message_observation_revision: u64,
+@@ -464,6 +469,8 @@ pub struct PersistedSessionRecord {
+     pub updated_at: i64,
+     pub events: Vec<Arc<SessionEvent>>,
+     pub messages: Vec<Arc<SessionMessage>>,
++    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
++    pub message_delivery_replays: BTreeMap<String, SessionMessageDeliveryReplay>,
+     pub message_observation_revision: u64,
+     pub message_observation_floor: u64,
+     pub message_observation_revisions: BTreeMap<String, u64>,
+@@ -832,6 +839,28 @@ pub struct PostSessionMessageInput {
+     pub priority: SessionMessagePriority,
+ }
+ 
++#[derive(Debug, Clone)]
++pub struct SessionMessageDelivery {
++    /// Runtime-derived, domain-separated stable sender-scope digest.
++    pub sender_scope: String,
++    /// Caller replay key. Persistence retains only its domain-separated digest.
++    pub delivery_key: String,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct SessionMessageDeliveryReplay {
++    pub payload_fingerprint: String,
++    pub message_id: String,
++}
++
++#[derive(Debug, Clone)]
++pub struct SessionMessageDeliveryOutcome {
++    pub message: SessionMessage,
++    pub replayed: bool,
++    pub state_changed: bool,
++}
++
+ #[derive(Debug, Clone, Default)]
+ pub struct SessionAckObservation {
+     pub accepted_ids: Vec<String>,
+@@ -1003,6 +1032,8 @@ pub enum SessionMessageError {
+     MessageNotOpen,
+     NotTodo,
+     IdempotencyConflict,
++    DeliveryKeyConflict,
++    DeliveryPersistenceUncertain,
+     AlreadyCompleted {
+         answer_message_id: Option<String>,
+         completion_id: Option<String>,
+diff --git a/crates/webcodex-workflow-session/src/persistence.rs b/crates/webcodex-workflow-session/src/persistence.rs
+index 88f867b..a3e9f41 100644
+--- a/crates/webcodex-workflow-session/src/persistence.rs
++++ b/crates/webcodex-workflow-session/src/persistence.rs
+@@ -98,6 +98,7 @@ impl PersistedSessionRecord {
+             updated_at: record.updated_at,
+             events,
+             messages,
++            message_delivery_replays: record.message_delivery_replays.clone(),
+             events_observed: record.events_observed,
+             legacy_context_revision: None,
+             git_baseline_tree: record.git_baseline_tree.clone(),
+@@ -145,6 +146,7 @@ impl PersistedSessionRecord {
+                 .iter()
+                 .eq(record.materialized_validation_job_ids.iter())
+             && self.message_observation_revision == record.message_observation_revision
++            && self.message_delivery_replays == record.message_delivery_replays
+             && self.message_observation_floor == record.message_observation_floor
+             && self.message_observation_revisions == record.message_observation_revisions
+             && self.assignment_history_floors == record.assignment_history_floors
+@@ -234,6 +236,16 @@ impl PersistedSessionRecord {
+             .iter()
+             .map(|message| message.message_id.clone())
+             .collect::<HashSet<_>>();
++        let message_delivery_replays = self
++            .message_delivery_replays
++            .into_iter()
++            .filter(|(scope_key, replay)| {
++                is_lower_hex_sha256(scope_key.split_once(':').map_or("", |(scope, _)| scope))
++                    && is_lower_hex_sha256(scope_key.split_once(':').map_or("", |(_, key)| key))
++                    && is_lower_hex_sha256(&replay.payload_fingerprint)
++                    && retained_message_ids.contains(&replay.message_id)
++            })
++            .collect();
+         let current_observation_revision = self.message_observation_revision;
+         let mut observation_floor = self
+             .message_observation_floor
+@@ -393,6 +405,7 @@ impl PersistedSessionRecord {
+             repository_edit_observed: self.repository_edit_observed,
+             materialized_validation_job_ids,
+             messages,
++            message_delivery_replays,
+             project_instructions: None,
+             message_observation_revision: current_observation_revision,
+             message_observation_floor: observation_floor,
+diff --git a/crates/webcodex-workflow-session/src/store.rs b/crates/webcodex-workflow-session/src/store.rs
+index c4b4bb0..342e8d1 100644
+--- a/crates/webcodex-workflow-session/src/store.rs
++++ b/crates/webcodex-workflow-session/src/store.rs
+@@ -3,6 +3,7 @@
+ //! All durable session-map mutations flow through `SessionStoreInner` helpers.
+ //! Callers outside this module use `SessionStore` methods only.
+ use serde_json::Value;
++use sha2::{Digest, Sha256};
+ use std::collections::{BTreeSet, HashMap, VecDeque};
+ use std::io;
+ use std::path::PathBuf;
+@@ -44,14 +45,15 @@ use super::model::{
+     SessionCloseError, SessionCloseOutcome, SessionCounts, SessionCreateOptions, SessionEvent,
+     SessionExecutionContext, SessionExecutionContextUpdateError,
+     SessionExecutionContextUpdateOutcome, SessionGuardDenial, SessionGuards, SessionLifecycle,
+-    SessionLifecycleDenial, SessionMessage, SessionMessageClosureKind, SessionMessageError,
+-    SessionMessageStatus, SessionRecord, SessionStoreStatus, SessionSummary, SessionTransport,
+-    StoredSession, ToolCallExpectation, ToolCallRecorderMetadata, ToolCallStart,
+-    ToolEffectEventEvidence, WithdrawSessionMessageOutcome, CALL_ID_PREFIX,
++    SessionLifecycleDenial, SessionMessage, SessionMessageClosureKind, SessionMessageDelivery,
++    SessionMessageDeliveryOutcome, SessionMessageDeliveryReplay, SessionMessageError,
++    SessionMessagePriority, SessionMessageStatus, SessionRecord, SessionStoreStatus,
++    SessionSummary, SessionTransport, StoredSession, ToolCallExpectation, ToolCallRecorderMetadata,
++    ToolCallStart, ToolEffectEventEvidence, WithdrawSessionMessageOutcome, CALL_ID_PREFIX,
+     DEFAULT_MAX_EVENTS_PER_SESSION, DEFAULT_MAX_MESSAGES_PER_SESSION, DEFAULT_MAX_SESSIONS,
+     DEFAULT_SUMMARY_LIMIT, EVENT_ID_PREFIX, MAX_CODING_INSTRUCTION_CHARS, MAX_INPUT_ARRAY_ITEMS,
+-    MAX_MATERIALIZED_VALIDATION_JOB_IDS, MAX_SUMMARY_LIMIT, MESSAGE_ID_PREFIX, SESSION_ID_PREFIX,
+-    SESSION_LEDGER_VERSION,
++    MAX_MATERIALIZED_VALIDATION_JOB_IDS, MAX_MESSAGE_DELIVERY_KEY_CHARS, MAX_SUMMARY_LIMIT,
++    MESSAGE_ID_PREFIX, SESSION_ID_PREFIX, SESSION_LEDGER_VERSION,
+ };
+ use super::persistence::{
+     cold_session_from_persisted, load_persisted_ledger, materialize_cold_session,
+@@ -515,6 +517,7 @@ impl SessionStore {
+                 created_at: now,
+                 updated_at: now,
+                 messages: VecDeque::new(),
++                message_delivery_replays: Default::default(),
+                 events: VecDeque::new(),
+                 events_observed: 0,
+                 git_baseline_tree: None,
+@@ -778,6 +781,7 @@ impl SessionStore {
+                     created_at: now,
+                     updated_at: now,
+                     messages: VecDeque::new(),
++                    message_delivery_replays: Default::default(),
+                     events: VecDeque::from([Arc::new(event)]),
+                     events_observed: 1,
+                     git_baseline_tree,
+@@ -2645,6 +2649,59 @@ fn summarize_record(
+     }
+ }
+ 
++fn session_message_delivery_identity(
++    delivery: &SessionMessageDelivery,
++    kind: super::model::SessionMessageKind,
++    message: &str,
++    tags: &[String],
++    reply_to: Option<&str>,
++    priority: SessionMessagePriority,
++    requires_ack: bool,
++) -> Result<(String, String), SessionMessageError> {
++    if delivery.sender_scope.len() != 64
++        || !delivery
++            .sender_scope
++            .bytes()
++            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
++    {
++        return Err(SessionMessageError::InvalidInput(
++            "message delivery sender scope is unavailable".to_string(),
++        ));
++    }
++    let delivery_key = delivery.delivery_key.trim();
++    if delivery_key.is_empty() || delivery_key.chars().count() > MAX_MESSAGE_DELIVERY_KEY_CHARS {
++        return Err(SessionMessageError::InvalidInput(format!(
++            "delivery_key must contain 1..={MAX_MESSAGE_DELIVERY_KEY_CHARS} characters"
++        )));
++    }
++    let mut key_hasher = Sha256::new();
++    key_hasher.update(b"webcodex.session-message-delivery-key.v1\0");
++    key_hasher.update(delivery_key.as_bytes());
++    let scope_key = format!("{}:{:x}", delivery.sender_scope, key_hasher.finalize());
++
++    fn hash_field(hasher: &mut Sha256, value: &[u8]) {
++        hasher.update((value.len() as u64).to_be_bytes());
++        hasher.update(value);
++    }
++    let mut payload = Sha256::new();
++    payload.update(b"webcodex.session-message-delivery-payload.v1\0");
++    hash_field(&mut payload, kind.as_str().as_bytes());
++    hash_field(&mut payload, message.as_bytes());
++    payload.update((tags.len() as u64).to_be_bytes());
++    for tag in tags {
++        hash_field(&mut payload, tag.as_bytes());
++    }
++    hash_field(&mut payload, reply_to.unwrap_or_default().as_bytes());
++    let priority = match priority {
++        SessionMessagePriority::Low => "low",
++        SessionMessagePriority::Normal => "normal",
++        SessionMessagePriority::High => "high",
++    };
++    hash_field(&mut payload, priority.as_bytes());
++    payload.update([u8::from(requires_ack)]);
++    Ok((scope_key, format!("{:x}", payload.finalize())))
++}
++
+ impl SessionStoreInner {
+     // --- create / lifecycle ---
+ 
+@@ -2733,7 +2790,8 @@ impl SessionStoreInner {
+         &mut self,
+         input: PostSessionMessageInput,
+         requires_ack: bool,
+-    ) -> Result<(SessionMessage, bool), SessionMessageError> {
++        delivery: Option<SessionMessageDelivery>,
++    ) -> Result<SessionMessageDeliveryOutcome, SessionMessageError> {
+         self.touch(&input.session_id);
+         let Some(stored) = self.sessions.get_mut(&input.session_id) else {
+             return Err(SessionMessageError::UnknownSession);
+@@ -2744,7 +2802,7 @@ impl SessionStoreInner {
+         }
+         let record = stored
+             .hot_mut()
+-            .expect("active session message mutation must stay hot");
++            .expect("active touched session message mutation must stay hot");
+         let message = validate_message_text(input.message)?;
+         let tags = validate_message_tags(input.tags)?;
+         if let Some(reply_to) = input.reply_to.as_deref() {
+@@ -2756,6 +2814,39 @@ impl SessionStoreInner {
+                 return Err(SessionMessageError::UnknownMessage);
+             }
+         }
++        let delivery_identity = delivery
++            .as_ref()
++            .map(|delivery| {
++                session_message_delivery_identity(
++                    delivery,
++                    input.kind,
++                    &message,
++                    &tags,
++                    input.reply_to.as_deref(),
++                    input.priority,
++                    requires_ack,
++                )
++            })
++            .transpose()?;
++        if let Some((scope_key, payload_fingerprint)) = delivery_identity.as_ref() {
++            if let Some(replay) = record.message_delivery_replays.get(scope_key) {
++                if replay.payload_fingerprint != *payload_fingerprint {
++                    return Err(SessionMessageError::DeliveryKeyConflict);
++                }
++                let Some(message) = record
++                    .messages
++                    .iter()
++                    .find(|message| message.message_id == replay.message_id)
++                else {
++                    return Err(SessionMessageError::DeliveryKeyConflict);
++                };
++                return Ok(SessionMessageDeliveryOutcome {
++                    message: message.as_ref().clone(),
++                    replayed: true,
++                    state_changed: false,
++                });
++            }
++        }
+         let now = now_ts();
+         let message_id =
+             allocate_message_id(record, || webcodex_core::compact::random_suffix::<12>())?;
+@@ -2786,12 +2877,28 @@ impl SessionStoreInner {
+         record
+             .message_observation_revisions
+             .insert(message.message_id.clone(), revision);
++        if let Some((scope_key, payload_fingerprint)) = delivery_identity {
++            record.message_delivery_replays.insert(
++                scope_key,
++                SessionMessageDeliveryReplay {
++                    payload_fingerprint,
++                    message_id: message.message_id.clone(),
++                },
++            );
++        }
+         while record.messages.len() > DEFAULT_MAX_MESSAGES_PER_SESSION {
+             if let Some(evicted) = record.messages.pop_front() {
++                record
++                    .message_delivery_replays
++                    .retain(|_, replay| replay.message_id != evicted.message_id);
+                 Self::note_evicted_message_observation(record, evicted.as_ref());
+             }
+         }
+-        Ok((message, true))
++        Ok(SessionMessageDeliveryOutcome {
++            message,
++            replayed: false,
++            state_changed: true,
++        })
+     }
+ 
+     pub(super) fn observe_message_acks(
+diff --git a/docs/agent/session-model.md b/docs/agent/session-model.md
+index a0d39cf..a9f9b67 100644
+--- a/docs/agent/session-model.md
++++ b/docs/agent/session-model.md
+@@ -77,7 +77,9 @@ Workflow Session lifecycle is independent from the durable `wc_goal_*` Goal doma
+ 
+ ### Storage and ownership
+ 
+-Stateless MCP 2026 never derives a Workflow Session or recorder identity from transport/window continuity. ChatGPT may supply `_meta["openai/session"]` as a hashed `ClientWindow`, but that identity is intentionally not a Workflow Session selector or trusted provenance source. Its `tools/list` schema therefore projects `recording_session_id` as explicit wrapper metadata for runtime tools. A call may carry `recording_session_id=W` while the concrete tool body carries business `session_id=C`; the MCP adapter removes the recorder field before concrete parsing and the kernel independently authorizes `W` before it can record evidence or supply trusted collaboration provenance. This does not revive legacy `mcp-session-id`, grant target authority, or infer a recorder from credentials, project identity, connection state, or `ClientWindow`.
++Stateless MCP 2026 never derives a Workflow Session recorder identity from transport/window continuity. ChatGPT may supply `_meta["openai/session"]` as a hashed `ClientWindow`, but that identity is intentionally not a Workflow Session selector or trusted provenance source. Its `tools/list` schema therefore projects `recording_session_id` as explicit wrapper metadata for runtime tools. A call may carry `recording_session_id=W` while the concrete tool body carries business `session_id=C`; the MCP adapter removes the recorder field before concrete parsing and the kernel independently authorizes `W` before it can record evidence or supply trusted collaboration provenance. This does not revive legacy `mcp-session-id`, grant target authority, or infer a recorder from credentials, project identity, connection state, or `ClientWindow`.
++
++Session collaboration attention has a narrower fallback that never becomes recorder identity. When an ordinary Project tool omits `recording_session_id`, the same strict Window/principal/exact-Project affinity used by the recorder-gap diagnostic may locate one latest authorized Active Workflow Session solely to project open ACK-required messages and accept request-scoped ACK ids. The result names that exact `session_id` and marks `source=window_affinity`. This fallback cannot append ToolCall events, supply business `session_id`, inherit execution context, resolve a message, complete a todo, change Goal/Task authority, or mutate Session lifecycle. An explicit recorder always selects attention instead.
+ 
+ Window activity correlation is observational and does not weaken that targeting
+ rule. Stateless MCP may persist the hashed `ClientWindow` on ActionAudit events
+@@ -111,7 +113,7 @@ facts while making an otherwise silent recorder discontinuity observable.
+ 
+ One real kernel tool request also receives one trusted runtime-generated logical invocation correlation id. The outer recorder event pair and any inner concrete business-execution event pair inherit that id while retaining independent pair-level `call_id` values. A small recorder/business role discriminator lets Session-local semantic projections deterministically prefer authoritative business execution facts when both pairs land in the same Workflow Session. Raw ledger facts remain intact. Correlation never grants authority and is not a permission identity, retry token, idempotency key, execution identity, lifecycle key, or model-supplied input. If recorder Session `W` and business Session `C` differ, each Session keeps its own one-invocation semantic evidence; correlation is never used for cross-Session global deduplication. Current-v2 ledger events without the additive correlation fields remain uncorrelated and are projected conservatively per event; restore never invents an id or rewrites persisted history.
+ 
+-Stateless MCP 2026 also projects optional `ack_session_message_ids` wrapper metadata, bounded to eight opaque `wc_msg_*` ids. For Session messages, an ACK is request-scoped evidence that the current model context still retains an unresolved ACK-required message in the exact authorized recording Workflow Session. For Window Peer messages, the same wrapper may acknowledge an ACK-required message addressed to the current principal-bound ClientWindow even when no Workflow Session recorder exists. The adapter removes ACK metadata before concrete tool parsing; ACK never grants authority, resolves a message, accepts work, or gates the concrete tool effect. Any Session or Peer message kind/priority may request ACK. Accepted ids suppress that body only in the current response; later omission makes an unresolved Session message or retained Peer ACK message eligible for bounded re-projection. Historical ACK state is never used to infer current model-context retention.
++Stateless MCP 2026 also projects optional `ack_session_message_ids` wrapper metadata, bounded to eight opaque `wc_msg_*` ids. For Session messages, an ACK is request-scoped evidence that the current model context still retains an unresolved ACK-required message in the exact authorized attention Workflow Session: the explicit recorder when present, otherwise the narrow authorized Window-affinity fallback above. For Window Peer messages, the same wrapper may acknowledge an ACK-required message addressed to the current principal-bound ClientWindow even when no Workflow Session recorder exists. The adapter removes ACK metadata before concrete tool parsing; ACK never grants authority, resolves a message, accepts work, or gates the concrete tool effect. Any Session or Peer message kind/priority may request ACK. Accepted ids suppress that body only in the current response; later omission makes an unresolved Session message or retained Peer ACK message eligible for bounded re-projection. Historical ACK state is never used to infer current model-context retention.
+ 
+ An ACK-required Session message may persist `first_ack_observed_at`; an ACK-required Peer message persists the analogous window-message timestamp. For Session messages only the first accepted ACK advances message-observation revision; repeated echoes do not create revision churn. These fields mean only that the Server once observed an explicit ACK echo. They are not delivery/read receipts and do not by themselves change business status. `resolve_session_message` remains the durable processed-state transition for Session messages.
+ 
+@@ -191,6 +193,8 @@ A no-token call establishes the current baseline and returns no historical messa
+ 
+ Retention correctness does not infer continuity from deque length or position. Retained messages keep their latest internal observation revisions and the Session persists a low-watermark for removed observation history, including non-FIFO completion retention holes. `history_lost=true` tells callers when a cursor predates state that can no longer be reconstructed. With pagination, a token advances only through the last returned change while `has_more=true`. Observation-token issuance fences the ledger generation containing the cursor revision, so tokens issued by the current implementation remain valid across Server restart when the Session itself restores.
+ 
++`delivery_key` replay is likewise durable but bounded by message retention rather than an unbounded global idempotency ledger. While the keyed Session or Peer message remains retained, exact same-payload retries return the original `message_id` across Server restart and conflicting key reuse fails closed. Once the corresponding retained message/replay metadata is evicted by the existing bounded retention policy, that old key is no longer promised as replay authority.
++
+ Waiting uses process-local notification only as a wake signal; durable revision state remains the truth. No Session-store or persistence-writer mutex is held across the bounded await, unrelated Session mutation can only cause a spurious recheck, and timeout is a successful unchanged result rather than a tool failure.
+ 
+ Message observation is not a delivery receipt, not model-context retention, not a subscription/stream, and not an Agent Wake. Durable Agent/Conversation/Participant/Delivery/Wake state already exists as a separate Server-owned domain; this Workflow Session cursor neither observes nor mutates it. Presence, typing, Agent Task scheduling/worker-pool behavior, automatic worker spawning, and routing remain separate additive capabilities rather than reinterpretations of this cursor.
+@@ -583,12 +587,14 @@ a `finish_coding_task` verdict.
+ 
+ `record_external_observation` and `list_external_observations` expose bounded,
+ explicitly authorized external reports for one exact Project and Workflow Session.
+-They do not append synthetic native execution/validation facts, mutate Goal state,
+-or derive a Session from a window or local directory. The report's adapter/event
+-IDs provide scoped replay correlation, not authentication or execution proof.
+-Unknown outcomes remain unknown. See
+-[`../../integrations/codex/README.md`](../../integrations/codex/README.md) for the
+-optional adapter, capacity/recovery contract and unverified Host boundaries.
++They do not append synthetic native execution/validation facts, consume the native
++Session event tail, mutate Goal state, or derive a Session from a window or local
++directory. The report's adapter/event IDs provide scoped replay correlation, not
++authentication or execution proof. Unknown outcomes remain unknown. The first
++adapter has no durable source sequence, so list results explicitly report incomplete
++coverage and must not be interpreted as complete capture or source execution order.
++See [`../../integrations/codex/README.md`](../../integrations/codex/README.md) for
++the optional adapter, capacity/recovery contract and unverified Host boundaries.
+ These reports are read separately; `handoff_brief` does not yet integrate them.
+ 
+ ### Task handoff brief (`handoff_brief`)
+diff --git a/integrations/codex/README.md b/integrations/codex/README.md
+index 38dce60..fbc4759 100644
+--- a/integrations/codex/README.md
++++ b/integrations/codex/README.md
+@@ -7,12 +7,18 @@ projection of `session_handoff_summary` remain follow-up work.
+ 
+ ## Server contract
+ 
+-- `record_external_observation(project, session_id, adapter_id, event_id, tool,
++- `record_external_observation(project, session_id, adapter_id, event_id, observed_tool,
+   exit_code?)`: exact authorized Project and Workflow Session; `session:collaborate`
+   plus normal Project authority. A closed Session rejects new writes.
+ - `list_external_observations(project, session_id)`: authorized read of the same
+   reports, available through normal MCP tool discovery/gateway and REST.
+ 
++The write tool is intentionally adapter/API ingress and is hidden from the model
++tool surface; `list_external_observations` remains model-visible for continuity
++recovery. A model therefore cannot manufacture an external report through ordinary
++MCP discovery while an authenticated local adapter can still submit one through the
++supported Runtime API.
++
+ Both identities are required, not inferred from the connection, directory, window
+ or credentials. `adapter_id` and `event_id` are lowercase SHA-256 strings; they are
+ correlation keys, not authenticated provenance or authorization tokens. Any authorized
+@@ -31,12 +37,16 @@ reconcile by submitting the **same** identity/payload, never rerunning work.
+ The prototype admits at most 256 observations per Session and 65,536 total. It
+ fails closed at capacity; it does not evict replay keys or silently claim full
+ history. There is no automatic garbage collection yet. This conservative capacity
+-policy and the final API shape need maintainer review before broad rollout. Server
+-reports are not appended as native tool execution events, so existing
+-`session_handoff_summary` does not yet summarize them: call
+-`list_external_observations` explicitly. Session lifecycle/authority remain owned
+-by the existing Session store; the SQLite table is only external evidence, not a
+-second task state machine.
++policy and the final API shape need maintainer review before broad rollout. The
++reported local operation is never represented as a native WebCodex tool/Job/validation
++event, and the explicit ingestion/read calls are deliberately excluded from the
++business Workflow Session event ledger so adapter traffic cannot evict native
++execution evidence. The first adapter also has no durable source sequence: list
++results therefore expose `coverage.complete=false` and do not claim complete capture
++or source execution ordering. Existing `session_handoff_summary` does not yet
++summarize the external reports themselves: call `list_external_observations`
++explicitly. Session lifecycle/authority remain owned by the existing Session store;
++the SQLite table is only external evidence, not a second task state machine.
+ 
+ ## Optional adapter (macOS / Linux, Python 3.10+)
+ 
+diff --git a/integrations/codex/external_observation_hook.py b/integrations/codex/external_observation_hook.py
+index 80c1116..337cae0 100644
+--- a/integrations/codex/external_observation_hook.py
++++ b/integrations/codex/external_observation_hook.py
+@@ -79,7 +79,7 @@ def observation(config, payload):
+         "project": config["project"], "session_id": config["workflow_session_id"],
+         "adapter_id": digest("codex-session\0" + config["local_session_id"]),
+         "event_id": digest("codex-tool\0" + config["local_session_id"] + "\0" + call_id),
+-        "tool": tool,
++        "observed_tool": tool,
+         # Generic PostToolUse text is not a terminal execution receipt. This
+         # first adapter intentionally reports unknown even if text says success.
+         "exit_code": None,
+@@ -115,7 +115,8 @@ def send(config, event, timeout):
+     if (result.get("success") is not True or output.get("project") != event["project"]
+             or output.get("session_id") != event["session_id"]
+             or output.get("provenance") != "external_report"
+-            or any(received.get(key) != event[key] for key in ("adapter_id", "event_id", "tool", "exit_code"))):
++            or received.get("tool") != event["observed_tool"]
++            or any(received.get(key) != event[key] for key in ("adapter_id", "event_id", "exit_code"))):
+         raise AdapterError("recording_not_acknowledged")
+ 
+ 
+@@ -187,15 +188,15 @@ def deliver(config, event=None, sender=send):
+                 raise AdapterError("pending_association_mismatch")
+             saved = envelope["event"]
+             if (not isinstance(saved, dict)
+-                    or set(saved) != {"project", "session_id", "adapter_id", "event_id", "tool", "exit_code"}
++                    or set(saved) != {"project", "session_id", "adapter_id", "event_id", "observed_tool", "exit_code"}
+                     or saved["project"] != config["project"]
+                     or saved["session_id"] != config["workflow_session_id"]
+                     or saved["adapter_id"] != digest("codex-session\0" + config["local_session_id"])
+                     or not isinstance(saved["event_id"], str)
+                     or not re.fullmatch(r"[0-9a-f]{64}", saved["event_id"])
+                     or name != digest(association + saved["event_id"]) + ".json"
+-                    or not isinstance(saved["tool"], str)
+-                    or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", saved["tool"])
++                    or not isinstance(saved["observed_tool"], str)
++                    or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", saved["observed_tool"])
+                     or saved["exit_code"] is not None):
+                 raise AdapterError("invalid_pending_observation")
+             remaining = deadline - time.monotonic()
+diff --git a/integrations/codex/test_external_observation_hook.py b/integrations/codex/test_external_observation_hook.py
+index 2609582..f579ae7 100644
+--- a/integrations/codex/test_external_observation_hook.py
++++ b/integrations/codex/test_external_observation_hook.py
+@@ -98,6 +98,26 @@ class AdapterTests(unittest.TestCase):
+     def test_redirect_is_never_followed(self):
+         self.assertIsNone(hook.NoRedirect().redirect_request(None,None,302,None,None,None))
+ 
++    def test_http_request_and_matching_acknowledgement(self):
++        event = self.event()
++        report = {k: event[k] for k in ('adapter_id', 'event_id', 'exit_code')}
++        report['tool'] = event['observed_tool']
++        body = dict(success=True, output=dict(project=event['project'],
++            session_id=event['session_id'], provenance='external_report', observation=report))
++        class Response:
++            def __enter__(self): return self
++            def __exit__(self, *args): pass
++            def read(self, n): return json.dumps(body).encode()
++        with patch.object(hook.urllib.request, 'build_opener') as opener:
++            opener.return_value.open.return_value = Response()
++            hook.send(self.config, event, 1)
++            request = opener.return_value.open.call_args.args[0]
++            self.assertEqual(json.loads(request.data),
++                {'tool': 'record_external_observation', 'params': event})
++            self.assertNotIn('tool', json.loads(request.data)['params'])
++            body['output']['observation']['tool'] = 'DifferentTool'
++            with self.assertRaises(hook.AdapterError): hook.send(self.config, event, 1)
++
+     def test_response_identity_checked_before_ack(self):
+         class Response:
+             def __enter__(self):return self
+diff --git a/src/mcp/discovery.rs b/src/mcp/discovery.rs
+index b1a26f0..e13e26e 100644
+--- a/src/mcp/discovery.rs
++++ b/src/mcp/discovery.rs
+@@ -45,8 +45,8 @@ pub(super) fn compact_tool(tool: &mut Value) {
+         // session_id keeps its own canonical-derived copy and requiredness.
+         // Nested IDs/resolution have no description; keep their type hints here.
+         for (pointer, description) in [
+-            ("/properties/recording_session_id", "Recorder wc_sess_* provenance only; never authority or a business Session target."),
+-            ("/properties/ack_session_message_ids", "ACK-required wc_msg_* IDs retained in model context; repeat while retained; never resolves or authorizes."),
++            ("/properties/recording_session_id", "Optional explicit wc_sess_* recorder for one exact Workflow Session; never execution/business authority. If omitted, authorized same-Window affinity may still deliver and ACK Session collaboration without recording."),
++            ("/properties/ack_session_message_ids", "ACK-required wc_msg_* IDs retained in model context; Session ACK uses explicit recorder or authorized same-Window affinity; never resolves or authorizes."),
+             ("/properties/session_message_resolution", "Resolve one handled non-todo recorder message by exact wc_msg_*; ACK separately if required. Independent of call success."),
+             ("/properties/context_request", "Post-result sidecar keys; no authority: project.instructions, webcodex.workflow, jobs.attention, skills.catalog, plugins.catalog, memory.bootstrap."),
+             ("/properties/context_request/items", "Context key; unsupported keys are nonfatal."),
+diff --git a/src/mcp/tools.rs b/src/mcp/tools.rs
+index de8fc2d..d1fd1e9 100644
+--- a/src/mcp/tools.rs
++++ b/src/mcp/tools.rs
+@@ -454,10 +454,83 @@ fn stateless_collaboration_ack_schema() -> Value {
+             "type": "string",
+             "pattern": "^wc_msg_([A-Za-z0-9_-]{16}|[0-9a-f]{32})$"
+         },
+-        "description": "Proves the current model context still retains the listed ACK-required collaboration messages. For Session messages the id must belong to the explicit recording Session; Peer messages may target the current principal-bound ClientWindow without a recorder. Repeat while retained. If later omitted, unresolved Session messages or retained Peer messages may be surfaced again. ACK neither resolves messages nor grants authority or gates execution."
++        "description": "Proves the current model context still retains the listed ACK-required collaboration messages. Session ACK uses the explicit recorder when present, otherwise an authorized same-Window active Session affinity for the resolved Project; Peer ACK targets the current principal-bound ClientWindow. Repeat while retained. ACK neither resolves messages nor grants authority or gates execution."
+     })
+ }
+ 
++fn stateless_session_attention_output_schema() -> Value {
++    json!({
++        "type": "object",
++        "additionalProperties": false,
++        "description": "Bounded open ACK-required messages from one exact authorized Workflow Session. Window affinity may select this delivery scope only when no explicit recorder was supplied; it never records the main call or supplies business authority.",
++        "properties": {
++            "session_id": {
++                "type": "string",
++                "pattern": "^wc_sess_([A-Za-z0-9_-]{16}|[0-9a-f]{32})$"
++            },
++            "source": {
++                "type": "string",
++                "enum": ["recording_session", "business_session", "window_affinity"]
++            },
++            "requires_ack": {"type": "boolean"},
++            "messages": {
++                "type": "array",
++                "maxItems": crate::tool_runtime::SESSION_ATTENTION_MAX_MESSAGES,
++                "items": {
++                    "type": "object",
++                    "additionalProperties": false,
++                    "properties": {
++                        "message_id": {"type": "string"},
++                        "kind": {"type": "string"},
++                        "priority": {"type": "string"},
++                        "created_at": {"type": "integer"},
++                        "message": {"type": "string"},
++                        "message_truncated": {"type": "boolean"}
++                    },
++                    "required": ["message_id", "kind", "priority", "created_at", "message", "message_truncated"]
++                }
++            },
++            "omitted_count": {"type": "integer", "minimum": 0},
++            "truncated": {"type": "boolean"},
++            "ack": {
++                "type": "object",
++                "additionalProperties": false,
++                "properties": {
++                    "accepted_count": {"type": "integer", "minimum": 0},
++                    "ignored_count": {"type": "integer", "minimum": 0}
++                },
++                "required": ["accepted_count", "ignored_count"]
++            }
++        },
++        "required": ["session_id", "source", "requires_ack", "messages", "omitted_count", "truncated", "ack"]
++    })
++}
++
++fn add_stateless_session_attention_output_schema(tool: &mut Value) {
++    let Some(output_schema) = tool.get_mut("outputSchema") else {
++        return;
++    };
++    let projection = stateless_session_attention_output_schema();
++    if let Some(output) = output_schema.pointer_mut("/properties/output") {
++        add_wrapper_projection_to_output_shape(output, "session_attention", &projection);
++    }
++    if let Some(conditions) = output_schema.get_mut("allOf").and_then(Value::as_array_mut) {
++        for condition in conditions {
++            for branch_name in ["then", "else"] {
++                if let Some(output) =
++                    condition.pointer_mut(&format!("/{branch_name}/properties/output"))
++                {
++                    add_wrapper_projection_to_output_shape(
++                        output,
++                        "session_attention",
++                        &projection,
++                    );
++                }
++            }
++        }
++    }
++}
++
+ fn insert_stateless_collaboration_ack_property(properties: &mut serde_json::Map<String, Value>) {
+     properties.insert(
+         crate::tool_runtime::sessions::TOOL_CALL_ACK_SESSION_MESSAGE_IDS_FIELD.to_string(),
+@@ -490,7 +563,7 @@ pub(super) fn add_stateless_workflow_recorder_metadata(payload: &mut Value) {
+             json!({
+                 "type": "string",
+                 "pattern": "^wc_sess_([A-Za-z0-9_-]{16}|[0-9a-f]{32})$",
+-                "description": "Optional explicit Workflow Session used only to record this call and trusted collaboration provenance. Separate from any tool business Session input; grants no authority; removed before concrete parsing."
++                "description": "Optional explicit recorder provenance for one exact Workflow Session. Never execution authority or a business Session target. When omitted, authorized same-Window affinity may still deliver and ACK Session collaboration without recording this call."
+             }),
+         );
+         insert_stateless_collaboration_ack_property(properties);
+@@ -557,6 +630,7 @@ pub(super) fn add_stateless_workflow_recorder_metadata(payload: &mut Value) {
+             }
+         }
+         add_stateless_context_projection_output_schema(tool);
++        add_stateless_session_attention_output_schema(tool);
+     }
+ }
+ 
+diff --git a/src/mcp_tests/external_observations.rs b/src/mcp_tests/external_observations.rs
+index 6644541..50b4ed6 100644
+--- a/src/mcp_tests/external_observations.rs
++++ b/src/mcp_tests/external_observations.rs
+@@ -34,7 +34,7 @@ async fn roundtrip() {
+                 .post(crate::runtime_http::tools_call),
+         ),
+     );
+-    let event = json!({"project":project,"session_id":session,"adapter_id":"a".repeat(64),"event_id":"b".repeat(64),"tool":"Bash","exit_code":null});
++    let event = json!({"project":project,"session_id":session,"adapter_id":"a".repeat(64),"event_id":"b".repeat(64),"observed_tool":"Bash","exit_code":null});
+     let mut rejected = TestClient::post("http://localhost/api/tools/call")
+         .bearer_auth("wrong-token")
+         .json(&json!({"tool":"record_external_observation","params":event}))
+@@ -70,4 +70,6 @@ async fn roundtrip() {
+     assert_eq!(reports.len(), 1);
+     assert_eq!(reports[0]["event_id"], event["event_id"]);
+     assert_eq!(reports[0]["status"], "unknown");
++    assert_eq!(output["coverage"]["complete"], false);
++    assert_eq!(output["coverage"]["reason"], "source_sequence_unavailable");
+ }
+diff --git a/src/project_entry_share.rs b/src/project_entry_share.rs
+index a8da010..e58892e 100644
+--- a/src/project_entry_share.rs
++++ b/src/project_entry_share.rs
+@@ -1622,7 +1622,12 @@ mod tests {
+     #[cfg(unix)]
+     #[tokio::test]
+     async fn tunnel_startup_timeout_kills_fake_process() {
+-        let (_temp, binary) = fake_cloudflared("#!/bin/sh\nsleep 5\n");
++        // Keep the fake process alive without spawning an external `sleep` child.
++        // The full server test suite runs many process-heavy tests concurrently on
++        // CI; under transient process pressure an extra shell child can fail to
++        // spawn and make this fixture look like an early tunnel exit instead of
++        // the startup timeout this test is intended to exercise.
++        let (_temp, binary) = fake_cloudflared("#!/bin/sh\nwhile :; do :; done\n");
+         let error = start_cloudflare_quick_with_binary(
+             &binary,
+             "http://127.0.0.1:23456",
+@@ -1631,7 +1636,11 @@ mod tests {
+         .await
+         .unwrap_err();
+         assert_eq!(error.code, "tunnel_unavailable");
+-        assert!(error.message.contains("startup timeout"));
++        assert!(
++            error.message.contains("startup timeout"),
++            "unexpected tunnel startup error: {}",
++            error.message
++        );
+     }
+ 
+     #[cfg(unix)]
+diff --git a/src/runtime_console_http.rs b/src/runtime_console_http.rs
+index c071c8b..5981c8f 100644
+--- a/src/runtime_console_http.rs
++++ b/src/runtime_console_http.rs
+@@ -957,6 +957,7 @@ fn session_message_mutation_error(
+         }
+         SessionMessageError::MessageNotOpen
+         | SessionMessageError::IdempotencyConflict
++        | SessionMessageError::DeliveryKeyConflict
+         | SessionMessageError::AlreadyCompleted { .. }
+         | SessionMessageError::InvalidCompletionState
+         | SessionMessageError::InvalidObservationState
+@@ -965,7 +966,8 @@ fn session_message_mutation_error(
+         | SessionMessageError::AssignmentTooLarge { .. }
+         | SessionMessageError::NotTodo
+         | SessionMessageError::SessionClosed { .. } => RuntimeConsoleError::Conflict,
+-        SessionMessageError::PersistenceUncertain => RuntimeConsoleError::PersistenceUncertain,
++        SessionMessageError::DeliveryPersistenceUncertain
++        | SessionMessageError::PersistenceUncertain => RuntimeConsoleError::PersistenceUncertain,
+         SessionMessageError::InvalidAssignmentFence | SessionMessageError::InvalidInput(_) => {
+             RuntimeConsoleError::Invalid
+         }
+@@ -3022,6 +3024,7 @@ async fn session_post_message_for_auth(
+                 reply_to: input.reply_to,
+                 priority: input.priority,
+                 requires_ack: input.requires_ack,
++                delivery_key: None,
+             },
+             Some(auth),
+         )
+diff --git a/src/tool_runtime/control_sidecar.rs b/src/tool_runtime/control_sidecar.rs
+index 45af26d..bd24f40 100644
+--- a/src/tool_runtime/control_sidecar.rs
++++ b/src/tool_runtime/control_sidecar.rs
+@@ -9,9 +9,12 @@ use super::kernel::{
+ use super::{ToolCall, ToolResult, ToolRuntime};
+ use serde::{Deserialize, Serialize};
+ use serde_json::{json, Value};
+-use webcodex_core::workflow_session_contract::{SessionExecutionContext, SessionMessagePriority};
++use webcodex_core::workflow_session_contract::{
++    SessionExecutionContext, SessionMessageKind, SessionMessagePriority,
++};
+ 
+ pub(crate) const CONTROL_FIELD: &str = "_control";
++pub(crate) const MAX_CONTROL_COMMUNICATION_MESSAGES: usize = 2;
+ 
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(deny_unknown_fields)]
+@@ -19,9 +22,77 @@ pub(crate) struct ControlSidecars {
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub(crate) before: Option<BeforeControl>,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub(crate) communication: Option<CommunicationControl>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub(crate) after_success: Option<AfterSuccessControl>,
+ }
+ 
++#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
++pub(crate) struct CommunicationControl {
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub(crate) before: Vec<CommunicationMessage>,
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub(crate) after_success: Vec<CommunicationMessage>,
++}
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct CommunicationControlWire {
++    #[serde(default)]
++    before: Vec<CommunicationMessage>,
++    #[serde(default)]
++    after_success: Vec<CommunicationMessage>,
++}
++
++impl<'de> Deserialize<'de> for CommunicationControl {
++    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
++    where
++        D: serde::Deserializer<'de>,
++    {
++        let wire = CommunicationControlWire::deserialize(deserializer)?;
++        if wire.before.is_empty() && wire.after_success.is_empty() {
++            return Err(serde::de::Error::custom(
++                "communication requires at least one before or after_success message",
++            ));
++        }
++        Ok(Self {
++            before: wire.before,
++            after_success: wire.after_success,
++        })
++    }
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case", deny_unknown_fields)]
++pub(crate) enum CommunicationMessage {
++    SessionMessage {
++        session_id: String,
++        kind: SessionMessageKind,
++        message: String,
++        #[serde(default)]
++        tags: Vec<String>,
++        #[serde(default)]
++        reply_to: Option<String>,
++        #[serde(default)]
++        priority: SessionMessagePriority,
++        #[serde(default)]
++        requires_ack: bool,
++        delivery_key: String,
++    },
++    PeerMessage {
++        peer_id: String,
++        kind: SessionMessageKind,
++        message: String,
++        #[serde(default)]
++        tags: Vec<String>,
++        #[serde(default)]
++        priority: SessionMessagePriority,
++        #[serde(default)]
++        requires_ack: bool,
++        delivery_key: String,
++    },
++}
++
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(rename_all = "snake_case", deny_unknown_fields)]
+ pub(crate) enum BeforeControl {
+@@ -107,6 +178,15 @@ impl AfterSuccessControl {
+     }
+ }
+ 
++impl CommunicationMessage {
++    fn kind(&self) -> &'static str {
++        match self {
++            Self::SessionMessage { .. } => "session_message",
++            Self::PeerMessage { .. } => "peer_message",
++        }
++    }
++}
++
+ fn canonical_tool(kind: &str) -> &'static str {
+     match kind {
+         "goal_progress" => "checkpoint_goal",
+@@ -116,6 +196,8 @@ fn canonical_tool(kind: &str) -> &'static str {
+         "goal_completion" => "update_goal",
+         "session_close" => "close_session",
+         "todo_completion" => "complete_session_message",
++        "session_message" => "post_session_message",
++        "peer_message" => "post_peer_message",
+         _ => unreachable!("closed control kind"),
+     }
+ }
+@@ -152,7 +234,7 @@ pub(crate) fn strip_control_sidecars(
+     // Do not interpolate serde errors: unknown fields/variants can contain
+     // private continuation material supplied by a malformed caller.
+     serde_json::from_value(value).map(Some).map_err(|_| {
+-        "_control requires closed before/after_success objects, each with exactly one supported mutation"
++        "_control requires closed before/communication/after_success objects with bounded canonical operations"
+     })
+ }
+ 
+@@ -176,12 +258,46 @@ fn phase_schema(kinds: &[&str]) -> Value {
+                 .unwrap()
+                 .retain(|field| fields.contains(&field.as_str().unwrap()));
+         }
++        if matches!(*kind, "session_message" | "peer_message") {
++            let required = schema["required"].as_array_mut().unwrap();
++            if !required.iter().any(|field| field == "delivery_key") {
++                required.push(json!("delivery_key"));
++            }
++        }
+         properties.insert((*kind).to_string(), schema);
+     }
+     json!({"type": "object", "additionalProperties": false,
+         "minProperties": 1, "maxProperties": 1, "properties": properties})
+ }
+ 
++fn communication_schema() -> Value {
++    let phase = json!({
++        "type": "array",
++        "minItems": 1,
++        "maxItems": MAX_CONTROL_COMMUNICATION_MESSAGES,
++        "items": phase_schema(&["session_message", "peer_message"]),
++    });
++    json!({
++        "type": "object",
++        "additionalProperties": false,
++        "minProperties": 1,
++        "properties": {
++            "before": phase.clone(),
++            "after_success": phase,
++        },
++        "allOf": [
++            {
++                "if": {"required": ["before"], "properties": {"before": {"minItems": 2}}},
++                "then": {"properties": {"after_success": {"maxItems": 0}}}
++            },
++            {
++                "if": {"required": ["after_success"], "properties": {"after_success": {"minItems": 2}}},
++                "then": {"properties": {"before": {"maxItems": 0}}}
++            }
++        ]
++    })
++}
++
+ /// Project canonical payload schemas; no new per-tool business parameters.
+ pub(crate) fn input_schema(tool: &str) -> Value {
+     let after = if tool == "finish_coding_task" || tool == "call_runtime_tool" {
+@@ -191,9 +307,10 @@ pub(crate) fn input_schema(tool: &str) -> Value {
+     };
+     json!({
+         "type": "object", "additionalProperties": false,
+-        "description": "Optional piggyback optimization; omit without an explicit transition. At most one mutation per phase, each with its canonical tool authority. before records facts already true, never the predicted result of this call; failure proves main definitely_not_started. after_success runs only after known success (and non-blocking finish); failure preserves main success: recover only that canonical mutation, never retry main blindly. Goal/session close require finish_coding_task. session_context_update currently fails closed: no safe canonical CAS/replay contract. Standalone tools remain valid. No automatic transitions or lease renewal.",
++        "description": "Optional piggyback optimization; omit without an explicit transition or communication. At most one mutation per phase, independently plus at most two replay-safe communication messages total. before records facts already true; mutation failure proves main definitely_not_started, while communication failure is reported independently. after_success runs only after known success. Goal/session close require finish_coding_task. session_context_update currently fails closed. Standalone tools remain valid.",
+         "properties": {
+             "before": phase_schema(&["goal_progress", "wake_consume", "attempt_heartbeat", "session_context_update"]),
++            "communication": communication_schema(),
+             "after_success": phase_schema(&after)
+         }
+     })
+@@ -202,13 +319,14 @@ pub(crate) fn input_schema(tool: &str) -> Value {
+ pub(crate) fn output_schema() -> Value {
+     let phase = json!({"type": "object", "additionalProperties": false,
+         "properties": {
+-            "kind": {"type": "string", "enum": ["goal_progress", "wake_consume", "attempt_heartbeat", "session_context_update", "goal_completion", "session_close", "todo_completion"]},
++            "kind": {"type": "string", "enum": ["goal_progress", "wake_consume", "attempt_heartbeat", "session_context_update", "goal_completion", "session_close", "todo_completion", "session_message", "peer_message"]},
+             "success": {"type": "boolean"},
+             "execution_state": {"type": "string", "enum": ["succeeded", "failed", "definitely_not_started", "outcome_unknown"]},
+             "state_changed": {"type": ["boolean", "null"]},
+             "replayed": {"type": "boolean"},
+             "revision": {"type": "integer"},
+-            "error_kind": {"type": "string", "maxLength": 96}
++            "error_kind": {"type": "string", "maxLength": 96},
++            "message_id": {"type": "string", "maxLength": 160}
+         }, "required": ["kind", "success", "execution_state", "state_changed", "replayed"]});
+     json!({"type": "object", "additionalProperties": false,
+         "description": "Per-phase truth. Top-level success continues to describe main only. After a post failure, recover the canonical mutation separately; no cross-domain transaction or main-call replay guarantee.",
+@@ -218,7 +336,13 @@ pub(crate) fn output_schema() -> Value {
+                 "execution_state": {"type": "string", "enum": ["succeeded", "failed", "definitely_not_started", "started", "outcome_unknown"]},
+                 "state_changed": {"type": ["boolean", "null"]}
+             }, "required": ["success", "execution_state", "state_changed"]},
+-            "before": phase.clone(), "after_success": phase
++            "before": phase.clone(),
++            "communication": {"type": "object", "additionalProperties": false,
++                "properties": {
++                    "before": {"type": "array", "maxItems": MAX_CONTROL_COMMUNICATION_MESSAGES, "items": phase.clone()},
++                    "after_success": {"type": "array", "maxItems": MAX_CONTROL_COMMUNICATION_MESSAGES, "items": phase.clone()}
++                }},
++            "after_success": phase
+         }, "required": ["main"]})
+ }
+ 
+@@ -238,6 +362,10 @@ fn request(kind: &str, value: impl Serialize) -> Result<ToolCallRequest, &'stati
+     })
+ }
+ 
++fn communication_request(value: &CommunicationMessage) -> Result<ToolCallRequest, &'static str> {
++    request(value.kind(), value)
++}
++
+ fn not_started(kind: &str, reason: &'static str) -> Value {
+     json!({"kind": kind, "success": false, "execution_state": "definitely_not_started",
+         "state_changed": false, "replayed": false, "error_kind": reason})
+@@ -266,6 +394,8 @@ fn rejection_result(result: ToolResult) -> ToolCallOutcome {
+ pub(crate) struct ControlExecution {
+     sidecars: ControlSidecars,
+     before: Option<Value>,
++    communication_before: Vec<Value>,
++    communication_after_success: Vec<Value>,
+     after_success: Option<Value>,
+     pub(crate) main_dispatched: bool,
+     main: Option<Value>,
+@@ -276,6 +406,8 @@ impl ControlExecution {
+         Self {
+             sidecars,
+             before: None,
++            communication_before: Vec::new(),
++            communication_after_success: Vec::new(),
+             after_success: None,
+             main_dispatched: false,
+             main: None,
+@@ -309,6 +441,18 @@ impl ControlExecution {
+         {
+             return Err(rejection("control_requires_finish_coding_task"));
+         }
++        let communication = self.sidecars.communication.as_ref();
++        let communication_count = communication.map_or(0, |communication| {
++            communication.before.len() + communication.after_success.len()
++        });
++        if communication_count > MAX_CONTROL_COMMUNICATION_MESSAGES {
++            return Err(rejection("control_communication_limit_exceeded"));
++        }
++        if communication.is_some_and(|communication| {
++            communication.before.is_empty() && communication.after_success.is_empty()
++        }) {
++            return Err(rejection("control_communication_empty"));
++        }
+         let before = self
+             .sidecars
+             .before
+@@ -329,6 +473,18 @@ impl ControlExecution {
+                 }
+             }
+         }
++        if let Some(communication) = communication {
++            for value in communication
++                .before
++                .iter()
++                .chain(&communication.after_success)
++            {
++                let request = communication_request(value).map_err(rejection)?;
++                if check_runtime_tool_scope(context.auth, &request.tool_name).is_err() {
++                    return Err(rejection("control_insufficient_scope"));
++                }
++            }
++        }
+         Ok(())
+     }
+ 
+@@ -353,6 +509,7 @@ impl ControlExecution {
+                 .map_err(|error| rejection_result(error.into_tool_result()))?;
+         }
+         let Some(value) = &self.sidecars.before else {
++            self.execute_communication_before(runtime, context).await;
+             return Ok(());
+         };
+         let kind = value.kind();
+@@ -373,12 +530,37 @@ impl ControlExecution {
+         let success = projection["success"] == true;
+         self.before = Some(projection);
+         if success {
++            self.execute_communication_before(runtime, context).await;
+             Ok(())
+         } else {
+             Err(rejection("control_before_failed"))
+         }
+     }
+ 
++    async fn execute_communication_before(
++        &mut self,
++        runtime: &ToolRuntime,
++        context: ToolCallContext<'_>,
++    ) {
++        let values = self
++            .sidecars
++            .communication
++            .as_ref()
++            .map(|communication| communication.before.clone())
++            .unwrap_or_default();
++        for value in values {
++            self.communication_before.push(
++                execute(
++                    runtime,
++                    communication_request(&value).expect("prevalidated communication"),
++                    value.kind(),
++                    context,
++                )
++                .await,
++            );
++        }
++    }
++
+     pub(crate) async fn after(
+         &mut self,
+         runtime: &ToolRuntime,
+@@ -388,10 +570,6 @@ impl ControlExecution {
+     ) {
+         let state = main_execution_state(result, self.main_dispatched);
+         self.main = Some(main_projection(result, self.main_dispatched));
+-        let Some(value) = &self.sidecars.after_success else {
+-            return;
+-        };
+-        let kind = value.kind();
+         let reason = if !result.success {
+             Some("main_failed")
+         } else if state != "succeeded" {
+@@ -403,17 +581,40 @@ impl ControlExecution {
+         } else {
+             None
+         };
+-        self.after_success = Some(if let Some(reason) = reason {
+-            not_started(kind, reason)
+-        } else {
+-            execute(
+-                runtime,
+-                request(kind, value).expect("prevalidated sidecar"),
+-                kind,
+-                context,
+-            )
+-            .await
+-        });
++        if let Some(value) = &self.sidecars.after_success {
++            let kind = value.kind();
++            self.after_success = Some(if let Some(reason) = reason {
++                not_started(kind, reason)
++            } else {
++                execute(
++                    runtime,
++                    request(kind, value).expect("prevalidated sidecar"),
++                    kind,
++                    context,
++                )
++                .await
++            });
++        }
++        let values = self
++            .sidecars
++            .communication
++            .as_ref()
++            .map(|communication| communication.after_success.clone())
++            .unwrap_or_default();
++        for value in values {
++            self.communication_after_success
++                .push(if let Some(reason) = reason {
++                    not_started(value.kind(), reason)
++                } else {
++                    execute(
++                        runtime,
++                        communication_request(&value).expect("prevalidated communication"),
++                        value.kind(),
++                        context,
++                    )
++                    .await
++                });
++        }
+     }
+ 
+     pub(crate) fn decorate(self, outcome: &mut ToolCallOutcome) {
+@@ -445,6 +646,38 @@ impl ControlExecution {
+                 .after_success
+                 .unwrap_or_else(|| not_started(value.kind(), "main_not_started"));
+         }
++        if let Some(communication) = self.sidecars.communication {
++            let mut projection = serde_json::Map::new();
++            if !communication.before.is_empty() {
++                projection.insert(
++                    "before".to_string(),
++                    Value::Array(if self.communication_before.is_empty() {
++                        communication
++                            .before
++                            .iter()
++                            .map(|value| not_started(value.kind(), "request_rejected"))
++                            .collect()
++                    } else {
++                        self.communication_before
++                    }),
++                );
++            }
++            if !communication.after_success.is_empty() {
++                projection.insert(
++                    "after_success".to_string(),
++                    Value::Array(if self.communication_after_success.is_empty() {
++                        communication
++                            .after_success
++                            .iter()
++                            .map(|value| not_started(value.kind(), "main_not_started"))
++                            .collect()
++                    } else {
++                        self.communication_after_success
++                    }),
++                );
++            }
++            control["communication"] = Value::Object(projection);
++        }
+         if !result.output.is_object() {
+             result.output = json!({});
+         }
+@@ -550,6 +783,8 @@ fn project_result(kind: &str, result: &ToolResult) -> Value {
+         });
+     let unknown = !result.success
+         && (changed.is_none()
++            || output["execution_state"] == "outcome_unknown"
++            || output["failure_kind"] == "outcome_unknown"
+             || error_kind.is_some_and(|kind| kind.ends_with("serialization_failed")));
+     let mut projection = json!({"kind": kind, "success": result.success,
+         "execution_state": if result.success { "succeeded" } else if prestart { "definitely_not_started" } else if unknown { "outcome_unknown" } else { "failed" },
+@@ -561,6 +796,12 @@ fn project_result(kind: &str, result: &ToolResult) -> Value {
+     {
+         projection["revision"] = json!(revision);
+     }
++    if let Some(message_id) = output["message_id"]
++        .as_str()
++        .filter(|message_id| message_id.len() <= 160 && message_id.starts_with("wc_msg_"))
++    {
++        projection["message_id"] = json!(message_id);
++    }
+     if !result.success {
+         projection["error_kind"] = json!(error_kind.unwrap_or("control_mutation_failed"));
+     }
+@@ -585,6 +826,17 @@ mod tests {
+         assert!(projection["state_changed"].is_null());
+         assert!(!projection.to_string().contains("PRIVATE"));
+         assert!(projection.to_string().len() < 512);
++        let delivery = ToolResult::err_with_output(
++            "persistence uncertain",
++            json!({
++                "error_kind": "message_delivery_persistence_uncertain",
++                "failure_kind": "outcome_unknown",
++                "state_changed": true,
++            }),
++        );
++        let delivery_projection = project_result("session_message", &delivery);
++        assert_eq!(delivery_projection["execution_state"], "outcome_unknown");
++        assert!(delivery_projection["state_changed"].is_null());
+         let schema = output_schema();
+         let control = json!({"main": {"success": true, "execution_state": "succeeded", "state_changed": null}, "after_success": projection});
+         webcodex_tool_contracts::test_support::validate_schema_instance(&control, &schema).unwrap();
+diff --git a/src/tool_runtime/dispatch.rs b/src/tool_runtime/dispatch.rs
+index 27ee9f3..b1277e7 100644
+--- a/src/tool_runtime/dispatch.rs
++++ b/src/tool_runtime/dispatch.rs
+@@ -1368,6 +1368,7 @@ impl ToolRuntime {
+                     result,
+                     &self.sessions,
+                     session_id,
++                    "business_session",
+                     ack,
+                     ack_requested,
+                 );
+@@ -1981,6 +1982,7 @@ impl ToolRuntime {
+                 tags,
+                 priority,
+                 requires_ack,
++                delivery_key,
+             } => self.post_peer_message_tool(
+                 peer_id,
+                 kind,
+@@ -1988,6 +1990,7 @@ impl ToolRuntime {
+                 tags,
+                 priority,
+                 requires_ack,
++                delivery_key,
+                 auth,
+                 window,
+                 trusted_recording_session_id,
+@@ -2008,7 +2011,14 @@ impl ToolRuntime {
+             | ToolCall::ResolveSessionMessage { .. }
+             | ToolCall::CompleteSessionMessage { .. }
+             | ToolCall::SessionDiscussionSummary { .. }) => {
+-                self.dispatch_session_tool(call, auth, transport).await
++                self.dispatch_session_tool(
++                    call,
++                    auth,
++                    transport,
++                    window,
++                    trusted_recording_session_id,
++                )
++                .await
+             }
+ 
+             call @ (ToolCall::WorkOnProject { .. } | ToolCall::FinishCodingTask { .. }) => {
+diff --git a/src/tool_runtime/external_observations.rs b/src/tool_runtime/external_observations.rs
+index de46013..2d99ac3 100644
+--- a/src/tool_runtime/external_observations.rs
++++ b/src/tool_runtime/external_observations.rs
+@@ -1,5 +1,5 @@
+ //! External reports never enter native execution/validation projections.
+-use super::{ToolResult, ToolRuntime};
++use super::{RecoveryKind, ToolResult, ToolRuntime};
+ use crate::auth::AuthContext;
+ use serde_json::{json, Value};
+ use webcodex_store::{ExternalObservation, ExternalObservationError};
+@@ -23,7 +23,8 @@ impl ToolRuntime {
+         input: Option<ExternalObservation>,
+         auth: Option<&AuthContext>,
+     ) -> ToolResult {
+-        let name = if input.is_some() {
++        let is_record = input.is_some();
++        let name = if is_record {
+             "record_external_observation"
+         } else {
+             "list_external_observations"
+@@ -53,7 +54,26 @@ impl ToolRuntime {
+             );
+         }
+         let Some(db) = self.communication_db.as_ref() else {
+-            return ToolResult::err("external_observation_store_unavailable");
++            return if is_record {
++                ToolResult::err_with_output(
++                    "external_observation_store_unavailable",
++                    json!({
++                        "error_kind": "external_observation_store_unavailable",
++                        "state_changed": false,
++                        "retry_same_event_identity": true,
++                    }),
++                )
++                .with_recovery(RecoveryKind::RetrySame)
++            } else {
++                ToolResult::err_with_output(
++                    "external_observation_store_unavailable",
++                    json!({
++                        "error_kind": "external_observation_store_unavailable",
++                        "state_changed": false,
++                    }),
++                )
++                .with_recovery(RecoveryKind::Reobserve)
++            };
+         };
+         let result = if let Some(input) = input {
+             db.record_external_observation(&session_id, &project, input)
+@@ -66,26 +86,66 @@ impl ToolRuntime {
+         } else {
+             db.list_external_observations(&session_id, &project).map(|rows| json!({
+                 "session_id":session_id, "project":project, "provenance":"external_report",
++                "coverage": {
++                    "complete": false,
++                    "reason": "source_sequence_unavailable",
++                    "ordering": "server_recorded_at_then_identity",
++                },
+                 "observations": rows.into_iter().map(project_observation).collect::<Vec<_>>(),
+             }))
+         };
+         match result {
+             Ok(output) => ToolResult::ok(output),
+-            Err(error) => {
+-                let code = match error {
+-                    ExternalObservationError::InvalidInput => "invalid_external_observation",
+-                    ExternalObservationError::Conflict => "external_observation_conflict",
+-                    ExternalObservationError::Capacity => "external_observation_capacity",
+-                    ExternalObservationError::Storage => "external_observation_storage_unavailable",
+-                };
+-                // A commit failure may have an uncertain outcome. Do not claim
+-                // state_changed=false or suggest a fresh identity/business retry.
++            Err(ExternalObservationError::InvalidInput) => ToolResult::err_with_output(
++                "invalid_external_observation",
++                json!({
++                    "error_kind": "invalid_external_observation",
++                    "state_changed": false,
++                }),
++            )
++            .with_recovery(RecoveryKind::FixInput),
++            Err(ExternalObservationError::Conflict) => ToolResult::err_with_output(
++                "external_observation_conflict",
++                json!({
++                    "error_kind": "external_observation_conflict",
++                    "failure_kind": "conflict",
++                    "state_changed": false,
++                }),
++            )
++            .with_recovery(RecoveryKind::FixInput),
++            Err(ExternalObservationError::Capacity) => ToolResult::err_with_output(
++                "external_observation_capacity",
++                json!({
++                    "error_kind": "external_observation_capacity",
++                    "state_changed": false,
++                    "recovery": "Retained external-observation capacity is full; do not mint a new event identity to bypass the bound.",
++                }),
++            )
++            .with_recovery(RecoveryKind::UserAction),
++            Err(ExternalObservationError::Storage) if is_record => {
++                // SQLite commit failure may mean the exact keyed report committed
++                // but its acknowledgement was lost. The only safe retry is the
++                // same Session + adapter_id + event_id + canonical payload.
+                 ToolResult::err_with_output(
+-                    code,
+-                    json!({"error_kind":code,
+-                    "recovery":"Reconcile using the same Session, adapter and event identity; never replay the business operation."}),
++                    "external_observation_storage_uncertain",
++                    json!({
++                        "error_kind": "external_observation_storage_uncertain",
++                        "failure_kind": "outcome_unknown",
++                        "state_changed": Value::Null,
++                        "retry_same_event_identity": true,
++                        "recovery": "Retry the same Session, adapter_id, event_id and payload; never replay the observed business operation.",
++                    }),
+                 )
++                .with_recovery(RecoveryKind::RetrySame)
+             }
++            Err(ExternalObservationError::Storage) => ToolResult::err_with_output(
++                "external_observation_store_unavailable",
++                json!({
++                    "error_kind": "external_observation_store_unavailable",
++                    "state_changed": false,
++                }),
++            )
++            .with_recovery(RecoveryKind::Reobserve),
+         }
+     }
+ }
+diff --git a/src/tool_runtime/kernel.rs b/src/tool_runtime/kernel.rs
+index 5fb5fb3..2fad0d4 100644
+--- a/src/tool_runtime/kernel.rs
++++ b/src/tool_runtime/kernel.rs
+@@ -725,6 +725,7 @@ impl ToolRuntime {
+                 &mut result,
+                 &self.sessions,
+                 session_id,
++                "recording_session",
+                 outer_ack_observation
+                     .as_ref()
+                     .expect("authorized outer recorder must have ACK observation"),
+@@ -857,6 +858,7 @@ impl ToolRuntime {
+                     &mut result,
+                     &self.sessions,
+                     session_id,
++                    "recording_session",
+                     outer_ack_observation
+                         .as_ref()
+                         .expect("authorized outer recorder must have ACK observation"),
+@@ -946,15 +948,19 @@ impl ToolRuntime {
+                 relation: super::window_activity::WorkflowSessionCorrelationRelation::Recording,
+             });
+         }
+-        if result.success && context.session_id.is_none() {
+-            correlation.recorder_gap_session_id = self
+-                .workflow_recording_gap_candidate(
+-                    &request.tool_name,
+-                    context.window,
+-                    context.auth,
+-                    &correlation,
+-                )
+-                .await;
++        let window_attention_session_id = if context.session_id.is_none() {
++            self.workflow_window_affinity_candidate(
++                &request.tool_name,
++                context.window,
++                context.auth,
++                &correlation,
++            )
++            .await
++        } else {
++            None
++        };
++        if result.success {
++            correlation.recorder_gap_session_id = window_attention_session_id.clone();
+         }
+         if let Some(start) = session_event.as_mut() {
+             if let Some(permission) =
+@@ -980,11 +986,33 @@ impl ToolRuntime {
+                 &mut result,
+                 &self.sessions,
+                 session_id,
++                "recording_session",
+                 outer_ack_observation
+                     .as_ref()
+                     .expect("authorized outer recorder must have ACK observation"),
+                 recorder_ack_requested,
+             );
++        } else if let Some(session_id) = window_attention_session_id
++            .as_deref()
++            .filter(|_| result.output.get("session_attention").is_none())
++        {
++            // Window affinity is correlation evidence only. It may locate one
++            // authorized active Session message board for request-scoped ACK and
++            // delivery, but never becomes recorder, business input, execution
++            // context, or durable resolution authority.
++            let ack = session_context::observe_session_attention_acks(
++                &self.sessions,
++                session_id,
++                &recorder_metadata.ack_session_message_ids,
++            );
++            session_context::add_session_attention_projection(
++                &mut result,
++                &self.sessions,
++                session_id,
++                "window_affinity",
++                &ack,
++                recorder_ack_requested,
++            );
+         }
+         // Canonical execution evidence and every Session/context overlay are now
+         // complete. Consume the request-scoped plan exactly once to produce the
+@@ -1074,7 +1102,7 @@ impl ToolRuntime {
+         }
+     }
+ 
+-    async fn workflow_recording_gap_candidate(
++    async fn workflow_window_affinity_candidate(
+         &self,
+         tool_name: &str,
+         window: Option<&crate::client_window::ClientWindow>,
+diff --git a/src/tool_runtime/mod.rs b/src/tool_runtime/mod.rs
+index 40afb71..71e5b0c 100644
+--- a/src/tool_runtime/mod.rs
++++ b/src/tool_runtime/mod.rs
+@@ -80,6 +80,7 @@ mod search_project_texts;
+ mod semantic_navigation;
+ mod session_context;
+ pub(crate) use session_context::runtime_observation_principal;
++pub(crate) use session_context::SESSION_ATTENTION_MAX_MESSAGES;
+ pub(crate) use window_activity::{
+     ToolCallCorrelation, WindowActivityGuard, WindowLoopTransition, WorkflowSessionCorrelation,
+     WorkflowSessionCorrelationRelation,
+diff --git a/src/tool_runtime/peer_collaboration.rs b/src/tool_runtime/peer_collaboration.rs
+index 3e6b58a..471afc7 100644
+--- a/src/tool_runtime/peer_collaboration.rs
++++ b/src/tool_runtime/peer_collaboration.rs
+@@ -1,4 +1,4 @@
+-use super::{sessions, ToolResult, ToolRuntime};
++use super::{sessions, RecoveryKind, ToolResult, ToolRuntime};
+ use crate::auth::AuthContext;
+ use crate::client_window::{peer_id_from_window_key, peer_window_key_prefix, ClientWindow};
+ use serde_json::{json, Value};
+@@ -55,6 +55,7 @@ impl ToolRuntime {
+         tags: Vec<String>,
+         priority: sessions::SessionMessagePriority,
+         requires_ack: bool,
++        delivery_key: Option<String>,
+         auth: Option<&AuthContext>,
+         window: Option<&ClientWindow>,
+         trusted_recording_session_id: Option<&str>,
+@@ -64,6 +65,21 @@ impl ToolRuntime {
+             Ok(normalized) => normalized,
+             Err(message) => return peer_error("invalid_peer_message", &message),
+         };
++        let delivery = match delivery_key {
++            Some(delivery_key) => {
++                let delivery_key = delivery_key.trim().to_string();
++                if delivery_key.is_empty()
++                    || delivery_key.chars().count() > sessions::MAX_MESSAGE_DELIVERY_KEY_CHARS
++                {
++                    return peer_error(
++                        "invalid_delivery_key",
++                        "delivery_key must contain 1..=128 characters",
++                    );
++                }
++                Some(webcodex_store::PeerMessageDelivery { delivery_key })
++            }
++            None => None,
++        };
+         let Some(sender_window) = window else {
+             return peer_error(
+                 "peer_identity_unavailable",
+@@ -133,14 +149,33 @@ impl ToolRuntime {
+             sender_project: trusted_recording_session_project.map(str::to_string),
+             created_at_ms: chrono::Utc::now().timestamp_millis(),
+         };
+-        match db.post_peer_message(input) {
+-            Ok(message) => ToolResult::ok(json!({
++        let replay_safe_delivery = delivery.is_some();
++        match db.post_peer_message_with_delivery(input, delivery) {
++            Ok(webcodex_store::PeerMessageDeliveryOutcome::Delivered {
++                message,
++                replayed,
++                state_changed,
++            }) => ToolResult::ok(json!({
+                 "success": true,
+                 "message_id": message.message_id,
+                 "sender_peer_id": sender_peer_id,
+                 "recipient_peer_id": peer_id,
+                 "requires_ack": message.requires_ack,
++                "replayed": replayed,
++                "state_changed": state_changed,
+             })),
++            Ok(webcodex_store::PeerMessageDeliveryOutcome::DeliveryKeyConflict) => {
++                ToolResult::err_with_output(
++                    "delivery_key_conflict",
++                    json!({
++                        "error_kind": "delivery_key_conflict",
++                        "failure_kind": "conflict",
++                        "dispatch_certainty": "not_started",
++                        "state_changed": false,
++                    }),
++                )
++            }
++            Err(_) if replay_safe_delivery => peer_delivery_persistence_error(),
+             Err(_) => peer_error(
+                 "peer_collaboration_unavailable",
+                 "peer message persistence failed",
+@@ -364,6 +399,19 @@ fn priority_name(priority: sessions::SessionMessagePriority) -> &'static str {
+     }
+ }
+ 
++fn peer_delivery_persistence_error() -> ToolResult {
++    ToolResult::err_with_output(
++        "peer message persistence outcome is unknown",
++        json!({
++            "error_kind": "peer_message_persistence_uncertain",
++            "failure_kind": "outcome_unknown",
++            "state_changed": null,
++            "retry_same_delivery": true,
++        }),
++    )
++    .with_recovery(RecoveryKind::RetrySame)
++}
++
+ fn peer_error(kind: &str, message: &str) -> ToolResult {
+     ToolResult::err_with_output(
+         message,
+@@ -374,6 +422,17 @@ fn peer_error(kind: &str, message: &str) -> ToolResult {
+     )
+ }
+ 
++#[cfg(test)]
++#[test]
++fn keyed_peer_persistence_error_projects_outcome_unknown_retry_same() {
++    let result = peer_delivery_persistence_error();
++    assert!(!result.success);
++    assert_eq!(result.output["failure_kind"], "outcome_unknown");
++    assert!(result.output["state_changed"].is_null());
++    assert_eq!(result.output["retry_same_delivery"], true);
++    assert_eq!(result.output["recovery_kind"], "retry_same");
++}
++
+ #[cfg(test)]
+ pub(crate) fn peer_recent_window_ms_for_tests() -> i64 {
+     PEER_RECENT_WINDOW_MS
+diff --git a/src/tool_runtime/session_context.rs b/src/tool_runtime/session_context.rs
+index b9beca0..cdefa39 100644
+--- a/src/tool_runtime/session_context.rs
++++ b/src/tool_runtime/session_context.rs
+@@ -6,7 +6,7 @@ use serde_json::{json, Value};
+ use sha2::{Digest, Sha256};
+ 
+ pub(crate) const SESSION_PROJECT_MISMATCH_KIND: &str = "session_project_mismatch";
+-const SESSION_ATTENTION_MAX_MESSAGES: usize = 3;
++pub(crate) const SESSION_ATTENTION_MAX_MESSAGES: usize = 3;
+ const SESSION_ATTENTION_MAX_BODY_BYTES: usize = 3072;
+ 
+ #[derive(Debug, Clone)]
+@@ -164,6 +164,31 @@ pub(crate) fn session_message_error_result(
+                 "state_changed": false,
+             }),
+         ),
++        sessions::SessionMessageError::DeliveryKeyConflict => ToolResult::err_with_output(
++            "delivery_key_conflict",
++            json!({
++                "error_kind": "delivery_key_conflict",
++                "failure_kind": "conflict",
++                "session_id": session_id,
++                "message_id": message_id,
++                "state_changed": false,
++            }),
++        )
++        .with_recovery(RecoveryKind::FixInput),
++        sessions::SessionMessageError::DeliveryPersistenceUncertain => {
++            ToolResult::err_with_output(
++                "message_delivery_persistence_uncertain",
++                json!({
++                    "error_kind": "message_delivery_persistence_uncertain",
++                    "failure_kind": "outcome_unknown",
++                    "session_id": session_id,
++                    "message_id": message_id,
++                    "state_changed": true,
++                    "retry_same_delivery": true,
++                }),
++            )
++            .with_recovery(RecoveryKind::RetrySame)
++        }
+         sessions::SessionMessageError::AlreadyCompleted {
+             answer_message_id,
+             completion_id,
+@@ -351,6 +376,7 @@ pub(crate) fn add_session_attention_projection(
+     result: &mut ToolResult,
+     sessions: &sessions::SessionStore,
+     session_id: &str,
++    source: &str,
+     ack: &sessions::SessionAckObservation,
+     ack_requested: bool,
+ ) {
+@@ -408,6 +434,8 @@ pub(crate) fn add_session_attention_projection(
+     output.insert(
+         "session_attention".to_string(),
+         json!({
++            "session_id": session_id,
++            "source": source,
+             "requires_ack": attention.total_open_requires_ack > 0,
+             "messages": messages,
+             "omitted_count": omitted_count,
+@@ -433,6 +461,7 @@ pub(crate) fn add_session_attention(
+         result,
+         sessions,
+         session_id,
++        "recording_session",
+         &ack,
+         !ack_message_ids.is_empty(),
+     );
+diff --git a/src/tool_runtime/session_tools.rs b/src/tool_runtime/session_tools.rs
+index d5ab0b7..0ac1bda 100644
+--- a/src/tool_runtime/session_tools.rs
++++ b/src/tool_runtime/session_tools.rs
+@@ -17,6 +17,8 @@ impl ToolRuntime {
+         call: ToolCall,
+         auth: Option<&AuthContext>,
+         transport: sessions::SessionTransport,
++        window: Option<&crate::client_window::ClientWindow>,
++        trusted_recording_session_id: Option<&str>,
+     ) -> ToolResult {
+         match call {
+             ToolCall::RecordExternalObservation {
+@@ -24,7 +26,7 @@ impl ToolRuntime {
+                 session_id,
+                 adapter_id,
+                 event_id,
+-                tool,
++                observed_tool,
+                 exit_code,
+             } => {
+                 self.external_observation_tool(
+@@ -33,7 +35,7 @@ impl ToolRuntime {
+                     Some(webcodex_store::ExternalObservation {
+                         adapter_id,
+                         event_id,
+-                        tool,
++                        tool: observed_tool,
+                         exit_code,
+                         recorded_at: chrono::Utc::now().timestamp(),
+                     }),
+@@ -103,6 +105,7 @@ impl ToolRuntime {
+                 reply_to,
+                 priority,
+                 requires_ack,
++                delivery_key,
+             } => {
+                 self.post_session_message_tool(
+                     session_id,
+@@ -112,7 +115,10 @@ impl ToolRuntime {
+                     reply_to,
+                     priority,
+                     requires_ack,
++                    delivery_key,
+                     auth,
++                    window,
++                    trusted_recording_session_id,
+                 )
+                 .await
+             }
+@@ -529,7 +535,10 @@ impl ToolRuntime {
+         reply_to: Option<String>,
+         priority: sessions::SessionMessagePriority,
+         requires_ack: bool,
++        delivery_key: Option<String>,
+         auth: Option<&AuthContext>,
++        window: Option<&crate::client_window::ClientWindow>,
++        trusted_recording_session_id: Option<&str>,
+     ) -> ToolResult {
+         if let Err(result) = self
+             .authorize_session_target(&session_id, "post_session_message", auth)
+@@ -537,7 +546,31 @@ impl ToolRuntime {
+         {
+             return result;
+         }
+-        match self.sessions.post_message_with_ack(
++        let delivery = match delivery_key {
++            Some(delivery_key) => {
++                let sender_scope =
++                    match message_delivery_sender_scope(auth, window, trusted_recording_session_id)
++                    {
++                        Ok(scope) => scope,
++                        Err(message) => {
++                            return ToolResult::err_with_output(
++                                message,
++                                json!({
++                                    "error_kind": "message_sender_identity_unavailable",
++                                    "session_id": session_id,
++                                    "state_changed": false,
++                                }),
++                            )
++                        }
++                    };
++                Some(sessions::SessionMessageDelivery {
++                    sender_scope,
++                    delivery_key,
++                })
++            }
++            None => None,
++        };
++        match self.sessions.post_message_with_ack_and_delivery(
+             sessions::PostSessionMessageInput {
+                 session_id: session_id.clone(),
+                 kind,
+@@ -547,12 +580,15 @@ impl ToolRuntime {
+                 priority,
+             },
+             requires_ack,
++            delivery,
+         ) {
+-            Ok(message) => ToolResult::ok(json!({
++            Ok(outcome) => ToolResult::ok(json!({
+                 "success": true,
+                 "session_id": session_id,
+-                "message_id": message.message_id,
+-                "message": message,
++                "message_id": outcome.message.message_id,
++                "message": outcome.message,
++                "replayed": outcome.replayed,
++                "state_changed": outcome.state_changed,
+             })),
+             Err(err) => session_message_error_result(&session_id, None, err),
+         }
+@@ -786,6 +822,26 @@ impl ToolRuntime {
+     }
+ }
+ 
++pub(crate) fn message_delivery_sender_scope(
++    auth: Option<&AuthContext>,
++    window: Option<&crate::client_window::ClientWindow>,
++    recording_session_id: Option<&str>,
++) -> Result<String, String> {
++    let (principal_kind, principal_id) = super::runtime_observation_principal(auth)?;
++    let mut hasher = Sha256::new();
++    hasher.update(b"webcodex.message-delivery-sender.v1\0");
++    for field in [
++        principal_kind.as_str(),
++        principal_id.as_str(),
++        window.map_or("", crate::client_window::ClientWindow::key),
++        recording_session_id.unwrap_or_default(),
++    ] {
++        hasher.update((field.len() as u64).to_be_bytes());
++        hasher.update(field.as_bytes());
++    }
++    Ok(format!("{:x}", hasher.finalize()))
++}
++
+ fn invalid_session_message_observation_request(session_id: &str, message: &str) -> ToolResult {
+     ToolResult::err_with_output(
+         message,
+diff --git a/src/tool_runtime/sessions/mod.rs b/src/tool_runtime/sessions/mod.rs
+index 575bd47..9873a64 100644
+--- a/src/tool_runtime/sessions/mod.rs
++++ b/src/tool_runtime/sessions/mod.rs
+@@ -14,14 +14,15 @@ pub(crate) use webcodex_workflow_session::{
+     ReplaceSessionMessageInput, SessionAckObservation, SessionCloseError, SessionCreateOptions,
+     SessionDiscussionCounts, SessionDiscussionSummary, SessionEvent, SessionExecutionContext,
+     SessionExecutionContextUpdateError, SessionGuardDenial, SessionGuards, SessionLifecycle,
+-    SessionLifecycleDenial, SessionMessage, SessionMessageError, SessionMessageKind,
+-    SessionMessageObservationError, SessionMessagePriority, SessionMessageStatus, SessionPathHint,
+-    SessionStore, SessionSummary, SessionToolContract, SessionTransport, ToolCallExpectation,
+-    ToolCallRecorderMetadata, ToolCallSessionMessageResolution, ToolCallStart,
+-    WorkflowSessionConsoleAggregate, WorkflowSessionConsoleAttentionOverview,
+-    WorkflowSessionConsoleDetail, WorkflowSessionConsoleList, WorkflowSessionConsoleListItem,
+-    DEFAULT_MAX_EVENTS_PER_SESSION, DEFAULT_MAX_SESSIONS, MAX_CODING_INSTRUCTION_CHARS,
+-    MAX_MESSAGE_CHARS, MAX_MESSAGE_COMPLETION_KEY_CHARS, MAX_MESSAGE_LIST_LIMIT,
++    SessionLifecycleDenial, SessionMessage, SessionMessageDelivery, SessionMessageError,
++    SessionMessageKind, SessionMessageObservationError, SessionMessagePriority,
++    SessionMessageStatus, SessionPathHint, SessionStore, SessionSummary, SessionToolContract,
++    SessionTransport, ToolCallExpectation, ToolCallRecorderMetadata,
++    ToolCallSessionMessageResolution, ToolCallStart, WorkflowSessionConsoleAggregate,
++    WorkflowSessionConsoleAttentionOverview, WorkflowSessionConsoleDetail,
++    WorkflowSessionConsoleList, WorkflowSessionConsoleListItem, DEFAULT_MAX_EVENTS_PER_SESSION,
++    DEFAULT_MAX_SESSIONS, MAX_CODING_INSTRUCTION_CHARS, MAX_MESSAGE_CHARS,
++    MAX_MESSAGE_COMPLETION_KEY_CHARS, MAX_MESSAGE_DELIVERY_KEY_CHARS, MAX_MESSAGE_LIST_LIMIT,
+     MAX_MESSAGE_RESOLUTION_CHARS, MAX_MESSAGE_TAGS, MAX_MESSAGE_TAG_CHARS,
+     MAX_MODEL_VALIDATION_ASSERTION_NAME_CHARS, MAX_TOOL_CALL_ACK_MESSAGE_IDS,
+     SESSION_INBOX_ACK_REQUIRED_ATTENTION_INSTRUCTION, SESSION_INBOX_ACK_REQUIRED_ATTENTION_REASON,
+diff --git a/src/tool_runtime/tests/control_sidecars.rs b/src/tool_runtime/tests/control_sidecars.rs
+index bfeb269..367937b 100644
+--- a/src/tool_runtime/tests/control_sidecars.rs
++++ b/src/tool_runtime/tests/control_sidecars.rs
+@@ -168,6 +168,8 @@ fn control_sidecars_closed_parse_strip_and_canonical_schema_parity() {
+         json!({"after_success": {"session_close": {"session_id": "s", "extra": true}}}),
+         json!({"before": []}),
+         json!({"before": {}}),
++        json!({"communication": {}}),
++        json!({"communication": {"before": [{"session_message": {"session_id": "wc_sess_abcdefghijklmnop", "kind": "progress", "message": "missing key"}}]}}),
+         Value::Null,
+     ] {
+         assert!(serde_json::from_value::<ControlSidecars>(value).is_err());
+@@ -217,6 +219,183 @@ fn control_sidecars_closed_parse_strip_and_canonical_schema_parity() {
+             .get("lifecycle")
+             .is_none()
+     );
++    assert_eq!(
++        schema["properties"]["communication"]["properties"]["before"]["maxItems"],
++        2
++    );
++    assert!(
++        schema["properties"]["communication"]["properties"]["before"]["items"]["properties"]
++            ["session_message"]["required"]
++            .as_array()
++            .unwrap()
++            .contains(&json!("delivery_key"))
++    );
++}
++
++#[tokio::test]
++async fn control_communication_session_message_replays_coexists_and_gates_after_success() {
++    let f = Fixture::new();
++    let session = f.session().await;
++    let before_message = json!({"session_message": {
++        "session_id": session,
++        "kind": "progress",
++        "message": "runtime review started",
++        "tags": ["runtime"],
++        "requires_ack": true,
++        "delivery_key": "runtime-review-started"
++    }});
++    let control = json!({
++        "before": {"goal_progress": f.progress()},
++        "communication": {"before": [before_message]}
++    });
++    let result = f
++        .call(
++            "get_goal",
++            json!({"goal_id": f.goal}),
++            Some(control.clone()),
++        )
++        .await;
++    assert!(result.success, "{:?}", result.output);
++    assert_eq!(result.output["control"]["before"]["success"], true);
++    assert_eq!(
++        result.output["control"]["communication"]["before"][0]["success"],
++        true
++    );
++    assert_eq!(
++        result.output["control"]["communication"]["before"][0]["state_changed"],
++        true
++    );
++    let message_id = result.output["control"]["communication"]["before"][0]["message_id"]
++        .as_str()
++        .unwrap()
++        .to_string();
++    assert_eq!(
++        f.runtime
++            .sessions
++            .list_messages(&session, Default::default())
++            .unwrap()
++            .len(),
++        1
++    );
++
++    let replay = f
++        .call("get_goal", json!({"goal_id": f.goal}), Some(control))
++        .await;
++    assert!(replay.success);
++    assert_eq!(
++        replay.output["control"]["communication"]["before"][0]["message_id"],
++        message_id
++    );
++    assert_eq!(
++        replay.output["control"]["communication"]["before"][0]["replayed"],
++        true
++    );
++    assert_eq!(
++        f.runtime
++            .sessions
++            .list_messages(&session, Default::default())
++            .unwrap()
++            .len(),
++        1
++    );
++
++    let standalone = f
++        .call(
++            "post_session_message",
++            json!({
++                "session_id": session,
++                "kind": "progress",
++                "message": "runtime review started",
++                "tags": ["runtime"],
++                "requires_ack": true,
++                "delivery_key": "runtime-review-started"
++            }),
++            None,
++        )
++        .await;
++    assert!(standalone.success);
++    assert_eq!(standalone.output["message_id"], message_id);
++    assert_eq!(standalone.output["replayed"], true);
++
++    let after = json!({"communication": {"after_success": [{"session_message": {
++        "session_id": session,
++        "kind": "progress",
++        "message": "main observation complete",
++        "delivery_key": "main-observation-complete"
++    }}]}});
++    let failed = f
++        .call(
++            "get_goal",
++            json!({"goal_id": "wc_goal_abcdefghijklmnop"}),
++            Some(after.clone()),
++        )
++        .await;
++    assert!(!failed.success);
++    assert_eq!(
++        failed.output["control"]["communication"]["after_success"][0]["execution_state"],
++        "definitely_not_started"
++    );
++    assert_eq!(
++        f.runtime
++            .sessions
++            .list_messages(&session, Default::default())
++            .unwrap()
++            .len(),
++        1
++    );
++    let succeeded = f
++        .call("get_goal", json!({"goal_id": f.goal}), Some(after))
++        .await;
++    assert!(succeeded.success);
++    assert_eq!(
++        succeeded.output["control"]["communication"]["after_success"][0]["success"],
++        true
++    );
++    assert_eq!(
++        f.runtime
++            .sessions
++            .list_messages(&session, Default::default())
++            .unwrap()
++            .len(),
++        2
++    );
++}
++
++#[tokio::test]
++async fn control_communication_bounds_fail_closed_before_main() {
++    let f = Fixture::new();
++    let session = f.session().await;
++    let message = |key: &str| {
++        json!({"session_message": {
++            "session_id": session,
++            "kind": "note",
++            "message": "bounded",
++            "delivery_key": key
++        }})
++    };
++    let result = f
++        .call(
++            "create_goal",
++            json!({"title": "must not exist", "objective": "bound rejection", "idempotency_key": "bounded-main"}),
++            Some(json!({"communication": {
++                "before": [message("one"), message("two")],
++                "after_success": [message("three")]
++            }})),
++        )
++        .await;
++    assert_not_started(&result);
++    assert_eq!(
++        result.output["error_kind"],
++        "control_communication_limit_exceeded"
++    );
++    assert_eq!(
++        f.runtime
++            .sessions
++            .list_messages(&session, Default::default())
++            .unwrap()
++            .len(),
++        0
++    );
+ }
+ 
+ #[tokio::test]
+diff --git a/src/tool_runtime/tests/external_observations.rs b/src/tool_runtime/tests/external_observations.rs
+index d8b963e..67c80c2 100644
+--- a/src/tool_runtime/tests/external_observations.rs
++++ b/src/tool_runtime/tests/external_observations.rs
+@@ -9,7 +9,7 @@ fn record(project: &str, session: &str) -> ToolCall {
+         session_id: session.into(),
+         adapter_id: "a".repeat(64),
+         event_id: "b".repeat(64),
+-        tool: "Bash".into(),
++        observed_tool: "Bash".into(),
+         exit_code: None,
+     }
+ }
+@@ -34,6 +34,7 @@ async fn external_observations_runtime_scope_replay_unknown_and_readback() {
+         .start_session_with_options(opts)
+         .unwrap()
+         .session_id;
++    let before_external = runtime.sessions.summary(&session, None).unwrap();
+     let result = runtime
+         .dispatch_with_auth(record(&project, &session), Some(&auth))
+         .await;
+@@ -57,6 +58,15 @@ async fn external_observations_runtime_scope_replay_unknown_and_readback() {
+         .await;
+     assert!(read.success, "{:?}", read);
+     assert_eq!(read.output["observations"].as_array().unwrap().len(), 1);
++    assert_eq!(read.output["coverage"]["complete"], false);
++    assert_eq!(
++        read.output["coverage"]["reason"],
++        "source_sequence_unavailable"
++    );
++    let after_external = runtime.sessions.summary(&session, None).unwrap();
++    assert_eq!(after_external.events_total, before_external.events_total);
++    assert_eq!(after_external.events.len(), before_external.events.len());
++    assert_eq!(after_external.updated_at, before_external.updated_at);
+     let mut conflict = record(&project, &session);
+     if let ToolCall::RecordExternalObservation { exit_code, .. } = &mut conflict {
+         *exit_code = Some(0);
+@@ -64,6 +74,43 @@ async fn external_observations_runtime_scope_replay_unknown_and_readback() {
+     let denied = runtime.dispatch_with_auth(conflict, Some(&auth)).await;
+     assert!(!denied.success);
+     assert_eq!(denied.output["error_kind"], "external_observation_conflict");
++    assert_eq!(denied.output["failure_kind"], "conflict");
++    assert_eq!(denied.output["state_changed"], false);
++    assert_eq!(denied.output["recovery_kind"], "fix_input");
++
++    db.conn_for_tests()
++        .execute_batch(
++            "CREATE TRIGGER fail_external_observation BEFORE INSERT ON wc_external_observations              BEGIN SELECT RAISE(ABORT,'injected'); END;",
++        )
++        .unwrap();
++    let mut uncertain_call = record(&project, &session);
++    if let ToolCall::RecordExternalObservation { event_id, .. } = &mut uncertain_call {
++        *event_id = "c".repeat(64);
++    }
++    let uncertain = runtime
++        .dispatch_with_auth(uncertain_call, Some(&auth))
++        .await;
++    assert!(!uncertain.success);
++    assert_eq!(
++        uncertain.output["error_kind"],
++        "external_observation_storage_uncertain"
++    );
++    assert_eq!(uncertain.output["failure_kind"], "outcome_unknown");
++    assert!(uncertain.output["state_changed"].is_null());
++    assert_eq!(uncertain.output["recovery_kind"], "retry_same");
++    assert_eq!(uncertain.output["retry_same_event_identity"], true);
++    db.conn_for_tests()
++        .execute_batch("DROP TRIGGER fail_external_observation")
++        .unwrap();
++
++    let mut retry_same = record(&project, &session);
++    if let ToolCall::RecordExternalObservation { event_id, .. } = &mut retry_same {
++        *event_id = "c".repeat(64);
++    }
++    let recovered = runtime.dispatch_with_auth(retry_same, Some(&auth)).await;
++    assert!(recovered.success, "{recovered:?}");
++    assert_eq!(recovered.output["inserted"], true);
++
+     let other = register_runner_project_at_path(&runtime, "external-other", "p", tmp.path()).await;
+     assert!(
+         !runtime
+@@ -91,9 +138,9 @@ async fn external_observations_runtime_scope_replay_unknown_and_readback() {
+         db.list_external_observations(&session, &project)
+             .unwrap()
+             .len(),
+-        1
++        2
+     );
+-    // Neither accepting nor reading this report creates a native Job receipt.
++    // Neither accepting nor reading these reports creates a native Job receipt.
+     assert!(db
+         .load_job_receipts(chrono::Utc::now().timestamp())
+         .unwrap()
+@@ -113,4 +160,27 @@ async fn external_observations_runtime_scope_replay_unknown_and_readback() {
+             .await
+             .success
+     );
++    db.conn_for_tests()
++        .execute_batch("DROP TABLE wc_external_observations")
++        .unwrap();
++    let list_failure = runtime
++        .dispatch_with_auth(
++            ToolCall::ListExternalObservations {
++                project: project.clone(),
++                session_id: session.clone(),
++            },
++            Some(&auth),
++        )
++        .await;
++    assert!(!list_failure.success);
++    assert_eq!(
++        list_failure.output["error_kind"],
++        "external_observation_store_unavailable"
++    );
++    assert_eq!(list_failure.output["state_changed"], false);
++    assert_eq!(list_failure.output["recovery_kind"], "reobserve");
++    assert!(list_failure
++        .output
++        .get("retry_same_event_identity")
++        .is_none());
+ }
+diff --git a/src/tool_runtime/tests/peer_collaboration.rs b/src/tool_runtime/tests/peer_collaboration.rs
+index 7d09714..7d74d5c 100644
+--- a/src/tool_runtime/tests/peer_collaboration.rs
++++ b/src/tool_runtime/tests/peer_collaboration.rs
+@@ -131,6 +131,121 @@ async fn call_in_window(
+     outcome.result.expect("tool result")
+ }
+ 
++async fn call_in_window_with_control(
++    runtime: &ToolRuntime,
++    auth: &AuthContext,
++    window: &ClientWindow,
++    tool_name: &str,
++    arguments: Value,
++    control: Value,
++) -> ToolResult {
++    let outcome = runtime
++        .call_tool_with_invocation_metadata(
++            ToolCallRequest {
++                tool_name: tool_name.to_string(),
++                arguments,
++            },
++            ToolCallContext {
++                transport: ToolTransport::Mcp,
++                session_id: None,
++                auth: Some(auth),
++                window: Some(window),
++                record_oauth_scope_denials: false,
++                host_file_import_trust: HostFileImportTrust::Untrusted,
++            },
++            ToolInvocationMetadata {
++                control: Some(serde_json::from_value(control).unwrap()),
++                ..Default::default()
++            },
++            ToolProtocolCapabilities {
++                control_sidecars: true,
++                ..Default::default()
++            },
++        )
++        .await;
++    assert!(outcome.error_status.is_none(), "{:?}", outcome.error_status);
++    outcome.result.unwrap()
++}
++
++#[tokio::test]
++async fn control_communication_peer_message_uses_canonical_replay_path() {
++    let (_temp, db, runtime) = runtime_with_peer_db();
++    let auth = shared_key_auth_context("peer-control-owner");
++    let sender = ClientWindow::for_test("peer-control-sender");
++    let recipient = ClientWindow::for_test("peer-control-recipient");
++    establish_peer_route(
++        &db,
++        &runtime,
++        &auth,
++        &sender,
++        &recipient,
++        "agent:special:source-project",
++        "read_files",
++        chrono::Utc::now().timestamp_millis() - 1_000,
++    );
++    let control = json!({"communication": {"before": [{"peer_message": {
++        "peer_id": recipient.peer_id(),
++        "kind": "progress",
++        "message": "parser review complete",
++        "tags": ["parser"],
++        "delivery_key": "parser-review-complete"
++    }}]}});
++    let first = call_in_window_with_control(
++        &runtime,
++        &auth,
++        &sender,
++        "runtime_status",
++        json!({"compact": true}),
++        control.clone(),
++    )
++    .await;
++    assert!(first.success, "{:?}", first.output);
++    let projection = &first.output["control"]["communication"]["before"][0];
++    assert_eq!(projection["success"], true);
++    assert_eq!(projection["state_changed"], true);
++    let message_id = projection["message_id"].as_str().unwrap().to_string();
++
++    let replay = call_in_window_with_control(
++        &runtime,
++        &auth,
++        &sender,
++        "runtime_status",
++        json!({"compact": true}),
++        control,
++    )
++    .await;
++    let replay = &replay.output["control"]["communication"]["before"][0];
++    assert_eq!(replay["message_id"], message_id);
++    assert_eq!(replay["replayed"], true);
++    assert_eq!(replay["state_changed"], false);
++
++    let standalone = call_in_window(
++        &runtime,
++        &auth,
++        &sender,
++        "post_peer_message",
++        json!({
++            "peer_id": recipient.peer_id(),
++            "kind": "progress",
++            "message": "parser review complete",
++            "tags": ["parser"],
++            "delivery_key": "parser-review-complete"
++        }),
++        ToolInvocationMetadata::default(),
++    )
++    .await;
++    assert!(standalone.success);
++    assert_eq!(standalone.output["message_id"], message_id);
++    assert_eq!(standalone.output["replayed"], true);
++    let count: i64 = db
++        .conn_for_tests()
++        .query_row("SELECT COUNT(*) FROM window_peer_messages", [], |row| {
++            row.get(0)
++        })
++        .unwrap();
++    assert_eq!(count, 1);
++}
++
+ #[tokio::test]
+ async fn ordinary_peer_message_is_projected_once_on_the_next_tool_result() {
+     let (_temp, _db, runtime) = runtime_with_peer_db();
+diff --git a/src/tool_runtime/tests/schema/definitions.rs b/src/tool_runtime/tests/schema/definitions.rs
+index 1a71feb..2f29585 100644
+--- a/src/tool_runtime/tests/schema/definitions.rs
++++ b/src/tool_runtime/tests/schema/definitions.rs
+@@ -92,6 +92,7 @@ fn tool_call_parser_name_gate_matches_tool_definitions() {
+         "goal_plan_sync",
+         "work_result_state",
+         "changes_file_diff",
++        "record_external_observation",
+         "agent_continuation_bind",
+         "agent_continuation_recover_endpoint",
+         "agent_continuation_state",
+diff --git a/src/tool_runtime/tests/sessions.rs b/src/tool_runtime/tests/sessions.rs
+index a4ebb3a..e77fb19 100644
+--- a/src/tool_runtime/tests/sessions.rs
++++ b/src/tool_runtime/tests/sessions.rs
+@@ -23,6 +23,7 @@ async fn post_session_message(
+             reply_to: None,
+             priority,
+             requires_ack: false,
++            delivery_key: None,
+         })
+         .await;
+     assert!(result.success, "{:?}", result.error);
+@@ -750,6 +751,7 @@ async fn closed_session_blocks_write_tools_and_message_post() {
+             reply_to: None,
+             priority: SessionMessagePriority::Normal,
+             requires_ack: false,
++            delivery_key: None,
+         })
+         .await;
+     assert!(!post.success);
+diff --git a/src/tool_runtime/tests/support/runtime.rs b/src/tool_runtime/tests/support/runtime.rs
+index efe6f0b..5d3f36f 100644
+--- a/src/tool_runtime/tests/support/runtime.rs
++++ b/src/tool_runtime/tests/support/runtime.rs
+@@ -173,6 +173,8 @@ pub(in crate::tool_runtime::tests) fn sample_field_value(field: &str) -> Value {
+         "provider_id" => json!("codex"),
+         "run_id" => json!("wc_agent_run_sample_1234"),
+         "shell_id" => json!("wc_shell_123"),
++        "adapter_id" | "event_id" => json!("a".repeat(64)),
++        "observed_tool" => json!("Bash"),
+         "session_id" => json!(format!("wc_sess_{}", "1".repeat(32))),
+         "checkpoint_id" => json!("wc_ckpt_1234"),
+         "confirm" => json!(true),
+diff --git a/src/tool_runtime/tests/work_on_project.rs b/src/tool_runtime/tests/work_on_project.rs
+index b36ce83..88f78a7 100644
+--- a/src/tool_runtime/tests/work_on_project.rs
++++ b/src/tool_runtime/tests/work_on_project.rs
+@@ -11,7 +11,8 @@ use crate::db::{NewGoal, NewGoalStep};
+ use crate::lsp_bridge::{RunnerLspRequest, RunnerLspResultEnvelope, AGENT_LSP_REQUEST_KIND};
+ use crate::runner_protocol::{RunnerCapabilities, RunnerResultPayload, RunnerResultRequest};
+ use crate::tool_runtime::kernel::{
+-    HostFileImportTrust, ToolCallContext, ToolCallRequest, ToolTransport,
++    HostFileImportTrust, ToolCallContext, ToolCallRequest, ToolInvocationMetadata,
++    ToolProtocolCapabilities, ToolTransport,
+ };
+ use crate::tool_runtime::permissions::{AuthorityMode, PermissionEvaluator};
+ use crate::tool_runtime::sessions::{SessionEvent, SessionGuards};
+@@ -132,6 +133,32 @@ async fn call_hygiene_in_window_with_local_runner_transport(
+     auth: &crate::auth::AuthContext,
+     window_id: &str,
+     transport: ToolTransport,
++) -> crate::tool_runtime::kernel::ToolCallOutcome {
++    call_hygiene_in_window_with_local_runner_metadata(
++        runtime,
++        client_id,
++        project,
++        recording_session_id,
++        business_session_id,
++        auth,
++        window_id,
++        transport,
++        ToolInvocationMetadata::default(),
++    )
++    .await
++}
++
++#[allow(clippy::too_many_arguments)]
++async fn call_hygiene_in_window_with_local_runner_metadata(
++    runtime: &ToolRuntime,
++    client_id: &str,
++    project: &str,
++    recording_session_id: Option<&str>,
++    business_session_id: Option<&str>,
++    auth: &crate::auth::AuthContext,
++    window_id: &str,
++    transport: ToolTransport,
++    invocation_metadata: ToolInvocationMetadata,
+ ) -> crate::tool_runtime::kernel::ToolCallOutcome {
+     let runtime_for_task = runtime.clone();
+     let project = project.to_string();
+@@ -146,7 +173,7 @@ async fn call_hygiene_in_window_with_local_runner_transport(
+             arguments["session_id"] = json!(session_id);
+         }
+         runtime_for_task
+-            .call_tool_with_context(
++            .call_tool_with_invocation_metadata(
+                 ToolCallRequest {
+                     tool_name: "workspace_hygiene_check".to_string(),
+                     arguments,
+@@ -159,6 +186,8 @@ async fn call_hygiene_in_window_with_local_runner_transport(
+                     record_oauth_scope_denials: true,
+                     host_file_import_trust: HostFileImportTrust::Untrusted,
+                 },
++                invocation_metadata,
++                ToolProtocolCapabilities::default(),
+             )
+             .await
+     });
+@@ -2102,6 +2131,20 @@ async fn same_window_recorder_gap_is_visible_without_backfilling_session_ledger(
+         .unwrap()
+         .events
+         .len();
++    let guidance = runtime
++        .sessions
++        .post_message_with_ack(
++            crate::tool_runtime::sessions::PostSessionMessageInput {
++                session_id: session_id.clone(),
++                kind: crate::tool_runtime::sessions::SessionMessageKind::Guidance,
++                message: "same-window attention without recorder".to_string(),
++                tags: Vec::new(),
++                reply_to: None,
++                priority: crate::tool_runtime::sessions::SessionMessagePriority::High,
++            },
++            true,
++        )
++        .unwrap();
+ 
+     // T3: omitting recording_session_id does not block business execution and
+     // does not forge a Session event. The exact same Window/principal/Project
+@@ -2129,6 +2172,22 @@ async fn same_window_recorder_gap_is_visible_without_backfilling_session_ledger(
+         unrecorded_result.output["workflow_recording_attention"]["project"],
+         project
+     );
++    assert_eq!(
++        unrecorded_result.output["session_attention"]["session_id"],
++        session_id
++    );
++    assert_eq!(
++        unrecorded_result.output["session_attention"]["source"],
++        "window_affinity"
++    );
++    assert_eq!(
++        unrecorded_result.output["session_attention"]["messages"][0]["message_id"],
++        guidance.message_id
++    );
++    assert_eq!(
++        unrecorded_result.output["session_attention"]["messages"][0]["message"],
++        "same-window attention without recorder"
++    );
+     assert_eq!(
+         runtime
+             .sessions
+@@ -2140,6 +2199,68 @@ async fn same_window_recorder_gap_is_visible_without_backfilling_session_ledger(
+         "missing recorder must not backfill or mutate the Workflow Session ledger"
+     );
+ 
++    let acknowledged = call_hygiene_in_window_with_local_runner_metadata(
++        &runtime,
++        "wop-gap",
++        &project,
++        None,
++        None,
++        &auth,
++        window_id,
++        ToolTransport::Mcp,
++        ToolInvocationMetadata {
++            ack_session_message_ids: vec![guidance.message_id.clone()],
++            ..Default::default()
++        },
++    )
++    .await;
++    assert!(acknowledged.success, "{:?}", acknowledged.error_status);
++    let acknowledged = acknowledged.result.unwrap();
++    assert_eq!(
++        acknowledged.output["session_attention"]["session_id"],
++        session_id
++    );
++    assert_eq!(
++        acknowledged.output["session_attention"]["ack"]["accepted_count"],
++        1
++    );
++    assert!(acknowledged.output["session_attention"]["messages"]
++        .as_array()
++        .unwrap()
++        .is_empty());
++    assert!(runtime
++        .sessions
++        .list_messages(
++            &session_id,
++            crate::tool_runtime::sessions::ListSessionMessagesFilter {
++                message_id: Some(guidance.message_id.clone()),
++                ..Default::default()
++            }
++        )
++        .unwrap()[0]
++        .first_ack_observed_at
++        .is_some());
++    assert_eq!(
++        runtime
++            .sessions
++            .summary(&session_id, Some(200))
++            .unwrap()
++            .events
++            .len(),
++        recorded_event_count,
++        "fallback ACK must not create a recorder ToolCall event"
++    );
++
++    let forgotten = call_hygiene_in_window_with_local_runner(
++        &runtime, "wop-gap", &project, None, None, &auth, window_id,
++    )
++    .await;
++    assert_eq!(
++        forgotten.result.unwrap().output["session_attention"]["messages"][0]["message_id"],
++        guidance.message_id,
++        "historical first ACK observation is not durable resolution"
++    );
++
+     // The recorder gap remains auditable, but an exact business Session equal to
+     // the authorized same-Window candidate makes the model-facing reminder
+     // redundant. The explicit business Session still receives its canonical
+@@ -2308,6 +2429,252 @@ async fn same_window_recorder_gap_is_visible_without_backfilling_session_ledger(
+     assert_eq!(affinity.relation, "recording");
+ }
+ 
++#[tokio::test]
++async fn window_affinity_attention_is_strict_and_explicit_recorder_keeps_precedence() {
++    let root = tempfile::tempdir().unwrap();
++    let audit_root = tempfile::tempdir().unwrap();
++    init_git_repo(root.path());
++    let window_db = std::sync::Arc::new(
++        crate::Database::open(&audit_root.path().join("attention-strict.db")).unwrap(),
++    );
++    let runtime = ToolRuntime::new_for_tests().with_window_activity_database(window_db.clone());
++    let project =
++        register_runner_project_at_path(&runtime, "attention-strict", "demo", root.path()).await;
++    let auth = auth_context(None, true);
++    let window_id = "attention-strict-window";
++    let affinity = runtime
++        .sessions
++        .start_session(Some(project.clone()), Some("affinity target".to_string()));
++    let affinity_message = runtime
++        .sessions
++        .post_message_with_ack(
++            crate::tool_runtime::sessions::PostSessionMessageInput {
++                session_id: affinity.session_id.clone(),
++                kind: crate::tool_runtime::sessions::SessionMessageKind::Guidance,
++                message: "affinity-only guidance".to_string(),
++                tags: Vec::new(),
++                reply_to: None,
++                priority: crate::tool_runtime::sessions::SessionMessagePriority::High,
++            },
++            true,
++        )
++        .unwrap();
++    record_window_activity_fixture(
++        &window_db,
++        &auth,
++        window_id,
++        &project,
++        "work_on_project",
++        Some((
++            &affinity.session_id,
++            crate::action_audit_sessions::WorkflowSessionRelation::WorkOnProject,
++        )),
++        None,
++        1_000,
++    );
++
++    let wrong_window = call_hygiene_in_window_with_local_runner(
++        &runtime,
++        "attention-strict",
++        &project,
++        None,
++        None,
++        &auth,
++        "attention-strict-other-window",
++    )
++    .await;
++    assert!(wrong_window.success);
++    assert!(wrong_window
++        .result
++        .unwrap()
++        .output
++        .get("session_attention")
++        .is_none());
++
++    let other_principal = auth_context(Some("different-principal"), true);
++    let wrong_principal = call_hygiene_in_window_with_local_runner(
++        &runtime,
++        "attention-strict",
++        &project,
++        None,
++        None,
++        &other_principal,
++        window_id,
++    )
++    .await;
++    assert!(wrong_principal.success);
++    assert!(wrong_principal
++        .result
++        .unwrap()
++        .output
++        .get("session_attention")
++        .is_none());
++
++    let wrong_project_window = "attention-strict-wrong-project";
++    let unrelated_project = "agent:other:unregistered-project";
++    let unrelated = runtime.sessions.start_session(
++        Some(unrelated_project.to_string()),
++        Some("wrong project".to_string()),
++    );
++    record_window_activity_fixture(
++        &window_db,
++        &auth,
++        wrong_project_window,
++        unrelated_project,
++        "work_on_project",
++        Some((
++            &unrelated.session_id,
++            crate::action_audit_sessions::WorkflowSessionRelation::WorkOnProject,
++        )),
++        None,
++        2_000,
++    );
++    let wrong_project = call_hygiene_in_window_with_local_runner(
++        &runtime,
++        "attention-strict",
++        &project,
++        None,
++        None,
++        &auth,
++        wrong_project_window,
++    )
++    .await;
++    assert!(wrong_project.success);
++    assert!(wrong_project
++        .result
++        .unwrap()
++        .output
++        .get("session_attention")
++        .is_none());
++
++    let closed_window = "attention-strict-closed";
++    let closed = runtime
++        .sessions
++        .start_session(Some(project.clone()), Some("closed affinity".to_string()));
++    record_window_activity_fixture(
++        &window_db,
++        &auth,
++        closed_window,
++        &project,
++        "work_on_project",
++        Some((
++            &closed.session_id,
++            crate::action_audit_sessions::WorkflowSessionRelation::WorkOnProject,
++        )),
++        None,
++        3_000,
++    );
++    runtime.sessions.close_session(&closed.session_id).unwrap();
++    let inactive = call_hygiene_in_window_with_local_runner(
++        &runtime,
++        "attention-strict",
++        &project,
++        None,
++        None,
++        &auth,
++        closed_window,
++    )
++    .await;
++    assert!(inactive.success);
++    assert!(inactive
++        .result
++        .unwrap()
++        .output
++        .get("session_attention")
++        .is_none());
++
++    let recorder = runtime
++        .sessions
++        .start_session(Some(project.clone()), Some("explicit recorder".to_string()));
++    let recorder_message = runtime
++        .sessions
++        .post_message_with_ack(
++            crate::tool_runtime::sessions::PostSessionMessageInput {
++                session_id: recorder.session_id.clone(),
++                kind: crate::tool_runtime::sessions::SessionMessageKind::Guidance,
++                message: "explicit recorder guidance".to_string(),
++                tags: Vec::new(),
++                reply_to: None,
++                priority: crate::tool_runtime::sessions::SessionMessagePriority::Normal,
++            },
++            true,
++        )
++        .unwrap();
++    let explicit = call_hygiene_in_window_with_local_runner(
++        &runtime,
++        "attention-strict",
++        &project,
++        Some(&recorder.session_id),
++        None,
++        &auth,
++        window_id,
++    )
++    .await;
++    assert!(explicit.success);
++    let explicit_output = &explicit.result.as_ref().unwrap().output;
++    assert_eq!(
++        explicit_output["session_attention"]["session_id"],
++        recorder.session_id
++    );
++    assert_eq!(
++        explicit_output["session_attention"]["source"],
++        "recording_session"
++    );
++    assert_eq!(
++        explicit_output["session_attention"]["messages"][0]["message_id"],
++        recorder_message.message_id
++    );
++    assert_ne!(
++        explicit_output["session_attention"]["messages"][0]["message_id"],
++        affinity_message.message_id
++    );
++
++    let resolution_without_recorder = call_hygiene_in_window_with_local_runner_metadata(
++        &runtime,
++        "attention-strict",
++        &project,
++        None,
++        None,
++        &auth,
++        window_id,
++        ToolTransport::Mcp,
++        ToolInvocationMetadata {
++            session_message_resolution: Some(
++                crate::tool_runtime::sessions::ToolCallSessionMessageResolution {
++                    message_id: affinity_message.message_id.clone(),
++                    resolution: "must stay explicit".to_string(),
++                },
++            ),
++            ..Default::default()
++        },
++    )
++    .await;
++    assert_eq!(
++        resolution_without_recorder.error_status,
++        Some(
++            crate::tool_runtime::kernel::ToolCallErrorStatus::InvalidArguments {
++                message: "session_message_resolution requires recording_session_id".to_string(),
++            }
++        )
++    );
++    assert!(resolution_without_recorder.result.is_none());
++    let retained = runtime
++        .sessions
++        .list_messages(
++            &affinity.session_id,
++            crate::tool_runtime::sessions::ListSessionMessagesFilter {
++                message_id: Some(affinity_message.message_id),
++                ..Default::default()
++            },
++        )
++        .unwrap();
++    assert_eq!(
++        retained[0].status,
++        crate::tool_runtime::sessions::SessionMessageStatus::Open
++    );
++    assert!(retained[0].resolution.is_none());
++}
++
+ #[tokio::test]
+ async fn workflow_resume_context_is_window_principal_scoped_bounded_and_non_authoritative() {
+     let root = tempfile::tempdir().unwrap();
