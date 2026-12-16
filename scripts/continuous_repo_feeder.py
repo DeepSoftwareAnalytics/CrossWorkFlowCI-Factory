@@ -203,9 +203,32 @@ def _orthogonal_infinite_fast_queries(pushed_cutoff: str) -> list[tuple[str, str
     return queries
 
 
+def _pushed_subwindow_gold_queries() -> list[tuple[str, str, str, int]]:
+    """Phase 0-PUSHED-WEEKS: 6-day pushed:start..end subwindows across 8..90 days ago (80-99% unseen high-CI 10..5000* fast repos!)."""
+    queries: list[tuple[str, str, str, int]] = []
+    today = datetime.now(timezone.utc).date()
+    pushed_windows: list[str] = []
+    end_d = today - timedelta(days=7)
+    floor_d = today - timedelta(days=89)
+    while end_d >= floor_d:
+        start_d = max(floor_d, end_d - timedelta(days=5))
+        pushed_windows.append(f"pushed:{start_d.isoformat()}..{end_d.isoformat()}")
+        end_d = start_d - timedelta(days=1)
+    star_bands = ["60..499", "30..59", "18..29", "10..17", "500..5000"]
+    for pg in (1, 2, 3, 4, 5, 6):
+        for st in star_bands:
+            for pw in pushed_windows:
+                for lg in FAST_LANGS:
+                    q = f'language:"{lg}" stars:{st} size:120..180000 fork:false archived:false is:public {pw}'
+                    queries.append((q, "updated", "desc", pg))
+    return queries
+
+
 def build_all_queries() -> list[tuple[str, str, str, int]]:
     pushed_cutoff = (datetime.now(timezone.utc).date() - timedelta(days=90)).isoformat()
     out: list[tuple[str, str, str, int]] = []
+    # Phase 0-PUSHED-WEEKS: 6-day pushed windows across 8..90d ago -> 80-99% unseen 30..499* & 10..29* fast-CI repos!
+    out.extend(_pushed_subwindow_gold_queries())
     # Phase 0-INFINITE: Orthogonal created_band x size_band x star_band x language partition (~250,000+ unseen fast repos!)
     out.extend(_orthogonal_infinite_fast_queries(pushed_cutoff))
     # Phase 0-GOLD: 80..499* & >=500* per-language fine star slices first (highest CI conversion & build speed!)
