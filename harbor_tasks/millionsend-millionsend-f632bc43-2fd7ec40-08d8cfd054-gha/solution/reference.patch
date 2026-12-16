@@ -1,0 +1,271 @@
+diff --git a/apps/web/messages/en/emails.json b/apps/web/messages/en/emails.json
+index df274a7..bdd1348 100644
+--- a/apps/web/messages/en/emails.json
++++ b/apps/web/messages/en/emails.json
+@@ -111,7 +111,6 @@
+       "queuedBody": "Goes out in moments.",
+       "plan": "Held by the plan limit",
+       "planBody": "Goes out when the limit renews, {date}.",
+-      "planBodyNoDate": "Goes out when the plan limit has room.",
+       "raiseLimit": "Raise limit",
+       "waitingCapacity": "Waiting for capacity",
+       "pacedBody": "The broadcast goes out in waves within the daily capacity. Your transactional email is not held behind it.",
+@@ -119,7 +118,9 @@
+       "window": "between {from} and {to}",
+       "until": "by about {to}",
+       "estimate": "estimate",
+-      "notSentYet": "Not sent yet. Delivery events show up here as soon as the provider answers."
++      "notSentYet": "Not sent yet. Delivery events show up here as soon as the provider answers.",
++      "waiting": "Waiting to send",
++      "waitingBody": "Goes out as soon as sending capacity frees up."
+     }
+   },
+   "insights": {
+diff --git a/apps/web/messages/pt-BR/emails.json b/apps/web/messages/pt-BR/emails.json
+index 326a66e..960a14b 100644
+--- a/apps/web/messages/pt-BR/emails.json
++++ b/apps/web/messages/pt-BR/emails.json
+@@ -111,7 +111,6 @@
+       "queuedBody": "Sai em instantes.",
+       "plan": "Retido pelo limite do plano",
+       "planBody": "Sai quando o limite renovar, {date}.",
+-      "planBodyNoDate": "Sai quando o limite do plano tiver espaço.",
+       "raiseLimit": "Aumentar limite",
+       "waitingCapacity": "Aguardando capacidade",
+       "pacedBody": "A transmissão é enviada em ondas pela capacidade diária. Seu e-mail transacional não fica retido atrás dela.",
+@@ -119,7 +118,9 @@
+       "window": "entre {from} e {to}",
+       "until": "por volta de {to}",
+       "estimate": "estimativa",
+-      "notSentYet": "Ainda não enviado. Os eventos de entrega aparecem aqui assim que o provedor responder."
++      "notSentYet": "Ainda não enviado. Os eventos de entrega aparecem aqui assim que o provedor responder.",
++      "waiting": "Aguardando envio",
++      "waitingBody": "Sai assim que houver capacidade de envio."
+     }
+   },
+   "insights": {
+diff --git a/apps/web/src/app/(dashboard)/emails/[id]/page.tsx b/apps/web/src/app/(dashboard)/emails/[id]/page.tsx
+index 373f04b..d761148 100644
+--- a/apps/web/src/app/(dashboard)/emails/[id]/page.tsx
++++ b/apps/web/src/app/(dashboard)/emails/[id]/page.tsx
+@@ -434,7 +434,8 @@ function EmailDetailSkeleton() {
+ type Pending =
+   | { kind: "scheduled"; at: Date }
+   | { kind: "queued" }
+-  | { kind: "plan"; resumesAt: Date | null }
++  | { kind: "plan"; resumesAt: Date }
++  | { kind: "waiting" }
+   | { kind: "paced"; from: Date | null; to: Date | null };
+ 
+ /**
+@@ -484,9 +485,7 @@ function PendingEvents({
+       label: t("detail.pending.plan"),
+       body: (
+         <>
+-          {pending.resumesAt
+-            ? t("detail.pending.planBody", { date: stamp(pending.resumesAt) })
+-            : t("detail.pending.planBodyNoDate")}{" "}
++          {t("detail.pending.planBody", { date: stamp(pending.resumesAt) })}{" "}
+           <Link href="/settings/billing" className="ms-link">
+             {t("detail.pending.raiseLimit")}
+           </Link>
+@@ -494,6 +493,13 @@ function PendingEvents({
+       ),
+       estimate: true,
+     });
++  } else if (pending.kind === "waiting") {
++    nodes.push({
++      type: "queued_quota",
++      label: t("detail.pending.waiting"),
++      body: t("detail.pending.waitingBody"),
++      estimate: true,
++    });
+   } else {
+     nodes.push({
+       type: "queued_quota",
+diff --git a/apps/web/src/app/(dashboard)/emails/page.tsx b/apps/web/src/app/(dashboard)/emails/page.tsx
+index 3fbfa51..00efad3 100644
+--- a/apps/web/src/app/(dashboard)/emails/page.tsx
++++ b/apps/web/src/app/(dashboard)/emails/page.tsx
+@@ -100,8 +100,8 @@ export default function EmailsPage() {
+   const items = query.data?.pages.flatMap((page) => page.items) ?? [];
+   const total = query.data?.pages[0]?.total ?? 0;
+   const sourceTotals = query.data?.pages[0]?.sourceTotals ?? null;
+-  // A team that never sent a broadcast in the window gets no tabs at all.
+-  const showSources = source !== "transactional" || (sourceTotals?.broadcast ?? 0) > 0;
++  // A team that never sent a broadcast gets no tabs at all.
++  const showSources = source !== "transactional" || stats.data?.hasBroadcasts === true;
+   const hiddenBroadcasts = source === "transactional" ? (sourceTotals?.broadcast ?? 0) : 0;
+ 
+   // The cap that can stop sends: the billing period's included volume on a
+@@ -127,7 +127,8 @@ export default function EmailsPage() {
+     stats.data != null &&
+     stats.data.sentToday === 0 &&
+     stats.data.deliveredAllTime === 0 &&
+-    stats.data.queuedQuota === 0;
++    stats.data.queuedQuota === 0 &&
++    !stats.data.hasBroadcasts;
+ 
+   function clearFilters() {
+     setSearch("");
+diff --git a/apps/web/src/server/routers/emails.ts b/apps/web/src/server/routers/emails.ts
+index 3f028a4..d0a1742 100644
+--- a/apps/web/src/server/routers/emails.ts
++++ b/apps/web/src/server/routers/emails.ts
+@@ -114,7 +114,8 @@ async function firstPageTotal(
+ type PendingSend =
+   | { kind: "scheduled"; at: Date }
+   | { kind: "queued" }
+-  | { kind: "plan"; resumesAt: Date | null }
++  | { kind: "plan"; resumesAt: Date }
++  | { kind: "waiting" }
+   | { kind: "paced"; from: Date | null; to: Date | null };
+ 
+ async function pendingSend(
+@@ -137,7 +138,9 @@ async function pendingSend(
+   if (email.latestStatus !== "queued_quota") return null;
+   // A hold by the team's own cap outranks capacity: its reset is the date.
+   const hold = await planHoldUntil(db, teamId, now);
+-  if (hold || !email.broadcastId) return { kind: "plan", resumesAt: hold };
++  if (hold) return { kind: "plan", resumesAt: hold };
++  // Parked with room under the plan: SES capacity (or a suspension) holds it.
++  if (!email.broadcastId) return { kind: "waiting" };
+   const progress = (await sendingProgress(db, teamId, now)).get(email.broadcastId);
+   return {
+     kind: "paced",
+@@ -188,14 +191,19 @@ export const emailsRouter = router({
+       // fallback all read it.
+       let sourceTotals: { transactional: number; broadcast: number } | null = null;
+       if (!input.cursor) {
+-        const [row] = await ctx.db
+-          .select({
+-            transactional: sql<number>`count(*) filter (where ${t.broadcastId} is null)::int`,
+-            broadcast: sql<number>`count(*) filter (where ${t.broadcastId} is not null)::int`,
+-          })
+-          .from(t)
+-          .where(and(...filters));
+-        sourceTotals = { transactional: row?.transactional ?? 0, broadcast: row?.broadcast ?? 0 };
++        // Two counts, one per partial index, so each stays an index-only scan.
++        const count = async (side: SQL) => {
++          const [row] = await ctx.db
++            .select({ n: sql<number>`count(*)::int` })
++            .from(t)
++            .where(and(...filters, side));
++          return row?.n ?? 0;
++        };
++        const [transactional, broadcast] = await Promise.all([
++          count(isNull(t.broadcastId)),
++          count(isNotNull(t.broadcastId)),
++        ]);
++        sourceTotals = { transactional, broadcast };
+       }
+       const total = sourceTotals
+         ? input.source
+@@ -252,7 +260,16 @@ export const emailsRouter = router({
+         and(eq(t.teamId, ctx.teamId), eq(t.latestStatus, "queued_quota"), isNull(t.broadcastId)),
+       );
+ 
++    // Whether the team ever sent a broadcast copy: the source tabs show from
++    // it, whatever the list's filters match.
++    const [bulk] = await ctx.db
++      .select({ id: t.id })
++      .from(t)
++      .where(and(eq(t.teamId, ctx.teamId), isNotNull(t.broadcastId)))
++      .limit(1);
++
+     return {
++      hasBroadcasts: bulk !== undefined,
+       sentToday: usage?.sentToday ?? 0,
+       deliveredAllTime: usage?.deliveredAllTime ?? 0,
+       queuedQuota: queued?.count ?? 0,
+diff --git a/apps/web/test/emails-router.test.ts b/apps/web/test/emails-router.test.ts
+index 4d0191e..c6ec11a 100644
+--- a/apps/web/test/emails-router.test.ts
++++ b/apps/web/test/emails-router.test.ts
+@@ -239,7 +239,9 @@ describe("emails.list sources", () => {
+     const broadcastId = await broadcastFor(team);
+     await insertEmail({ ...baseEmail(team), latestStatus: "queued_quota" });
+     await insertEmail({ ...baseEmail(team), broadcastId, latestStatus: "queued_quota" });
+-    expect((await caller(team).emails.stats()).queuedQuota).toBe(1);
++    const stats = await caller(team).emails.stats();
++    expect(stats.queuedQuota).toBe(1);
++    expect(stats.hasBroadcasts).toBe(true);
+   });
+ 
+   it("says what an unsent row waits for, and names its broadcast", async () => {
+@@ -265,6 +267,9 @@ describe("emails.list sources", () => {
+     const bulk = await caller(team).emails.get({ id: parked });
+     expect(bulk.broadcast).toEqual({ id: broadcastId, name: "news" });
+     expect(bulk.pending?.kind).toBe("paced");
++    // Parked with the plan not binding: capacity holds it, never "raise your limit".
++    const txParked = await insertEmail({ ...baseEmail(team), latestStatus: "queued_quota" });
++    expect((await caller(team).emails.get({ id: txParked })).pending).toEqual({ kind: "waiting" });
+     const done = await caller(team).emails.get({ id: sent });
+     expect(done.pending).toBeNull();
+     expect(done.broadcast).toBeNull();
+@@ -417,13 +422,23 @@ describe("emails.stats", () => {
+     await insertEmail({ ...baseEmail(teamA), latestStatus: "delivered" });
+ 
+     const stats = await caller(teamA).emails.stats();
+-    expect(stats).toEqual({ sentToday: 87, deliveredAllTime: 200, queuedQuota: 1 });
++    expect(stats).toEqual({
++      hasBroadcasts: false,
++      sentToday: 87,
++      deliveredAllTime: 200,
++      queuedQuota: 1,
++    });
+   });
+ 
+   it("returns zeros for an empty team", async () => {
+     const teamA = await createTeam(db, "team-a");
+     const stats = await caller(teamA).emails.stats();
+-    expect(stats).toEqual({ sentToday: 0, deliveredAllTime: 0, queuedQuota: 0 });
++    expect(stats).toEqual({
++      hasBroadcasts: false,
++      sentToday: 0,
++      deliveredAllTime: 0,
++      queuedQuota: 0,
++    });
+   });
+ });
+ 
+diff --git a/packages/db/drizzle/0044_emails_source_indexes.sql b/packages/db/drizzle/0044_emails_source_indexes.sql
+index 71e4d03..ca484a5 100644
+--- a/packages/db/drizzle/0044_emails_source_indexes.sql
++++ b/packages/db/drizzle/0044_emails_source_indexes.sql
+@@ -1,4 +1,4 @@
+ -- IF NOT EXISTS: an operator may build these CONCURRENTLY under the same names before deploying.
+ CREATE INDEX IF NOT EXISTS "emails_team_tx_created_idx" ON "emails" USING btree ("team_id","created_at","id") WHERE "emails"."broadcast_id" is null;--> statement-breakpoint
+ CREATE INDEX IF NOT EXISTS "emails_team_bulk_created_idx" ON "emails" USING btree ("team_id","created_at","id") WHERE "emails"."broadcast_id" is not null;--> statement-breakpoint
+-CREATE INDEX IF NOT EXISTS "emails_team_tx_parked_idx" ON "emails" USING btree ("team_id") WHERE "emails"."latest_status" = 'queued_quota' and "emails"."broadcast_id" is null;
+\ No newline at end of file
++CREATE INDEX IF NOT EXISTS "emails_team_tx_held_idx" ON "emails" USING btree ("team_id") WHERE "emails"."latest_status" = 'queued_quota' and "emails"."broadcast_id" is null;
+\ No newline at end of file
+diff --git a/packages/db/drizzle/meta/0044_snapshot.json b/packages/db/drizzle/meta/0044_snapshot.json
+index 24fea09..83f63d0 100644
+--- a/packages/db/drizzle/meta/0044_snapshot.json
++++ b/packages/db/drizzle/meta/0044_snapshot.json
+@@ -3687,8 +3687,8 @@
+           "method": "btree",
+           "with": {}
+         },
+-        "emails_team_tx_parked_idx": {
+-          "name": "emails_team_tx_parked_idx",
++        "emails_team_tx_held_idx": {
++          "name": "emails_team_tx_held_idx",
+           "columns": [
+             {
+               "expression": "team_id",
+diff --git a/packages/db/src/schema/emails.ts b/packages/db/src/schema/emails.ts
+index 958c0fd..8ce513b 100644
+--- a/packages/db/src/schema/emails.ts
++++ b/packages/db/src/schema/emails.ts
+@@ -150,7 +150,7 @@ export const emails = pgTable(
+       .on(t.teamId, t.createdAt, t.id)
+       .where(isNotNull(t.broadcastId)),
+     // The cap banner counts a team's parked transactional rows only.
+-    index("emails_team_tx_parked_idx")
++    index("emails_team_tx_held_idx")
+       .on(t.teamId)
+       .where(sql`${t.latestStatus} = 'queued_quota' and ${t.broadcastId} is null`),
+     // The dashboard filters a team's list by status within a date window.
