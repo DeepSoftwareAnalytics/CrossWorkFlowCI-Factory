@@ -1,0 +1,648 @@
+diff --git a/crates/rpi-tui/src/bash_execution.rs b/crates/rpi-tui/src/bash_execution.rs
+index 558bb77..6e20554 100644
+--- a/crates/rpi-tui/src/bash_execution.rs
++++ b/crates/rpi-tui/src/bash_execution.rs
+@@ -335,15 +335,22 @@ impl BashExecutionComponent {
+ 
+         if status == BashStatus::Running {
+             let elapsed = self.elapsed();
++            let main_screen = crate::render::is_main_screen_frame();
++            // A concurrent tool can push even this bottom status row into
++            // scrollback. Keep regular-mode transcript panels clock-independent;
++            // the live dock owns animation/time and completion keeps total time.
++            let status_text = if main_screen {
++                "running (Esc / Ctrl+C 中止)".to_string()
++            } else {
++                crate::tool_execution::format_elapsed(elapsed)
++            };
+             let row = format!(
+                 "{} {}",
+                 colors.accent.fg("●"),
+-                colors
+-                    .muted
+-                    .fg(&crate::tool_execution::format_elapsed(elapsed)),
++                colors.muted.fg(&status_text),
+             );
+             lines.push(panel_line(&truncate_to_width(&row, content_width, "…")));
+-            if elapsed > LONG_RUNNING_HINT_AFTER {
++            if !main_screen && elapsed > LONG_RUNNING_HINT_AFTER {
+                 let hint = format!("{} Esc / Ctrl+C 中止", colors.muted.fg("⏸"));
+                 for part in wrap_text_with_ansi(&hint, content_width) {
+                     lines.push(panel_line(&part));
+@@ -685,6 +692,33 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn regular_running_panel_is_stable_across_clock_and_hint_thresholds() {
++        let c = BashExecutionComponent::new("printf complete-command");
++        c.append_output("complete output");
++        *c.started_at.lock().unwrap() = Some(Instant::now() - Duration::from_secs(2));
++        let regular = crate::render::with_main_screen_frame(|| c.render(80));
++        let fullscreen = c.render(80);
++        assert_ne!(regular, fullscreen);
++        assert!(strip_ansi(&regular.join("\n")).contains("running"));
++
++        *c.started_at.lock().unwrap() = Some(Instant::now() - Duration::from_secs(65));
++        assert_eq!(
++            crate::render::with_main_screen_frame(|| c.render(80)),
++            regular,
++            "clock/hint changes must not reshape a regular transcript panel"
++        );
++        assert!(strip_ansi(&c.render(80).join("\n")).contains("Ctrl+C"));
++
++        c.set_complete(Some(0), false, BashTruncation::default());
++        let start = Instant::now() - Duration::from_secs(10);
++        *c.started_at.lock().unwrap() = Some(start);
++        *c.finished_at.lock().unwrap() = Some(start + Duration::from_millis(3200));
++        let finished_regular = crate::render::with_main_screen_frame(|| c.render(80));
++        assert!(strip_ansi(&finished_regular.join("\n")).contains("3.2s"));
++        assert_eq!(finished_regular, c.render(80));
++    }
++
+     #[test]
+     fn completed_panel_reports_total_elapsed() {
+         let c = BashExecutionComponent::new("sleep 1");
+diff --git a/crates/rpi-tui/src/render.rs b/crates/rpi-tui/src/render.rs
+index d4f1eda..5ead52f 100644
+--- a/crates/rpi-tui/src/render.rs
++++ b/crates/rpi-tui/src/render.rs
+@@ -1,7 +1,31 @@
+ //! Rendering utilities for TUI.
+ 
++use std::cell::Cell;
++
+ use crate::ansi::visible_width;
+ 
++thread_local! {
++    static MAIN_SCREEN_FRAME: Cell<bool> = const { Cell::new(false) };
++}
++
++/// Render transcript panels without wall-clock-only changes. Saved main-buffer
++/// rows cannot be patched; live elapsed belongs in the editor/status dock.
++/// The scope is thread-local and restored even if a nested render panics.
++pub(crate) fn with_main_screen_frame<R>(render: impl FnOnce() -> R) -> R {
++    struct Restore(bool);
++    impl Drop for Restore {
++        fn drop(&mut self) {
++            MAIN_SCREEN_FRAME.with(|frame| frame.set(self.0));
++        }
++    }
++    let _restore = Restore(MAIN_SCREEN_FRAME.with(|frame| frame.replace(true)));
++    render()
++}
++
++pub(crate) fn is_main_screen_frame() -> bool {
++    MAIN_SCREEN_FRAME.with(Cell::get)
++}
++
+ /// Render state for tracking previous output.
+ #[derive(Debug, Clone, Default)]
+ pub struct RenderState {
+@@ -97,6 +121,25 @@ pub fn composite_line(base: &str, overlay: &str, col: usize, width: usize) -> St
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn main_screen_scope_is_nested_thread_local_and_unwind_safe() {
++        assert!(!is_main_screen_frame());
++        with_main_screen_frame(|| {
++            assert!(is_main_screen_frame());
++            with_main_screen_frame(|| assert!(is_main_screen_frame()));
++            assert!(is_main_screen_frame());
++            std::thread::spawn(|| assert!(!is_main_screen_frame()))
++                .join()
++                .unwrap();
++            let result = std::panic::catch_unwind(|| {
++                with_main_screen_frame(|| panic!("render failed"));
++            });
++            assert!(result.is_err());
++            assert!(is_main_screen_frame());
++        });
++        assert!(!is_main_screen_frame());
++    }
++
+     #[test]
+     fn test_composite_line() {
+         let base = "Hello, World!";
+diff --git a/crates/rpi-tui/src/tool_execution.rs b/crates/rpi-tui/src/tool_execution.rs
+index d3eadf4..bd6f3c7 100644
+--- a/crates/rpi-tui/src/tool_execution.rs
++++ b/crates/rpi-tui/src/tool_execution.rs
+@@ -422,8 +422,12 @@ impl ToolExecutionComponent {
+         let summary = tools::parse_args_summary(&name, &args);
+         // Calculate elapsed time
+         let elapsed_str = if *status == ToolStatus::Running {
+-            // Real-time elapsed while running
+-            if let Some(started) = *started_at {
++            // Regular-mode transcript headers must stay stable when they enter
++            // saved scrollback. The editor/status dock still reports live time;
++            // fullscreen panels keep their per-tool clock as before.
++            if crate::render::is_main_screen_frame() {
++                String::new()
++            } else if let Some(started) = *started_at {
+                 let elapsed = started.elapsed();
+                 format_elapsed(elapsed)
+             } else {
+@@ -1192,6 +1196,36 @@ mod tools {
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn regular_panels_have_stable_running_headers_and_keep_final_elapsed() {
++        use super::*;
++        use std::time::Duration;
++
++        let tool = ToolExecutionComponent::new("read", r#"{"path":"complete-path.rs"}"#);
++        tool.set_running();
++        *tool.started_at.lock().unwrap() = Some(Instant::now() - Duration::from_secs(2));
++        let fullscreen = tool.render(80);
++        let regular = crate::render::with_main_screen_frame(|| tool.render(80));
++        assert!(strip_ansi(&regular.join("\n")).contains("complete-path.rs"));
++        assert_ne!(regular, fullscreen, "fullscreen must keep its live timer");
++
++        *tool.started_at.lock().unwrap() = Some(Instant::now() - Duration::from_secs(65));
++        assert_ne!(tool.render(80), fullscreen, "fullscreen clock must advance");
++        assert_eq!(
++            crate::render::with_main_screen_frame(|| tool.render(80)),
++            regular,
++            "regular transcript must not change with wall-clock time"
++        );
++
++        tool.set_result("complete result", false);
++        let start = Instant::now() - Duration::from_secs(10);
++        *tool.started_at.lock().unwrap() = Some(start);
++        *tool.finished_at.lock().unwrap() = Some(start + Duration::from_millis(3200));
++        let finished_regular = crate::render::with_main_screen_frame(|| tool.render(80));
++        assert!(strip_ansi(&finished_regular.join("\n")).contains("3.2s"));
++        assert_eq!(finished_regular, tool.render(80));
++    }
++
+     #[test]
+     fn finalized_documents_share_rows_and_refresh_after_changes() {
+         use super::*;
+diff --git a/crates/rpi-tui/src/tui_alt_screen.rs b/crates/rpi-tui/src/tui_alt_screen.rs
+index 99d436f..9f554bc 100644
+--- a/crates/rpi-tui/src/tui_alt_screen.rs
++++ b/crates/rpi-tui/src/tui_alt_screen.rs
+@@ -184,6 +184,9 @@ pub struct TuiAltScreen {
+     main_hardware_row: Mutex<usize>,
+     main_viewport_top: Mutex<usize>,
+     main_previous_cursor: Mutex<Option<(usize, usize)>>,
++    /// Force live rows to repaint without forgetting the saved document or
++    /// the physical cursor used for the next relative movement.
++    main_force_repaint: AtomicBool,
+     // Input handlers
+     #[allow(dead_code)]
+     input_handler: Mutex<Option<Arc<dyn Fn(InputEvent) + Send + Sync>>>,
+@@ -247,6 +250,7 @@ impl TuiAltScreen {
+             main_hardware_row: Mutex::new(0),
+             main_viewport_top: Mutex::new(0),
+             main_previous_cursor: Mutex::new(None),
++            main_force_repaint: AtomicBool::new(false),
+             input_handler: Mutex::new(None),
+             resize_handler: Mutex::new(None),
+             overlays: Arc::new(OverlayManager::new()),
+@@ -871,8 +875,9 @@ impl TuiAltScreen {
+             .unwrap_or_else(|| Arc::new(self.container.clone()));
+         // Components inside the frame read the geometry this renderer polled
+         // (frame-scoped), not the process-wide cache.
+-        let raw_lines =
+-            crate::terminal_image::with_frame_cell_geometry(cells, || root.render(width));
++        let raw_lines = crate::render::with_main_screen_frame(|| {
++            crate::terminal_image::with_frame_cell_geometry(cells, || root.render(width))
++        });
+         let cursor = raw_lines.iter().enumerate().rev().find_map(|(row, line)| {
+             line.find(CURSOR_MARKER)
+                 .map(|idx| (row, visible_width(&line[..idx])))
+@@ -904,6 +909,13 @@ impl TuiAltScreen {
+             }
+         }
+         let viewport_top = *self.main_viewport_top.lock().unwrap();
++        let force_repaint = self.main_force_repaint.swap(false, Ordering::AcqRel);
++        if force_repaint && !previous.is_empty() {
++            let first = viewport_top.min(lines.len().saturating_sub(1));
++            first_changed = Some(first_changed.map_or(first, |changed| changed.min(first)));
++            let last = lines.len().saturating_sub(1);
++            last_changed = Some(last_changed.map_or(last, |changed| changed.max(last)));
++        }
+         let changed_in_scrollback = first_changed.is_some_and(|first| {
+             first < viewport_top || lines.len().saturating_sub(1) < viewport_top
+         });
+@@ -977,8 +989,15 @@ impl TuiAltScreen {
+                         if index > first {
+                             output.push_str("\r\n");
+                         }
++                        if force_repaint {
++                            // Repair unknown cells beyond the logical line too.
++                            // Clear before writing: ED/EL after a full-width row
++                            // can erase its last cell on pending-wrap terminals.
++                            output.push_str("\x1b[2K");
++                        }
+                         if let Some((column, text)) = previous
+                             .get(index)
++                            .filter(|_| !force_repaint)
+                             .and_then(|old| crate::line_diff::patch(old, &lines[index]))
+                         {
+                             if column > 0 {
+@@ -1016,6 +1035,18 @@ impl TuiAltScreen {
+                         final_row = lines.len().saturating_sub(1);
+                     }
+                 }
++                if force_repaint {
++                    // Short documents also own blank live rows below their
++                    // tail. Clear these without scrolling or erasing saved rows,
++                    // then return to the row recorded in the physical ledger.
++                    let unused = height.saturating_sub(final_row.saturating_sub(viewport_top) + 1);
++                    for _ in 0..unused {
++                        output.push_str("\x1b[1B\r\x1b[2K");
++                    }
++                    if unused > 0 {
++                        output.push_str(&format!("\x1b[{unused}A"));
++                    }
++                }
+                 output.push_str("\x1b[?2026l");
+                 terminal.write(&output);
+                 let advanced = final_row.saturating_sub(viewport_top + height.saturating_sub(1));
+@@ -1047,29 +1078,11 @@ impl TuiAltScreen {
+                 terminal.write(&output);
+                 viewport_top += scroll;
+             } else if row < viewport_top {
+-                // The editor row is above the visible window. Scroll up so it
+-                // becomes the top row, then repaint the revealed viewport — SD
+-                // leaves the scrolled-off bottom rows blank otherwise.
+-                let scroll = viewport_top - row;
+-                terminal.write(&format!("\x1b[H\x1b[{scroll}T"));
+-                viewport_top = row;
+-                let mut output = String::from("\x1b[?2026h");
+-                for i in 0..height {
+-                    let line = lines
+-                        .get(viewport_top + i)
+-                        .map(String::as_str)
+-                        .unwrap_or("");
+-                    if i > 0 {
+-                        output.push_str("\r\n");
+-                    }
+-                    output.push_str("\x1b[2K");
+-                    output.push_str(line);
+-                }
+-                // Return the cursor to the top row (the editor row) so the
+-                // column move below lands on it.
+-                output.push_str(&format!("\x1b[{}A", height.saturating_sub(1)));
+-                output.push_str("\x1b[?2026l");
+-                terminal.write(&output);
++                // Saved rows are not addressable: CSI T inserts blanks in the
++                // live screen, it never retrieves scrollback. Keep the real
++                // cursor/viewport ledger and hide the off-screen logical cursor.
++                // It will be restored when a later layout puts it on screen.
++                terminal.write("\x1b[?25l");
+             } else {
+                 // Within the window: a relative move is enough (and never
+                 // scrolls, so it cannot drift the viewport bookkeeping).
+@@ -1084,10 +1097,19 @@ impl TuiAltScreen {
+                 }
+             }
+ 
+-            terminal.write(&format!("\r\x1b[{}C", col));
+-            terminal.write("\x1b[?25h");
+-            *self.main_hardware_row.lock().unwrap() = row;
+-            *self.main_viewport_top.lock().unwrap() = viewport_top;
++            if row >= viewport_top {
++                terminal.write("\r");
++                if col > 0 {
++                    terminal.write(&format!("\x1b[{col}C"));
++                }
++                if self.get_show_hardware_cursor() {
++                    terminal.write("\x1b[?25h");
++                } else {
++                    terminal.write("\x1b[?25l");
++                }
++                *self.main_hardware_row.lock().unwrap() = row;
++                *self.main_viewport_top.lock().unwrap() = viewport_top;
++            }
+         } else {
+             terminal.write("\x1b[?25l");
+         }
+@@ -1516,7 +1538,12 @@ impl TUI for TuiAltScreen {
+             return;
+         }
+         if force {
+-            if let Ok(mut prev) = self.previous_screen.lock() {
++            if self.uses_main_screen() {
++                // Forgetting the baseline while retaining a physical cursor
++                // makes the "first frame" branch append the whole transcript at
++                // that cursor. Preserve both ledgers and repaint live rows only.
++                self.main_force_repaint.store(true, Ordering::Release);
++            } else if let Ok(mut prev) = self.previous_screen.lock() {
+                 prev.clear();
+             }
+         }
+diff --git a/crates/rpi-tui/tests/main_screen_scroll_up.rs b/crates/rpi-tui/tests/main_screen_scroll_up.rs
+index c77b69e..242c539 100644
+--- a/crates/rpi-tui/tests/main_screen_scroll_up.rs
++++ b/crates/rpi-tui/tests/main_screen_scroll_up.rs
+@@ -33,6 +33,7 @@ struct VtState {
+     scrollback_erase_count: usize,
+     cursor_row: usize,
+     cursor_col: usize,
++    cursor_visible: bool,
+     scrollback_limit: Option<usize>,
+ }
+ 
+@@ -56,6 +57,7 @@ impl VirtualTerminal {
+             scrollback_erase_count: 0,
+             cursor_row: 0,
+             cursor_col: 0,
++            cursor_visible: true,
+             scrollback_limit: None,
+         };
+         Self {
+@@ -318,8 +320,11 @@ impl VirtualTerminal {
+                                     let n = nums.first().copied().unwrap_or(1);
+                                     self.scroll_down(n);
+                                 }
++                                b'h' | b'l' if params == "?25" => {
++                                    self.state.lock().unwrap().cursor_visible = final_byte == b'h';
++                                }
+                                 _ => {
+-                                    // Ignore unsupported sequences (2026h/l, 25h/l, ...).
++                                    // Ignore unsupported sequences (2026h/l, ...).
+                                 }
+                             }
+                         }
+diff --git a/crates/rpi-tui/tests/main_screen_scroll_up/acceptance.rs b/crates/rpi-tui/tests/main_screen_scroll_up/acceptance.rs
+index aa4cb24..5b80b6c 100644
+--- a/crates/rpi-tui/tests/main_screen_scroll_up/acceptance.rs
++++ b/crates/rpi-tui/tests/main_screen_scroll_up/acceptance.rs
+@@ -142,42 +142,60 @@ fn streamed_output_growth_preserves_history_commands_and_draft() {
+     for lines in 41..=43 {
+         bash.append_output(&output(lines));
+         tui.request_render(false);
+-    }
+ 
+-    assert_eq!(
+-        term.state.lock().unwrap().scrollback_erase_count,
+-        erases_before
+-    );
+-    assert_eq!(term.state.lock().unwrap().history_view_top, Some(10));
+-    assert_eq!(term.visible(), visible_before);
+-    assert_history_once(&term);
+-    let rows = document(&term);
+-    for i in 0..43 {
+-        let line = format!("tool-output-{i:03}");
+-        assert_eq!(
+-            rows.iter().filter(|row| row.contains(&line)).count(),
+-            1,
+-            "streamed output missing or duplicated: {line}"
+-        );
+-    }
+-    for line in [command, "cargo test -p rpi-tui --locked", "FOOTER-STATUS"] {
++        // Check every painted frame, not just a final frame that could have
++        // recovered from a transient duplicate/overwrite during streaming.
+         assert_eq!(
+-            rows.iter().filter(|row| row.contains(line)).count(),
+-            1,
+-            "command/draft/footer missing, truncated or duplicated: {line}"
++            term.state.lock().unwrap().scrollback_erase_count,
++            erases_before
+         );
++        assert_eq!(term.state.lock().unwrap().history_view_top, Some(10));
++        assert_eq!(term.visible(), visible_before);
++        assert_history_once(&term);
++        let rows = document(&term);
++        for i in 0..lines {
++            let line = format!("tool-output-{i:03}");
++            assert_eq!(
++                rows.iter().filter(|row| row.contains(&line)).count(),
++                1,
++                "streamed output missing or duplicated: {line}"
++            );
++        }
++        for line in [command, "cargo test -p rpi-tui --locked", "FOOTER-STATUS"] {
++            assert_eq!(
++                rows.iter().filter(|row| row.contains(line)).count(),
++                1,
++                "command/draft/footer missing, truncated or duplicated: {line}"
++            );
++        }
+     }
+ }
+ 
+-struct CommandsWithCursorAboveTail;
++struct CommandsWithCursorAboveTail {
++    cursor_row: Mutex<usize>,
++    cursor_at_start: bool,
++}
++
++impl Default for CommandsWithCursorAboveTail {
++    fn default() -> Self {
++        Self {
++            cursor_row: Mutex::new(6),
++            cursor_at_start: false,
++        }
++    }
++}
+ 
+ impl Component for CommandsWithCursorAboveTail {
+     fn render(&self, _width: usize) -> Vec<String> {
+         (0..12)
+             .map(|i| {
+                 let mut line = format!("command {i:02} complete");
+-                if i == 6 {
+-                    line.push_str(CURSOR_MARKER);
++                if i == *self.cursor_row.lock().unwrap() {
++                    if self.cursor_at_start {
++                        line.insert_str(0, CURSOR_MARKER);
++                    } else {
++                        line.push_str(CURSOR_MARKER);
++                    }
+                 }
+                 line
+             })
+@@ -198,7 +216,7 @@ fn cursor_above_live_viewport_does_not_duplicate_or_drop_command_rows() {
+     let term = VirtualTerminal::new(40, 4);
+     let tui = TuiAltScreen::new(Box::new(term.clone()), true, None);
+     tui.set_main_screen_mode(true);
+-    tui.set_layout_root(Some(Arc::new(CommandsWithCursorAboveTail)));
++    tui.set_layout_root(Some(Arc::new(CommandsWithCursorAboveTail::default())));
+     tui.start_readerless();
+ 
+     let expected: Vec<_> = (0..12)
+@@ -212,3 +230,110 @@ fn cursor_above_live_viewport_does_not_duplicate_or_drop_command_rows() {
+         "unchanged repaint changed history"
+     );
+ }
++
++#[test]
++fn offscreen_cursor_can_return_without_corrupting_the_physical_ledger() {
++    let term = VirtualTerminal::new(40, 4);
++    let tui = TuiAltScreen::new(Box::new(term.clone()), true, None);
++    tui.set_main_screen_mode(true);
++    let commands = Arc::new(CommandsWithCursorAboveTail::default());
++    tui.set_layout_root(Some(commands.clone()));
++    tui.start_readerless();
++    let expected = document(&term);
++    assert!(!term.state.lock().unwrap().cursor_visible);
++
++    for row in [11, 6, 9] {
++        *commands.cursor_row.lock().unwrap() = row;
++        tui.request_render(false);
++        assert_eq!(document(&term), expected);
++        let st = term.state.lock().unwrap();
++        assert_eq!(st.viewport_top, 8);
++        if row >= st.viewport_top {
++            assert!(st.cursor_visible);
++            assert_eq!(st.cursor_row + st.viewport_top, row);
++            assert_eq!(st.cursor_col, "command 00 complete".len());
++        } else {
++            assert!(!st.cursor_visible);
++        }
++    }
++}
++
++#[test]
++fn column_zero_cursor_and_hidden_cursor_preference_are_respected() {
++    for show_cursor in [true, false] {
++        let term = VirtualTerminal::new(40, 4);
++        let tui = TuiAltScreen::new(Box::new(term.clone()), show_cursor, None);
++        tui.set_main_screen_mode(true);
++        tui.set_layout_root(Some(Arc::new(CommandsWithCursorAboveTail {
++            cursor_row: Mutex::new(11),
++            cursor_at_start: true,
++        })));
++        tui.start_readerless();
++        let st = term.state.lock().unwrap();
++        assert_eq!(st.cursor_col, 0, "CSI 0 C would incorrectly move right");
++        assert_eq!(st.cursor_visible, show_cursor);
++    }
++}
++
++#[test]
++fn forced_repaints_repair_live_rows_without_appending_or_erasing_history() {
++    let term = VirtualTerminal::new(WIDTH, HEIGHT);
++    let tui = TuiAltScreen::new(Box::new(term.clone()), true, None);
++    tui.set_main_screen_mode(true);
++    let root = Arc::new(Container::new());
++    root.add_child(old_history());
++    root.add_child(Arc::new(Text::new("complete tool command", 0, 0)));
++    add_dock(&root);
++    tui.set_layout_root(Some(root));
++    tui.start_readerless();
++    term.browse_history_at(10);
++    let visible_before = term.visible();
++    let expected = document(&term);
++    let erases_before = term.state.lock().unwrap().scrollback_erase_count;
++    for _ in 0..3 {
++        // Simulate an externally damaged live cell without moving the physical
++        // cursor. A forced repaint must repair it, not patch against equal rows.
++        {
++            let mut st = term.state.lock().unwrap();
++            let row = st.viewport_top;
++            st.document[row][0] = '?';
++        }
++        tui.render_now(true);
++        assert_eq!(document(&term), expected);
++        assert_eq!(
++            term.state.lock().unwrap().scrollback_erase_count,
++            erases_before
++        );
++        assert_eq!(term.state.lock().unwrap().history_view_top, Some(10));
++        assert_eq!(term.visible(), visible_before);
++        assert_history_once(&term);
++    }
++}
++
++#[test]
++fn forced_repaint_clears_line_suffixes_and_unused_live_rows() {
++    let term = VirtualTerminal::new(40, 4);
++    let tui = TuiAltScreen::new(Box::new(term.clone()), true, None);
++    tui.set_main_screen_mode(true);
++    let text = Arc::new(Text::new("short", 0, 0));
++    tui.set_layout_root(Some(text.clone()));
++    tui.start_readerless();
++    let expected = document(&term);
++    {
++        let mut st = term.state.lock().unwrap();
++        st.document[0][25] = '?';
++        st.document[2][3] = '?';
++    }
++    tui.render_now(true);
++    assert_eq!(document(&term), expected);
++    assert_eq!(term.state.lock().unwrap().scrollback_erase_count, 0);
++
++    // Subsequent appends must still start at the actual tail, not the blank
++    // row visited while clearing the rest of the live screen.
++    text.set_text("short\nnext command complete");
++    tui.request_render(false);
++    let rows = document(&term);
++    assert_eq!(rows[0], "short");
++    assert_eq!(rows[1], "next command complete");
++    assert!(rows[2..].iter().all(String::is_empty));
++}
+diff --git a/docs/debugging/macos-iterm2-scrollback.md b/docs/debugging/macos-iterm2-scrollback.md
+index 0d9cf43..e5da273 100644
+--- a/docs/debugging/macos-iterm2-scrollback.md
++++ b/docs/debugging/macos-iterm2-scrollback.md
+@@ -15,6 +15,13 @@
+ 
+ 对比 v0.15.0 → v0.16.0，主屏差分算法没有变化。相同的光标重复/缺行用例在 v0.14.0 和 v0.16.0 历史源码上都失败。故目前不能确定“v0.16 新增了这个问题”，也不能只凭现有信息指定唯一回归版本。后续 preview 的 `763c19e` 历史分页改动不在正式版 v0.16.0 中，不能用于解释该版本的报告。
+ 
++## 修复策略与行为边界
++
++- regular 主屏的运行中工具面板使用稳定状态，不嵌入每 100 ms 变化的耗时。Bash 的取消提示也固定显示，不再到时间阈值才增加一行。实时计时保留在输入区的 working/status dock；fullscreen 工具计时和完成后的总耗时不变。渲染上下文仅限当前帧和线程，嵌套/异常退出会恢复，不引入全局模式开关。
++- 光标位于 saved scrollback 时隐藏硬件光标，保留真实 live viewport 和物理光标位置；等逻辑光标重新进入 live screen 再定位/显示，不使用 `CSI T` 改写历史。遵守隐藏光标设置，列 0 不发送会右移一格的 `CSI 0 C`。
++- 主屏 `render_now(true)` 保留差分基线和物理账本，只强制重画 live rows，不会把整个会话再次追加在旧光标处。重绘前清行，并清理短文档下方的空白 live rows，以修复外部 UI 留下的行首、行尾和空白区残留；不清 saved scrollback。
++- **并未禁止所有历史重建。** 真实历史内容编辑、折叠/展开、主题或几何变化仍可能需要重建；不能用这次修复承诺这些操作都保留原生回看锚点，也不能声称已在 iTerm2 实机证实所有闪屏消失。
++
+ ## 自动验收
+ 
+ 入口：
+@@ -32,18 +39,22 @@ cargo test -p rpi-tui --test main_screen_scroll_up -- --nocapture
+ | 用例 | 验收要求 |
+ | --- | --- |
+ | `timer_only_updates_preserve_native_history_without_erasing_scrollback` | 80 行历史 + 长工具结果 + editor/footer；用户回看第 10 行，仅改变历史区耗时标签三次。不得发 `ED 3`，浏览锚点与可见历史不变，既有消息顺序和数量不变。使用真实 ToolExecutionComponent，在每次最多 2 秒的有界轮询中等待可见耗时变化，不假定固定 sleep 后一定变化；期间不修改工具输出、参数或运行状态。 |
+-| `streamed_output_growth_preserves_history_commands_and_draft` | 使用真实 BashExecutionComponent 连续追加输出；用户回看历史时不清空 scrollback、不跳位，43 行输出各出现一次，完整工具命令、编辑器草稿和 footer 各出现一次。 |
++| `streamed_output_growth_preserves_history_commands_and_draft` | 使用真实 BashExecutionComponent 连续追加输出；逐帧验证回看锚点不变、当前全部输出各出现一次，以及完整工具命令、编辑器草稿和 footer 各出现一次，不只检查最后一帧。 |
+ | `cursor_above_live_viewport_does_not_duplicate_or_drop_command_rows` | 12 条唯一命令、4 行 live screen、光标位于文档第 6 行。首次绘制及相同内容再次刷新后，每条命令必须完整且只出现一次，不得把 06/07 重复绘制到后面并丢失 10/11。 |
++| `offscreen_cursor_can_return_without_corrupting_the_physical_ledger` | 光标在历史区与可见区之间往返，验证隐藏/恢复、物理行列位置和消息完整性。 |
++| `column_zero_cursor_and_hidden_cursor_preference_are_respected` | 逻辑列 0 必须保持在列 0，并遵守硬件光标显示设置。 |
++| `forced_repaints_repair_live_rows_without_appending_or_erasing_history` | 三次污染 live 行首再强制重绘，验证修复该单元格、不追加消息、不清历史、浏览锚点不变。 |
++| `forced_repaint_clears_line_suffixes_and_unused_live_rows` | 污染短行逻辑尾部以外的单元格和下方空白行，强制重绘后均清除；随后追加仍从真实尾部开始。 |
+ 
+-这是测试先行的 **RED 阶段**，尚未修改生产渲染逻辑。新增三条中，计时刷新与越界光标两条当前失败，正常输出增长的对照用例通过；连同既有八条共 **9 通过、2 失败、0 ignored**。默认 workspace 测试会运行它们，因此当前补丁不是可合并的全绿修复。后续修复不能添加 ignore、反转断言或删除原有历史重排测试来取得 PASS。
++PR 初始 RED 提交 `39d5494` 为 **9 通过、2 失败**；补上生产修复和四条验收后，该集成测试目标为 **15 通过、0 失败、0 ignored**。默认 workspace 测试会运行它们，没有添加 ignore、反转断言或删除原有历史重排测试。工具/Bash 单元测试另外验证 regular 的时钟独立性、fullscreen 活跃计时及两种模式下的完成总耗时；渲染上下文测试覆盖嵌套、线程隔离和 unwind 恢复。
+ 
+ 虚拟终端只检查协议与内容契约：不能验证 iTerm2 的 GPU 绘制、同步输出超时、触控板滚动动画或完整 Unicode 字宽兼容性。模型中的浏览锚点是验收模型，不代表应用可从真实 iTerm2 查询该锚点。
+ 
+ ## iTerm2 人工验收（修复后仍必需）
+ 
+ 1. 使用已知待测 binary，记录版本/commit、iTerm2 版本、是否经过 tmux，以及窗口行列数。在隔离会话中显式使用 `--tui-mode regular`；不读取真实用户会话或调用付费 provider 作为默认测试。
+-2. 准备远长于一屏的历史，以及仍在运行的长工具结果，使工具标题/耗时行进入 scrollback。记录一条早期消息和一条完整命令作为唯一标记。
+-3. 向上滚动并停留在早期标记；后台继续刷新耗时和追加工具输出。至少观察多个刷新周期，不能只比较最后一帧。
++2. 准备远长于一屏的历史，以及仍在运行的长工具结果，使工具标题/状态行进入 scrollback。记录一条早期消息和一条完整命令作为唯一标记。
++3. 向上滚动并停留在早期标记；后台继续刷新输入区工作计时和追加工具输出。regular 的工具面板不再显示活跃计时，完成后应显示总耗时。至少观察多个刷新周期，不能只比较最后一帧。
+ 4. 验收：不闪空屏、不自动跳回底部；原生历史中的标记不移位、不重复、不缺行。返回底部后，新增输出完整，工具命令、输入草稿与 footer 不被覆盖。
+ 5. 覆盖折叠/展开工具结果、多行草稿或较高 footer，使光标可能落在 live viewport 上方。每行命令均应完整且仅出现一次。
+ 6. 窗口缩放与字体变化单独验证，不将必要的重排与纯计时刷新混为同一要求。再用 `--tui-mode fullscreen` 做对照；fullscreen 通过不能代替 regular 验收。
+diff --git a/docs/maintaining/testing.md b/docs/maintaining/testing.md
+index f971a2a..f5c4579 100644
+--- a/docs/maintaining/testing.md
++++ b/docs/maintaining/testing.md
+@@ -8,11 +8,12 @@
+ cargo test -p rpi-tui --test main_screen_scroll_up --locked -- --nocapture
+ ```
+ 
+-新增三条测试分别检查后台仅更新耗时、持续追加工具输出，以及光标在 live viewport
+-上方时的历史/命令完整性。它们不使用 ignore，默认 workspace 测试会执行。
+-当前为 **RED 阶段：合计 9 通过、2 失败、0 ignored**，尚未修改生产渲染逻辑，不能视为
+-可合并的全绿修复。真实 macOS / iTerm2 视觉验收未执行，不能用虚拟终端或 fullscreen
+-对照 PASS 代替。后续修复须保留这些验收和既有历史重排测试。
++验收覆盖后台计时、持续追加输出的逐帧完整性、历史区光标隐藏及返回、列 0/显示设置，
++以及强制重绘对消息唯一性和外部残留单元格的修复。默认 workspace 测试会执行，当前该
++集成目标 **15 通过、0 失败、0 ignored**，保留既有历史重排测试。
++regular 工具面板使用稳定运行状态，实时耗时仍在输入区工作状态中显示；fullscreen 和
++完成总耗时不变。真实 macOS / iTerm2 视觉验收未执行，不能用虚拟终端或 fullscreen
++对照 PASS 代替；真实历史编辑/重排仍可能重建 scrollback。
+ 
+ ## 下次直接运行
+ 
