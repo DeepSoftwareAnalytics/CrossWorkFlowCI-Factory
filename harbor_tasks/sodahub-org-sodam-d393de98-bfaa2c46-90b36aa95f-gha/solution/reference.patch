@@ -1,0 +1,472 @@
+diff --git a/crates/sodam-core/src/cache.rs b/crates/sodam-core/src/cache.rs
+index 3c15fc4..9227e24 100644
+--- a/crates/sodam-core/src/cache.rs
++++ b/crates/sodam-core/src/cache.rs
+@@ -2588,6 +2588,7 @@ mod tests {
+         file(&cache, "covers/cover.img", 0);
+         let outlet = crate::log_outlet::LogOutlet::new(log_dir.clone());
+         outlet.write_line("diagnostic entry");
++        outlet.flush();
+ 
+         assert_eq!(clear_in(&cache).removed, 2);
+         assert!(log_dir.join(crate::log_outlet::LOG_FILE_NAME).exists());
+diff --git a/crates/sodam-core/src/log_outlet.rs b/crates/sodam-core/src/log_outlet.rs
+index 0ac24b2..d7c4b4b 100644
+--- a/crates/sodam-core/src/log_outlet.rs
++++ b/crates/sodam-core/src/log_outlet.rs
+@@ -25,6 +25,9 @@ use std::time::{Duration, SystemTime};
+ pub const DEFAULT_MAX_FILE_SIZE: u64 = 5 * 1024 * 1024; // 5 MB
+ pub const DEFAULT_MAX_OLD_FILES: usize = 5;
+ pub const LOG_FILE_NAME: &str = "sodam.log";
++/// 后来者（第二次启动的进程）自己的日志：它不碰首实例的 `sodam.log`，
++/// 免得两个进程同时写一个文件、还互相把对方正握着的文件改名轮转。
++pub const SECONDARY_LOG_FILE_NAME: &str = "sodam-secondary.log";
+ pub const MEMORY_BUFFER_LIMIT: usize = 500;
+ 
+ /// 话题级覆盖的「未设置」哨兵：`LogLevel` 从 1 开始，0 不会与任何级别冲突。
+@@ -844,28 +847,28 @@ impl PendingRecord {
+     }
+ }
+ 
+-fn rotate_files(log_dir: &Path, max_old_files: usize) -> std::io::Result<()> {
++fn rotate_files(log_dir: &Path, file_name: &str, max_old_files: usize) -> std::io::Result<()> {
+     if max_old_files > 0 {
+-        let oldest = log_dir.join(format!("{LOG_FILE_NAME}.{max_old_files}"));
++        let oldest = log_dir.join(format!("{file_name}.{max_old_files}"));
+         if oldest.exists() {
+             let _ = fs::remove_file(&oldest);
+         }
+         for i in (1..max_old_files).rev() {
+-            let src = log_dir.join(format!("{LOG_FILE_NAME}.{i}"));
++            let src = log_dir.join(format!("{file_name}.{i}"));
+             if src.exists() {
+-                let dst = log_dir.join(format!("{LOG_FILE_NAME}.{}", i + 1));
++                let dst = log_dir.join(format!("{file_name}.{}", i + 1));
+                 let _ = fs::remove_file(&dst);
+                 fs::rename(&src, &dst)?;
+             }
+         }
+-        let active = log_dir.join(LOG_FILE_NAME);
++        let active = log_dir.join(file_name);
+         if active.exists() {
+-            let dst = log_dir.join(format!("{LOG_FILE_NAME}.1"));
++            let dst = log_dir.join(format!("{file_name}.1"));
+             let _ = fs::remove_file(&dst);
+             fs::rename(&active, &dst)?;
+         }
+     } else {
+-        let active = log_dir.join(LOG_FILE_NAME);
++        let active = log_dir.join(file_name);
+         if active.exists() {
+             let _ = fs::remove_file(&active);
+         }
+@@ -906,6 +909,8 @@ enum OutletState {
+ /// 每行 `flush()` 且全程持锁的写法放在播放路径上，就是让渲染线程做同步文件 IO。
+ struct WriterState {
+     log_dir: PathBuf,
++    /// 本出口负责的文件名：首实例写 `sodam.log`，后来者写自己那份。
++    file_name: &'static str,
+     max_file_size: u64,
+     max_old_files: usize,
+     pending: Option<PendingRecord>,
+@@ -913,9 +918,15 @@ struct WriterState {
+ }
+ 
+ impl WriterState {
+-    fn new(log_dir: PathBuf, max_file_size: u64, max_old_files: usize) -> Self {
++    fn new(
++        log_dir: PathBuf,
++        file_name: &'static str,
++        max_file_size: u64,
++        max_old_files: usize,
++    ) -> Self {
+         let mut state = Self {
+             log_dir,
++            file_name,
+             max_file_size,
+             max_old_files,
+             pending: None,
+@@ -928,10 +939,9 @@ impl WriterState {
+             return state;
+         }
+ 
+-        // 打开时不轮转：同一个文件可能被另一个进程（第二次启动的后来者）握着，
+-        // 一进来就改名会把对方的写入挪到旧文件上。写满了在第一次真正写入时轮转，
+-        // 见 `write_physical_line`。
+-        let active = state.log_dir.join(LOG_FILE_NAME);
++        // 打开时不轮转：同一个文件可能被另一个进程握着，一进来就改名会把对方的
++        // 写入挪到旧文件上。写满了在第一次真正写入时轮转，见 `write_physical_line`。
++        let active = state.log_dir.join(file_name);
+         if let Ok(file) = OpenOptions::new().create(true).append(true).open(&active) {
+             let size = fs::metadata(&active).map(|m| m.len()).unwrap_or(0);
+             state.inner = OutletState::File {
+@@ -981,7 +991,7 @@ impl WriterState {
+     fn write_physical_line(&mut self, line: String) {
+         // 内存降级自愈检测
+         if let OutletState::Memory { buffer } = &mut self.inner {
+-            let active = self.log_dir.join(LOG_FILE_NAME);
++            let active = self.log_dir.join(self.file_name);
+             if fs::create_dir_all(&self.log_dir).is_ok() {
+                 if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&active) {
+                     let mut current_size = fs::metadata(&active).map(|m| m.len()).unwrap_or(0);
+@@ -1017,8 +1027,8 @@ impl WriterState {
+                 buffer: VecDeque::with_capacity(MEMORY_BUFFER_LIMIT),
+             };
+ 
+-            if rotate_files(&self.log_dir, self.max_old_files).is_ok() {
+-                let active = self.log_dir.join(LOG_FILE_NAME);
++            if rotate_files(&self.log_dir, self.file_name, self.max_old_files).is_ok() {
++                let active = self.log_dir.join(self.file_name);
+                 if let Ok(file) = OpenOptions::new().create(true).append(true).open(&active) {
+                     self.inner = OutletState::File {
+                         file,
+@@ -1055,12 +1065,12 @@ impl WriterState {
+         self.inner = OutletState::Memory {
+             buffer: VecDeque::with_capacity(MEMORY_BUFFER_LIMIT),
+         };
+-        let active = self.log_dir.join(LOG_FILE_NAME);
++        let active = self.log_dir.join(self.file_name);
+         let mut first_error = None;
+         remove_log_file(&active, &mut first_error);
+         for i in 1..=self.max_old_files {
+             remove_log_file(
+-                &self.log_dir.join(format!("{LOG_FILE_NAME}.{i}")),
++                &self.log_dir.join(format!("{}.{i}", self.file_name)),
+                 &mut first_error,
+             );
+         }
+@@ -1127,6 +1137,7 @@ fn writer_loop(rx: Receiver<WriterMsg>, mut state: WriterState) {
+ /// 所有写盘动作都落在专用线程；这里的公开方法只做脱敏、投递与（需要时）等待确认。
+ pub struct LogOutlet {
+     log_dir: PathBuf,
++    file_name: &'static str,
+     level: AtomicU8,
+     /// 设置页的「详细日志」开关：开 = 六个话题全部提到 DEBUG。
+     ///
+@@ -1147,18 +1158,29 @@ impl LogOutlet {
+ 
+     /// 以指定单文件大小与保留份数创建日志出口。
+     pub fn new_with_limits(log_dir: PathBuf, max_file_size: u64, max_old_files: usize) -> Self {
++        Self::new_named(log_dir, LOG_FILE_NAME, max_file_size, max_old_files)
++    }
++
++    /// 以指定文件名创建日志出口：后来者用自己那份，不碰首实例的文件。
++    pub fn new_named(
++        log_dir: PathBuf,
++        file_name: &'static str,
++        max_file_size: u64,
++        max_old_files: usize,
++    ) -> Self {
+         let (tx, rx) = mpsc::channel();
+         // 目录创建、文件打开和轮转都放进写盘线程：调用方（启动路径、渲染线程）
+-        // 不该为慢盘买单，创建出口这一步必须是纯内存操作。
++        // 不该为慢盘买单，创建出口这一步不碰磁盘。
+         let writer_dir = log_dir.clone();
+         match std::thread::Builder::new()
+             .name("sodam-log-writer".to_string())
+             .spawn(move || {
+-                let state = WriterState::new(writer_dir, max_file_size, max_old_files);
++                let state = WriterState::new(writer_dir, file_name, max_file_size, max_old_files);
+                 writer_loop(rx, state);
+             }) {
+             Ok(handle) => Self {
+                 log_dir,
++                file_name,
+                 level: AtomicU8::new(LogLevel::Info as u8),
+                 detailed: AtomicBool::new(false),
+                 topic_levels: std::array::from_fn(|_| AtomicU8::new(NO_TOPIC_OVERRIDE)),
+@@ -1167,6 +1189,7 @@ impl LogOutlet {
+             },
+             Err(_) => Self {
+                 log_dir,
++                file_name,
+                 level: AtomicU8::new(LogLevel::Info as u8),
+                 detailed: AtomicBool::new(false),
+                 topic_levels: std::array::from_fn(|_| AtomicU8::new(NO_TOPIC_OVERRIDE)),
+@@ -1181,7 +1204,7 @@ impl LogOutlet {
+     }
+ 
+     pub fn log_file_path(&self) -> PathBuf {
+-        self.log_dir.join(LOG_FILE_NAME)
++        self.log_dir.join(self.file_name)
+     }
+ 
+     fn send_line(&self, line: String) {
+@@ -1259,39 +1282,32 @@ impl LogOutlet {
+         self.detailed.load(Ordering::Relaxed)
+     }
+ 
++    /// 投递一次刷新请求；写盘线程不在时返回 `None`。
++    fn request_flush(&self) -> Option<Receiver<()>> {
++        let (ack_tx, ack_rx) = mpsc::channel();
++        let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
++        let tx = guard.as_ref()?;
++        tx.send(WriterMsg::Flush(ack_tx)).ok()?;
++        Some(ack_rx)
++    }
++
+     /// 刷新待写盘的折叠缓冲区；返回时此前投递的行都已落到文件（或内存降级缓冲）。
+     pub fn flush(&self) {
+-        let ack = {
+-            let (ack_tx, ack_rx) = mpsc::channel();
+-            let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+-            let Some(tx) = guard.as_ref() else {
+-                return;
+-            };
+-            if tx.send(WriterMsg::Flush(ack_tx)).is_err() {
+-                return;
+-            }
+-            ack_rx
+-        };
+-        let _ = ack.recv();
++        if let Some(ack) = self.request_flush() {
++            let _ = ack.recv();
++        }
+     }
+ 
+     /// 刷新待写盘缓冲区，最多等 `timeout`；返回是否在期限内等到写盘线程收尾。
+     ///
+     /// 短命进程（比如被单实例挡掉的后来者）退出前用它：写盘线程卡在慢盘上时
+-    /// 宁可丢尾巴几行，也不能让进程一直挂在那里。
++    /// 宁可丢尾巴几行，也不能让进程一直挂在那里。写盘线程不在时返回 `false`
++    /// ——那些行已经没地方写了，不能当成刷干净。
+     pub fn flush_timeout(&self, timeout: Duration) -> bool {
+-        let ack = {
+-            let (ack_tx, ack_rx) = mpsc::channel();
+-            let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+-            let Some(tx) = guard.as_ref() else {
+-                return true;
+-            };
+-            if tx.send(WriterMsg::Flush(ack_tx)).is_err() {
+-                return true;
+-            }
+-            ack_rx
+-        };
+-        ack.recv_timeout(timeout).is_ok()
++        match self.request_flush() {
++            Some(ack) => ack.recv_timeout(timeout).is_ok(),
++            None => false,
++        }
+     }
+ 
+     /// 该话题的该级别是否会真的写出：调用方可以据此跳过昂贵的字段构造。
+@@ -1443,9 +1459,19 @@ pub fn init() -> &'static LogOutlet {
+ 
+ /// 使用指定日志目录初始化全局日志出口。
+ pub fn init_with_dir(dir: PathBuf) -> &'static LogOutlet {
++    init_with_file(dir, LOG_FILE_NAME)
++}
++
++/// 后来者（第二次启动的进程）的日志出口：写自己那份，不碰首实例的 `sodam.log`。
++pub fn init_secondary() -> &'static LogOutlet {
++    init_with_file(log_dir(), SECONDARY_LOG_FILE_NAME)
++}
++
++fn init_with_file(dir: PathBuf, file_name: &'static str) -> &'static LogOutlet {
+     ensure_panic_hook_registered();
+     GLOBAL_OUTLET.get_or_init(|| {
+-        let outlet = LogOutlet::new(dir);
++        let outlet =
++            LogOutlet::new_named(dir, file_name, DEFAULT_MAX_FILE_SIZE, DEFAULT_MAX_OLD_FILES);
+         outlet.apply_env_verbosity();
+         outlet
+     })
+@@ -1471,10 +1497,12 @@ pub fn flush_global() {
+ }
+ 
+ /// 刷新全局日志出口缓冲区，最多等 `timeout`；返回是否在期限内刷完。
++///
++/// 全局出口没开时返回 `false`：没有写盘线程可以确认。
+ pub fn flush_global_timeout(timeout: Duration) -> bool {
+     match global() {
+         Some(outlet) => outlet.flush_timeout(timeout),
+-        None => true,
++        None => false,
+     }
+ }
+ 
+@@ -1603,6 +1631,32 @@ mod tests {
+         assert!(!b4.exists(), "旧文件数量不能超过保留份数 3");
+     }
+ 
++    /// 后来者的出口写自己那份：首实例的 sodam.log 一个字节都不动。
++    #[test]
++    fn secondary_outlet_writes_its_own_file() {
++        let temp = tempfile::tempdir().unwrap();
++        let log_dir = temp.path().join("logs");
++        fs::create_dir_all(&log_dir).unwrap();
++        fs::write(log_dir.join(LOG_FILE_NAME), "primary-line\n").unwrap();
++
++        let outlet = LogOutlet::new_named(
++            log_dir.clone(),
++            SECONDARY_LOG_FILE_NAME,
++            DEFAULT_MAX_FILE_SIZE,
++            DEFAULT_MAX_OLD_FILES,
++        );
++        outlet.write_line("secondary-line");
++        outlet.flush();
++
++        let primary = fs::read_to_string(log_dir.join(LOG_FILE_NAME)).unwrap();
++        assert_eq!(primary, "primary-line\n", "首实例的日志不能被后来者碰");
++        let secondary = fs::read_to_string(log_dir.join(SECONDARY_LOG_FILE_NAME)).unwrap();
++        assert!(
++            secondary.contains("secondary-line"),
++            "后来者的记录要落在自己那份里：{secondary}"
++        );
++    }
++
+     /// 打开一份已经写满的日志时不能立刻轮转：文件可能正被首实例握着，
+     /// 一改名就会把它的写入挪到旧文件上。轮转要等第一次真正写入。
+     #[test]
+@@ -1702,6 +1756,8 @@ mod tests {
+         fs::write(&cover, b"cover").unwrap();
+ 
+         let outlet = LogOutlet::new(log_dir.clone());
++        // 目录由写盘线程懒建：先刷一次，等它把出口建好再往同一目录写别的文件。
++        outlet.flush();
+         outlet.write_line("diagnostic entry");
+         let unrelated = log_dir.join("notes.txt");
+         fs::write(&unrelated, b"keep me").unwrap();
+@@ -1735,6 +1791,7 @@ mod tests {
+         let log_dir = temp.path().join("logs");
+         let outlet = LogOutlet::new(log_dir.clone());
+         outlet.write_line("entry-1");
++        outlet.flush();
+         let active = log_dir.join(LOG_FILE_NAME);
+         assert!(active.exists());
+ 
+diff --git a/crates/sodam/src/main.rs b/crates/sodam/src/main.rs
+index 1012ddb..a10e27c 100644
+--- a/crates/sodam/src/main.rs
++++ b/crates/sodam/src/main.rs
+@@ -314,25 +314,25 @@ fn open_main_window(cx: &mut App, app: &Entity<app::Root>) -> anyhow::Result<()>
+ }
+ 
+ fn main() {
+-    // 日志出口先开：建出口只是起写盘线程，不碰磁盘；后来者叫不醒首实例时，
+-    // 这里留下的就是唯一的现场（#392）。
+-    sodam_core::log_outlet::init();
+-
+     // 单实例：第二次启动不再开第二个窗口——已有窗口就提前台，窗口收进托盘
+-    // （真的销毁了）就通知它重建。Secondary 时已经代为请求前台，本进程直接退出
+-    // （静默，符合 issue #14）。
++    // （真的销毁了）就通知它重建。后来者叫醒首实例后直接退出（静默，符合 issue #14）。
+     let instance = single_instance::acquire();
+     let single_instance::Instance::Primary {
+         _guard,
+         activations,
+     } = instance
+     else {
+-        // 后来者只留下单实例判定这一段，启动行是首实例的事。退出前刷一次，
+-        // 最多等两秒：写盘线程卡在慢盘上时，静默退出也比留个僵尸启动器强。
++        // 后来者的日志单独一份：不碰首实例的 sodam.log，也不会把它的文件改名轮转。
++        // 建出口只起写盘线程、不等磁盘，所以叫醒这一步不会被日志拖住。
++        sodam_core::log_outlet::init_secondary();
++        // 叫醒首实例：事件打不开、置位失败这类线索会落在这份日志里。
++        single_instance::wake_primary();
++        // 退出前刷一次，最多等两秒：写盘线程卡在慢盘上时，静默退出也比留个僵尸启动器强。
+         sodam_core::log_outlet::flush_global_timeout(std::time::Duration::from_secs(2));
+         return;
+     };
+-    // 启动行等拿到首实例身份再记：后来者每点一次图标就往日志里加一行没意义。
++    // 首实例：日志出口只起写盘线程，不等磁盘；启动行等信息拿到身份之后再补记。
++    sodam_core::log_outlet::init();
+     sodam_core::log_outlet::record_startup_global();
+ 
+     gpui_platform::application()
+diff --git a/crates/sodam/src/single_instance.rs b/crates/sodam/src/single_instance.rs
+index 7e23521..6fa4467 100644
+--- a/crates/sodam/src/single_instance.rs
++++ b/crates/sodam/src/single_instance.rs
+@@ -297,7 +297,8 @@ fn acquire_windows() -> Instance {
+     }
+     if unsafe { win::GetLastError() } == win::ERROR_ALREADY_EXISTS {
+         close_handle(handle);
+-        activate_primary();
++        // 叫醒首实例这一步留给调用方（见 `wake_primary`）：它要先把后来者自己的
++        // 日志出口开好，失败线索才落得下盘。
+         return Instance::Secondary;
+     }
+ 
+@@ -400,6 +401,15 @@ fn spawn_activation_waiter(
+         .ok()
+ }
+ 
++/// 叫醒已经在跑的首实例；Unix 下 `acquire` 里 connect 就是通知，这里什么也不做。
++///
++/// Windows 下由调用方在拿到 [`Instance::Secondary`] 之后调用：先把后来者自己的
++/// 日志出口开好，失败线索才落得下盘。
++pub fn wake_primary() {
++    #[cfg(target_os = "windows")]
++    activate_primary();
++}
++
+ /// 通知已经在跑的首实例：优先走命名事件（先交接前台权限，再置位）。
+ ///
+ /// 置位成功只说明信号写进了事件，不代表有人收：等待线程可能压根没起来
+@@ -416,17 +426,18 @@ fn activate_primary() {
+ /// 打开命名事件并置位；失败时自己留一条带 Win32 错误码的日志。
+ ///
+ /// 只有「事件还没建出来」才短暂重试几次（首实例刚抢到互斥体、事件还没建好），
+-/// 别的错误等下去也不会变，立刻返回让调用方退回按标题找窗口。
++/// 别的错误等下去也不会变。成没成这里都不做分支：调用方不管结果都会再按标题
++/// 找一遍窗口，失败线索只落在日志里。
+ #[cfg(target_os = "windows")]
+-fn signal_named_event(name: &[u16]) -> bool {
++fn signal_named_event(name: &[u16]) {
+     for attempt in 0..ACTIVATE_RETRIES {
+         let event = unsafe { win::OpenEventW(win::EVENT_MODIFY_STATE, 0, name.as_ptr()) };
+         if event.is_null() {
+             let error = unsafe { win::GetLastError() };
+             // 只有「事件还没建出来」值得再等一会儿；权限之类的错误等多少次都一样。
+             if error != win::ERROR_FILE_NOT_FOUND {
+-                warn_os_error("activate_event_missing", error);
+-                return false;
++                warn_os_error("activate_event_open_failed", error);
++                return;
+             }
+             if attempt + 1 == ACTIVATE_RETRIES {
+                 break;
+@@ -447,14 +458,13 @@ fn signal_named_event(name: &[u16]) -> bool {
+             signalled
+         };
+         if signalled {
+-            return true;
++            return;
+         }
+         warn_os_error("activate_event_set_failed", error);
+-        return false;
++        return;
+     }
+ 
+     warn_os_error("activate_event_missing", win::ERROR_FILE_NOT_FOUND);
+-    false
+ }
+ 
+ /// 锁机制不可用时的降级（Windows）：照常启动，只是不防多开。
+@@ -504,16 +514,6 @@ mod windows_tests {
+         ))
+     }
+ 
+-    /// 事件不存在时必须说「没成」：否则后来者不会退回按标题找窗口，点图标就没反应。
+-    #[test]
+-    fn missing_event_reports_failure() {
+-        let name = unique_event_name();
+-        assert!(
+-            !signal_named_event(&name),
+-            "打不开事件就得返回 false，不能假装送出去了"
+-        );
+-    }
+-
+     /// 后来者置位事件后，首实例的 `activations` 应当收到一次信号。
+     #[test]
+     fn second_instance_wakes_the_first_through_the_event() {
+@@ -527,7 +527,7 @@ mod windows_tests {
+         let waiter = spawn_activation_waiter(win::SendHandle(activate), win::SendHandle(stop), tx)
+             .expect("等待线程应能启动");
+ 
+-        assert!(signal_named_event(&name), "后来者应能打开并置位事件");
++        signal_named_event(&name);
+         assert!(
+             rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok(),
+             "首实例应收到一次激活信号"
