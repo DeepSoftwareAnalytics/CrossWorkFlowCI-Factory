@@ -410,6 +410,24 @@ def _ge50_199_deep_orthogonal_queries(pushed_cutoff: str) -> list[tuple[str, str
                 for lg in ("Python", "TypeScript", "Go", "JavaScript", "PHP", "Ruby"):
                     queries.append((f'language:"{lg}" stars:{st} size:100..350000 fork:false archived:false is:public {pw}', sb, od, pg))
 
+    # Wave K (83%-97% UNSEEN <90d >=100* & >=200* SUBWINDOW-ASC & SINGLE-STAR CORE FAST LANGUAGES):
+    for pg, sb, od in ((1, "updated", "asc"), (2, "updated", "asc"), (1, "forks", "desc")):
+        for pw in sub_windows_50_199:
+            for st in ("200..499", "500..1499"):
+                for lg in ("Go", "Python", "TypeScript", "JavaScript"):
+                    queries.append((f'language:"{lg}" stars:{st} size:100..350000 fork:false archived:false is:public {pw}', sb, od, pg))
+    for s in range(199, 99, -1):
+        for lg in ("JavaScript", "Go", "PHP", "Ruby"):
+            for pg, od in ((1, "desc"), (1, "asc"), (2, "desc")):
+                queries.append((f'language:"{lg}" stars:{s}..{s} size:100..350000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", od, pg))
+        for lg in ("Python", "TypeScript"):
+            for sb, od, pg in (("forks", "desc", 1), ("stars", "asc", 1), ("updated", "desc", 2), ("updated", "asc", 2), ("updated", "desc", 3)):
+                queries.append((f'language:"{lg}" stars:{s}..{s} size:100..350000 fork:false archived:false is:public pushed:>={pushed_cutoff}', sb, od, pg))
+    for s in range(99, 49, -1):
+        for lg in ("Python", "TypeScript", "JavaScript", "Go", "PHP", "Ruby"):
+            for sb, od, pg in (("forks", "desc", 1), ("forks", "asc", 1), ("stars", "asc", 1), ("stars", "asc", 2)):
+                queries.append((f'language:"{lg}" stars:{s}..{s} size:100..350000 fork:false archived:false is:public pushed:>={pushed_cutoff}', sb, od, pg))
+
     # Wave J2 (BACKFALL RUST 50..199* PAGES 2..3 & UPDATED-ASC <=220MB, strictly behind fast languages):
     for lo in range(50, 200, 2):
         hi = min(199, lo + 1)
