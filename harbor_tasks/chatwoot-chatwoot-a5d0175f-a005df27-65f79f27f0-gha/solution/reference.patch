@@ -1,0 +1,465 @@
+diff --git a/app/javascript/dashboard/composables/useTranslationPlan.js b/app/javascript/dashboard/composables/useTranslationPlan.js
+new file mode 100644
+index 00000000..8d2ef58f
+--- /dev/null
++++ b/app/javascript/dashboard/composables/useTranslationPlan.js
+@@ -0,0 +1,24 @@
++import { computed } from 'vue';
++import { useAccount } from 'dashboard/composables/useAccount';
++import { useConfig } from 'dashboard/composables/useConfig';
++
++const FREE_CLOUD_PLAN = 'hacker';
++
++export function useTranslationPlan() {
++  const { currentAccount, isOnChatwootCloud } = useAccount();
++  const { isEnterprise, enterprisePlanName } = useConfig();
++
++  const needsUpgrade = computed(
++    () =>
++      isOnChatwootCloud.value &&
++      currentAccount.value?.custom_attributes?.plan_name?.toLowerCase() ===
++        FREE_CLOUD_PLAN
++  );
++
++  const isAvailable = computed(() => {
++    if (isOnChatwootCloud.value) return !needsUpgrade.value;
++    return isEnterprise && enterprisePlanName !== 'community';
++  });
++
++  return { isAvailable, needsUpgrade };
++}
+diff --git a/app/javascript/dashboard/helper/specs/handoffAlertWindow.spec.js b/app/javascript/dashboard/helper/specs/handoffAlertWindow.spec.js
+index 671a8609..32d6792a 100644
+--- a/app/javascript/dashboard/helper/specs/handoffAlertWindow.spec.js
++++ b/app/javascript/dashboard/helper/specs/handoffAlertWindow.spec.js
+@@ -45,6 +45,7 @@ describe('handoff event → conversation store → audible alert', () => {
+         getCurrentUserID: () => 7,
+         'accounts/getAccount': () => () => ({}),
+         'accounts/isFeatureEnabledonAccount': () => () => false,
++        'integrations/getIntegration': () => () => ({}),
+       },
+       modules: {
+         conversationLabels: {
+diff --git a/app/javascript/dashboard/i18n/locale/en/generalSettings.json b/app/javascript/dashboard/i18n/locale/en/generalSettings.json
+index 18f1d864..e96dc2a5 100644
+--- a/app/javascript/dashboard/i18n/locale/en/generalSettings.json
++++ b/app/javascript/dashboard/i18n/locale/en/generalSettings.json
+@@ -55,16 +55,18 @@
+           "TITLE": "Google Translate",
+           "NOTE": "Quick, reliable translations from Google.",
+           "NOT_CONNECTED": "Not connected",
+-          "CONNECT": "Connect Google Translate",
+-          "SETUP": {
+-            "TITLE": "Want to use Google Translate?",
+-            "NOTE": "Connect your Google Cloud project with the Cloud Translation API turned on. It takes a couple of minutes."
+-          }
++          "CONNECT": "Connect",
++          "NOT_CONNECTED_HINT": "Google Translate isn't connected yet."
++        },
++        "UPGRADE": {
++          "NOTE": "Upgrade to a paid plan to translate conversations with Captain or Google Translate.",
++          "BUTTON": "Upgrade"
+         },
+         "AUTO_TRANSLATE": {
+           "TITLE": "Auto-translate conversations",
+           "NOTE": "Read every message in your language. Customers get replies in theirs.",
+-          "LOCKED": "Choose a service to turn this on."
++          "LOCKED": "Choose a service to turn this on.",
++          "NOT_AVAILABLE": "Auto-translate isn't enabled for this account yet."
+         },
+         "API": {
+           "SUCCESS": "Translation settings updated successfully",
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/account/components/Translation.vue b/app/javascript/dashboard/routes/dashboard/settings/account/components/Translation.vue
+index 20bdd53d..7f063c80 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/account/components/Translation.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/account/components/Translation.vue
+@@ -3,6 +3,8 @@ import { computed, onMounted, ref, watch } from 'vue';
+ import { useI18n } from 'vue-i18n';
+ import { useStore } from 'vuex';
+ import { useAccount } from 'dashboard/composables/useAccount';
++import { useTranslationPlan } from 'dashboard/composables/useTranslationPlan';
++import { useRouter } from 'vue-router';
+ import { useAlert } from 'dashboard/composables';
+ import { useFunctionGetter, useMapGetter } from 'dashboard/composables/store';
+ import { FEATURE_FLAGS } from 'dashboard/featureFlags';
+@@ -19,6 +21,8 @@ const GOOGLE_LOGO_DARK =
+   '/dashboard/images/integrations/google_translate-dark.png';
+ 
+ const { t } = useI18n();
++const router = useRouter();
++const { needsUpgrade } = useTranslationPlan();
+ const store = useStore();
+ const { accountId, currentAccount, updateAccount } = useAccount();
+ const isFeatureEnabledonAccount = useMapGetter(
+@@ -45,15 +49,29 @@ const isCaptainSelected = computed(
+ const isGoogleSelected = computed(
+   () => googleConnected.value && provider.value === TRANSLATION_PROVIDERS.GOOGLE
+ );
++const isAutoTranslateFeatureEnabled = computed(() =>
++  isFeatureEnabledonAccount.value(accountId.value, FEATURE_FLAGS.AUTO_TRANSLATE)
++);
+ const hasSelection = computed(
+   () => isCaptainSelected.value || isGoogleSelected.value
+ );
++const autoTranslateLockedReason = computed(() => {
++  if (!isAutoTranslateFeatureEnabled.value) {
++    return t('GENERAL_SETTINGS.FORM.TRANSLATION.AUTO_TRANSLATE.NOT_AVAILABLE');
++  }
++  if (!hasSelection.value) {
++    return t('GENERAL_SETTINGS.FORM.TRANSLATION.AUTO_TRANSLATE.LOCKED');
++  }
++  return '';
++});
+ watch(
+-  currentAccount,
+-  account => {
+-    isAutoTranslateOn.value = account?.settings?.auto_translate === true;
++  () =>
++    !autoTranslateLockedReason.value &&
++    currentAccount.value?.settings?.auto_translate === true,
++  isOn => {
++    isAutoTranslateOn.value = isOn;
+   },
+-  { immediate: true, deep: true }
++  { immediate: true }
+ );
+ 
+ onMounted(() => store.dispatch('integrations/get'));
+@@ -85,7 +103,21 @@ const toggleAutoTranslate = () =>
+       </p>
+     </div>
+ 
+-    <div class="flex flex-col gap-4 px-5 py-4">
++    <div
++      v-if="needsUpgrade"
++      class="flex flex-col gap-3 justify-between items-start px-5 py-4 sm:flex-row sm:items-center"
++    >
++      <p class="mb-0 text-body-main text-n-slate-11">
++        {{ t('GENERAL_SETTINGS.FORM.TRANSLATION.UPGRADE.NOTE') }}
++      </p>
++      <NextButton
++        sm
++        :label="t('GENERAL_SETTINGS.FORM.TRANSLATION.UPGRADE.BUTTON')"
++        class="flex-shrink-0"
++        @click="router.push({ name: 'billing_settings_index' })"
++      />
++    </div>
++    <div v-else class="flex flex-col gap-4 px-5 py-4">
+       <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
+         <RadioCard
+           v-if="captainEnabled"
+@@ -105,62 +137,61 @@ const toggleAutoTranslate = () =>
+             </span>
+           </template>
+         </RadioCard>
+-        <RadioCard
+-          :id="TRANSLATION_PROVIDERS.GOOGLE"
+-          name="translation-provider"
+-          class="h-full"
+-          :label="t('GENERAL_SETTINGS.FORM.TRANSLATION.GOOGLE.TITLE')"
+-          :description="t('GENERAL_SETTINGS.FORM.TRANSLATION.GOOGLE.NOTE')"
+-          :is-active="isGoogleSelected"
+-          :disabled="!googleConnected"
+-          :disabled-label="
+-            t('GENERAL_SETTINGS.FORM.TRANSLATION.GOOGLE.NOT_CONNECTED')
+-          "
+-          @select="selectProvider"
+-        >
+-          <template #icon>
+-            <span
+-              class="flex flex-shrink-0 justify-center items-center rounded-lg size-12 bg-n-alpha-2"
++        <div class="relative group">
++          <RadioCard
++            :id="TRANSLATION_PROVIDERS.GOOGLE"
++            name="translation-provider"
++            class="h-full"
++            :label="t('GENERAL_SETTINGS.FORM.TRANSLATION.GOOGLE.TITLE')"
++            :description="t('GENERAL_SETTINGS.FORM.TRANSLATION.GOOGLE.NOTE')"
++            :is-active="isGoogleSelected"
++            :disabled="!googleConnected"
++            :disabled-label="
++              t('GENERAL_SETTINGS.FORM.TRANSLATION.GOOGLE.NOT_CONNECTED')
++            "
++            @select="selectProvider"
++          >
++            <template #icon>
++              <span
++                class="flex flex-shrink-0 justify-center items-center rounded-lg size-12 bg-n-alpha-2"
++              >
++                <img
++                  :src="GOOGLE_LOGO"
++                  class="object-contain size-6 dark:hidden"
++                  alt=""
++                />
++                <img
++                  :src="GOOGLE_LOGO_DARK"
++                  class="hidden object-contain size-6 dark:block"
++                  alt=""
++                />
++              </span>
++            </template>
++          </RadioCard>
++          <div
++            v-if="!googleConnected"
++            class="hidden absolute inset-0 gap-3 justify-between items-center px-4 rounded-xl group-hover:flex group-focus-within:flex bg-n-solid-1 outline outline-1 outline-n-weak"
++          >
++            <span class="text-body-main text-n-slate-12">
++              {{
++                t('GENERAL_SETTINGS.FORM.TRANSLATION.GOOGLE.NOT_CONNECTED_HINT')
++              }}
++            </span>
++            <router-link
++              :to="{ name: 'settings_integrations_google_translate' }"
++              class="flex-shrink-0"
+             >
+-              <img
+-                :src="GOOGLE_LOGO"
+-                class="object-contain size-6 dark:hidden"
+-                alt=""
++              <NextButton
++                sm
++                faded
++                slate
++                trailing-icon
++                icon="i-lucide-arrow-right"
++                :label="t('GENERAL_SETTINGS.FORM.TRANSLATION.GOOGLE.CONNECT')"
+               />
+-              <img
+-                :src="GOOGLE_LOGO_DARK"
+-                class="hidden object-contain size-6 dark:block"
+-                alt=""
+-              />
+-            </span>
+-          </template>
+-        </RadioCard>
+-      </div>
+-      <div
+-        v-if="!googleConnected"
+-        class="flex flex-col gap-3 justify-between items-start p-3 w-full rounded-xl border border-dashed border-n-weak sm:flex-row sm:items-center"
+-      >
+-        <div class="flex flex-col gap-0.5 min-w-0">
+-          <span class="text-body-main text-n-slate-12">
+-            {{ t('GENERAL_SETTINGS.FORM.TRANSLATION.GOOGLE.SETUP.TITLE') }}
+-          </span>
+-          <span class="text-body-main text-n-slate-11">
+-            {{ t('GENERAL_SETTINGS.FORM.TRANSLATION.GOOGLE.SETUP.NOTE') }}
+-          </span>
++            </router-link>
++          </div>
+         </div>
+-        <router-link
+-          :to="{ name: 'settings_integrations_google_translate' }"
+-          class="flex-shrink-0"
+-        >
+-          <NextButton
+-            sm
+-            faded
+-            slate
+-            trailing-icon
+-            icon="i-lucide-arrow-right"
+-            :label="t('GENERAL_SETTINGS.FORM.TRANSLATION.GOOGLE.CONNECT')"
+-          />
+-        </router-link>
+       </div>
+ 
+       <div
+@@ -172,18 +203,19 @@ const toggleAutoTranslate = () =>
+           </span>
+           <span
+             class="text-body-main"
+-            :class="hasSelection ? 'text-n-slate-11' : 'text-n-amber-11'"
++            :class="
++              autoTranslateLockedReason ? 'text-n-amber-11' : 'text-n-slate-11'
++            "
+           >
+             {{
+-              hasSelection
+-                ? t('GENERAL_SETTINGS.FORM.TRANSLATION.AUTO_TRANSLATE.NOTE')
+-                : t('GENERAL_SETTINGS.FORM.TRANSLATION.AUTO_TRANSLATE.LOCKED')
++              autoTranslateLockedReason ||
++              t('GENERAL_SETTINGS.FORM.TRANSLATION.AUTO_TRANSLATE.NOTE')
+             }}
+           </span>
+         </div>
+         <Switch
+           v-model="isAutoTranslateOn"
+-          :disabled="!hasSelection"
++          :disabled="!!autoTranslateLockedReason"
+           @change="toggleAutoTranslate"
+         />
+       </div>
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/conversationWorkflow/index.vue b/app/javascript/dashboard/routes/dashboard/settings/conversationWorkflow/index.vue
+index 023adf22..d922658a 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/conversationWorkflow/index.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/conversationWorkflow/index.vue
+@@ -2,6 +2,7 @@
+ import { computed } from 'vue';
+ import { useMapGetter } from 'dashboard/composables/store';
+ import { useAccount } from 'dashboard/composables/useAccount';
++import { useTranslationPlan } from 'dashboard/composables/useTranslationPlan';
+ import { FEATURE_FLAGS } from '../../../../featureFlags';
+ import BaseSettingsHeader from '../components/BaseSettingsHeader.vue';
+ import SettingsLayout from '../SettingsLayout.vue';
+@@ -21,12 +22,8 @@ const showAutoResolutionConfig = computed(() => {
+   );
+ });
+ 
+-const showTranslation = computed(() => {
+-  return isFeatureEnabledonAccount.value(
+-    accountId.value,
+-    FEATURE_FLAGS.AUTO_TRANSLATE
+-  );
+-});
++const { isAvailable, needsUpgrade } = useTranslationPlan();
++const showTranslation = computed(() => isAvailable.value || needsUpgrade.value);
+ 
+ const showRequiredAttributes = computed(() => {
+   return isFeatureEnabledonAccount.value(
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/integrations/GoogleTranslate.vue b/app/javascript/dashboard/routes/dashboard/settings/integrations/GoogleTranslate.vue
+index 64b5b739..9c21e5dc 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/integrations/GoogleTranslate.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/integrations/GoogleTranslate.vue
+@@ -8,7 +8,7 @@ import {
+   useStore,
+ } from 'dashboard/composables/store';
+ import { useAccount } from 'dashboard/composables/useAccount';
+-import { FEATURE_FLAGS } from 'dashboard/featureFlags';
++import { useTranslationPlan } from 'dashboard/composables/useTranslationPlan';
+ import {
+   TRANSLATION_PROVIDERS,
+   translationProvider,
+@@ -39,14 +39,9 @@ const integration = useFunctionGetter(
+   INTEGRATION_ID
+ );
+ const uiFlags = useMapGetter('integrations/getUIFlags');
+-const isFeatureEnabledonAccount = useMapGetter(
+-  'accounts/isFeatureEnabledonAccount'
+-);
+-const { accountId, currentAccount } = useAccount();
++const { currentAccount } = useAccount();
+ 
+-const isAutoTranslateAvailable = computed(() =>
+-  isFeatureEnabledonAccount.value(accountId.value, FEATURE_FLAGS.AUTO_TRANSLATE)
+-);
++const { isAvailable: showTranslationService } = useTranslationPlan();
+ const isGoogleSelected = computed(
+   () =>
+     translationProvider(currentAccount.value?.settings) ===
+@@ -116,7 +111,7 @@ onMounted(() => store.dispatch('integrations/get', INTEGRATION_ID));
+             </span>
+           </div>
+           <div
+-            v-if="isAutoTranslateAvailable"
++            v-if="showTranslationService"
+             class="flex gap-4 justify-between items-center px-6 py-4"
+           >
+             <div class="flex flex-col gap-0.5 min-w-0">
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/integrations/specs/integrations.routes.spec.js b/app/javascript/dashboard/routes/dashboard/settings/integrations/specs/integrations.routes.spec.js
+index f907bab3..8b541fa4 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/integrations/specs/integrations.routes.spec.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/integrations/specs/integrations.routes.spec.js
+@@ -31,6 +31,7 @@ vi.mock('../Stripe.vue', () => ({ default: {} }));
+ vi.mock('../Linear.vue', () => ({ default: {} }));
+ vi.mock('../Notion.vue', () => ({ default: {} }));
+ vi.mock('../Shopify.vue', () => ({ default: {} }));
++vi.mock('../GoogleTranslate.vue', () => ({ default: {} }));
+ 
+ describe('integration settings routes', () => {
+   beforeEach(() => {
+diff --git a/db/migrate/20261017230231_set_google_translate_as_translation_provider.rb b/db/migrate/20261017230231_set_google_translate_as_translation_provider.rb
+index 2e2b4682..b3a0accf 100644
+--- a/db/migrate/20261017230231_set_google_translate_as_translation_provider.rb
++++ b/db/migrate/20261017230231_set_google_translate_as_translation_provider.rb
+@@ -1,4 +1,3 @@
+-# Translation now defaults to Captain. Accounts that already connected Google Translate keep using it.
+ class SetGoogleTranslateAsTranslationProvider < ActiveRecord::Migration[7.2]
+   def up
+     Account.where(id: Integrations::Hook.where(app_id: 'google_translate').select(:account_id)).find_each do |account|
+diff --git a/enterprise/app/services/captain/conversation/translator_service.rb b/enterprise/app/services/captain/conversation/translator_service.rb
+index 1db85b2c..c23119bf 100644
+--- a/enterprise/app/services/captain/conversation/translator_service.rb
++++ b/enterprise/app/services/captain/conversation/translator_service.rb
+@@ -1,4 +1,3 @@
+-# Sends auto translate requests to the translation service the account picked in Settings.
+ class Captain::Conversation::TranslatorService
+   pattr_initialize [:account!, { conversation_display_id: nil }]
+ 
+@@ -7,31 +6,44 @@ class Captain::Conversation::TranslatorService
+   end
+ 
+   def translate(text, target_language)
+-    return google.translate(text, target_language).presence if google?
++    google? ? translate_with_google(text, target_language) : translate_with_captain(text, target_language)
++  end
++
++  def language(text)
++    google? ? detect_with_google(text) : detect_with_captain(text)
++  end
++
++  private
+ 
+-    Captain::Llm::MessageTranslationService.new(
++  def google?
++    provider == 'google_translate'
++  end
++
++  def translate_with_captain(text, target_language)
++    response = Captain::Llm::MessageTranslationService.new(
+       account: account, text: text, target_language: target_language, conversation_display_id: conversation_display_id
+-    ).perform[:message].presence
++    ).perform
++    response[:message].presence
++  end
++
++  def detect_with_captain(text)
++    Captain::Llm::LanguageDetectionService.new(account: account, text: text).language
++  end
++
++  def translate_with_google(text, target_language)
++    google.translate(text, target_language).presence
+   rescue Google::Cloud::Error => e
+     Rails.logger.warn("[AutoTranslate] Google translation failed: #{e.message}")
+     nil
+   end
+ 
+-  def language(text)
+-    return google.detect(text) if google?
+-
+-    Captain::Llm::LanguageDetectionService.new(account: account, text: text).language
++  def detect_with_google(text)
++    google.detect(text)
+   rescue Google::Cloud::Error => e
+     Rails.logger.warn("[AutoTranslate] Google language detection failed: #{e.message}")
+     nil
+   end
+ 
+-  private
+-
+-  def google?
+-    provider == 'google_translate'
+-  end
+-
+   def google
+     @google ||= Integrations::GoogleTranslate::ProcessorService.new(hook: account.google_translate_hook)
+   end
+diff --git a/lib/integrations/google_translate/credentials_validator.rb b/lib/integrations/google_translate/credentials_validator.rb
+index 1adfbf30..9a81280b 100644
+--- a/lib/integrations/google_translate/credentials_validator.rb
++++ b/lib/integrations/google_translate/credentials_validator.rb
+@@ -1,4 +1,3 @@
+-# Makes a test call to the Cloud Translation API with the hook's key before the hook is saved.
+ module Integrations::GoogleTranslate::CredentialsValidator
+   KEY_FIELDS = %w[client_email private_key].freeze
+ 
+diff --git a/lib/integrations/google_translate/processor_service.rb b/lib/integrations/google_translate/processor_service.rb
+index 3fd93133..680f5734 100644
+--- a/lib/integrations/google_translate/processor_service.rb
++++ b/lib/integrations/google_translate/processor_service.rb
+@@ -3,7 +3,6 @@ require 'google/cloud/translate/v3'
+ class Integrations::GoogleTranslate::ProcessorService
+   pattr_initialize [:hook!]
+ 
+-  # Emails are translated from their html or plain text body, so formatting and quoted replies survive.
+   def translate_message(message, target_language)
+     content, mime_type = message_content(message)
+     translate(content, target_language, mime_type: mime_type) if content.present?
