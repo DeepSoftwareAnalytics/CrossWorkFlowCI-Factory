@@ -1,0 +1,394 @@
+diff --git a/nebula_app/src/ai_hook/unix.rs b/nebula_app/src/ai_hook/unix.rs
+index 13b6f91..2db33ac 100644
+--- a/nebula_app/src/ai_hook/unix.rs
++++ b/nebula_app/src/ai_hook/unix.rs
+@@ -145,16 +145,17 @@ fn start(
+                         event.client_pid = Some(client_pid);
+                         #[cfg(test)]
+                         record("ancestor-start");
+-                        event.agent_pid = hook_agent_pid(&event.source, client_pid);
++                        let owner = crate::platform::ai_session_identity::local_hook_agent_pid(
++                            &event.source,
++                            client_pid,
++                        );
+                         #[cfg(test)]
+                         record("ancestor-returned");
+-                        #[cfg(target_os = "linux")]
+-                        if event.source == "codex" && event.agent_pid.is_none() {
+-                            // A shared backend inherits a pane ID. Only a live
+-                            // terminal-owning client may report a pane event.
++                        let Ok(agent_pid) = owner else {
+                             acknowledge(&mut stream);
+                             continue;
+-                        }
++                        };
++                        event.agent_pid = agent_pid;
+                         match tx.try_send(event) {
+                             Ok(()) => {
+                                 #[cfg(test)]
+@@ -202,14 +203,6 @@ fn start(
+     })
+ }
+ 
+-fn hook_agent_pid(_source: &str, client_pid: u32) -> Option<u32> {
+-    #[cfg(target_os = "linux")]
+-    if _source == "codex" {
+-        return crate::process_tree::attached_codex_ancestor(client_pid);
+-    }
+-    crate::process_tree::nearest_agent_ancestor(client_pid).map(|(pid, _)| pid)
+-}
+-
+ fn acknowledge(stream: &mut UnixStream) {
+     let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
+     let _ = stream.write_all(b"\n");
+@@ -327,88 +320,8 @@ mod tests {
+         drop(server);
+         assert!(!directory.exists());
+     }
+-
+-    #[cfg(target_os = "linux")]
+-    #[test]
+-    fn codex_hook_requires_the_launchers_controlling_terminal() {
+-        use std::os::unix::fs::symlink;
+-        use std::os::unix::process::CommandExt as _;
+-        use std::process::{Command, Stdio};
+-
+-        const ENDPOINT: &str = "PEBREL_TEST_CODEX_SOCKET";
+-        const HELPER: &str = "PEBREL_TEST_CODEX_HELPER";
+-        const TEST: &[&str] = &[
+-            "--exact",
+-            "ai_hook::unix::tests::codex_hook_requires_the_launchers_controlling_terminal",
+-            "--nocapture",
+-        ];
+-        fn detach(command: &mut Command) {
+-            // SAFETY: setsid is async-signal-safe and only changes the fixture child.
+-            unsafe {
+-                command.pre_exec(|| {
+-                    (libc::setsid() >= 0).then_some(()).ok_or_else(io::Error::last_os_error)
+-                });
+-            }
+-        }
+-
+-        if let Some(endpoint) = std::env::var_os(ENDPOINT) {
+-            if let Some(helper) = std::env::var_os(HELPER) {
+-                // Real native hooks open their own process session in either mode.
+-                let mut child = Command::new(helper);
+-                child.args(TEST).env_remove(HELPER);
+-                detach(&mut child);
+-                assert!(child.status().unwrap().success());
+-                return;
+-            }
+-            let mut stream = UnixStream::connect(endpoint).unwrap();
+-            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+-            stream.write_all(
+-                b"nebula-hook/1 source=codex pane=42 codex_hooks=full\n{\"hook_event_name\":\"SessionStart\",\"session_id\":\"other-pane\"}",
+-            ).unwrap();
+-            stream.shutdown(std::net::Shutdown::Write).unwrap();
+-            let mut ack = [0];
+-            stream.read_exact(&mut ack).unwrap();
+-            assert_eq!(ack, [b'\n']);
+-            eprintln!("read detached hook acknowledgement");
+-            return;
+-        }
+-
+-        let (tx, rx) = mpsc::sync_channel(1);
+-        let server = start(tx, None).unwrap();
+-        let fixture = tempfile::tempdir().unwrap();
+-        let program = fixture.path().join("codex");
+-        let helper = std::env::current_exe().unwrap();
+-        symlink(&helper, &program).unwrap();
+-        for attached in [false, true] {
+-            let mut command = Command::new(&program);
+-            command
+-                .args(TEST)
+-                .env(ENDPOINT, &server.endpoint)
+-                .env(HELPER, &helper)
+-                .stdin(Stdio::null())
+-                .stdout(Stdio::piped())
+-                .stderr(Stdio::piped());
+-            let _master = if attached {
+-                Some(crate::platform::process_snapshot::test_pty::attach(&mut command).unwrap())
+-            } else {
+-                detach(&mut command);
+-                None
+-            };
+-            let child = command.spawn().unwrap();
+-            let owner = child.id();
+-            let output = child.wait_with_output().unwrap();
+-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+-            assert!(
+-                String::from_utf8_lossy(&output.stderr)
+-                    .contains("read detached hook acknowledgement")
+-            );
+-            if attached {
+-                let event = rx.try_recv().unwrap();
+-                assert_eq!(event.agent_pid, Some(owner));
+-                assert_eq!(event.pane, Some(42));
+-            } else {
+-                assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+-            }
+-        }
+-    }
+ }
++
++#[cfg(test)]
++#[path = "../platform/ai_session_identity/linux_hook_socket_tests.rs"]
++mod linux_hook_socket_tests;
+diff --git a/nebula_app/src/platform/ai_session_identity.rs b/nebula_app/src/platform/ai_session_identity.rs
+index 9818839..da3c358 100644
+--- a/nebula_app/src/platform/ai_session_identity.rs
++++ b/nebula_app/src/platform/ai_session_identity.rs
+@@ -153,6 +153,27 @@ pub(crate) fn probe_codex_session(
+     }
+ }
+ 
++/// A local hook can use the usual process lookup unless its platform requires
++/// affirmative terminal ownership. An error means the event must not route.
++#[cfg(unix)]
++pub(crate) fn local_hook_agent_pid(_source: &str, client_pid: u32) -> Result<Option<u32>, ()> {
++    #[cfg(target_os = "linux")]
++    if _source == "codex" {
++        // The helper may have its own session. Stop at the closest Codex
++        // ancestor, even if it is a daemon with no controlling terminal.
++        let owner = crate::process_tree::nearest_ancestor(client_pid, |pid| {
++            let process = super::process_snapshot::linux_process(pid)?;
++            let matched = process.name.as_deref().is_some_and(is_codex_process_name);
++            Some((process.parent, matched.then_some((pid, process.terminal))))
++        });
++        return owner
++            .filter(|(_, terminal)| terminal.is_attached())
++            .map(|(pid, _)| Some(pid))
++            .ok_or(());
++    }
++    Ok(crate::process_tree::nearest_agent_ancestor(client_pid).map(|(pid, _)| pid))
++}
++
+ fn parse_probe_context(output: &str) -> Option<CodexSession> {
+     let mut candidate = None;
+     for record in output.lines().filter_map(parse_probe_record) {
+diff --git a/nebula_app/src/platform/ai_session_identity/linux_hook_socket_tests.rs b/nebula_app/src/platform/ai_session_identity/linux_hook_socket_tests.rs
+new file mode 100644
+index 0000000..e045a52
+--- /dev/null
++++ b/nebula_app/src/platform/ai_session_identity/linux_hook_socket_tests.rs
+@@ -0,0 +1,87 @@
++//! Linux hook ownership requires real process sessions and a controlling PTY.
++
++#![cfg(target_os = "linux")]
++
++use super::*;
++
++#[test]
++fn codex_hook_requires_the_launchers_controlling_terminal() {
++    use std::os::unix::fs::symlink;
++    use std::os::unix::process::CommandExt as _;
++    use std::process::{Command, Stdio};
++
++    const ENDPOINT: &str = "PEBREL_TEST_CODEX_SOCKET";
++    const HELPER: &str = "PEBREL_TEST_CODEX_HELPER";
++    const TEST: &[&str] = &[
++        "--exact",
++        "ai_hook::unix::linux_hook_socket_tests::codex_hook_requires_the_launchers_controlling_terminal",
++        "--nocapture",
++    ];
++    fn detach(command: &mut Command) {
++        // SAFETY: setsid is async-signal-safe and only changes the fixture child.
++        unsafe {
++            command.pre_exec(|| {
++                (libc::setsid() >= 0).then_some(()).ok_or_else(io::Error::last_os_error)
++            });
++        }
++    }
++
++    if let Some(endpoint) = std::env::var_os(ENDPOINT) {
++        if let Some(helper) = std::env::var_os(HELPER) {
++            // Real native hooks open their own process session in either mode.
++            let mut child = Command::new(helper);
++            child.args(TEST).env_remove(HELPER);
++            detach(&mut child);
++            assert!(child.status().unwrap().success());
++            return;
++        }
++        let mut stream = UnixStream::connect(endpoint).unwrap();
++        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
++        stream.write_all(
++            b"nebula-hook/1 source=codex pane=42 codex_hooks=full\n{\"hook_event_name\":\"SessionStart\",\"session_id\":\"other-pane\"}",
++        ).unwrap();
++        stream.shutdown(std::net::Shutdown::Write).unwrap();
++        let mut ack = [0];
++        stream.read_exact(&mut ack).unwrap();
++        assert_eq!(ack, [b'\n']);
++        eprintln!("read detached hook acknowledgement");
++        return;
++    }
++
++    let (tx, rx) = mpsc::sync_channel(1);
++    let server = start(tx, None).unwrap();
++    let fixture = tempfile::tempdir().unwrap();
++    let program = fixture.path().join("codex");
++    let helper = std::env::current_exe().unwrap();
++    symlink(&helper, &program).unwrap();
++    for attached in [false, true] {
++        let mut command = Command::new(&program);
++        command
++            .args(TEST)
++            .env(ENDPOINT, &server.endpoint)
++            .env(HELPER, &helper)
++            .stdin(Stdio::null())
++            .stdout(Stdio::piped())
++            .stderr(Stdio::piped());
++        let _master = if attached {
++            Some(crate::platform::process_snapshot::test_pty::attach(&mut command).unwrap())
++        } else {
++            detach(&mut command);
++            None
++        };
++        let child = command.spawn().unwrap();
++        let owner = child.id();
++        let output = child.wait_with_output().unwrap();
++        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
++        assert!(
++            String::from_utf8_lossy(&output.stderr).contains("read detached hook acknowledgement")
++        );
++        if attached {
++            let event = rx.try_recv().unwrap();
++            assert_eq!(event.agent_pid, Some(owner));
++            assert_eq!(event.pane, Some(42));
++        } else {
++            assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
++        }
++    }
++}
+diff --git a/nebula_app/src/process_tree.rs b/nebula_app/src/process_tree.rs
+index 459612f..0e0398a 100644
+--- a/nebula_app/src/process_tree.rs
++++ b/nebula_app/src/process_tree.rs
+@@ -443,20 +443,20 @@ pub fn nearest_agent_ancestor(pid: u32) -> Option<(u32, String)> {
+     with_cached_snapshot(|processes| resolve_agent_ancestor(processes, pid)).flatten()
+ }
+ 
+-/// Read live parentage while the hook helper waits for acknowledgement. Its
+-/// shell can have its own process session; the closest Codex ancestor must
+-/// still have a controlling terminal to own a pane event.
+-#[cfg(target_os = "linux")]
+-pub(crate) fn attached_codex_ancestor(mut pid: u32) -> Option<u32> {
++/// Find the closest matching process using either a snapshot or live records.
++pub(crate) fn nearest_ancestor<T>(
++    mut pid: u32,
++    mut inspect: impl FnMut(u32) -> Option<(u32, Option<T>)>,
++) -> Option<T> {
+     for _ in 0..MAX_ANCESTRY_DEPTH {
+-        let process = process_snapshot::linux_process(pid)?;
+-        if process.name.as_deref().is_some_and(process_snapshot::is_codex_process_name) {
+-            return process.terminal.is_attached().then_some(pid);
++        let (parent, matched) = inspect(pid)?;
++        if matched.is_some() {
++            return matched;
+         }
+-        if process.parent == 0 || process.parent == pid {
++        if parent == 0 || parent == pid {
+             return None;
+         }
+-        pid = process.parent;
++        pid = parent;
+     }
+     None
+ }
+@@ -466,18 +466,12 @@ fn resolve_agent_ancestor(
+     processes: &std::collections::HashMap<u32, (u32, String)>,
+     pid: u32,
+ ) -> Option<(u32, String)> {
+-    let mut current = pid;
+-    for _ in 0..MAX_ANCESTRY_DEPTH {
+-        let (parent, executable) = processes.get(&current)?;
+-        if let Some(kind) = crate::ai_agents::AgentKind::parse(&display_name(executable)) {
+-            return Some((current, kind.slug().to_owned()));
+-        }
+-        if *parent == 0 || *parent == current {
+-            return None;
+-        }
+-        current = *parent;
+-    }
+-    None
++    nearest_ancestor(pid, |pid| {
++        let (parent, executable) = processes.get(&pid)?;
++        let matched = crate::ai_agents::AgentKind::parse(&display_name(executable))
++            .map(|kind| (pid, kind.slug().to_owned()));
++        Some((*parent, matched))
++    })
+ }
+ 
+ #[cfg(test)]
+diff --git a/scripts/tests/test_ai_session_probe.py b/scripts/tests/test_ai_session_probe.py
+index 7b7ae7b..5f77fed 100644
+--- a/scripts/tests/test_ai_session_probe.py
++++ b/scripts/tests/test_ai_session_probe.py
+@@ -9,7 +9,10 @@ from pathlib import Path
+ 
+ ROOT = Path(__file__).resolve().parents[2]
+ CHILD = r'''
+-import ctypes, json, sys
++import ctypes, fcntl, json, os, sys, termios
++terminal = int(sys.argv[2])
++fcntl.ioctl(terminal, termios.TIOCSCTTY, 0)
++os.close(terminal)
+ ctypes.CDLL(None).prctl(15, b"codex", 0, 0, 0)
+ handles = [open(path, "rb") for path in json.loads(sys.argv[1])]
+ print("ready", flush=True)
+@@ -20,7 +23,9 @@ sys.stdin.read()
+ @unittest.skipUnless(sys.platform == "linux", "requires Linux procfs (also runs inside WSL)")
+ class ActiveRolloutProbeTests(unittest.TestCase):
+     def test_probe_binds_custom_home_to_exact_instance_and_pane(self):
+-        source = (ROOT / "nebula_app/src/platform/ai_session_identity.rs").read_text()
++        import pty
++
++        source = (ROOT / "nebula_app/src/platform/ai_session_identity.rs").read_text(encoding="utf-8")
+         script = source.split('const PROBE_SCRIPT: &str = r###"', 1)[1].split('"###;', 1)[0]
+         with tempfile.TemporaryDirectory(prefix="pebrel-identity-") as temporary:
+             codex_directory = Path(temporary) / "custom codex"
+@@ -38,23 +43,30 @@ class ActiveRolloutProbeTests(unittest.TestCase):
+             instance = f"probe-test-{os.getpid()}"
+             environment = dict(os.environ, PEBREL_PROCESS_ID=instance,
+                                PEBREL_PANE_ID="713", CODEX_HOME=str(codex_directory))
+-            child = subprocess.Popen([sys.executable, "-c", CHILD, json.dumps(paths)],
+-                                     env=environment, stdin=subprocess.PIPE,
+-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
++            master, slave = pty.openpty()
+             try:
+-                self.assertEqual(child.stdout.readline().strip(), "ready")
+-                result = subprocess.run(["sh", "-c", script, "probe", "713", instance],
+-                                        capture_output=True, text=True, check=True, timeout=5)
+-                records = [json.loads(line.split("\t", 3)[3])
+-                           for line in result.stdout.splitlines()]
+-                self.assertEqual({item["payload"]["id"] for item in records},
+-                                 {main_id, guardian_id})
+-                for pane, owner in (("714", instance), ("713", instance + "-other")):
+-                    mismatch = subprocess.run(["sh", "-c", script, "probe", pane, owner],
+-                                              capture_output=True, text=True, check=True, timeout=5)
+-                    self.assertEqual(mismatch.stdout, "")
++                child = subprocess.Popen(
++                    [sys.executable, "-c", CHILD, json.dumps(paths), str(slave)],
++                    env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
++                    stderr=subprocess.PIPE, text=True, start_new_session=True, pass_fds=(slave,),
++                )
++                try:
++                    self.assertEqual(child.stdout.readline().strip(), "ready")
++                    result = subprocess.run(["sh", "-c", script, "probe", "713", instance],
++                                            capture_output=True, text=True, check=True, timeout=5)
++                    records = [json.loads(line.split("\t", 3)[3])
++                               for line in result.stdout.splitlines()]
++                    self.assertEqual({item["payload"]["id"] for item in records},
++                                     {main_id, guardian_id})
++                    for pane, owner in (("714", instance), ("713", instance + "-other")):
++                        mismatch = subprocess.run(["sh", "-c", script, "probe", pane, owner],
++                                                  capture_output=True, text=True, check=True, timeout=5)
++                        self.assertEqual(mismatch.stdout, "")
++                finally:
++                    child.communicate(timeout=5)
+             finally:
+-                child.communicate(timeout=5)
++                os.close(slave)
++                os.close(master)
+ 
+ 
+ if __name__ == "__main__":
