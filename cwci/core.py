@@ -59,17 +59,30 @@ def step_shell(step: dict) -> str:
 import yaml
 
 
+class _Yaml12BaseLoader(yaml.BaseLoader):
+    """Allow YAML 1.2 anchor redefinition used in real GitHub Actions workflows."""
+
+    def compose_node(self, parent, index):
+        if not self.check_event(yaml.AliasEvent):
+            anchor = getattr(self.peek_event(), "anchor", None)
+            if anchor is not None and anchor in self.anchors:
+                del self.anchors[anchor]
+        return super().compose_node(parent, index)
+
+
 def load_workflow(source):
     loader = getattr(yaml, "CBaseLoader", None)
-    doc = None
     if loader:
         try:
             doc = yaml.load(source, Loader=loader)
             return doc if isinstance(doc, dict) else {}
         except yaml.YAMLError:
             pass
-    doc = yaml.load(source, Loader=yaml.BaseLoader)
-    return doc if isinstance(doc, dict) else {}
+    try:
+        doc = yaml.load(source, Loader=_Yaml12BaseLoader)
+        return doc if isinstance(doc, dict) else {}
+    except yaml.YAMLError:
+        return {}
 
 
 from cwci.config import FILTERS, MINING_CONFIG

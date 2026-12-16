@@ -181,8 +181,22 @@ OFFLINE_ONLY_SETUP_ACTIONS = {
 PREBAKED_SETUP_ACTIONS = CORE_PREBAKED_SETUP_ACTIONS | OFFLINE_ONLY_SETUP_ACTIONS
 
 
+class _Yaml12SafeLoader(yaml.SafeLoader):
+    """Allow YAML 1.2 anchor redefinition used in real GitHub Actions workflows."""
+
+    def compose_node(self, parent, index):
+        if not self.check_event(yaml.AliasEvent):
+            anchor = getattr(self.peek_event(), "anchor", None)
+            if anchor is not None and anchor in self.anchors:
+                del self.anchors[anchor]
+        return super().compose_node(parent, index)
+
+
 def _yaml_load(text: str) -> dict[str, Any]:
-    data = yaml.safe_load(text)
+    try:
+        data = yaml.load(text, Loader=_Yaml12SafeLoader)
+    except yaml.YAMLError:
+        return {}
     if not isinstance(data, dict):
         return {}
     if True in data and "on" not in data:
