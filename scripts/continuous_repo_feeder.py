@@ -56,7 +56,7 @@ FAST_TOPICS = [
 ALLOWED_FAST_CI_LANGS = {
     "Python", "Go", "TypeScript", "JavaScript", "Rust", "Ruby",
     "PHP", "Vue", "Svelte", "Astro", "Elixir", "HCL",
-    "OCaml", "Gleam", "Clojure", "Lua", "Shell", "Kotlin", "Java", "C#", "Scala",
+    "OCaml", "Gleam", "Clojure", "Lua", "Shell",
 }
 
 
@@ -65,7 +65,7 @@ def is_miner_scannable_fast_repo(full_name: str, md: dict) -> bool:
         return False
     stars = int(md.get("stargazers_count") or 0)
     sz = int(md.get("size") or 0)
-    if stars < 100 or sz < 100 or sz > 350000:
+    if stars < 50 or sz < 100 or sz > 350000:
         return False
     lang_raw = str(md.get("language") or "").strip()
     if lang_raw == "Rust" and sz > 35000:
@@ -195,10 +195,6 @@ def _ge100_new_langs_and_100_199_queries(pushed_cutoff: str) -> list[tuple[str, 
     new_mainstream_langs = [
         ("Ruby", "size:100..280000"),
         ("PHP", "size:100..280000"),
-        ("Kotlin", "size:100..250000"),
-        ("Java", "size:100..250000"),
-        ("C#", "size:100..250000"),
-        ("Scala", "size:100..250000"),
         ("Elixir", "size:100..250000"),
         ("Vue", "size:100..250000"),
         ("Svelte", "size:100..250000"),
@@ -209,11 +205,12 @@ def _ge100_new_langs_and_100_199_queries(pushed_cutoff: str) -> list[tuple[str, 
     ]
     ge100_star_slices = [
         "200..299", "300..499", "500..999", "1000..2999", "3000..350000",
-        "150..199", "120..149", "100..119",
+        "150..199", "120..149", "100..119", "75..99", "50..74",
     ]
     core_100_199_slices = [
         "185..199", "170..184", "155..169", "140..154",
         "128..139", "118..127", "109..117", "100..108",
+        "90..99", "80..89", "70..79", "62..69", "55..61", "50..54",
     ]
     core_langs_100 = [
         ("Python", "size:100..350000"),
@@ -232,8 +229,8 @@ def _ge100_new_langs_and_100_199_queries(pushed_cutoff: str) -> list[tuple[str, 
             for st in ge100_star_slices:
                 q = f'language:"{lg}" stars:{st} {sz_q} fork:false archived:false is:public pushed:>={pushed_cutoff}'
                 queries.append((q, "updated", "desc", pg))
-    # Fine 2-star sweep across 100..199* (language-unrestricted + per fast language)
-    fine_100_199 = [f"{lo}..{min(199, lo+1)}" for lo in range(198, 99, -2)]
+    # Fine 1-2 star sweep across 50..199* (language-unrestricted)
+    fine_100_199 = [f"{lo}..{min(199, lo+1)}" for lo in range(198, 99, -2)] + [f"{s}..{s}" for s in range(99, 49, -1)]
     for pg in (1, 2, 3, 4):
         for st in fine_100_199:
             q = f"stars:{st} size:100..350000 fork:false archived:false is:public pushed:>={pushed_cutoff}"
@@ -254,10 +251,6 @@ def _ge200_untouched_fast_queries(pushed_cutoff: str) -> list[tuple[str, str, st
         ("Rust", "size:100..32000"),
         ("Ruby", "size:100..280000"),
         ("PHP", "size:100..280000"),
-        ("Kotlin", "size:100..250000"),
-        ("Java", "size:100..250000"),
-        ("C#", "size:100..250000"),
-        ("Scala", "size:100..250000"),
         ("HCL", "size:100..250000"),
         ("Elixir", "size:100..250000"),
         ("Vue", "size:100..250000"),
@@ -449,7 +442,7 @@ for r in rs:
     if os.path.isfile(mp):
         try:
             _md = json.load(open(mp))
-            if int(_md.get("stargazers_count") or _md.get("stars") or (_md.get("data") or {}).get("stargazers_count") or 0) >= 100:
+            if int(_md.get("stargazers_count") or _md.get("stars") or (_md.get("data") or {}).get("stargazers_count") or 0) >= 50:
                 rem += 1
                 ge80 += 1
                 done90.add(r.casefold())
@@ -673,7 +666,7 @@ def d90(rn):
         return True
     try:
         _md = json.loads(mp.read_text())
-        if int(_md.get("stargazers_count") or _md.get("stars") or (_md.get("data") or {}).get("stargazers_count") or 0) < 100:
+        if int(_md.get("stargazers_count") or _md.get("stars") or (_md.get("data") or {}).get("stargazers_count") or 0) < 50:
             return True
     except Exception:
         return True

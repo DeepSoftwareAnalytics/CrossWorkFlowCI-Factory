@@ -28,7 +28,7 @@ from cwci import packager  # noqa: E402
 
 SLOTS_236 = 18             # 8 imgbuild + 5 imgboost + 5 imgboost2
 TARGET_PENDING_236 = 55    # absorb ~80% fast prefilter rate so all 18 Docker slots on 108.236 stay full
-KEEP_UNSTAGED_205 = 45     # keep 45 unstaged rows for server-205's own 24 revpkt source workers
+KEEP_UNSTAGED_205 = 16     # keep >=16 unstaged fast tasks locally on 205 so 205 saturates all 12-16 slots too
 MAX_READY_PER_CYCLE = 10
 MAX_UNSTAGED_PER_CYCLE = 25
 POLL_SEC = 15
@@ -52,14 +52,15 @@ def local_active_set() -> set[str]:
     return act
 
 
-def remote_load() -> tuple[int, int, int]:
-    """Return (active_builds_236, pending_sources_ready_236, pending_unstaged_236)."""
+def remote_load() -> tuple[int, list[dict], list[dict]]:
+    """Return (active_builds_236, ready_rows_236, unstaged_rows_236) sorted fastest first."""
     py = r'''
 import glob, json, os, sys, time
 os.environ["HARDCI_STATE_DIR"] = "/var/tmp/jiangty9-cwci-state"
 sys.path.insert(0, "/home/jiangty9/CrossWorkFlowCI-Factory-publish")
 from cwci import packager
 b = "/var/tmp/jiangty9-cwci-state/harbor-intake"
+R = "/var/tmp/jiangty9-cwci-state"
 act = set()
 now_ts = time.time()
 for fp in glob.glob(f"{b}/image-build*-status.json"):
@@ -68,7 +69,8 @@ for fp in glob.glob(f"{b}/image-build*-status.json"):
         if now_ts - float(doc.get("updated") or 0) < 120.0:
             act |= set(doc.get("active", []))
     except Exception: pass
-p_ready = p_unstaged = 0
+ready_rows = []
+unstaged_rows = []
 flaky = packager.blocked_repos(packager.STORE.parent)
 seen_p = set()
 for qf in (f"{b}/salvage_build_ready.json", f"{b}/queue.json"):
@@ -76,30 +78,41 @@ for qf in (f"{b}/salvage_build_ready.json", f"{b}/queue.json"):
         raw = json.load(open(qf))
         rows = raw if isinstance(raw, list) else (raw.get("build_ready") or [])
         for r in rows:
-            rcf = r.get("repository", "").casefold()
+            repo = r.get("repository", "")
+            rcf = repo.casefold()
             pk = (rcf, r.get("wrong"), r.get("right"))
-            if pk in seen_p or flaky.get(rcf) or packager.is_pair_published_in_harbor_tasks(r) or packager._is_slow_build_pool_row(r, False):
+            k = f"{rcf}@{r.get('wrong')}..{r.get('right')}"
+            if pk in seen_p or k in act or flaky.get(rcf) or packager.is_pair_published_in_harbor_tasks(r):
+                continue
+            if packager._is_heavy_compile_repo(repo) or packager._is_slow_build_pool_row(r, False):
+                continue
+            wfs = (r.get("workflows") or {}).values()
+            if not wfs or any(not str(v).startswith(R + "/") or not os.path.isfile(str(v)) for v in wfs):
                 continue
             seen_p.add(pk)
-            d = f"{b}/builds/{r['repository'].replace('/', '__')}/{r['wrong']}..{r['right']}"
+            d = f"{b}/builds/{repo.replace('/', '__')}/{r['wrong']}..{r['right']}"
             if os.path.exists(d + "/workflow-build/status.json"):
                 continue
             ss = d + "/source-status.json"
             if os.path.exists(ss):
                 st = (json.load(open(ss)).get("state") or "")
                 if st == "sources_ready":
-                    p_ready += 1
+                    if not packager._has_heavy_ml_deps(packager.Path(d)):
+                        ready_rows.append(r)
                 elif st != "source_error":
-                    p_unstaged += 1
+                    unstaged_rows.append(r)
             else:
-                p_unstaged += 1
+                unstaged_rows.append(r)
     except Exception:
         pass
-print(json.dumps([len(act), p_ready, p_unstaged]))
+key_fn = lambda r: float(r.get("max_ci_job_duration_sec") or r.get("ci_job_duration_sec") or 9999)
+ready_rows.sort(key=key_fn)
+unstaged_rows.sort(key=key_fn)
+print(json.dumps([len(act), ready_rows, unstaged_rows]))
 '''
-    r = subprocess.run(SSH + ["python3 -"], input=py, capture_output=True, text=True, timeout=30)
-    a, pr, pu = json.loads(r.stdout.strip().splitlines()[-1])
-    return int(a), int(pr), int(pu)
+    r = subprocess.run(SSH + ["python3 -"], input=py, capture_output=True, text=True, timeout=35)
+    a, r_rows, u_rows = json.loads(r.stdout.strip().splitlines()[-1])
+    return int(a), list(r_rows), list(u_rows)
 
 
 def local_candidates_split(act: set[str]) -> tuple[list[dict], list[dict]]:
@@ -339,12 +352,217 @@ print("BATCH_OK", len(good))
     return len(claimed)
 
 
+def pull_ready_from_236(row: dict) -> bool:
+    """Atomically claim & stream a standalone sources_ready task from 108.236 -> server-205."""
+    repo = row["repository"]
+    pair = f"{row['wrong']}..{row['right']}"
+    k_cf = f"{repo.casefold()}@{pair}"
+    if k_cf in FAILED or k_cf in local_active_set():
+        return False
+    rel_b = f"harbor-intake/builds/{repo.replace('/', '__')}/{pair}"
+    if (Path(L) / rel_b / "workflow-build" / "status.json").exists():
+        return False
+    up_rel = f"upstream/{hashlib.sha256(repo.encode()).hexdigest()}.json"
+    wf_dirs = sorted({os.path.dirname(v[len(R) + 1:]) for v in (row.get("workflows") or {}).values() if str(v).startswith(R + "/")})
+
+    claim_and_repack = r'''
+import glob, json, os, subprocess, sys, time
+from pathlib import Path
+R, rel_b, up_rel, repo_cf, wrong, right = sys.argv[1:7]
+wf_dirs = json.loads(sys.argv[7])
+b = Path(R) / "harbor-intake"
+act = set()
+now_ts = time.time()
+for fp in glob.glob(f"{b}/image-build*-status.json"):
+    try:
+        doc = json.load(open(fp))
+        if now_ts - float(doc.get("updated") or 0) < 120.0:
+            act |= set(doc.get("active", []))
+    except Exception:
+        pass
+pair = f"{wrong}..{right}"
+st = Path(R) / rel_b / "workflow-build" / "status.json"
+if st.exists() or f"{repo_cf}@{pair}" in act:
+    raise SystemExit(2)
+g = Path(R) / rel_b / "source.git"
+def git_ok():
+    return all(subprocess.run(["git", "-C", str(g), "cat-file", "-e", f"{s}^{{tree}}"], capture_output=True, timeout=60).returncode == 0 for s in (wrong, right))
+if not git_ok():
+    raise SystemExit(3)
+st.parent.mkdir(parents=True, exist_ok=True)
+tmp = st.with_suffix(".json.tmp")
+tmp.write_text(json.dumps({"state": "filtered_out", "reason": "sharded_to_server_205_overflow", "gha_prefiltered_v6": True}))
+os.replace(tmp, st)
+alt = g / "objects" / "info" / "alternates"
+if alt.exists():
+    saved = alt.read_text()
+    subprocess.run(["git", "-C", str(g), "update-ref", "refs/cwci/wrong", wrong], capture_output=True, timeout=60)
+    subprocess.run(["git", "-C", str(g), "update-ref", "refs/cwci/right", right], capture_output=True, timeout=60)
+    if subprocess.run(["git", "-C", str(g), "repack", "-a", "-d", "-q"], capture_output=True, timeout=600).returncode != 0:
+        st.unlink(missing_ok=True); raise SystemExit(4)
+    alt.unlink()
+    if not git_ok():
+        alt.write_text(saved); st.unlink(missing_ok=True); raise SystemExit(5)
+rels = [rel_b] + ([up_rel] if (Path(R) / up_rel).is_file() else []) + wf_dirs
+print("CLAIM_OK " + json.dumps(rels))
+'''
+    cr = subprocess.run(
+        SSH + [f"python3 -c {shlex.quote(claim_and_repack)} {shlex.quote(R)} {shlex.quote(rel_b)} {shlex.quote(up_rel)} {shlex.quote(repo.casefold())} {shlex.quote(row['wrong'])} {shlex.quote(row['right'])} {shlex.quote(json.dumps(wf_dirs))}"],
+        capture_output=True, text=True, timeout=180,
+    )
+    if cr.returncode != 0 or "CLAIM_OK " not in cr.stdout:
+        FAILED.add(k_cf)
+        return False
+    rels = json.loads(cr.stdout.split("CLAIM_OK ", 1)[1].splitlines()[0])
+    q_rels = " ".join(shlex.quote(x) for x in rels)
+    p_src = subprocess.Popen(SSH + [f"tar --warning=no-file-changed -C {shlex.quote(R)} --exclude=workflow-build/status.json -cf - {q_rels}"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    p_dst = subprocess.run(["tar", "-C", L, "-xf", "-"], stdin=p_src.stdout, capture_output=True, timeout=300)
+    p_src.wait(timeout=60)
+    if p_src.returncode not in (0, 1) or p_dst.returncode != 0:
+        subprocess.run(SSH + [f"rm -f {shlex.quote(R + '/' + rel_b + '/workflow-build/status.json')}"], capture_output=True, timeout=20)
+        return False
+    g_local = Path(L) / rel_b / "source.git"
+    if any(_git(g_local, "cat-file", "-e", f"{s}^{{tree}}", timeout=60).returncode != 0 for s in (row["wrong"], row["right"])):
+        subprocess.run(SSH + [f"rm -f {shlex.quote(R + '/' + rel_b + '/workflow-build/status.json')}"], capture_output=True, timeout=20)
+        return False
+    new_wfs = {}
+    for k, v in (row.get("workflows") or {}).items():
+        nv = str(v).replace(R, L)
+        p = Path(nv)
+        if not p.is_file():
+            return False
+        t = p.read_text(encoding="utf-8")
+        nt = t.replace(R + "/", L + "/")
+        if nt != t:
+            tp = p.with_suffix(p.suffix + ".tmp")
+            tp.write_text(nt, encoding="utf-8")
+            os.replace(tp, p)
+        new_wfs[k] = nv
+    new_row = dict(row, salvage_override=True, kickoff_priority=True, force_local_shard=True, workflows=new_wfs)
+    sp = LB / "salvage_build_ready.json"
+    ex = json.loads(sp.read_text()) if sp.exists() else []
+    key_fn = lambda x: (x.get("repository", "").casefold(), x.get("wrong"), x.get("right"))
+    if key_fn(new_row) not in {key_fn(x) for x in ex if isinstance(x, dict)}:
+        ex.insert(0, new_row)
+        tp = sp.with_suffix(".json.tmp")
+        tp.write_text(json.dumps(ex, indent=2))
+        os.replace(tp, sp)
+    print(f"[overflow205] {time.strftime('%H:%M:%S')} PULLED-READY-FROM-236 {repo}@{pair[:17]} (ci={row.get('max_ci_job_duration_sec')}s) -> server-205!", flush=True)
+    return True
+
+
+def pull_unstaged_batch_from_236(batch: list[dict]) -> int:
+    """Atomically claim & stream a batch of unstaged tasks from 108.236 -> server-205."""
+    if not batch:
+        return 0
+    loc_act = local_active_set()
+    cand_rows = []
+    for row in batch:
+        repo = row["repository"]
+        pair = f"{row['wrong']}..{row['right']}"
+        rel_b = f"harbor-intake/builds/{repo.replace('/', '__')}/{pair}"
+        if f"{repo.casefold()}@{pair}" in loc_act or (Path(L) / rel_b / "workflow-build" / "status.json").exists():
+            continue
+        cand_rows.append(row)
+    if not cand_rows:
+        return 0
+
+    remote_claim = r'''
+import glob, hashlib, json, os, sys, time
+from pathlib import Path
+R = sys.argv[1]
+rows = json.loads(sys.stdin.read())
+b = Path(R) / "harbor-intake"
+act = set()
+now_ts = time.time()
+for fp in glob.glob(f"{b}/image-build*-status.json"):
+    try:
+        doc = json.load(open(fp))
+        if now_ts - float(doc.get("updated") or 0) < 120.0:
+            act |= set(doc.get("active", []))
+    except Exception:
+        pass
+claimed = []
+rels = set()
+for row in rows:
+    repo = row["repository"]
+    pair = f"{row['wrong']}..{row['right']}"
+    rel_b = f"harbor-intake/builds/{repo.replace('/', '__')}/{pair}"
+    st = Path(R) / rel_b / "workflow-build" / "status.json"
+    ss = Path(R) / rel_b / "source-status.json"
+    if st.exists() or ss.exists() or f"{repo.casefold()}@{pair}" in act:
+        continue
+    st.parent.mkdir(parents=True, exist_ok=True)
+    tmp = st.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({"state": "filtered_out", "reason": "sharded_to_server_205_overflow", "gha_prefiltered_v6": True}))
+    os.replace(tmp, st)
+    claimed.append(row)
+    for v in (row.get("workflows") or {}).values():
+        if str(v).startswith(R + "/"):
+            rels.add(os.path.dirname(str(v)[len(R) + 1:]))
+    up_rel = f"upstream/{hashlib.sha256(repo.encode()).hexdigest()}.json"
+    if (Path(R) / up_rel).is_file():
+        rels.add(up_rel)
+print("CLAIMED_BATCH " + json.dumps({"claimed": claimed, "rels": sorted(rels)}))
+'''
+    cr = subprocess.run(SSH + [f"python3 -c {shlex.quote(remote_claim)} {shlex.quote(R)}"], input=json.dumps(cand_rows), capture_output=True, text=True, timeout=60)
+    if cr.returncode != 0 or "CLAIMED_BATCH " not in cr.stdout:
+        return 0
+    info = json.loads(cr.stdout.split("CLAIMED_BATCH ", 1)[1].splitlines()[0])
+    claimed = info["claimed"]
+    rels = info["rels"]
+    if not claimed or not rels:
+        return 0
+    q_rels = " ".join(shlex.quote(x) for x in rels)
+    p_src = subprocess.Popen(SSH + [f"tar --warning=no-file-changed -C {shlex.quote(R)} -cf - {q_rels}"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    p_dst = subprocess.run(["tar", "-C", L, "-xf", "-"], stdin=p_src.stdout, capture_output=True, timeout=180)
+    p_src.wait(timeout=60)
+    if p_src.returncode not in (0, 1) or p_dst.returncode != 0:
+        return 0
+    good = []
+    for row in claimed:
+        ok = True
+        new_wfs = {}
+        for k, v in (row.get("workflows") or {}).items():
+            nv = str(v).replace(R, L)
+            p = Path(nv)
+            if not p.is_file():
+                ok = False
+                break
+            t = p.read_text(encoding="utf-8")
+            nt = t.replace(R + "/", L + "/")
+            if nt != t:
+                tp = p.with_suffix(p.suffix + ".tmp")
+                tp.write_text(nt, encoding="utf-8")
+                os.replace(tp, p)
+            new_wfs[k] = nv
+        if ok:
+            good.append(dict(row, salvage_override=True, kickoff_priority=True, force_local_shard=True, workflows=new_wfs))
+    if not good:
+        return 0
+    sp = LB / "salvage_build_ready.json"
+    ex = json.loads(sp.read_text()) if sp.exists() else []
+    key_fn = lambda x: (x.get("repository", "").casefold(), x.get("wrong"), x.get("right"))
+    seen = {key_fn(x) for x in ex if isinstance(x, dict)}
+    added = [r for r in good if key_fn(r) not in seen]
+    if added:
+        ex = added + ex
+        tp = sp.with_suffix(".json.tmp")
+        tp.write_text(json.dumps(ex, indent=2))
+        os.replace(tp, sp)
+    print(f"[overflow205] {time.strftime('%H:%M:%S')} PULLED-UNSTAGED-FROM-236 +{len(good)} tasks -> server-205 revpkt+imgbuild! (sample={[r['repository'] for r in good[:4]]})", flush=True)
+    return len(good)
+
+
 def run_once():
     local_act = local_active_set()
-    act236, pready236, punst236 = remote_load()
+    act236, ready236_rows, unst236_rows = remote_load()
+    pready236 = len(ready236_rows)
+    punst236 = len(unst236_rows)
     ready_cands, unstaged_cands = local_candidates_split(local_act)
 
-    keep_ready = 2 if len(local_act) >= 10 else max(4, 12 - len(local_act))
+    # 1. Forward overflow: 205 -> 236 (only when 205 has surplus above local buffer)
+    keep_ready = 2 if len(local_act) >= 12 else max(4, 14 - len(local_act))
     idle_ready = max(0, (SLOTS_236 + 6) - act236 - pready236)
     room_ready = max(0, len(ready_cands) - keep_ready)
     n_ready = min(idle_ready, room_ready, MAX_READY_PER_CYCLE)
@@ -362,10 +580,31 @@ def run_once():
     n_unstaged = min(need_unstaged, room_unstaged, MAX_UNSTAGED_PER_CYCLE)
     moved_u = transfer_unstaged_batch(unstaged_cands[:n_unstaged]) if n_unstaged > 0 else 0
 
+    # 2. Reverse rebalance: 236 -> 205 (whenever 205 is under-filled and 236 has surplus!)
+    pulled_r = 0
+    need_205_ready = max(0, 14 - len(local_act) - (len(ready_cands) - moved_r))
+    keep_236_ready = 2 if act236 >= 15 else max(4, SLOTS_236 - act236)
+    surplus_236_ready = max(0, pready236 - keep_236_ready)
+    n_pull_r = min(need_205_ready, surplus_236_ready, 6)
+    for r in ready236_rows:
+        if pulled_r >= n_pull_r:
+            break
+        if pull_ready_from_236(r):
+            pulled_r += 1
+
+    pulled_u = 0
+    tot_205_pool = len(local_act) + (len(ready_cands) - moved_r + pulled_r) + (len(unstaged_cands) - moved_u)
+    need_205_unst = max(0, 28 - tot_205_pool)
+    keep_236_unst = 8 if (act236 + pready236 - pulled_r) >= 16 else 18
+    surplus_236_unst = max(0, punst236 - keep_236_unst)
+    n_pull_u = min(need_205_unst, surplus_236_unst, 16)
+    if n_pull_u > 0:
+        pulled_u = pull_unstaged_batch_from_236(unst236_rows[:n_pull_u])
+
     print(
-        f"[overflow205] {time.strftime('%H:%M:%S')} 236(act={act236},ready={pready236},unstaged={punst236}) | "
+        f"[overflow205<->236] {time.strftime('%H:%M:%S')} 236(act={act236},ready={pready236},unstaged={punst236}) | "
         f"205(act={len(local_act)},ready={len(ready_cands)},unstaged={len(unstaged_cands)}) -> "
-        f"moved ready={moved_r}, unstaged={moved_u}",
+        f"205->236(r={moved_r},u={moved_u}) | 236->205(r={pulled_r},u={pulled_u})",
         flush=True,
     )
 
