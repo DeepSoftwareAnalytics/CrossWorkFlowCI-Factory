@@ -1,0 +1,390 @@
+diff --git a/src/gen/worldFormat.ts b/src/gen/worldFormat.ts
+index ce96338..0198d5c 100644
+--- a/src/gen/worldFormat.ts
++++ b/src/gen/worldFormat.ts
+@@ -133,6 +133,17 @@ export const PLUGIN_LAYER_MAX_BYTES = 8 * 1000 * 1000;
+ export const PLUGIN_LAYERS_MAX = 16;
+ export const pluginLayerPart = (pluginId: string, layerId: string): string => `${PLUGIN_LAYER_PREFIX}${pluginId}.${layerId}`;
+ 
++/**
++ * 工具插件交的图层编号(字母、数字、- 和 _,最长 32)存进世界时块名里写成什么:合 PLUGIN_LAYER_ID 的原样用,
++ * 有大写、下划线或太长的换成 h + 编号的 8 位十六进制散列(FNV-1a)
++ */
++export function savedLayerId(layerId: string): string {
++  if (PLUGIN_LAYER_ID.test(layerId)) return layerId;
++  let h = 0x811c9dc5;
++  for (let i = 0; i < layerId.length; i++) h = Math.imul(h ^ layerId.charCodeAt(i), 0x01000193) >>> 0;
++  return `h${h.toString(16).padStart(8, '0')}`;
++}
++
+ /** 块名 → [插件编号, 图层编号];不是合规矩的图层块名 = null */
+ export function pluginLayerOf(name: string): [string, string] | null {
+   if (!name.startsWith(PLUGIN_LAYER_PREFIX)) return null;
+diff --git a/src/plugin/pluginWorld.ts b/src/plugin/pluginWorld.ts
+index a3e291a..ecf70e6 100644
+--- a/src/plugin/pluginWorld.ts
++++ b/src/plugin/pluginWorld.ts
+@@ -1,7 +1,7 @@
+ /**
+  * 插件和世界文件之间:世界清单里怎么记插件、一个世界用到了哪些插件、本机装没装。纯计算,网页、Worker、服务器共用。
+  */
+-import { PLUGIN_DATA_PREFIX, PLUGIN_LAYER_ID, pluginLayerOf, type WorldManifest, type WorldPartInfo, type WorldPlugin } from '../gen/worldFormat';
++import { PLUGIN_DATA_PREFIX, pluginLayerOf, type WorldManifest, type WorldPartInfo, type WorldPlugin } from '../gen/worldFormat';
+ import type { OpenedPlugin } from './pluginFile';
+ 
+ /** 世界清单 plugins 里记这个插件的那一条 */
+@@ -9,17 +9,6 @@ export function worldPluginOf(p: Pick<OpenedPlugin, 'manifest' | 'sum'>): WorldP
+   return { id: p.manifest.id, version: p.manifest.version, sum: p.sum, role: p.manifest.role, name: p.manifest.name };
+ }
+ 
+-/**
+- * 工具插件交的图层编号(字母、数字、- 和 _,最长 32)存进世界时块名里写成什么:合块名规矩的(PLUGIN_LAYER_ID)原样用,
+- * 有大写、下划线或太长的换成 h + 编号的 8 位十六进制散列(FNV-1a)
+- */
+-export function savedLayerId(layerId: string): string {
+-  if (PLUGIN_LAYER_ID.test(layerId)) return layerId;
+-  let h = 0x811c9dc5;
+-  for (let i = 0; i < layerId.length; i++) h = Math.imul(h ^ layerId.charCodeAt(i), 0x01000193) >>> 0;
+-  return `h${h.toString(16).padStart(8, '0')}`;
+-}
+-
+ /** 世界里用到的一个插件 */
+ export interface WorldPluginUse {
+   id: string;
+diff --git a/src/ui/plugins/entry.tsx b/src/ui/plugins/entry.tsx
+index 2a4082d..e2bba3b 100644
+--- a/src/ui/plugins/entry.tsx
++++ b/src/ui/plugins/entry.tsx
+@@ -23,6 +23,9 @@ export function openPlugins(): void {
+ /** 插件页开着 */
+ export const usePluginsOpen = (): boolean => open.use();
+ 
++/** 插件页开、关时调 f;返回取消的函数 */
++export const subscribePluginsOpen = (f: (on: boolean) => void): (() => void) => open.subscribe(() => f(open.get()));
++
+ export function closePlugins(): void {
+   open.set(false);
+ }
+diff --git a/src/ui/plugins/layerState.ts b/src/ui/plugins/layerState.ts
+index e4d22af..4542d8d 100644
+--- a/src/ui/plugins/layerState.ts
++++ b/src/ui/plugins/layerState.ts
+@@ -6,8 +6,7 @@
+  * 同一个插件的同一个图层,开着的插件交来的盖过存着的;插件停了它交的都拿掉,存着的照旧在。
+  */
+ import type { CellLayer, MarkLayer } from '../../plugin/check';
+-import type { PluginLayerValue, WorldPlugin } from '../../gen/worldFormat';
+-import { savedLayerId } from '../../plugin/pluginWorld';
++import { savedLayerId, type PluginLayerValue, type WorldPlugin } from '../../gen/worldFormat';
+ import { createStore } from '../createStore';
+ 
+ /** 开着的插件交来的一个图层 */
+@@ -89,13 +88,13 @@ export interface ShownLayer {
+   saved: SavedLayer | null;
+ }
+ 
+-/** 选中的按钮现在画哪一份;点了只交图层的插件、还没交来 = null */
++/** 选中的按钮现在画哪一份;点了只交图层的插件、还没交来 = 它存着的(没有 = null) */
+ export function shownLayer(s: PluginLayers): ShownLayer | null {
+   let key = s.shown;
+   if (!key) return null;
+   if (key.startsWith(RUN)) {
+     const pid = key.slice(RUN.length);
+-    key = [...s.live].find(([, l]) => l.pluginId === pid && l.layer.kind === 'cells')?.[0] ?? null;
++    key = [...s.live].find(([, l]) => l.pluginId === pid && l.layer.kind === 'cells')?.[0] ?? [...s.saved].find(([, l]) => l.pluginId === pid)?.[0] ?? null;
+     if (!key) return null;
+   }
+   const live = s.live.get(key);
+@@ -131,6 +130,15 @@ export function refreshLayerPlugins(): void {
+   );
+ }
+ 
++/** 存着的图层是装着的、只交图层的插件的:让它再算一遍(交来以前先照旧显示存着的) */
++export function rerunLayerPlugin(pluginId: string): void {
++  pluginLayers.set({ ...pluginLayers.get(), shown: RUN + pluginId });
++  void loadRunner().then(
++    (m) => m.startLayerPlugin(pluginId),
++    () => {},
++  );
++}
++
+ /** 点了图层面板里的一个按钮:选中它(只交图层的插件这时才开),再点一下收起 */
+ export function pickPluginLayer(key: string): void {
+   const s = pluginLayers.get();
+diff --git a/src/ui/plugins/layers/LayerView.tsx b/src/ui/plugins/layers/LayerView.tsx
+index d228ebe..1959534 100644
+--- a/src/ui/plugins/layers/LayerView.tsx
++++ b/src/ui/plugins/layers/LayerView.tsx
+@@ -13,7 +13,7 @@ import type { MarkApi } from '../../MarkLayer';
+ import { mirrorCanvas } from '../../mapWrap';
+ import { ProjLayer } from '../../projection';
+ import { noteDismiss } from '../../dismissClick';
+-import { currentShown, pluginLayers, type ShownLayer } from '../layerState';
++import { currentShown, pluginLayers, rerunLayerPlugin, type ShownLayer } from '../layerState';
+ import { stopLayerPlugin } from './layerRun';
+ import { loadSavedLayers, removeLayer, sameAsSaved, saveLayer } from './layerSave';
+ import './layers.css';
+@@ -139,6 +139,7 @@ function ticksOf(lo: number, hi: number): { at: number; text: string }[] {
+ /** 左上角插件图层的图例:色条和刻度(或者一类一个色块)、标题和单位、「插件「XX」」,存进这个世界 / 已存在这个世界里 */
+ export function PluginLegend({ phone }: { phone: boolean }) {
+   const shown = useShown();
++  const runnable = pluginLayers.use(() => pluginLayers.get().runnable);
+   const [busy, setBusy] = useState(false);
+   const [menu, setMenu] = useState(false);
+   const menuRef = useRef<HTMLSpanElement>(null);
+@@ -162,6 +163,8 @@ export function PluginLegend({ phone }: { phone: boolean }) {
+   const c = shown.cells;
+   const { live, saved } = shown;
+   const fresh = !!live && !shown.dev && (!saved || !sameAsSaved(live, saved));
++  // 存着的是装着的、只交图层的插件的:能让它按现在的样子再算一遍(工具在「工具」里开)
++  const rerun = !live && !!saved && runnable.some((p) => p.id === shown.pluginId);
+   const run = (f: () => Promise<void>) => {
+     setBusy(true);
+     void f().finally(() => setBusy(false));
+@@ -219,6 +222,20 @@ export function PluginLegend({ phone }: { phone: boolean }) {
+               </button>
+               {menu && (
+                 <span className="plg-lmenu" role="menu">
++                  {rerun && (
++                    <button
++                      type="button"
++                      role="menuitem"
++                      className="plain"
++                      data-act="plugin-layer-rerun"
++                      onClick={() => {
++                        setMenu(false);
++                        rerunLayerPlugin(shown.pluginId);
++                      }}
++                    >
++                      让插件重新算一遍
++                    </button>
++                  )}
+                   <button
+                     type="button"
+                     role="menuitem"
+diff --git a/src/ui/plugins/layers/layerRun.ts b/src/ui/plugins/layers/layerRun.ts
+index af06491..2879a87 100644
+--- a/src/ui/plugins/layers/layerRun.ts
++++ b/src/ui/plugins/layers/layerRun.ts
+@@ -7,12 +7,13 @@ import { exportNotes } from '../../../ai/library';
+ import { cleanNoteList } from '../../../authorNotes';
+ import { startPluginHost, type PluginHost } from '../../../plugin/host';
+ import { localDataStore } from '../../../plugin/pluginData';
+-import { listPlugins, loadPlugin, type InstalledPlugin } from '../../../plugin/pluginStore';
++import { getPlugin, listPlugins, loadPlugin, type InstalledPlugin } from '../../../plugin/pluginStore';
+ import { worldPluginOf } from '../../../plugin/pluginWorld';
+ import { getEdits } from '../../editsStore';
+ import { currentWorld } from '../../saveStore';
+ import { showToast } from '../../toastStore';
+ import { pluginWorld } from '../devSlot';
++import { subscribePluginsOpen } from '../entry';
+ import { pluginLayers, setLiveLayer } from '../layerState';
+ import { isTool } from '../pluginText';
+ import { viewOf, watchView } from '../pluginView';
+@@ -40,7 +41,7 @@ export async function refreshRunnable(): Promise<void> {
+   if (JSON.stringify(runnable) !== JSON.stringify(s.runnable)) pluginLayers.set({ ...s, runnable });
+ }
+ 
+-let running: { id: string; seq: number } | null = null;
++let running: { id: string; seq: number; sum: string } | null = null;
+ let host: PluginHost | null = null;
+ let seq = 0;
+ 
+@@ -58,12 +59,37 @@ export function keepLayerPlugin(id: string | null): void {
+   if (running && running.id !== id) stopLayerPlugin();
+ }
+ 
++let watching = false;
++/** 插件页关上时:开着的插件被关掉、删掉、换了版本的停下;重新列一遍图层面板里的插件 */
++function watchManager() {
++  if (watching) return;
++  watching = true;
++  subscribePluginsOpen((on) => {
++    if (on) return;
++    void refreshRunnable();
++    const r = running;
++    if (!r) return;
++    void getPlugin(r.id).then(
++      (pl) => {
++        if (running !== r) return;
++        if (!pl || !pl.on || (r.sum && pl.current.sum !== r.sum) || verdictOf(pl.current.sum).blocked) {
++          stopLayerPlugin();
++          const s = pluginLayers.get();
++          if (s.shown === `run:${r.id}`) pluginLayers.set({ ...s, shown: null });
++        }
++      },
++      () => {},
++    );
++  });
++}
++
+ /** 开一个只交图层的插件(先停掉开着的;已经开着这个就不动) */
+ export async function startLayerPlugin(id: string): Promise<void> {
+   if (running?.id === id) return;
+   stopLayerPlugin();
+   const my = ++seq;
+-  running = { id, seq: my };
++  running = { id, seq: my, sum: '' };
++  watchManager();
+   const live = () => seq === my;
+   let name = id;
+   const failed = (text: string) => {
+@@ -78,6 +104,7 @@ export async function startLayerPlugin(id: string): Promise<void> {
+     const opened = await loadPlugin(id);
+     if (!live()) return;
+     name = opened.manifest.name;
++    running.sum = opened.sum;
+     const blocked = verdictOf(opened.sum).blocked;
+     if (blocked) return failed(`网站停用了这一版：${blocked.why}`);
+     const who = { pluginId: id, plugin: name, record: worldPluginOf(opened), dev: false };
+diff --git a/src/ui/plugins/layers/layerSave.ts b/src/ui/plugins/layers/layerSave.ts
+index 45a65f3..1f7aeaa 100644
+--- a/src/ui/plugins/layers/layerSave.ts
++++ b/src/ui/plugins/layers/layerSave.ts
+@@ -3,9 +3,8 @@
+  * 存的是点的那一刻插件交来的样子(网站认得的格式,块见 gen/worldFormat.ts 的 PLUGIN_LAYER_PREFIX),之后插件怎么变都不跟着变。
+  */
+ import { checkLayerLook, sameLayerLook } from '../../../gen/layerLook';
+-import type { PluginLayerValue, WorldPlugin } from '../../../gen/worldFormat';
++import { savedLayerId, type PluginLayerValue, type WorldPlugin } from '../../../gen/worldFormat';
+ import type { CellLayer } from '../../../plugin/check';
+-import { savedLayerId } from '../../../plugin/pluginWorld';
+ import { currentWorld, keepWorld } from '../../saveStore';
+ import { showToast } from '../../toastStore';
+ import { errKind, settleWorld, vaultCall } from '../../worldStore';
+diff --git a/src/ui/plugins/layers/layers.css b/src/ui/plugins/layers/layers.css
+index d330942..b5a44e5 100644
+--- a/src/ui/plugins/layers/layers.css
++++ b/src/ui/plugins/layers/layers.css
+@@ -131,6 +131,9 @@
+   white-space: nowrap;
+   cursor: pointer;
+ }
++.plg-lmenu button.plain {
++  color: var(--ink);
++}
+ .plg-lmenu button:hover {
+   background: var(--btn);
+ }
+diff --git a/src/ui/plugins/saveItems.tsx b/src/ui/plugins/saveItems.tsx
+index 137e66e..9a43633 100644
+--- a/src/ui/plugins/saveItems.tsx
++++ b/src/ui/plugins/saveItems.tsx
+@@ -27,6 +27,17 @@ export function usePluginData(open: boolean, worldId: string | undefined, versio
+ 
+ export const pluginNames = (list: readonly UsedPlugin[]): string => list.map((u) => `「${u.name}」`).join('');
+ 
++/** 这个世界里存了自己数据的插件的名字(「城邦税赋」);没有、插件界面关着、查不了 = '' */
++export async function pluginDataNames(worldId: string | undefined): Promise<string> {
++  if (!worldId || !pluginsUiOn()) return '';
++  try {
++    const m = await load();
++    return pluginNames(m.withData(await m.usedPlugins(worldId)));
++  } catch {
++    return '';
++  }
++}
++
+ /** 一个盒子:插件存的东西 */
+ function BoxIcon() {
+   return (
+diff --git a/src/ui/shareMoment.tsx b/src/ui/shareMoment.tsx
+index 119e1fa..0246cd6 100644
+--- a/src/ui/shareMoment.tsx
++++ b/src/ui/shareMoment.tsx
+@@ -9,7 +9,8 @@
+ import { useSyncExternalStore } from 'react';
+ import { GEN_KEY, SHARE_WARN_LENGTH, editCount, encodeShare, hasShareData, withMoment, type SaveMoment } from '../gen/savefile';
+ import { GENERATOR_VERSION, keptMapOf } from '../gen/edits';
+-import { currentSave, notify } from './saveStore';
++import { currentSave, currentWorld, notify } from './saveStore';
++import { pluginDataNames } from './plugins/saveItems';
+ import { copyText } from './clipboard';
+ 
+ /** 现在这一刻,连同说给人听的说法 */
+@@ -179,6 +180,8 @@ export function shareCopiedToast(r: ShareCopy, at: MomentNow | null): void {
+ export async function copyMomentLink(): Promise<void> {
+   const plain = currentSave();
+   if (plain && keptMapOf(plain.edits)) return notify({ kind: 'warn', text: '这个世界的地图带不进链接', more: ['要发给别人，请到「存档」里存成文件'] });
++  const names = await pluginDataNames(currentWorld()?.id);
++  if (names) return notify({ kind: 'warn', text: `这个世界里有插件${names}存的数据，不能公开分享`, more: ['要发给别人，请到「存档」里存成文件'] });
+   const at = momentNow(true);
+   const r = await copyShareLink(at?.moment ?? null);
+   if (!r) return;
+diff --git a/tests/plugin-layers.test.ts b/tests/plugin-layers.test.ts
+index 61b0111..8af7884 100644
+--- a/tests/plugin-layers.test.ts
++++ b/tests/plugin-layers.test.ts
+@@ -7,11 +7,10 @@ import { IDBFactory } from 'fake-indexeddb';
+ import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+ import type { SnapshotPart } from '../src/gen/snapshot';
+ import { opaqueParts, openWorldFile, packWorldParts, readWorldContent, rewriteWorldFile, type PackInput, type WorldEras } from '../src/gen/worldFile';
+-import { PLUGIN_LAYERS_MAX, PLUGIN_LAYER_ID, PLUGIN_LAYER_PREFIX, pluginLayerPart, type PluginLayerValue, type WorldManifest, type WorldPlugin } from '../src/gen/worldFormat';
++import { PLUGIN_LAYERS_MAX, PLUGIN_LAYER_ID, PLUGIN_LAYER_PREFIX, pluginLayerPart, savedLayerId, type PluginLayerValue, type WorldManifest, type WorldPlugin } from '../src/gen/worldFormat';
+ import { ZIP_UPLOAD_MAX_BYTES } from '../src/gen/zipStore';
+ import { cellColors, rampRange } from '../src/render/pluginLayer';
+ import type { CellLayer } from '../src/plugin/check';
+-import { savedLayerId } from '../src/plugin/pluginWorld';
+ import { chipOn, layerChips, pluginLayers, setLiveLayer, setSavedLayers, shownLayer } from '../src/ui/plugins/layerState';
+ import { _resetVault, changePluginLayer, commitWorld, opaquePartsOf, readPluginLayers, readRevision, revisionFile, vaultOps, type CommitRequest } from '../src/worldVault';
+ import { MADE, READERS, makeSample } from './lib/worldFileSample';
+@@ -199,6 +198,18 @@ describe('图层面板的按钮', () => {
+     expect(chipOn(s, 'city-tax/tax')).toBe(true);
+   });
+ 
++  it('存着的图层让插件重新算:交来以前照旧画存着的、按钮亮着;交来以后画新算的', () => {
++    setSavedLayers('w', new Map([['heights/h', { pluginId: 'heights', layer: 'h', data: layer({ title: '存着的' }), record: null }]]));
++    pluginLayers.set({ ...pluginLayers.get(), shown: 'run:heights' });
++    let s = pluginLayers.get();
++    expect(shownLayer(s)?.saved?.data.title).toBe('存着的');
++    expect(chipOn(s, 'heights/h')).toBe(true);
++    setLiveLayer(who('heights', '海拔图层'), 'h', cells('h', '新算的'));
++    s = pluginLayers.get();
++    expect(s.shown).toBe('heights/h');
++    expect(shownLayer(s)?.live?.layer.title).toBe('新算的');
++  });
++
+   it('点了只交图层的插件:交来以后按钮亮的是它交的图层;交来以前什么都不画', () => {
+     pluginLayers.set({ ...pluginLayers.get(), runnable: [{ id: 'heights', name: '海拔图层' }], shown: 'run:heights' });
+     expect(shownLayer(pluginLayers.get())).toBeNull();
+diff --git a/tests/plugin-sandbox.test.ts b/tests/plugin-sandbox.test.ts
+index b65c8a3..b8169c8 100644
+--- a/tests/plugin-sandbox.test.ts
++++ b/tests/plugin-sandbox.test.ts
+@@ -210,15 +210,20 @@ describe('首页不带沙箱', () => {
+           grew = true;
+         }
+     }
+-    // 现在这样的只有插件页、开发者模式的小卡、工具(菜单、插件卡)那几包;别的文件静态 import 了它们就会多出来
++    // 现在这样的只有插件页、开发者模式的小卡、工具(菜单、插件卡)、插件图层(画、图层面板里开的插件)、插件存进世界的数据那几包;别的文件静态 import 了它们就会多出来
+     expect([...pulls].map((f) => path.relative(ROOT, f).replace(/\\/g, '/')).sort()).toEqual([
+       'src/ui/plugins/DevCard.tsx',
+       'src/ui/plugins/PluginWindow.tsx',
++      'src/ui/plugins/WorldDataAsk.tsx',
++      'src/ui/plugins/WorldPluginsSection.tsx',
+       'src/ui/plugins/dev.ts',
++      'src/ui/plugins/layers/LayerView.tsx',
++      'src/ui/plugins/layers/layerRun.ts',
+       'src/ui/plugins/pluginIcons.tsx',
+       'src/ui/plugins/pluginText.ts',
+       'src/ui/plugins/tools/ToolsLayer.tsx',
+       'src/ui/plugins/tools/toolRun.ts',
++      'src/ui/plugins/worldPlugins.ts',
+     ]);
+   });
+ });
+diff --git a/tests/styles-list.test.ts b/tests/styles-list.test.ts
+index 7b0ef7c..b5b8b22 100644
+--- a/tests/styles-list.test.ts
++++ b/tests/styles-list.test.ts
+@@ -9,8 +9,8 @@ import { join, relative } from 'node:path';
+ import { describe, expect, it } from 'vitest';
+ 
+ const UI = join(__dirname, '..', 'src', 'ui');
+-/** 点了才下载的那一包自己的样式(立体地形:ui/terrain3d/,App 里按需加载;调规则的页:ui/rules/、并排试推:ui/compare/、占了多少地方、投稿窗、插件页、插件的工具:打开时才加载) */
+-const ON_DEMAND = ['terrain3d/terrain3d.css', 'rules/rules.css', 'compare/compare.css', 'spaceNotice.css', 'spaceWindow.css', 'submit.css', 'plugins/plugins.css', 'plugins/tools/tools.css'];
++/** 点了才下载的那一包自己的样式(立体地形:ui/terrain3d/,App 里按需加载;调规则的页:ui/rules/、并排试推:ui/compare/、占了多少地方、投稿窗、插件页、插件的工具、插件图层、插件存进世界的数据:打开时才加载) */
++const ON_DEMAND = ['terrain3d/terrain3d.css', 'rules/rules.css', 'compare/compare.css', 'spaceNotice.css', 'spaceWindow.css', 'submit.css', 'plugins/plugins.css', 'plugins/tools/tools.css', 'plugins/layers/layers.css', 'plugins/worldData.css'];
+ 
+ function cssFiles(dir: string): string[] {
+   const out: string[] = [];
