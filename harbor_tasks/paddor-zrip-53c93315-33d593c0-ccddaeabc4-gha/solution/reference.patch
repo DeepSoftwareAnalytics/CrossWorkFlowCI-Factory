@@ -1,0 +1,852 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 58892e1..70a315a 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -4,6 +4,11 @@
+ 
+ ### Changed
+ 
++- `PushDecoder` and `FrameDecoder` no longer zero 128 KiB of output room
++  for each block: the room stays from block to block, and each byte is
++  zeroed once. Streams of small flushed blocks decode about 8x faster: a
++  210-byte message takes 0.4 us instead of 3.2 us.
++
+ - Blocks whose custom sequence tables would not beat the predefined ones
+   no longer build them. The encoder now sizes the section from the
+   normalized tables and their exact descriptions before it builds the
+@@ -11,6 +16,15 @@
+   encode 5.5% faster. Output sizes move by at most a few bytes per input, in
+   either direction.
+ 
++### Fixed
++
++- The decoders reject what C zstd 1.6.0 rejects. `Block_Maximum_Size`
++  bounds the output of every block, and in one-shot decoding the size of
++  raw and RLE blocks too, not only compressed ones. `FrameDecoder` and
++  `PushDecoder` reject empty compressed blocks, and frames whose last block
++  is empty but whose output does not match the declared content size. The
++  differential tests and fuzz targets now compare with C zstd 1.6.0.
++
+ ## [0.8.26] - 2026-11-24
+ 
+ ### Added
+diff --git a/Cargo.toml b/Cargo.toml
+index ffb1a8d..97e9ccf 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -38,9 +38,9 @@ workspace = true
+ 
+ [dev-dependencies]
+ # No legacy formats: zrip decodes standard zstd only, and the differential
+-# tests compare it with C zstd.
+-zstd = { version = "0.13", default-features = false, features = ["arrays", "zdict_builder"] }
+-zstd-safe = { version = "7", default-features = false, features = ["arrays", "zdict_builder"] }
++# tests compare it with C zstd 1.6.0 (zstd-safe 8.4 pulls zstd-sys 2.2).
++zstd = { version = "0.14.5", default-features = false, features = ["arrays", "zdict_builder"] }
++zstd-safe = { version = "8.4.0", default-features = false, features = ["arrays", "zdict_builder"] }
+ proptest = "1"
+ libc = "0.2"
+ 
+diff --git a/DESIGN.md b/DESIGN.md
+index fd94c93..f155d10 100644
+--- a/DESIGN.md
++++ b/DESIGN.md
+@@ -170,7 +170,10 @@ decompress -> frame header -> per block:
+ `DecompressContext` reuses the output buffer and the block workspace.
+ `FrameDecoder<R: Read>` streams and caps the window at 128 MiB. Its history
+ holds up to two windows of output and drops the older one when full, so the
+-`memmove` happens once per window, not once per block.
++`memmove` happens once per window, not once per block. The room past the
++output that a block's copies may write into stays from block to block, so
++each byte of it is zeroed once, not once per block: a stream of small
++flushed blocks would otherwise zero 128 KiB for each.
+ 
+ ### Sequence execution (`exec.rs`, `fast_vec.rs`)
+ 
+diff --git a/DEVELOPMENT.md b/DEVELOPMENT.md
+index c427fc2..478f1a5 100644
+--- a/DEVELOPMENT.md
++++ b/DEVELOPMENT.md
+@@ -235,7 +235,7 @@ matching decoders (one-shot, contexts, `decompress_into`, `FrameDecoder`,
+ logs, sensor records, training metric points, and slices of every Silesia
+ file. It fails when a case falls below its floor. Each case runs in a fresh
+ worker process pinned to one CPU and reports the best of 7 rounds; a pass
+-over the 82 cases takes about 35 s per build.
++over the 83 cases takes about 35 s per build.
+ 
+ ```bash
+ cargo run --release --manifest-path bench/Cargo.toml --bin zrip_perf_verify -- \
+diff --git a/SAFETY.md b/SAFETY.md
+index ce73f5d..0a7165f 100644
+--- a/SAFETY.md
++++ b/SAFETY.md
+@@ -36,3 +36,6 @@ and bounds checking prevent by construction:
+ | [PR #2784](https://github.com/facebook/zstd/pull/2784) | Multiple Huffman decompression bugs: pointer underflow and NULL pointer issues (fuzzer) | No null references in Rust; pointer arithmetic replaced by slice indexing |
+ | [PR #1722](https://github.com/facebook/zstd/pull/1722) | Buffer overflow in legacy v0.3 decompression | Slice indexing panics on OOB |
+ | [PR #1590](https://github.com/facebook/zstd/pull/1590) | OOB read in `ZSTD_decompressBound` on malformed frame (fuzzer) | Slice indexing panics on OOB |
++| [CVE-2026-124851](https://www.cve.org/CVERecord?id=CVE-2026-124851) (1.5.1 to 1.5.7, fixed in 1.6.0 by [PR #5023](https://github.com/meta/zstd/pull/5023)) | Crafted input to streaming decompression exposes a 64 KiB internal buffer in the output: uninitialized memory, or literals of earlier decompressions with the same context | Safe Rust cannot read uninitialized memory. A block outputs only the bytes it wrote: literal copies are bounded by the section's literal count, and matches by the frame's own history, so reused buffers never reach the output |
++| [PR #4731](https://github.com/meta/zstd/pull/4731) (fixed in 1.6.0) | OOB read and write in the DDict hash table with `ZSTD_d_refMultipleDDicts` | Slice indexing panics on OOB |
++| [PR #4848](https://github.com/meta/zstd/pull/4848) (fixed in 1.6.0) | Use-after-free of a `ZSTD_DCtx_refPrefix()` prefix after `ZSTD_DCtx_reset()`, following a malformed frame header | A borrowed prefix cannot outlive its owner; the borrow checker rejects the reuse |
+diff --git a/bench/src/bin/zrip_perf_verify.rs b/bench/src/bin/zrip_perf_verify.rs
+index 5597cda..019bbbe 100644
+--- a/bench/src/bin/zrip_perf_verify.rs
++++ b/bench/src/bin/zrip_perf_verify.rs
+@@ -130,6 +130,9 @@ enum Op {
+     DecodeStream,
+     /// One reused `PushDecoder`, fed 16 KiB at a time.
+     DecodePush,
++    /// One reused `PushDecoder` fed a `PushFlush` stream one flushed message
++    /// at a time, as a receiver gets them.
++    DecodePushFlush,
+     /// One reused `DecompressContext::with_dict`.
+     DecompressDict,
+ }
+@@ -143,6 +146,7 @@ impl Op {
+                 | Op::DecompressInto
+                 | Op::DecodeStream
+                 | Op::DecodePush
++                | Op::DecodePushFlush
+                 | Op::DecompressDict
+         )
+     }
+@@ -250,6 +254,7 @@ fn cases() -> Vec<Case> {
+         case("dinto", "16k", DecompressInto, 3, Text, 16 * KIB),
+         case("dstream", "4m", DecodeStream, 3, Text, 4 * MIB),
+         case("dpush", "4m", DecodePush, 3, Text, 4 * MIB),
++        case("dpush", "256b_flush", DecodePushFlush, 3, Text, 256),
+         case("dict_decode", "64b", DecompressDict, 3, Text, 64),
+         case("dict_decode", "1k", DecompressDict, 3, Text, KIB),
+         case("silesia_l-7", "256k_ctx", Context, -7, Silesia, 256 * KIB),
+@@ -709,7 +714,34 @@ fn measure(
+                 }
+             })
+         }
+-    };
++    Op::DecodePushFlush => {
++        let mut enc = PushEncoder::new(level).unwrap();
++        let mut messages: Vec<Vec<u8>> = inputs
++            .iter()
++            .map(|i| {
++                let mut m = Vec::new();
++                enc.encode_to_vec(i, &mut m, EndOp::Flush).unwrap();
++                m
++            })
++            .collect();
++        enc.encode_to_vec(&[], messages.last_mut().unwrap(), EndOp::End)
++            .unwrap();
++        let mut dec = PushDecoder::new();
++        let mut out = Vec::new();
++        for m in &messages {
++            dec.decode_to_vec(m, &mut out).unwrap();
++        }
++        dec.finish().unwrap();
++        assert_eq!(out, inputs.concat(), "{}", case.section);
++        time(settings, || {
++            for m in &messages {
++                out.clear();
++                dec.decode_to_vec(black_box(m), &mut out).unwrap();
++                black_box(&out);
++            }
++        })
++    }
++};
+     Measured {
+         mb_s: bytes as f64 / ns * 1e3,
+         ratio: case.op.encodes().then(|| bytes as f64 / out_bytes as f64),
+diff --git a/crates/decode/src/exec.rs b/crates/decode/src/exec.rs
+index 4f728ef..db56a26 100644
+--- a/crates/decode/src/exec.rs
++++ b/crates/decode/src/exec.rs
+@@ -4,7 +4,7 @@
+ #[cfg(feature = "alloc")]
+ use alloc::vec::Vec;
+ 
+-use crate::fast_vec::{BlockOutput, Literals, SeqOut, open_block};
++use crate::fast_vec::{BlockOutput, Literals, SeqOut, open_block, open_block_at};
+ use crate::sequences::{SequenceDecodeTables, compute_offset};
+ use zrip_core::bitstream::reader_reverse::ReverseBitReader;
+ use zrip_core::error::DecompressError;
+@@ -181,6 +181,80 @@ pub(crate) fn decode_execute_sequences<const HAS_HISTORY: bool>(
+     result
+ }
+ 
++/// [`decode_execute_sequences`] into a streaming history: the block starts
++/// at `*len` in `output`, before the room earlier blocks left
++/// ([`open_block_at`]). The room past the block's output stays for the next
++/// block, and `*len` is set to where the output ends, also after an error.
++///
++/// A copy, not a flag on [`decode_execute_sequences`], so the one-shot
++/// path's code stays as it was: the SIMD kernels' code shifts with small
++/// changes around them (see `decode_sequences_dispatch`).
++#[inline(always)]
++#[allow(clippy::too_many_arguments)]
++pub(crate) fn decode_execute_sequences_room<const HAS_HISTORY: bool>(
++    data: &[u8],
++    num_sequences: u32,
++    tables: &SequenceDecodeTables,
++    offsets: &mut [u32; 3],
++    literals: Literals<'_>,
++    output: &mut Vec<u8>,
++    len: &mut usize,
++    scope: SequenceOutputScope<'_>,
++) -> Result<(), DecompressError> {
++    if num_sequences == 0 {
++        return Ok(());
++    }
++    let bits = SeqBits::new(data).ok_or(DecompressError::CorruptSequences)?;
++    let state_bits = u32::from(tables.ll_accuracy)
++        + u32::from(tables.of_accuracy)
++        + u32::from(tables.ml_accuracy);
++    if bits.left < state_bits as usize {
++        return Err(DecompressError::InputExhausted);
++    }
++    // A short stream is read from a zero-padded copy.
++    let mut padded = [0u8; 8];
++    let data = if data.len() < 8 {
++        padded[..data.len()].copy_from_slice(data);
++        &padded[..]
++    } else {
++        data
++    };
++    let history = if HAS_HISTORY { scope.history } else { &[] };
++    let mut vec = core::mem::take(output);
++    let (base, op, end) = open_block_at(&mut vec, *len, scope.max_block_output, scope.output_base);
++    // As in `decode_execute_sequences`.
++    let (result, op) = if u32::try_from(end).is_ok() {
++        let mut out = SeqOut::<true>::new(&mut vec[base..end], op);
++        let result = run_sequences(
++            bits,
++            data,
++            num_sequences,
++            tables,
++            offsets,
++            literals,
++            &mut out,
++            history,
++        );
++        (result, out.op())
++    } else {
++        let mut out = SeqOut::<false>::new(&mut vec[base..end], op);
++        let result = run_sequences(
++            bits,
++            data,
++            num_sequences,
++            tables,
++            offsets,
++            literals,
++            &mut out,
++            history,
++        );
++        (result, out.op())
++    };
++    *len = base + op;
++    *output = vec;
++    result
++}
++
+ /// The decoding half of the sequence loop: the three FSE states and the
+ /// repeat offsets.
+ struct SeqDecoder {
+diff --git a/crates/decode/src/fast_vec.rs b/crates/decode/src/fast_vec.rs
+index 605f269..6f987b2 100644
+--- a/crates/decode/src/fast_vec.rs
++++ b/crates/decode/src/fast_vec.rs
+@@ -285,6 +285,29 @@ pub(crate) fn open_block(
+     (frame_start, start - frame_start)
+ }
+ 
++/// [`open_block`] for a block that starts at `start` in `vec`, before any
++/// room earlier blocks left. Also returns where the block's room ends.
++///
++/// Only bytes past `vec.len()` are zeroed. The block writes each byte of
++/// the room before it reads it, so the room needs no zeroing again: a
++/// streaming decoder that keeps it zeroes each byte of its history once,
++/// not a whole block's room for every block.
++#[inline(always)]
++pub(crate) fn open_block_at(
++    vec: &mut Vec<u8>,
++    start: usize,
++    max_block: usize,
++    frame_start: usize,
++) -> (usize, usize, usize) {
++    debug_assert!(start <= vec.len());
++    let frame_start = frame_start.min(start);
++    let end = start + max_block + WILDCOPY_OVERLENGTH;
++    if vec.len() < end {
++        vec.resize(end, 0);
++    }
++    (frame_start, start - frame_start, end)
++}
++
+ impl<'a, const NARROW: bool> SeqOut<'a, NARROW> {
+     /// The output in `buf`, which [`open_block`] returned, at position `op`.
+     #[inline(always)]
+@@ -547,6 +570,23 @@ mod tests {
+         (1..=max_len).collect()
+     }
+ 
++    #[test]
++    fn open_block_at_zeroes_only_new_room() {
++        let mut v = vec![7u8; 100];
++        let (base, op, end) = open_block_at(&mut v, 40, 80, 10);
++        assert_eq!((base, op, end), (10, 30, 120 + WILDCOPY_OVERLENGTH));
++        assert_eq!(v.len(), end);
++        assert!(v[..100].iter().all(|&b| b == 7));
++        assert!(v[100..].iter().all(|&b| b == 0));
++
++        // Room that already reaches past the block is kept as it is.
++        v.fill(9);
++        let (base, op, end) = open_block_at(&mut v, 4, 16, 8);
++        assert_eq!((base, op, end), (4, 0, 20 + WILDCOPY_OVERLENGTH));
++        assert_eq!(v.len(), 120 + WILDCOPY_OVERLENGTH);
++        assert!(v.iter().all(|&b| b == 9));
++    }
++
+     fn expected_match(seed: &[u8], offset: usize, len: usize) -> Vec<u8> {
+         let mut expected = seed.to_vec();
+         let start = expected.len() - offset;
+diff --git a/crates/decode/src/frame_state.rs b/crates/decode/src/frame_state.rs
+index 9c115a6..cbbbef6 100644
+--- a/crates/decode/src/frame_state.rs
++++ b/crates/decode/src/frame_state.rs
+@@ -11,7 +11,7 @@ use alloc::boxed::Box;
+ use alloc::vec::Vec;
+ 
+ use crate::BlockDecodeWorkspace;
+-use crate::decode_sequences_dispatch;
++use crate::decode_sequences_dispatch_room;
+ use crate::exec::SequenceOutputScope;
+ use crate::fast_vec::WILDCOPY_OVERLENGTH;
+ use crate::literals::decode_literals_ws;
+@@ -63,6 +63,15 @@ pub(crate) fn frame_header_size(prefix: &[u8]) -> usize {
+     FRAME_PREFIX_SIZE + usize::from(!single_segment) + dict_id_size + fcs_size
+ }
+ 
++/// Appends `data` to `history[..*len]`, over the room after it.
++fn append(history: &mut Vec<u8>, len: &mut usize, data: &[u8]) {
++    let start = *len;
++    let (over, past) = data.split_at(data.len().min(history.len() - start));
++    history[start..start + over.len()].copy_from_slice(over);
++    history.extend_from_slice(past);
++    *len += data.len();
++}
++
+ /// What follows a block.
+ pub(crate) enum AfterBlock {
+     /// Another block header.
+@@ -90,9 +99,12 @@ pub(crate) struct FrameState {
+     /// Output of the current frame so far.
+     frame_bytes: u64,
+     dict: Option<Dictionary>,
+-    /// Window history, then the current block's output from `block_start`.
+-    /// Blocks decode straight into it, so their output needs no copy.
++    /// Window history, then the current block's output from `block_start`,
++    /// up to `history_len`. Blocks decode straight into it, so their output
++    /// needs no copy. Bytes past `history_len` are room earlier blocks
++    /// zeroed or wrote: kept, so a block zeroes only room no block had.
+     history: Vec<u8>,
++    history_len: usize,
+     block_start: usize,
+     /// The current frame's window, in bytes.
+     window_size: usize,
+@@ -115,6 +127,7 @@ impl FrameState {
+             frame_bytes: 0,
+             dict,
+             history: Vec::new(),
++            history_len: 0,
+             block_start: 0,
+             window_size: 0,
+         }
+@@ -134,14 +147,14 @@ impl FrameState {
+         self.bytes_output = 0;
+         self.frame_content_size = None;
+         self.frame_bytes = 0;
+-        self.history.clear();
++        self.history_len = 0;
+         self.block_start = 0;
+         self.window_size = 0;
+     }
+ 
+     /// The current block's output so far.
+     pub(crate) fn block(&self) -> &[u8] {
+-        &self.history[self.block_start..]
++        &self.history[self.block_start..self.history_len]
+     }
+ 
+     /// Starts a frame from its full header, magic included.
+@@ -180,18 +193,17 @@ impl FrameState {
+         };
+ 
+         // As in C zstd's streaming decoder, a content size over the output
+-        // limit fails only once the output passes the limit: a frame that
+-        // ends with an empty block skips the content size check.
++        // limit fails only once the output passes the limit.
+ 
+         self.window_size = window_size;
+-        self.history.clear();
++        self.history_len = 0;
+         self.frame_content_size = header.frame_content_size;
+         self.frame_bytes = 0;
+         self.hasher = header.content_checksum.then(|| Xxh64State::new(0));
+ 
+         if let Some(ref d) = self.dict {
+             self.rep_offsets = *d.rep_offsets();
+-            self.history.extend_from_slice(d.content());
++            append(&mut self.history, &mut self.history_len, d.content());
+             self.seq_tables.reset_default();
+             self.seq_tables.load_dict(d);
+             self.ws.seq_tables_replaced();
+@@ -210,7 +222,7 @@ impl FrameState {
+             self.seq_tables.clear_repeat_flags();
+             self.ws.reset_huffman_state();
+         }
+-        self.block_start = self.history.len();
++        self.block_start = self.history_len;
+ 
+         // A known content size bounds the history, so reserve it once
+         // instead of growing block by block: up to `HEADER_RESERVE`, and
+@@ -220,9 +232,11 @@ impl FrameState {
+             let fcs = usize::try_from(fcs.min(left)).unwrap_or(usize::MAX);
+             let room = fcs
+                 .min(HEADER_RESERVE)
+-                .min(self.most_history() - self.history.len())
++                .min(self.most_history() - self.history_len)
+                 + WILDCOPY_OVERLENGTH;
+-            self.history.reserve_exact(room);
++            let target = self.history_len + room;
++            self.history
++                .reserve_exact(target.saturating_sub(self.history.len()));
+         }
+         Ok(())
+     }
+@@ -283,12 +297,12 @@ impl FrameState {
+     /// doubling.
+     pub(crate) fn start_block(&mut self) {
+         let window = self.window_size;
+-        if self.frame_bytes >= window as u64 && self.history.len() > 2 * window {
+-            let start = self.history.len() - window;
+-            self.history.copy_within(start.., 0);
+-            self.history.truncate(window);
++        if self.frame_bytes >= window as u64 && self.history_len > 2 * window {
++            let start = self.history_len - window;
++            self.history.copy_within(start..self.history_len, 0);
++            self.history_len = window;
+         }
+-        self.block_start = self.history.len();
++        self.block_start = self.history_len;
+         let needed = self.block_start + self.max_block() + WILDCOPY_OVERLENGTH;
+         if needed > self.history.capacity() {
+             let doubled = 2 * self.history.capacity();
+@@ -311,32 +325,41 @@ impl FrameState {
+                 None => doubled.min(self.most_history()),
+             };
+             self.history
+-                .reserve_exact(target.max(needed) - self.history.len());
++                .reserve_exact(target.max(needed).saturating_sub(self.history.len()));
+         }
+     }
+ 
+     /// Appends raw block bytes, which may arrive in pieces.
+     pub(crate) fn extend_block(&mut self, data: &[u8]) {
+-        self.history.extend_from_slice(data);
++        append(&mut self.history, &mut self.history_len, data);
++    }
++
++    /// Adds the next `size` bytes to the history and returns them. They
++    /// hold whatever the room held: the caller overwrites them.
++    fn grow(&mut self, size: usize) -> &mut [u8] {
++        let start = self.history_len;
++        let end = start + size;
++        if self.history.len() < end {
++            self.history.resize(end, 0);
++        }
++        self.history_len = end;
++        &mut self.history[start..end]
+     }
+ 
+     /// Makes room for a whole raw block and returns it to fill.
+     #[cfg_attr(not(feature = "std"), allow(dead_code))]
+     pub(crate) fn raw_block(&mut self, size: usize) -> &mut [u8] {
+-        let start = self.history.len();
+-        self.history.resize(start + size, 0);
+-        &mut self.history[start..]
++        self.grow(size)
+     }
+ 
+     /// Appends `size` copies of `byte` as an RLE block's output.
+     pub(crate) fn rle_block(&mut self, byte: u8, size: usize) {
+-        let end = self.history.len() + size;
+-        self.history.resize(end, byte);
++        self.grow(size).fill(byte);
+     }
+ 
+     /// Drops the current block's output, after an error.
+     pub(crate) fn discard_block(&mut self) {
+-        self.history.truncate(self.block_start);
++        self.history_len = self.block_start;
+     }
+ 
+     /// Decodes a compressed block body. On error, the block has no output.
+@@ -371,7 +394,7 @@ impl FrameState {
+                 return Err(DecompressError::CorruptSequences);
+             }
+             let lits = lits_at.resolve(block_data, &self.ws.literal_buf);
+-            self.history.extend_from_slice(lits.as_slice());
++            append(&mut self.history, &mut self.history_len, lits.as_slice());
+             return Ok(());
+         }
+ 
+@@ -387,16 +410,17 @@ impl FrameState {
+             max_block_output,
+             history: &[],
+         };
+-        decode_sequences_dispatch(
++        decode_sequences_dispatch_room(
+             seq_data,
+             num_sequences,
+             &mut self.seq_tables,
+             &mut self.rep_offsets,
+             lits_at.resolve(block_data, &self.ws.literal_buf),
+             &mut self.history,
++            &mut self.history_len,
+             scope,
+         )?;
+-        if self.history.len() - self.block_start > self.block_size_max() {
++        if self.history_len - self.block_start > self.block_size_max() {
+             return Err(DecompressError::BlockTooLarge);
+         }
+         Ok(())
+@@ -404,24 +428,20 @@ impl FrameState {
+ 
+     /// Accounts for the block: checksum, limits, and the frame content size.
+     /// On error, the block has no output.
+-    ///
+-    /// `empty` is a raw or compressed block of size 0. As C zstd's streaming
+-    /// decoder, it decodes to nothing, and a frame that ends with one skips
+-    /// the content size check.
+-    pub(crate) fn end_block(
+-        &mut self,
+-        last: bool,
+-        empty: bool,
+-    ) -> Result<AfterBlock, DecompressError> {
+-        let result = self.account_block(last, empty);
++    pub(crate) fn end_block(&mut self, last: bool) -> Result<AfterBlock, DecompressError> {
++        let result = self.account_block(last);
+         if result.is_err() {
+             self.discard_block();
+         }
+         result
+     }
+ 
+-    fn account_block(&mut self, last: bool, empty: bool) -> Result<AfterBlock, DecompressError> {
+-        let block = &self.history[self.block_start..];
++    fn account_block(&mut self, last: bool) -> Result<AfterBlock, DecompressError> {
++        let block = &self.history[self.block_start..self.history_len];
++        // As in C zstd, `Block_Maximum_Size` bounds every block's output.
++        if block.len() > self.block_size_max() {
++            return Err(DecompressError::BlockTooLarge);
++        }
+         if let Some(ref mut hasher) = self.hasher {
+             hasher.update(block);
+         }
+@@ -432,7 +452,7 @@ impl FrameState {
+         }
+         if let Some(fcs) = self.frame_content_size {
+             let written = self.frame_bytes;
+-            if written > fcs || last && !empty && written != fcs {
++            if written > fcs || last && written != fcs {
+                 return Err(DecompressError::FrameSizeMismatch);
+             }
+         }
+diff --git a/crates/decode/src/lib.rs b/crates/decode/src/lib.rs
+index a0cbc53..16b864b 100644
+--- a/crates/decode/src/lib.rs
++++ b/crates/decode/src/lib.rs
+@@ -65,7 +65,10 @@ use alloc::boxed::Box;
+ #[cfg(feature = "alloc")]
+ use alloc::vec::Vec;
+ 
+-use crate::exec::{SequenceOutputScope, decode_execute_sequences, decode_execute_single_sequence};
++use crate::exec::{
++    SequenceOutputScope, decode_execute_sequences, decode_execute_sequences_room,
++    decode_execute_single_sequence,
++};
+ use crate::fast_vec::{Literals, WILDCOPY_OVERLENGTH};
+ use crate::literals::{LiteralsAt, decode_literals_ws};
+ use crate::sequences::{SequenceDecodeTables, parse_sequence_count, parse_sequence_tables_ws};
+@@ -435,10 +438,9 @@ fn decompress_frame_with_header(
+ 
+         let block_size = block_header.block_size as usize;
+ 
+-        // `Block_Maximum_Size`: the window, at most 128 KiB. As C zstd's
+-        // one-shot decoder, only compressed blocks are held to it, and their
+-        // compressed size, too. Raw and RLE blocks only have to fit the output.
+-        if block_header.block_type == BlockType::Compressed && block_size > block_size_max {
++        // `Block_Maximum_Size`: the window, at most 128 KiB. It bounds every
++        // block: the compressed size, and the output of raw and RLE blocks.
++        if block_size > block_size_max {
+             return Err(DecompressError::BlockTooLarge);
+         }
+ 
+@@ -505,6 +507,10 @@ fn decompress_frame_with_header(
+                 offset += block_size;
+             }
+         }
++        // As in C zstd, `Block_Maximum_Size` bounds every block's output.
++        if output.len() - block_output_start > block_size_max {
++            return Err(DecompressError::BlockTooLarge);
++        }
+         if let Some(ref mut hasher) = hasher {
+             hasher.update(&output[block_output_start..]);
+         }
+@@ -590,9 +596,10 @@ const ONE_SHOT_BLOCK_SLACK: usize = 32;
+ /// `OutputTooSmall` past `max_output` bytes since `output_start`.
+ ///
+ /// As in C zstd's one-shot decoder, the literals may not exceed
+-/// `block_size_max`, the frame's `Block_Maximum_Size`. The output may
+-/// exceed it by [`ONE_SHOT_BLOCK_SLACK`] bytes, or by any amount when the
+-/// literals stay outside the output buffer.
++/// `block_size_max`, the frame's `Block_Maximum_Size`. While decoding, the
++/// output may pass it by [`ONE_SHOT_BLOCK_SLACK`] bytes, or by any amount
++/// when the literals stay outside the output buffer; the frame loop then
++/// rejects the block.
+ #[allow(clippy::too_many_arguments)]
+ fn decode_compressed_block(
+     data: &[u8],
+@@ -774,6 +781,95 @@ pub(crate) fn decode_sequences_dispatch(
+     }
+ }
+ 
++/// [`decode_sequences_dispatch`] into a streaming history: the block starts
++/// at `*len` in `output`, the room past its output stays for the next
++/// block, and `*len` is set to where the output ends
++/// ([`decode_execute_sequences_room`]). Runs once per block.
++#[inline(never)]
++#[allow(clippy::too_many_arguments)]
++pub(crate) fn decode_sequences_dispatch_room(
++    seq_data: &[u8],
++    num_sequences: u32,
++    seq_tables: &mut SequenceDecodeTables,
++    rep_offsets: &mut [u32; 3],
++    literals: Literals<'_>,
++    output: &mut Vec<u8>,
++    len: &mut usize,
++    scope: SequenceOutputScope<'_>,
++) -> Result<(), DecompressError> {
++    // A lone sequence appends to the output, so it takes the one-shot path
++    // only when no room follows the output.
++    if num_sequences == 1 && *len == output.len() {
++        let result = decode_sequences_dispatch(
++            seq_data,
++            num_sequences,
++            seq_tables,
++            rep_offsets,
++            literals,
++            output,
++            scope,
++        );
++        *len = output.len();
++        return result;
++    }
++
++    #[cfg(all(feature = "std", feature = "simd"))]
++    {
++        let level = fearless_simd::Level::new();
++        return fearless_simd::dispatch!(level, _simd => {
++            if scope.history.is_empty() {
++                decode_execute_sequences_room::<false>(
++                    seq_data,
++                    num_sequences,
++                    seq_tables,
++                    rep_offsets,
++                    literals,
++                    output,
++                    len,
++                    scope,
++                )
++            } else {
++                decode_execute_sequences_room::<true>(
++                    seq_data,
++                    num_sequences,
++                    seq_tables,
++                    rep_offsets,
++                    literals,
++                    output,
++                    len,
++                    scope,
++                )
++            }
++        });
++    }
++
++    // Scalar build: no `std` or no `simd`.
++    #[allow(unreachable_code)]
++    if scope.history.is_empty() {
++        decode_execute_sequences_room::<false>(
++            seq_data,
++            num_sequences,
++            seq_tables,
++            rep_offsets,
++            literals,
++            output,
++            len,
++            scope,
++        )
++    } else {
++        decode_execute_sequences_room::<true>(
++            seq_data,
++            num_sequences,
++            seq_tables,
++            rep_offsets,
++            literals,
++            output,
++            len,
++            scope,
++        )
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/decode/src/push.rs b/crates/decode/src/push.rs
+index 48b1914..8d84bd0 100644
+--- a/crates/decode/src/push.rs
++++ b/crates/decode/src/push.rs
+@@ -480,7 +480,7 @@ impl PushDecoder {
+                 if have + n < size {
+                     return Ok(false);
+                 }
+-                self.end_block(last, size == 0)?;
++                self.end_block(last)?;
+             }
+             Unit::Rle { size, last } => {
+                 if avail == 0 {
+@@ -489,11 +489,8 @@ impl PushDecoder {
+                 let byte = input[*consumed];
+                 *consumed += 1;
+                 self.frame.rle_block(byte, size);
+-                self.end_block(last, false)?;
++                self.end_block(last)?;
+             }
+-            // An empty compressed block decodes to nothing, as in C zstd's
+-            // streaming decoder.
+-            Unit::Compressed { size: 0, last } => self.end_block(last, true)?,
+             Unit::Compressed { size, last } => {
+                 if self.stage.is_empty() && avail >= size {
+                     self.frame
+@@ -506,7 +503,7 @@ impl PushDecoder {
+                     self.frame.decode_compressed(&self.stage)?;
+                     self.stage.clear();
+                 }
+-                self.end_block(last, false)?;
++                self.end_block(last)?;
+             }
+             Unit::Checksum => {
+                 if self.stage.is_empty() && avail >= CHECKSUM_SIZE {
+@@ -528,8 +525,8 @@ impl PushDecoder {
+         Ok(true)
+     }
+ 
+-    fn end_block(&mut self, last: bool, empty: bool) -> Result<(), DecompressError> {
+-        self.unit = match self.frame.end_block(last, empty)? {
++    fn end_block(&mut self, last: bool) -> Result<(), DecompressError> {
++        self.unit = match self.frame.end_block(last)? {
+             AfterBlock::Block => Unit::BlockHeader,
+             AfterBlock::Checksum => Unit::Checksum,
+             AfterBlock::FrameEnd => {
+diff --git a/crates/decode/src/streaming.rs b/crates/decode/src/streaming.rs
+index e72a2e3..cc0bd63 100644
+--- a/crates/decode/src/streaming.rs
++++ b/crates/decode/src/streaming.rs
+@@ -235,9 +235,6 @@ impl<R: Read> FrameDecoder<R> {
+                 self.inner.read_exact(&mut byte)?;
+                 self.frame.rle_block(byte[0], block_size);
+             }
+-            // An empty compressed block decodes to nothing, as in C zstd's
+-            // streaming decoder.
+-            BlockType::Compressed if block_size == 0 => {}
+             BlockType::Compressed => {
+                 self.read_buf.resize(block_size, 0);
+                 self.inner.read_exact(&mut self.read_buf[..block_size])?;
+@@ -247,8 +244,7 @@ impl<R: Read> FrameDecoder<R> {
+             }
+         }
+ 
+-        let empty = block_size == 0 && block_type != BlockType::Rle;
+-        self.state = match self.frame.end_block(last, empty).map_err(invalid)? {
++        self.state = match self.frame.end_block(last).map_err(invalid)? {
+             AfterBlock::Block => State::BlockHeader,
+             AfterBlock::Checksum => State::Checksum,
+             AfterBlock::FrameEnd => State::FrameHeader,
+diff --git a/fuzz/Cargo.toml b/fuzz/Cargo.toml
+index 9383021..6f7180f 100644
+--- a/fuzz/Cargo.toml
++++ b/fuzz/Cargo.toml
+@@ -12,7 +12,7 @@ libfuzzer-sys = "0.4"
+ zrip = { path = "..", features = ["dict_builder"] }
+ zrip-core = { path = "../crates/core" }
+ # No legacy formats: `decode_differential` compares zrip with C zstd.
+-zstd = { version = "0.13", default-features = false, features = ["arrays", "zdict_builder"] }
++zstd = { version = "0.14.5", default-features = false, features = ["arrays", "zdict_builder"] }
+ 
+ [[bin]]
+ name = "zrip_fuzz_roundtrip_frame"
+diff --git a/tests/push.rs b/tests/push.rs
+index 5e5163e..f748afc 100644
+--- a/tests/push.rs
++++ b/tests/push.rs
+@@ -752,3 +752,53 @@ fn frames_past_the_header_reserve_decode() {
+         }
+     }
+ }
++
++#[test]
++fn blocks_decode_over_the_room_earlier_blocks_left() {
++    // A streaming decoder keeps the room past its output, which earlier
++    // blocks wrote, instead of zeroing it for each block. Large blocks fill
++    // it, then small flushed blocks, raw and RLE blocks, and the next frames
++    // decode over it, through window shifts.
++    use std::io::Write;
++    let mut messages = vec![mixed(150_000, 21)];
++    for i in 0..300u32 {
++        messages.push(mixed(20 + (i as usize * 37) % 600, i));
++    }
++    messages.push(
++        (0..70_000u32)
++            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
++            .collect(),
++    );
++    messages.push(vec![b'z'; 50_000]);
++    messages.push(mixed(90_000, 22));
++    messages.extend((0..50).map(|i| mixed(40, 100 + i)));
++
++    let mut c = zstd::stream::Encoder::new(Vec::new(), 3).unwrap();
++    c.window_log(16).unwrap();
++    c.include_checksum(true).unwrap();
++    for m in &messages {
++        c.write_all(m).unwrap();
++        c.flush().unwrap();
++    }
++    let mut stream = c.finish().unwrap();
++    let mut enc = PushEncoder::new(1).unwrap();
++    let mut z = Vec::new();
++    for m in &messages {
++        enc.encode_to_vec(m, &mut z, EndOp::Flush).unwrap();
++    }
++    enc.encode_to_vec(&[], &mut z, EndOp::End).unwrap();
++    stream.extend(&z);
++    stream.extend(zstd::bulk::compress(&messages[1], 3).unwrap());
++    let data = messages.concat();
++    let expected = [&data[..], &data[..], &messages[1][..]].concat();
++
++    let mut dec = PushDecoder::new();
++    for (in_chunk, out_buf) in [(1 << 20, 1 << 20), (333, 999), (7, 64)] {
++        let (out, frames) = push_decode(&mut dec, &stream, in_chunk, out_buf).unwrap();
++        assert_eq!(out, expected, "in={in_chunk} out={out_buf}");
++        assert_eq!(frames, 3);
++    }
++    let mut out = Vec::new();
++    std::io::Read::read_to_end(&mut zrip::FrameDecoder::new(stream.as_slice()), &mut out).unwrap();
++    assert_eq!(out, expected);
++}
