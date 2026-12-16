@@ -57,6 +57,8 @@ ALLOWED_FAST_CI_LANGS = {
     "Python", "Go", "TypeScript", "JavaScript", "Rust", "Ruby",
     "PHP", "Vue", "Svelte", "Astro", "Elixir", "HCL",
     "OCaml", "Gleam", "Clojure", "Lua", "Shell",
+    "Jupyter Notebook", "HTML", "CSS", "SCSS", "Dart",
+    "Julia", "R", "Perl", "Nix", "Erlang", "Crystal", "Groovy",
 }
 
 
@@ -307,6 +309,16 @@ def _ge50_199_deep_orthogonal_queries(pushed_cutoff: str) -> list[tuple[str, str
         for pg in (1, 2, 3):
             for lg in ("PHP", "Ruby", "Elixir", "Vue", "Svelte", "Astro", "HCL", "Shell", "Lua"):
                 queries.append((f'language:"{lg}" stars:{st} size:100..280000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "desc", pg))
+    # Wave F (NEWLY UNLOCKED >=50* FAST ECOSYSTEMS: ~14,000+ untouched Python-Notebook / Fullstack-Web / Dart / Julia / R / Perl / Nix / Erlang repos!):
+    newly_unlocked_langs = [
+        "Jupyter Notebook", "HTML", "CSS", "SCSS", "Dart",
+        "Julia", "R", "Perl", "Nix", "Erlang", "Crystal", "Groovy",
+    ]
+    for pg in (1, 2, 3, 4):
+        for st in ("200..499", "500..1999", "2000..350000", "100..199", "70..99", "50..69"):
+            for lg in newly_unlocked_langs:
+                queries.append((f'language:"{lg}" stars:{st} size:100..350000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "desc", pg))
+
     # Wave E (BACKFALL LIGHT-RUST <=32MB, strictly ranked behind all fast languages in queue dispatcher so idle slots stay utilized):
     for s in range(50, 200):
         queries.append((f'language:"Rust" stars:{s}..{s} size:100..32000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "desc", 1))
@@ -686,7 +698,8 @@ def run_cycle(*, force: bool = False) -> None:
                     pass
             mp = up205 / (hashlib.sha256(rname.strip().encode()).hexdigest() + ".json")
             if not mp.is_file():
-                return True
+                # Never drop a wf>0 partial-window repo just because upstream cache used URL key!
+                return not cp.is_file()
             try:
                 if not is_miner_scannable_fast_repo(rname.strip(), json.loads(mp.read_text(encoding="utf-8"))):
                     return True
@@ -740,7 +753,7 @@ def d90(rn):
             pass
     mp = up / (hashlib.sha256(rn.strip().encode()).hexdigest() + ".json")
     if not mp.is_file():
-        return True
+        return not cp.is_file()
     try:
         _md = json.loads(mp.read_text())
         if int(_md.get("stargazers_count") or _md.get("stars") or (_md.get("data") or {}).get("stargazers_count") or 0) < 50:

@@ -2882,8 +2882,8 @@ LOW_CONVERT_LANGUAGES = {"swift", "objective-c", "dart", "c#", "kotlin", "html",
 
 
 _SKIP_DISCOVERED_LANGUAGES = frozenset({
-    "objective-c", "objective-c++", "swift", "dart", "html", "css", "scss",
-    "markdown", "tex", "jupyter notebook", "powershell", "batchfile", "vim script",
+    "objective-c", "objective-c++", "swift",
+    "markdown", "tex", "powershell", "batchfile", "vim script",
 })
 
 _GUI_OR_HEAVY_TRAP_META_RE = re.compile(
