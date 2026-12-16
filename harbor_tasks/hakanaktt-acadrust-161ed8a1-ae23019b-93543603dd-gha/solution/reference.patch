@@ -1,0 +1,335 @@
+diff --git a/src/io/dwg/dwg_document_builder.rs b/src/io/dwg/dwg_document_builder.rs
+index 47fc994..609395b 100644
+--- a/src/io/dwg/dwg_document_builder.rs
++++ b/src/io/dwg/dwg_document_builder.rs
+@@ -8649,6 +8649,43 @@ mod tests {
+             ]
+         );
+     }
++
++    /// An unnamed ordinary STYLE that complex linetypes draw shapes from is
++    /// the shape-file style behind them, stored without its shape-file flag;
++    /// the read names that role instead of reporting a bare unnamed style
++    /// (#311). The DWG writer writes such a style with the flag (#370), so
++    /// the document is checked as a file from another writer reads.
++    #[test]
++    fn unnamed_style_names_the_linetypes_that_use_it() {
++        use crate::tables::linetype::LineTypeComplexContent;
++        use crate::tables::{LineType, LineTypeComplexData, LineTypeElement, TextStyle};
++        let mut document = CadDocument::new();
++        let mut style = TextStyle::new("");
++        style.font_file = "ltypeshp.shx".into();
++        style.handle = Handle::new(0x500);
++        document.text_styles.add_allow_duplicate(style);
++        let mut linetype = LineType::new("ZIGZAG");
++        let mut dash = LineTypeElement::dash(0.0);
++        dash.complex = Some(LineTypeComplexData {
++            content: LineTypeComplexContent::Shape { shape_number: 131 },
++            style_handle: Handle::new(0x500),
++            ..LineTypeComplexData::default()
++        });
++        linetype.elements.push(dash);
++        document.line_types.add(linetype).unwrap();
++
++        let mut diagnostics = Vec::new();
++        source_state_diagnostics(&document, &mut diagnostics);
++        let message = diagnostics
++            .iter()
++            .find(|diagnostic| diagnostic.code == "unnamed-text-style")
++            .map(|diagnostic| diagnostic.message.as_str())
++            .expect("the unnamed style is reported");
++        assert!(
++            message.contains("ZIGZAG") && message.contains("ltypeshp.shx"),
++            "{message}"
++        );
++    }
+ }
+ 
+ fn read_registered_payload(
+diff --git a/src/io/dwg/dwg_stream_writers/object_writer/mod.rs b/src/io/dwg/dwg_stream_writers/object_writer/mod.rs
+index cedeb96..90fe7ce 100644
+--- a/src/io/dwg/dwg_stream_writers/object_writer/mod.rs
++++ b/src/io/dwg/dwg_stream_writers/object_writer/mod.rs
+@@ -1028,12 +1028,15 @@ impl<'a> DwgObjectWriter<'a> {
+             .iter()
+             .map(|s| s.clone())
+             .collect();
++        let shape_files = crate::io::dwg::dwg_writer::unnamed_shape_styles(self.document);
+         for style in &entries {
+-            self.write_text_style(style);
++            self.write_text_style(style, shape_files.contains(&style.handle));
+         }
+     }
+ 
+-    fn write_text_style(&mut self, style: &crate::tables::TextStyle) {
++    /// `as_shape_file`: an unnamed STYLE that linetype shape segments draw
++    /// from, written with the shape-file flag (#370).
++    fn write_text_style(&mut self, style: &crate::tables::TextStyle, as_shape_file: bool) {
+         let mut eed: Vec<(u64, Vec<u8>)> = self
+             .annotative_eed_block_for_handle(style.handle, style.annotative)
+             .into_iter()
+@@ -1067,7 +1070,7 @@ impl<'a> DwgObjectWriter<'a> {
+         self.write_xref_dependant_bit_value(style.xref_dependent);
+ 
+         // Shape file flag
+-        self.writer.write_bit(style.is_shape_file);
++        self.writer.write_bit(style.is_shape_file || as_shape_file);
+         // Vertical flag
+         self.writer.write_bit(style.is_vertical);
+ 
+diff --git a/src/io/dwg/dwg_writer.rs b/src/io/dwg/dwg_writer.rs
+index 1b701bd..5e89ecd 100644
+--- a/src/io/dwg/dwg_writer.rs
++++ b/src/io/dwg/dwg_writer.rs
+@@ -187,6 +187,105 @@ impl DwgWriter {
+         Self::write_to_writer(&mut buffer, document)?;
+         Ok(buffer.into_inner())
+     }
++
++    /// Records a DWG save of `document` writes as they are although readers
++    /// built on ODA refuse the file over them (#370).
++    ///
++    /// An empty name is legal in DWG only on a shape-file STYLE. The unnamed
++    /// ordinary STYLE that linetype shape segments draw from is written with
++    /// the shape-file flag (#311) and is not listed. Every other record with
++    /// an empty name is written unchanged under its handle and listed here
++    /// with its table; the writer does not rename it, that is the caller's
++    /// choice. A record without a handle is listed with the null handle, as
++    /// the save assigns one. Empty for R12, whose tables are written by the
++    /// R12 writer.
++    pub fn write_diagnostics(document: &CadDocument) -> Vec<DwgWriteDiagnostic> {
++        if document.version == DxfVersion::AC1009 {
++            return Vec::new();
++        }
++        fn unnamed<'a, T: crate::tables::TableEntry + 'a>(
++            table: &'static str,
++            entries: impl Iterator<Item = &'a T>,
++            records: &mut Vec<(&'static str, Handle)>,
++        ) {
++            records.extend(
++                entries
++                    .filter(|entry| entry.name().is_empty())
++                    .map(|entry| (table, entry.handle())),
++            );
++        }
++        let shape_files = unnamed_shape_styles(document);
++        let mut records = Vec::new();
++        unnamed("BLOCK_RECORD", document.block_records.iter(), &mut records);
++        unnamed("LAYER", document.layers.iter(), &mut records);
++        let styles = document
++            .text_styles
++            .iter()
++            .filter(|style| !style.is_shape_file && !shape_files.contains(&style.handle));
++        unnamed("STYLE", styles, &mut records);
++        unnamed("LTYPE", document.line_types.iter(), &mut records);
++        unnamed("VIEW", document.views.iter(), &mut records);
++        unnamed("UCS", document.ucss.iter(), &mut records);
++        unnamed("VPORT", document.vports.iter(), &mut records);
++        unnamed("APPID", document.app_ids.iter(), &mut records);
++        unnamed("DIMSTYLE", document.dim_styles.iter(), &mut records);
++        records
++            .into_iter()
++            .map(|(table, handle)| DwgWriteDiagnostic {
++                code: "unnamed-table-record".to_string(),
++                table: table.to_string(),
++                handle,
++                message: format!(
++                    "{table} {:#X} has an empty name and is written unchanged; \
++                     readers built on ODA refuse a DWG with an unnamed {table} record",
++                    handle.value()
++                ),
++            })
++            .collect()
++    }
++}
++
++/// A record a DWG save writes as it is although other readers may refuse the
++/// file over it. Listed by [`DwgWriter::write_diagnostics`].
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct DwgWriteDiagnostic {
++    /// Stable identifier of the kind, such as `unnamed-table-record`.
++    pub code: String,
++    /// Symbol table of the record, such as `LAYER` or `APPID`.
++    pub table: String,
++    /// Handle of the record.
++    pub handle: Handle,
++    /// Human-readable description.
++    pub message: String,
++}
++
++/// Handles of the unnamed ordinary STYLE records that linetype shape segments
++/// draw from: the shape file behind complex linetypes, stored without its
++/// flag (#311). An empty name is legal in DWG only on a shape-file STYLE, so
++/// the writer writes these with the flag; the document keeps them as they
++/// are (#370).
++pub(crate) fn unnamed_shape_styles(document: &CadDocument) -> std::collections::HashSet<Handle> {
++    use crate::tables::linetype::LineTypeComplexContent;
++    let unnamed: std::collections::HashSet<Handle> = document
++        .text_styles
++        .iter()
++        .filter(|style| !style.is_shape_file && style.name.is_empty() && !style.handle.is_null())
++        .map(|style| style.handle)
++        .collect();
++    if unnamed.is_empty() {
++        return unnamed;
++    }
++    document
++        .line_types
++        .iter()
++        .flat_map(|linetype| linetype.elements.iter())
++        .filter_map(|element| element.complex.as_ref())
++        .filter(|complex| {
++            matches!(complex.content, LineTypeComplexContent::Shape { .. })
++                && unnamed.contains(&complex.style_handle)
++        })
++        .map(|complex| complex.style_handle)
++        .collect()
+ }
+ 
+ pub(crate) fn prepare_active_viewport_elevation(document: &mut std::borrow::Cow<'_, CadDocument>) {
+diff --git a/src/io/dwg/mod.rs b/src/io/dwg/mod.rs
+index bf6defa..ac1f93c 100644
+--- a/src/io/dwg/mod.rs
++++ b/src/io/dwg/mod.rs
+@@ -91,7 +91,7 @@ pub use dwg_reader::DwgReadOptions;
+ pub use dwg_reader::DwgReader;
+ pub use dwg_reference_type::DwgReferenceType;
+ pub use dwg_version::DwgVersion;
+-pub use dwg_writer::DwgWriter;
++pub use dwg_writer::{DwgWriteDiagnostic, DwgWriter};
+ pub use mesh_budget::MeshFaceBudget;
+ 
+ pub(crate) fn sab_fingerprint<'a>(
+diff --git a/src/lib.rs b/src/lib.rs
+index 198d693..ebf5566 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -280,7 +280,7 @@ pub use document::{
+ pub use layer_state::{LayerState, LayerStateLayer, LayerStateMask};
+ 
+ // Re-export I/O types
+-pub use io::dwg::{DwgReadOptions, DwgReader, DwgWriter, MeshFaceBudget};
++pub use io::dwg::{DwgReadOptions, DwgReader, DwgWriteDiagnostic, DwgWriter, MeshFaceBudget};
+ pub use io::dxf::{DxfOmission, DxfReader, DxfReaderConfiguration, DxfWriter};
+ pub use io::read::{
+     push_read_diagnostic, ReadDiagnostic, ReadOutcome, ReadStage, ReadStats, SourceFormat,
+diff --git a/tests/dwg_empty_table_record_names.rs b/tests/dwg_empty_table_record_names.rs
+index 657a033..43a68ac 100644
+--- a/tests/dwg_empty_table_record_names.rs
++++ b/tests/dwg_empty_table_record_names.rs
+@@ -225,3 +225,67 @@ fn unnamed_records_are_written_unchanged() {
+         assert!(!style.is_shape_file, "{version:?}");
+     }
+ }
++
++fn reported(document: &CadDocument) -> Vec<(String, Handle)> {
++    let mut reported: Vec<(String, Handle)> = DwgWriter::write_diagnostics(document)
++        .into_iter()
++        .map(|diagnostic| {
++            assert_eq!(diagnostic.code, "unnamed-table-record");
++            assert!(
++                diagnostic.message.contains(&diagnostic.table)
++                    && diagnostic
++                        .message
++                        .contains(&format!("{:#X}", diagnostic.handle.value())),
++                "{}",
++                diagnostic.message
++            );
++            (diagnostic.table, diagnostic.handle)
++        })
++        .collect();
++    reported.sort();
++    reported
++}
++
++/// Each unnamed record that is written unchanged is reported with its table
++/// and its handle, and nothing else is.
++#[test]
++fn unnamed_records_are_reported_with_table_and_handle() {
++    for version in VERSIONS {
++        assert!(
++            reported(&CadDocument::with_version(version)).is_empty(),
++            "{version:?}"
++        );
++        let (document, records) = document_with_unnamed_records(version);
++        let mut expected: Vec<(String, Handle)> = records
++            .into_iter()
++            .map(|(table, handle)| (table.to_string(), handle))
++            .collect();
++        expected.sort();
++        assert_eq!(reported(&document), expected, "{version:?}");
++    }
++}
++
++/// The unnamed STYLE behind shape segments is written as a shape file and is
++/// not reported; one that only text segments use is.
++#[test]
++fn unnamed_shape_style_is_not_reported() {
++    for version in VERSIONS {
++        let (document, _) = document_with_segment_style(
++            version,
++            "",
++            LineTypeComplexContent::Shape { shape_number: 131 },
++        );
++        assert!(reported(&document).is_empty(), "{version:?}");
++
++        let (document, handle) = document_with_segment_style(
++            version,
++            "",
++            LineTypeComplexContent::Text { text: "GAS".into() },
++        );
++        assert_eq!(
++            reported(&document),
++            [("STYLE".to_string(), handle)],
++            "{version:?}"
++        );
++    }
++}
+diff --git a/tests/dwg_source_state_diagnostics.rs b/tests/dwg_source_state_diagnostics.rs
+index 561ddbb..60b1251 100644
+--- a/tests/dwg_source_state_diagnostics.rs
++++ b/tests/dwg_source_state_diagnostics.rs
+@@ -44,43 +44,3 @@ fn stored_inconsistencies_are_reported() {
+     assert!(codes.contains(&"shape-without-style"), "{codes:?}");
+     assert!(!codes.contains(&"block-marker-mismatch"), "{codes:?}");
+ }
+-
+-/// An unnamed ordinary STYLE that complex linetypes draw shapes from is the
+-/// shape-file style behind them, stored without its shape-file flag; the
+-/// read names that role instead of reporting a bare unnamed style (#311).
+-#[test]
+-fn an_unnamed_style_names_the_linetypes_that_use_it() {
+-    use acadrust::tables::TextStyle;
+-    let mut document = CadDocument::with_version(DxfVersion::AC1032);
+-    let mut style = TextStyle::new("");
+-    style.font_file = "ltypeshp.shx".into();
+-    style.is_shape_file = false;
+-    let handle = acadrust::types::Handle::new(0x500);
+-    style.handle = handle;
+-    document.text_styles.add_allow_duplicate(style);
+-
+-    let mut linetype = LineType::new("ZIGZAG");
+-    let mut dash = LineTypeElement::dash(0.0);
+-    dash.complex = Some(LineTypeComplexData {
+-        content: LineTypeComplexContent::Shape { shape_number: 131 },
+-        style_handle: handle,
+-        ..LineTypeComplexData::default()
+-    });
+-    linetype.elements.push(dash);
+-    linetype.elements.push(LineTypeElement::space(1.0));
+-    linetype.pattern_length = 1.0;
+-    document.line_types.add(linetype).unwrap();
+-
+-    let bytes = DwgWriter::write_to_vec(&document).unwrap();
+-    let outcome = DwgReader::from_stream(Cursor::new(bytes))
+-        .read_with_stats()
+-        .unwrap();
+-    let message = outcome
+-        .stats
+-        .diagnostics
+-        .iter()
+-        .find(|diagnostic| diagnostic.code == "unnamed-text-style")
+-        .map(|diagnostic| diagnostic.message.clone())
+-        .expect("the unnamed style is reported");
+-    assert!(message.contains("ZIGZAG") && message.contains("ltypeshp.shx"), "{message}");
+-}
