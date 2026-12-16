@@ -1,0 +1,700 @@
+diff --git a/crates/cli/src/commands/chain_ctx.rs b/crates/cli/src/commands/chain_ctx.rs
+index 02d0709..431c3bf 100644
+--- a/crates/cli/src/commands/chain_ctx.rs
++++ b/crates/cli/src/commands/chain_ctx.rs
+@@ -10,6 +10,7 @@ use std::io;
+ use std::path::{Path, PathBuf};
+ 
+ use alloy::primitives::Address;
++use alloy::providers::Provider;
+ use alloy::signers::local::PrivateKeySigner;
+ use anyhow::Context;
+ use decdn_common::cli;
+@@ -343,6 +344,22 @@ pub fn resolve_publish(
+ /// read carefully: an `Err` does **not** imply nothing landed.
+ pub(crate) use decdn_incentive::tx::send;
+ 
++/// Head block timestamp: the clock a contract compares `block.timestamp`
++/// against. A pre-check that reads it, rather than the local clock, agrees
++/// with the contract even when this machine's clock drifts.
++///
++/// # Errors
++///
++/// Errors when the latest block cannot be read.
++pub(crate) async fn head_timestamp<P: Provider>(provider: &P) -> anyhow::Result<u64> {
++    let block = provider
++        .get_block(alloy::eips::BlockId::latest())
++        .await
++        .context("failed to read the latest block")?
++        .ok_or_else(|| anyhow::anyhow!("no latest block"))?;
++    Ok(block.header.timestamp)
++}
++
+ #[cfg(test)]
+ #[allow(clippy::unwrap_used, clippy::expect_used)]
+ mod tests {
+diff --git a/crates/cli/src/commands/pool.rs b/crates/cli/src/commands/pool.rs
+index e241a9b..5043d42 100644
+--- a/crates/cli/src/commands/pool.rs
++++ b/crates/cli/src/commands/pool.rs
+@@ -37,6 +37,7 @@ use super::buyer_store::{
+     BuyerStoreOwner, classify_buyer_store, client_buyer_db, node_buyer_db,
+     open_client_store_for_escrow,
+ };
++use super::chain_ctx;
+ 
+ /// Dispatch `decdn pool <subcommand>`.
+ pub async fn pool_dispatch(args: &cli::PoolArgs, config_path: Option<&Path>) -> anyhow::Result<()> {
+@@ -425,8 +426,10 @@ enum ClosePlan {
+     Skip(&'static str),
+ }
+ 
+-/// What `reclaim --all` does with one enumerated pool, decided from its status
+-/// and dispute deadline against the current time.
++/// What `reclaim` does with one pool, decided from its status and dispute
++/// deadline against the chain's head time. It drives the `--all` sweep, the
++/// `--pool` pre-check (`single_reclaim_gate`), and the `pool list` Reclaimable
++/// column.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ enum ReclaimPlan {
+     /// `Closing` and its dispute window has elapsed — send `reclaim`.
+@@ -467,7 +470,7 @@ const fn plan_close(status: PaymentPool::Status) -> ClosePlan {
+     }
+ }
+ 
+-/// Classify one enumerated pool for `reclaim --all`. `reclaim` reverts unless
++/// Classify one pool for `reclaim`. `reclaim` reverts unless
+ /// the pool is `Closing` past its deadline, so the plan pre-filters to exactly
+ /// that case and names why each other pool is skipped. `now == deadline` counts
+ /// as elapsed, matching the on-chain `block.timestamp >= disputeDeadline` gate.
+@@ -483,16 +486,18 @@ const fn plan_reclaim(status: PaymentPool::Status, dispute_deadline: u64, now: u
+     }
+ }
+ 
+-/// Decide from one `getPool` read whether `reclaim --pool` may send. Every pool
+-/// that `reclaim` would revert on is refused here with its specific cause, so
+-/// the operator learns what to do (and, in the dispute window, when) without a
+-/// transaction or a keystore unlock.
++/// Decide from one `getPool` read and the chain's head time whether `reclaim
++/// --pool` may send. Each status or deadline condition that makes `reclaim`
++/// revert is refused here with its own cause, so the operator learns what to
++/// do (and, in the dispute window, when) without a transaction or a keystore
++/// unlock.
+ ///
+ /// # Errors
+ ///
+-/// Errors when the pool does not exist (a zero `owner`: a never-opened pool
+-/// reads as status `0`, which is `Open`), is still `Open`, is `Closing` inside
+-/// its dispute window, is already `Closed`, or has an unrecognized status.
++/// Errors when the pool does not exist, is still `Open`, is `Closing` inside
++/// its dispute window, is already `Closed`, or has an unrecognized status. The
++/// zero-`owner` check runs first: a never-opened pool reads as status `0`,
++/// which is `Open`, and would otherwise be reported as still Open.
+ fn single_reclaim_gate(
+     pool_id: PoolId,
+     owner: Address,
+@@ -599,15 +604,15 @@ where
+ 
+ /// Send `reclaim(pool_id)`, wait for the receipt, and on success best-effort
+ /// clear the local row. `reclaim` is permissionless, so no ownership check is
+-/// needed. The caller has already run the pool through `plan_reclaim`, so a
+-/// revert here means the chain disagreed with that pre-check. Returns `Ok(())`
+-/// once the refund lands.
++/// needed. Callers pre-check the pool with `plan_reclaim`, so a revert here
++/// means the chain disagreed with that pre-check. Returns `Ok(())` once the
++/// refund lands.
+ ///
+ /// # Errors
+ ///
+ /// Errors when the send is rejected, the receipt cannot be read, or the tx
+-/// reverted (a concurrent reclaim, or a local clock ahead of the chain's block
+-/// time). A failed local row-clear only warns — the refund itself landed.
++/// reverted after the pre-check passed (see `reclaim_reverted`). A failed local
++/// row-clear only warns — the refund itself landed.
+ async fn reclaim_and_forget<P>(
+     contract: &PaymentPool::PaymentPoolInstance<P>,
+     store: LocalBookkeeping<'_>,
+@@ -636,13 +641,12 @@ where
+     }
+ }
+ 
+-/// The error for a `reclaim` the chain rejected after the local pre-check
+-/// passed. One message for the estimation-time and receipt-time reverts, so the
++/// The error for a `reclaim` the chain rejected after the pre-check passed. One message for the estimation-time and receipt-time reverts, so the
+ /// two cannot drift apart.
+ fn reclaim_reverted(pool_id: PoolId) -> String {
+     format!(
+-        "reclaim reverted on-chain for pool {pool_id} after the pre-check passed (a concurrent \
+-         reclaim, or this machine's clock is ahead of the chain's block time)"
++        "reclaim reverted on-chain for pool {pool_id} after the pre-check passed (most likely \
++         a concurrent reclaim; the USDC refund transfer to the owner can also revert)"
+     )
+ }
+ 
+@@ -752,7 +756,8 @@ where
+ /// `decdn pool reclaim`: refund the residual deposit of a pool once its grace
+ /// window has elapsed (`reclaim`; permissionless — callable by anyone, but only
+ /// the owner receives funds). `--all` reclaims every pool this keystore owns
+-/// whose window has elapsed; `--pool` reclaims exactly one.
++/// whose window has elapsed; `--pool` reclaims exactly one, after a read-only
++/// pre-check of its status and deadline that runs before the keystore unlock.
+ async fn reclaim(args: &cli::PoolReclaimArgs, config_path: Option<&Path>) -> anyhow::Result<()> {
+     let file = load_file_config(config_path)?;
+     // Parse the target id before any store/keystore/provider work, so a
+@@ -766,9 +771,9 @@ async fn reclaim(args: &cli::PoolReclaimArgs, config_path: Option<&Path>) -> any
+     }
+     let chain = resolve_chain(&args.chain, &file)?;
+     if let Some(pool_id) = target {
+-        // `getPool` is a read, so it runs on a wallet-free provider before the
+-        // keystore unlock: a pool that is not yet reclaimable fails here with
+-        // its cause and asks for no password.
++        // `getPool` and the head block are reads, so they run on a wallet-free
++        // provider before the keystore unlock: a pool that `reclaim` would
++        // refuse fails here with its cause and asks for no password.
+         let reader = PaymentPool::new(
+             chain.payment_pool,
+             provider::build_read_provider(&chain.rpc_url)?,
+@@ -778,13 +783,8 @@ async fn reclaim(args: &cli::PoolReclaimArgs, config_path: Option<&Path>) -> any
+             .call()
+             .await
+             .map_err(|e| anyhow::anyhow!("getPool failed: {e}"))?;
+-        single_reclaim_gate(
+-            pool_id,
+-            pool.owner,
+-            pool.status,
+-            pool.disputeDeadline,
+-            unix_now()?,
+-        )?;
++        let now = chain_ctx::head_timestamp(reader.provider()).await?;
++        single_reclaim_gate(pool_id, pool.owner, pool.status, pool.disputeDeadline, now)?;
+     }
+     let store = store_owner.open_for_write()?;
+     let buyer_db = node_buyer_db(&chain.data_dir);
+@@ -816,12 +816,12 @@ async fn reclaim_all<P>(
+ where
+     P: alloy::providers::Provider + Clone,
+ {
+-    let now = unix_now()?;
+     let ids = enumerate_owned_pools(contract, owner).await?;
+     if ids.is_empty() {
+         println!("no pools found for this keystore — nothing to reclaim");
+         return Ok(());
+     }
++    let now = chain_ctx::head_timestamp(contract.provider()).await?;
+ 
+     let mut tally = BatchTally::default();
+     for pool_id in ids {
+@@ -1159,7 +1159,7 @@ async fn list_all(
+ 
+     let ids = enumerate_owned_pools(&contract, owner).await?;
+     let tracked = tracked_pool_ids(args, config_path, data_dir).await;
+-    let now = unix_now()?;
++    let now = chain_ctx::head_timestamp(contract.provider()).await?;
+ 
+     let mut rows = Vec::with_capacity(ids.len());
+     for pool_id in ids {
+@@ -2603,7 +2603,7 @@ mod tests {
+     }
+ 
+     /// The `--pool` gate refuses each non-reclaimable pool with its own cause,
+-    /// never the blanket two-cause revert text.
++    /// never with the post-send `reclaim_reverted` text.
+     #[test]
+     fn single_reclaim_gate_names_the_cause() {
+         let owner = Address::repeat_byte(0x22);
+@@ -2644,8 +2644,8 @@ mod tests {
+             let msg = msg.unwrap_or_default();
+             assert!(msg.contains(cause), "expected {cause:?} in {msg:?}");
+             assert!(
+-                !msg.contains("not closed, or"),
+-                "must name one cause: {msg}"
++                !msg.contains("reclaim reverted"),
++                "must name its own cause: {msg}"
+             );
+         }
+     }
+diff --git a/crates/cli/src/commands/unbond.rs b/crates/cli/src/commands/unbond.rs
+index b6f3255..0c344e5 100644
+--- a/crates/cli/src/commands/unbond.rs
++++ b/crates/cli/src/commands/unbond.rs
+@@ -37,7 +37,6 @@
+ use std::io::{self, IsTerminal, Write};
+ use std::path::Path;
+ 
+-use alloy::eips::BlockId;
+ use alloy::primitives::{Address, B256, U256};
+ use alloy::providers::Provider;
+ use anyhow::Context;
+@@ -240,7 +239,7 @@ pub(crate) async fn build_plan<P: Provider + Clone, Q: Provider>(
+              `decdn node unbond` with no amount flag to withdraw it once it matures.",
+             pending.amount,
+         );
+-        let now = head_timestamp(provider).await?;
++        let now = chain_ctx::head_timestamp(provider).await?;
+         // Compare in U256 so the maturity decision doesn't depend on the
+         // saturation constant of a narrowing conversion. `unlock_at` is narrowed
+         // only afterwards, for display.
+@@ -509,18 +508,6 @@ pub(crate) async fn execute<P: Provider + Clone>(
+     Ok(())
+ }
+ 
+-/// Head block timestamp, used to decide whether a request has matured. Read
+-/// from the chain rather than the local clock so the comparison uses the same
+-/// clock `unbond()` will.
+-async fn head_timestamp<P: Provider>(provider: &P) -> anyhow::Result<u64> {
+-    let block = provider
+-        .get_block(BlockId::latest())
+-        .await
+-        .context("failed to read the latest block")?
+-        .ok_or_else(|| anyhow::anyhow!("no latest block"))?;
+-    Ok(block.header.timestamp)
+-}
+-
+ /// What the confirmation gate decides, before any IO. Split from
+ /// [`confirm_or_bail`] the way `terms::decide` is split from
+ /// `terms::ensure_accepted`, so the gate that protects an operator from an
+diff --git a/crates/cli/src/commands/update_multiaddrs.rs b/crates/cli/src/commands/update_multiaddrs.rs
+index d7594ff..96048cb 100644
+--- a/crates/cli/src/commands/update_multiaddrs.rs
++++ b/crates/cli/src/commands/update_multiaddrs.rs
+@@ -156,7 +156,7 @@ async fn build_plan<P: Provider + Clone>(
+         .call()
+         .await
+         .with_context(|| ctx("multiaddrUpdateCooldown"))?;
+-    let head_timestamp = head_timestamp(bond.provider()).await?;
++    let head_timestamp = chain_ctx::head_timestamp(bond.provider()).await?;
+ 
+     // Saturating rather than `try_into`: both are governance parameters bounded
+     // far below `u64::MAX`, so a value past `u64` is unreachable — and failing
+@@ -183,19 +183,6 @@ async fn build_plan<P: Provider + Clone>(
+     })
+ }
+ 
+-/// Head block timestamp — the clock `updateMultiaddrs` compares its cooldown
+-/// against. Read from the chain rather than the local clock so the pre-check
+-/// uses the same clock the contract will (same rationale as `unbond`'s
+-/// `head_timestamp`).
+-async fn head_timestamp<P: Provider>(provider: &P) -> anyhow::Result<u64> {
+-    let block = provider
+-        .get_block(alloy::eips::BlockId::latest())
+-        .await
+-        .context("failed to read the latest block")?
+-        .ok_or_else(|| anyhow::anyhow!("no latest block"))?;
+-    Ok(block.header.timestamp)
+-}
+-
+ /// Reject empty or whitespace-only multiaddrs. clap enforces "at least one
+ /// `--multiaddr`", but not that each is non-blank: `--multiaddr ""` (or `"  "`)
+ /// packs to a zero-length on-chain entry no peer can dial — the relay-pinned
+diff --git a/crates/cli/src/commands/update_region.rs b/crates/cli/src/commands/update_region.rs
+index 7aab0bd..1c8897a 100644
+--- a/crates/cli/src/commands/update_region.rs
++++ b/crates/cli/src/commands/update_region.rs
+@@ -141,7 +141,7 @@ async fn build_plan<P: Provider + Clone>(
+         .call()
+         .await
+         .with_context(|| ctx("regionScopeData"))?;
+-    let head_timestamp = head_timestamp(bond.provider()).await?;
++    let head_timestamp = chain_ctx::head_timestamp(bond.provider()).await?;
+ 
+     // Saturating rather than `try_into`: the stability window is a governance
+     // parameter bounded far below `u64::MAX`, so a value past `u64` is
+@@ -165,19 +165,6 @@ async fn build_plan<P: Provider + Clone>(
+     })
+ }
+ 
+-/// Head block timestamp — the clock `updateRegion` compares its cooldown
+-/// against. Read from the chain rather than the local clock so the pre-check uses
+-/// the same clock the contract will (same rationale as `update-multiaddrs`'s
+-/// `head_timestamp`).
+-async fn head_timestamp<P: Provider>(provider: &P) -> anyhow::Result<u64> {
+-    let block = provider
+-        .get_block(alloy::eips::BlockId::latest())
+-        .await
+-        .context("failed to read the latest block")?
+-        .ok_or_else(|| anyhow::anyhow!("no latest block"))?;
+-    Ok(block.header.timestamp)
+-}
+-
+ /// Validate a region string as an ISO 3166-1 alpha-2 code and return the
+ /// normalized [`Region`]. Pure so the guard is testable without a chain; runs
+ /// before any keystore decrypt so an invalid code never reaches the wire. The
+diff --git a/crates/cli/tests/pool_lifecycle.rs b/crates/cli/tests/pool_lifecycle.rs
+index 919edec..cf974a7 100644
+--- a/crates/cli/tests/pool_lifecycle.rs
++++ b/crates/cli/tests/pool_lifecycle.rs
+@@ -1,8 +1,10 @@
+ //! Integration tests for `decdn pool top-up` / `close` / `reclaim`.
+ //!
+-//! These exercise the pre-chain guard paths that are reachable without a live
++//! These exercise the guard paths that are reachable without a live
+ //! node/anvil: a malformed `--pool` id fails fast at parse time, before the
+-//! buyer-pool store is opened, the keystore is loaded, or any RPC is dialed.
++//! buyer-pool store is opened, the keystore is loaded, or any RPC is dialed;
++//! and `reclaim --pool` reads the pool before it opens the store or unlocks the
++//! keystore.
+ //! The on-chain `openPool`/`topUp`/`closePool`/`reclaim` primitives themselves
+ //! are covered by the node crate's anvil settlement e2e.
+ 
+@@ -41,8 +43,8 @@ fn empty_config(dir: &Path) -> std::path::PathBuf {
+ }
+ 
+ /// Chain flags that satisfy `resolve_chain` (rpc + payment-pool required) so
+-/// the guard tests reach the `--pool` parse. The values are never dialed —
+-/// every case here returns before building a provider or loading a keystore.
++/// the guard tests reach the `--pool` parse. Nothing listens on the RPC port,
++/// so a case that does dial it fails at its first read.
+ fn chain_args(dir: &Path) -> PoolChainArgs {
+     PoolChainArgs {
+         rpc_url: Some("http://127.0.0.1:1".to_string()),
+@@ -104,3 +106,33 @@ async fn reclaim_with_unparseable_pool_id_errors_before_touching_chain() {
+         .expect_err("an unparseable --pool must error before touching chain");
+     assert!(err.to_string().contains("invalid --pool"), "{err}");
+ }
++
++/// `reclaim --pool` reads the pool on a wallet-free provider before anything
++/// else touches local state: with no keystore and an unreachable RPC, the
++/// failure is the `getPool` read, not a keystore or password error, and the
++/// buyer-pool store is never created.
++#[tokio::test]
++async fn reclaim_pool_reads_chain_before_store_or_keystore() {
++    let dir = data_dir();
++    let cfg = empty_config(dir.path());
++    let args = PoolArgs {
++        command: PoolCommand::Reclaim(PoolReclaimArgs {
++            pool: Some(format!("0x{}", "11".repeat(32))),
++            all: false,
++            chain: chain_args(dir.path()),
++        }),
++    };
++    let err = pool_dispatch(&args, Some(&cfg))
++        .await
++        .expect_err("an unreachable RPC must fail the pre-check");
++    let msg = format!("{err:#}");
++    assert!(msg.contains("getPool failed"), "{msg}");
++    assert!(
++        !msg.contains("keystore") && !msg.contains("password"),
++        "the pre-check must run before the keystore unlock: {msg}"
++    );
++    assert!(
++        !dir.path().join("buyer-pools.redb").exists(),
++        "the pre-check must run before the store opens"
++    );
++}
+diff --git a/crates/client/src/provider.rs b/crates/client/src/provider.rs
+index b48039b..b59479e 100644
+--- a/crates/client/src/provider.rs
++++ b/crates/client/src/provider.rs
+@@ -1,8 +1,7 @@
+-//! Wallet-filled HTTP provider builder shared by the client commands
+-//! (`fetch`, `bundle pull`, `channel`) and the on-chain operator commands
+-//! (`register`, `bond`, `setup`), a wallet-free builder for reads that must
+-//! run before a keystore is unlocked, plus the retryable-vs-permanent classifier
+-//! for a failed chain read
++//! HTTP provider builders for the `decdn` CLI and SDK clients — a
++//! wallet-filled builder that signs and sends transactions, and a wallet-free
++//! builder for reads that run before a keystore is unlocked — plus the
++//! retryable-vs-permanent classifier for a failed chain read
+ //! ([`is_permanent_contract_error`](crate::provider::is_permanent_contract_error),
+ //! [`is_permanent_rpc_error`](crate::provider::is_permanent_rpc_error)).
+ //!
+@@ -50,16 +49,16 @@ pub fn build_read_provider(rpc_url: &str) -> anyhow::Result<impl Provider + Clon
+     Ok(ProviderBuilder::new().connect_http(parse_rpc_url(rpc_url)?))
+ }
+ 
+-/// Parse the configured RPC endpoint. The `Url` type is inferred from
+-/// `connect_http`'s parameter; naming it explicitly would need
+-/// `alloy::transports`, which is not exposed under this crate's alloy feature
+-/// set.
++/// Parse the configured RPC endpoint into the type the caller's
++/// `connect_http` takes. It is generic so that type is inferred at each call
++/// site; naming `Url` would need `alloy::transports`, which this crate's alloy
++/// feature set does not expose.
+ ///
+ /// # Errors
+ ///
+ /// Fails if `rpc_url` is not a valid URL. The value is never echoed into the
+ /// error: an `rpc_url` secret commonly lives in the path/query, which userinfo
+-/// redaction wouldn't scrub, so the value is hidden entirely (matching
++/// redaction wouldn't scrub, so the value is hidden entirely (in the style of
+ /// `config validate`'s `<redacted> (N chars)`).
+ fn parse_rpc_url<U: std::str::FromStr>(rpc_url: &str) -> anyhow::Result<U>
+ where
+@@ -267,4 +266,22 @@ mod tests {
+             &alloy::contract::Error::TransportError(resp(-32601, "method not found"))
+         ));
+     }
++
++    /// Neither builder echoes an invalid `rpc_url` into its error: the value
++    /// commonly carries an API key in its path or query.
++    #[test]
++    fn invalid_rpc_url_is_redacted_from_both_builders() {
++        let url = "not a url/SECRETKEY123";
++        let errors = [
++            build_read_provider(url).err().unwrap(),
++            build_provider(url, &PrivateKeySigner::random())
++                .err()
++                .unwrap(),
++        ];
++        for err in errors {
++            let msg = format!("{err:#}");
++            assert!(msg.contains("<redacted>"), "{msg}");
++            assert!(!msg.contains("SECRETKEY123"), "the URL leaked: {msg}");
++        }
++    }
+ }
+diff --git a/crates/client/tests/snapshots/public_api__public_api.snap b/crates/client/tests/snapshots/public_api__public_api.snap
+index 5180068..f9f6bbd 100644
+--- a/crates/client/tests/snapshots/public_api__public_api.snap
++++ b/crates/client/tests/snapshots/public_api__public_api.snap
+@@ -285,6 +285,7 @@ pub async fn decdn_client::probe::probe_once(&iroh::endpoint::Endpoint, iroh_bas
+ pub fn decdn_client::probe::verify_probe_response(&decdn_protocol::message::ProbeResponse, alloy_primitives::bits::address::Address, &alloy_sol_types::eip712::Eip712Domain, [u8; 32], u64) -> anyhow::Result<()>
+ pub mod decdn_client::provider
+ pub fn decdn_client::provider::build_provider(&str, &alloy_signer_local::PrivateKeySigner) -> anyhow::Result<impl alloy_provider::provider::trait::Provider + core::clone::Clone + use<>>
++pub fn decdn_client::provider::build_read_provider(&str) -> anyhow::Result<impl alloy_provider::provider::trait::Provider + core::clone::Clone + use<>>
+ pub fn decdn_client::provider::is_permanent_contract_error(&alloy_contract::error::Error) -> bool
+ pub fn decdn_client::provider::is_permanent_rpc_error(&alloy_transport::error::TransportError) -> bool
+ pub mod decdn_client::ranged_store
+diff --git a/crates/common/src/cli/pool.rs b/crates/common/src/cli/pool.rs
+index 4467133..d601456 100644
+--- a/crates/common/src/cli/pool.rs
++++ b/crates/common/src/cli/pool.rs
+@@ -184,8 +184,10 @@ pub struct PoolCloseArgs {
+ #[derive(Args, Debug)]
+ #[command(group(clap::ArgGroup::new("reclaim_target").required(true).args(["pool", "all"])))]
+ pub struct PoolReclaimArgs {
+-    /// The pool to reclaim (0x-prefixed 32-byte `poolId`). Mutually exclusive
+-    /// with `--all`.
++    /// The pool to reclaim (0x-prefixed 32-byte `poolId`). Its status and
++    /// dispute deadline are checked on-chain before the keystore is unlocked;
++    /// a pool that is not reclaimable is refused with its cause. Mutually
++    /// exclusive with `--all`.
+     #[arg(long, value_name = "0xHASH")]
+     pub pool: Option<String>,
+ 
+diff --git a/crates/e2e/tests/cli_pool_reclaim_precheck.rs b/crates/e2e/tests/cli_pool_reclaim_precheck.rs
+new file mode 100644
+index 0000000..108c389
+--- /dev/null
++++ b/crates/e2e/tests/cli_pool_reclaim_precheck.rs
+@@ -0,0 +1,220 @@
++//! Live anvil-backed e2e for the `decdn pool reclaim --pool` pre-check (#2237).
++//!
++//! `reclaim --pool` reads the pool and the chain's head time before it unlocks
++//! the keystore, and refuses a pool that `reclaim` would revert on with its own
++//! cause. The journey runs every refusal with a *wrong* keystore password: a
++//! refusal that names its cause, not a keystore error, proves the check ran
++//! before the unlock.
++//!
++//! 1. an id that was never opened → "does not exist";
++//! 2. open a real pool → still Open, "run `decdn pool close`";
++//! 3. close it → in its dispute window, with the deadline;
++//! 4. advance chain time (not the wall clock) past the window → the reclaim
++//!    lands, which proves the check compares against chain time;
++//! 5. reclaim again → already Closed.
++//!
++//! No node is involved: these are chain reads and one `reclaim` transaction.
++//!
++//! Gated behind the `anvil-e2e` feature (off by default). Requires `anvil` +
++//! `forge` on `PATH`:
++//!
++//! ```bash
++//! cargo build -p decdn-cli
++//! cargo nextest run -p decdn-e2e --features anvil-e2e -E 'binary(cli_pool_reclaim_precheck)'
++//! ```
++
++#![cfg(feature = "anvil-e2e")]
++// Test scaffolding legitimately uses unwrap/expect/panic; the workspace
++// anti-panic policy targets runtime code.
++#![allow(
++    clippy::unwrap_used,
++    clippy::expect_used,
++    clippy::panic,
++    clippy::indexing_slicing,
++    clippy::duration_suboptimal_units
++)]
++
++use std::path::Path;
++use std::time::Duration;
++
++use alloy::primitives::U256;
++use anyhow::Context;
++use decdn_e2e::chain::ChainFixture;
++use decdn_e2e::cli::{decdn_command, ensure_decdn_cli_built};
++use decdn_incentive::eth_identity;
++
++const DEPOSIT_MICRO_USDC: u64 = 10_000_000; // 10 USDC (ADR 003 recommended minimum)
++const KEYSTORE_PASSWORD: &str = "pool-reclaim-precheck-e2e-password";
++/// A password that cannot decrypt the keystore: any step that reaches the
++/// unlock with it fails on the keystore, not on the pre-check.
++const WRONG_PASSWORD: &str = "not-the-keystore-password";
++/// Past `PAYMENT_DISPUTE_WINDOW` (48 h in `BaseProtocolDeploy.s.sol`). A longer
++/// governed window makes step 4 fail loudly, never pass vacuously.
++const PAST_DISPUTE_WINDOW_SECS: u64 = 49 * 3_600;
++/// Standard journey tier (see [`decdn_e2e::timeout`] for the tier rule).
++const OVERALL_TIMEOUT: Duration = decdn_e2e::timeout::STANDARD;
++
++#[tokio::test(flavor = "multi_thread")]
++async fn pool_reclaim_refuses_with_its_cause_before_the_keystore_unlock() -> anyhow::Result<()> {
++    tokio::time::timeout(OVERALL_TIMEOUT, Box::pin(run()))
++        .await
++        .context("pool reclaim pre-check e2e exceeded the overall timeout")??;
++    Ok(())
++}
++
++async fn run() -> anyhow::Result<()> {
++    let _ = tracing_subscriber::fmt()
++        .with_writer(std::io::stderr)
++        .try_init();
++
++    // Fail fast (before anvil starts) if `cargo build -p decdn-cli` hasn't run.
++    ensure_decdn_cli_built()?;
++    let chain = ChainFixture::launch().await?;
++
++    // Funded buyer with an on-disk keystore under a `0o700` client data dir (the
++    // `RedbBuyerPoolStore` the CLI opens enforces the mode; `tempdir` is `0o755`).
++    let client_dir = tempfile::tempdir().context("client tempdir")?;
++    #[cfg(unix)]
++    std::fs::set_permissions(
++        client_dir.path(),
++        std::os::unix::fs::PermissionsExt::from_mode(0o700),
++    )
++    .context("chmod client dir 0o700")?;
++    eth_identity::generate_and_persist(client_dir.path(), KEYSTORE_PASSWORD, false)
++        .context("generate buyer keystore")?;
++    let keystore = eth_identity::keystore_path(client_dir.path());
++    let buyer = eth_identity::load_signer(&keystore, KEYSTORE_PASSWORD).context("load buyer")?;
++    chain.fund_eth(buyer.address(), 100).await?;
++    chain
++        .mint_usdc(buyer.address(), U256::from(DEPOSIT_MICRO_USDC))
++        .await
++        .context("mint buyer USDC")?;
++
++    let home = client_dir.path();
++    let chain_argv = chain_argv(&chain, home, &keystore);
++
++    // ---- 1. A pool id that was never opened.
++    let missing = format!("0x{}", "22".repeat(32));
++    let err = reclaim_refused(home, &missing, &chain_argv)?;
++    anyhow::ensure!(
++        err.contains("does not exist on this PaymentPool contract"),
++        "a never-opened pool reads as a zero owner and must be named as missing: {err}"
++    );
++
++    // ---- 2. A real pool, still Open.
++    let deposit = DEPOSIT_MICRO_USDC.to_string();
++    let opened = run_pool(
++        home,
++        KEYSTORE_PASSWORD,
++        &["open", "--deposit-micro-usdc", &deposit],
++        &chain_argv,
++    )?;
++    let pool_id: String = serde_json::from_str::<serde_json::Value>(&opened)
++        .ok()
++        .and_then(|v| v["poolId"].as_str().map(str::to_owned))
++        .or_else(|| {
++            opened
++                .split_whitespace()
++                .find(|t| t.starts_with("0x") && t.len() == 66)
++                .map(str::to_owned)
++        })
++        .with_context(|| format!("no poolId in `pool open` output: {opened}"))?;
++    let err = reclaim_refused(home, &pool_id, &chain_argv)?;
++    anyhow::ensure!(
++        err.contains("still Open") && err.contains("decdn pool close --pool"),
++        "an Open pool must point at `pool close`: {err}"
++    );
++
++    // ---- 3. Closed, inside its dispute window.
++    run_pool(
++        home,
++        KEYSTORE_PASSWORD,
++        &["close", "--pool", &pool_id],
++        &chain_argv,
++    )?;
++    let err = reclaim_refused(home, &pool_id, &chain_argv)?;
++    anyhow::ensure!(
++        err.contains("still in its dispute window; reclaimable after Unix"),
++        "an in-window pool must name the window and its deadline: {err}"
++    );
++
++    // ---- 4. Past the window on chain time only. The wall clock has not moved,
++    // so this lands only if the check reads the chain's head time.
++    chain.advance_time(PAST_DISPUTE_WINDOW_SECS).await?;
++    let reclaimed = run_pool(
++        home,
++        KEYSTORE_PASSWORD,
++        &["reclaim", "--pool", &pool_id],
++        &chain_argv,
++    )?;
++    anyhow::ensure!(
++        reclaimed.contains("reclaimed pool"),
++        "a pool past its window on chain time must reclaim: {reclaimed}"
++    );
++
++    // ---- 5. Already reclaimed.
++    let err = reclaim_refused(home, &pool_id, &chain_argv)?;
++    anyhow::ensure!(
++        err.contains("already Closed"),
++        "a reclaimed pool must say so: {err}"
++    );
++    Ok(())
++}
++
++/// Run `decdn pool reclaim --pool <id>` with [`WRONG_PASSWORD`], require it to
++/// fail before the keystore unlock, and return its stderr.
++fn reclaim_refused(home: &Path, pool_id: &str, chain_argv: &[String]) -> anyhow::Result<String> {
++    let out = decdn_command(home, WRONG_PASSWORD)?
++        .args(["pool", "reclaim", "--pool", pool_id])
++        .args(chain_argv)
++        .output()
++        .context("run decdn pool reclaim")?;
++    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
++    anyhow::ensure!(
++        !out.status.success(),
++        "`pool reclaim --pool {pool_id}` must be refused: {stderr}"
++    );
++    anyhow::ensure!(
++        !stderr.contains("keystore"),
++        "the refusal must come from the pre-check, before the keystore unlock: {stderr}"
++    );
++    Ok(stderr)
++}
++
++/// Run `decdn pool <sub...> <chain flags>` and return stdout, failing loudly.
++fn run_pool(
++    home: &Path,
++    password: &str,
++    sub: &[&str],
++    chain_argv: &[String],
++) -> anyhow::Result<String> {
++    let out = decdn_command(home, password)?
++        .arg("pool")
++        .args(sub)
++        .args(chain_argv)
++        .output()
++        .context("run decdn pool")?;
++    anyhow::ensure!(
++        out.status.success(),
++        "`decdn pool {}` failed: {}",
++        sub.join(" "),
++        String::from_utf8_lossy(&out.stderr)
++    );
++    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
++}
++
++/// The chain + store coordinates every `pool` subcommand here shares.
++fn chain_argv(chain: &ChainFixture, data_dir: &Path, keystore: &Path) -> Vec<String> {
++    vec![
++        "--rpc-url".into(),
++        chain.rpc_url(),
++        "--payment-pool-address".into(),
++        format!("{}", chain.addrs().payment_pool),
++        "--chain-id".into(),
++        chain.chain_id().to_string(),
++        "--data-dir".into(),
++        data_dir.display().to_string(),
++        "--keystore".into(),
++        keystore.display().to_string(),
++    ]
++}
