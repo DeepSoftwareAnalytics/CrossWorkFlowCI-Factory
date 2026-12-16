@@ -75,7 +75,7 @@ def is_miner_scannable_fast_repo(full_name: str, md: dict) -> bool:
     if stars < 50 or sz < 100 or sz > 350000:
         return False
     lang_raw = str(md.get("language") or "").strip()
-    if lang_raw == "Rust" and sz > 110000:
+    if lang_raw == "Rust" and sz > 220000:
         return False
     if lang_raw == "" and sz > 220000:
         return False
@@ -377,6 +377,22 @@ def _ge50_199_deep_orthogonal_queries(pushed_cutoff: str) -> list[tuple[str, str
     for pg in (1, 2, 3, 4):
         for st in ("50..64", "65..84", "85..114", "115..154", "155..199", "200..349", "350..699", "700..1999", "2000..350000"):
             queries.append((f'language:"Rust" stars:{st} size:32001..110000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "desc", pg))
+
+    # Wave I (FINE 2-STAR >=50* POLYGLOT FAST SLICES FIRST, FOLLOWED BY FINE 2-STAR 32..220MB BACKFALL RUST SLICES):
+    for lo in range(50, 200, 2):
+        hi = min(199, lo + 1)
+        for pg in (1, 2):
+            queries.append((f"stars:{lo}..{hi} size:100..220000 {poly_excl} fork:false archived:false is:public pushed:>={pushed_cutoff}", "updated", "desc", pg))
+    for lo in range(200, 1000, 20):
+        hi = lo + 19
+        for pg in (1, 2):
+            queries.append((f"stars:{lo}..{hi} size:100..220000 {poly_excl} fork:false archived:false is:public pushed:>={pushed_cutoff}", "updated", "desc", pg))
+    for lo in range(50, 200, 2):
+        hi = min(199, lo + 1)
+        queries.append((f'language:"Rust" stars:{lo}..{hi} size:32001..220000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "desc", 1))
+    for pg in (1, 2, 3, 4):
+        for st in ("200..299", "300..449", "450..699", "700..1199", "1200..2499", "2500..350000"):
+            queries.append((f'language:"Rust" stars:{st} size:110001..220000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "desc", pg))
 
     # Wave E (BACKFALL LIGHT-RUST <=32MB, strictly ranked behind all fast languages in queue dispatcher so idle slots stay utilized):
     for s in range(50, 200):
