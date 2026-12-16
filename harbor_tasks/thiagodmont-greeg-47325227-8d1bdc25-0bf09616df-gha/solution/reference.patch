@@ -1,0 +1,148 @@
+diff --git a/crates/greeg-index/src/rel.rs b/crates/greeg-index/src/rel.rs
+index 939f583..b6f8f75 100644
+--- a/crates/greeg-index/src/rel.rs
++++ b/crates/greeg-index/src/rel.rs
+@@ -87,6 +87,21 @@ pub fn key(rel: &[u8]) -> Cow<'_, str> {
+     }
+ }
+ 
++/// The path a `key` stands for; any other text is taken as a path as it is.
++pub fn from_key(k: &str) -> Vec<u8> {
++    let decoded = k.strip_prefix('\0').and_then(|hex| {
++        (hex.len() % 2 == 0)
++            .then(|| {
++                (0..hex.len())
++                    .step_by(2)
++                    .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
++                    .collect::<Option<Vec<u8>>>()
++            })
++            .flatten()
++    });
++    decoded.unwrap_or_else(|| k.as_bytes().to_vec())
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -118,5 +133,8 @@ mod tests {
+         assert_eq!(key(b"a\nb"), "a\nb");
+         assert_eq!(key(b"x\xff"), "\u{0}78ff");
+         assert_ne!(key(b"x\xff"), key("x\u{fffd}".as_bytes()));
++        for p in [&b"d\xfe/x.rs"[..], b"a/b.rs", b""] {
++            assert_eq!(from_key(&key(p)), p);
++        }
+     }
+ }
+diff --git a/crates/greeg-lang/src/lib.rs b/crates/greeg-lang/src/lib.rs
+index 95ee9db..b85885d 100644
+--- a/crates/greeg-lang/src/lib.rs
++++ b/crates/greeg-lang/src/lib.rs
+@@ -72,10 +72,16 @@ impl Lang {
+         }
+     }
+     pub fn from_path(path: &Path) -> Lang {
+-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+-        let ext = match name.rsplit_once('.') {
+-            Some((_, e)) => e,
+-            None => return Lang::None,
++        // by the extension alone: the rest of a name need not be UTF-8
++        let name = path
++            .file_name()
++            .map(|n| n.as_encoded_bytes())
++            .unwrap_or_default();
++        let Some(dot) = name.iter().rposition(|&b| b == b'.') else {
++            return Lang::None;
++        };
++        let Ok(ext) = std::str::from_utf8(&name[dot + 1..]) else {
++            return Lang::None;
+         };
+         match ext {
+             "py" | "pyi" | "pyw" => Lang::Python,
+@@ -469,6 +475,17 @@ pub fn read_text(path: impl AsRef<std::path::Path>) -> std::io::Result<Vec<u8>>
+ mod flag_tests {
+     use super::*;
+ 
++    #[cfg(unix)]
++    #[test]
++    fn the_language_comes_from_the_extension_whatever_the_name_holds() {
++        use std::os::unix::ffi::OsStrExt;
++        let p = |b: &[u8]| Lang::from_path(Path::new(std::ffi::OsStr::from_bytes(b)));
++        assert_eq!(p(b"src/caf\xff.rs"), Lang::Rust);
++        assert_eq!(p(b"d\xfe/a\\b.py"), Lang::Python);
++        assert_eq!(p(b"x.r\xffs"), Lang::None);
++        assert_eq!(p(b"Makefile"), Lang::None);
++    }
++
+     /// Recorded tool output checked in for comparison is generated, not source.
+     #[test]
+     fn baselines_are_generated() {
+diff --git a/crates/greeg-query/src/lib.rs b/crates/greeg-query/src/lib.rs
+index e5d5c85..22cb491 100644
+--- a/crates/greeg-query/src/lib.rs
++++ b/crates/greeg-query/src/lib.rs
+@@ -766,27 +766,29 @@ impl Sink for CollectSink<'_> {
+     }
+ }
+ 
+-fn near_weight(rel: &str, near: &[String]) -> f32 {
++/// `near` holds paths as `--near` gives them or as a session keeps them
++/// (`greeg_index::rel::key`); both are compared as bytes.
++fn near_weight(rel: &[u8], near: &[String]) -> f32 {
++    use greeg_index::rel::{as_path, from_key, parent};
+     if near.is_empty() {
+         return 1.0;
+     }
+-    let dir = rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
++    let dir = parent(rel);
+     let mut best = 0.7f32;
+     for n in near {
+-        let n = n.trim_end_matches('/');
+-        let ndir = if Path::new(n).extension().is_some() {
+-            n.rsplit_once('/').map(|(d, _)| d).unwrap_or("")
++        let n = from_key(n);
++        let mut n = n.as_slice();
++        while let [rest @ .., b'/'] = n {
++            n = rest;
++        }
++        let ndir = if as_path(n).extension().is_some() {
++            parent(n)
+         } else {
+             n
+         };
+-        if rel.starts_with(n) || dir == ndir || (ndir.is_empty() && !rel.contains('/')) {
++        if rel.starts_with(n) || dir == ndir || (ndir.is_empty() && !rel.contains(&b'/')) {
+             return 1.0;
+         }
+-        let parent = |d: &str| {
+-            d.rsplit_once('/')
+-                .map(|(p, _)| p.to_string())
+-                .unwrap_or_default()
+-        };
+         if parent(dir) == parent(ndir) {
+             best = best.max(0.85);
+         }
+@@ -845,8 +847,7 @@ pub(crate) fn loc_weight(flags: FileFlags, rel: &str, all: bool) -> f32 {
+ /// File prior: location × near. (Recency from mtime is not used: every file
+ /// of a fresh clone is "today".)
+ pub(crate) fn file_prior(flags: FileFlags, rel: &[u8], o: &Options) -> f32 {
+-    use greeg_index::rel::{display, key};
+-    loc_weight(flags, &display(rel), o.all) * 0.8 * near_weight(&key(rel), &o.near)
++    loc_weight(flags, &greeg_index::rel::display(rel), o.all) * 0.8 * near_weight(rel, &o.near)
+ }
+ 
+ /// Last whitespace-delimited identifier at the end of `head`, if `head` ends with one.
+@@ -2322,6 +2323,14 @@ pub fn scan(o: &Options) -> Result<ScanResult> {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn a_session_focus_on_a_non_utf8_path_is_near_its_directory() {
++        let focus = vec![greeg_index::rel::key(b"d\xfe/x.rs").into_owned()];
++        assert_eq!(near_weight(b"d\xfe/y.rs", &focus), 1.0);
++        assert_eq!(near_weight(b"other/deep/z.rs", &focus), 0.7);
++        assert_eq!(near_weight(b"src/a.rs", &["src/b.rs".to_string()]), 1.0);
++    }
++
+     fn opts(pattern: &str) -> Options {
+         Options {
+             pattern: pattern.to_string(),
