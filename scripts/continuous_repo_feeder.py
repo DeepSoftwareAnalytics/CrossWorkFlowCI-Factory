@@ -31,7 +31,7 @@ from cwci import auditor, core, miner, packager
 STATE_205 = Path("/var/tmp/huangy956-cwci-state")
 FEEDER_STATE_P = STATE_205 / "repo_feeder_cursor.json"
 MIN_ZERO_COV = 6000
-MIN_GE80_ZERO_COV = 4000
+MIN_GE80_ZERO_COV = 0
 POLL_SEC = 8
 
 STAR_BUCKETS = [
