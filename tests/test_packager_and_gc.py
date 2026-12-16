@@ -158,6 +158,84 @@ class HarborEvaluationTest(unittest.TestCase):
             (fake_proc / "9999" / "cmdline").write_bytes(b"/usr/local/bin/harbor\0task\0-p\0/home/other/glm-base-2f766fab436559ca\0")
             self.assertIn("glm-base-2f766fab436559ca", cwci_gc.live_proc_harbor_prefixes(fake_proc))
 
+            # Residual boundary 1 & 2 & 3: Even if another user runs the SAME task slug (`our-repo-gha`) via
+            # custom Python SDK (not `harbor` CLI), or runs a `_hardcigha` / inherited `cwci.gha=1` container
+            # mounted under `/home/colleague`, neither `cleanup_orphaned_containers` nor `gc.reap_containers` touches it!
+            ps_out_same = "\n".join([
+                "cid_colleague_sametask\tour-repo-gha__colleague1__env-main-1\tUp 40 minutes",
+                "cid_colleague_hardcigha\t99aa_hardcigha1234_bb\tUp 90 minutes",
+                "cid_ours_hardcigha\t1122_hardcigha5678_cc\tUp 90 minutes",
+            ])
+            def fake_run_same(cmd, **kwargs):
+                if cmd[:2] == ["docker", "ps"]:
+                    return CompletedProcess(cmd, 0, ps_out_same, "")
+                if cmd[:2] == ["docker", "inspect"]:
+                    cid = cmd[-1]
+                    fmt = cmd[3] if len(cmd) > 3 else ""
+                    if "Mounts" in fmt:
+                        if cid == "cid_colleague_sametask":
+                            return CompletedProcess(
+                                cmd, 0,
+                                '[{"Source":"/home/colleague/eval/our-repo-gha"}]\t{"com.docker.compose.project":"colleague"}\t{"bridge":{}}\n',
+                                "",
+                            )
+                        if cid == "cid_colleague_hardcigha":
+                            return CompletedProcess(
+                                cmd, 0,
+                                '[{"Source":"/home/colleague/act_work"}]\t{"cwci.gha":"1"}\t{"bridge":{}}\n',
+                                "",
+                            )
+                        return CompletedProcess(
+                            cmd, 0,
+                            '[]\t{"cwci.gha":"1"}\t{"github_network_abcdef":{}}\n',
+                            "",
+                        )
+                    return CompletedProcess(cmd, 0, "2020-01-01T00:00:00Z\n", "")
+                return CompletedProcess(cmd, 0, "", "")
+            with patch.object(queue, "STORE", fake_store), patch.object(queue.subprocess, "run", side_effect=fake_run_same):
+                reaped_same = queue.cleanup_orphaned_containers({(jobs, "nop")}, grace_sec=180)
+            self.assertEqual(reaped_same, ["cid_ours_hardcigha"])
+
+            gc_docs = [
+                {
+                    "Id": "aaaa111122223333",
+                    "Name": "/our-repo-gha__colleague1__env-main-1",
+                    "Created": "2020-01-01T00:00:00Z",
+                    "State": {"Status": "running"},
+                    "Config": {"Image": "hardci-gha:abcd", "Labels": {"cwci.gha": "1", "com.docker.compose.project": "p1", "com.docker.compose.project.working_dir": "/home/colleague/eval"}},
+                    "Mounts": [{"Source": "/home/colleague/eval/logs", "Destination": "/logs"}],
+                    "NetworkSettings": {"Networks": {"p1_default": {}}},
+                },
+                {
+                    "Id": "bbbb111122223333",
+                    "Name": "/colleague_custom_agent_run",
+                    "Created": "2020-01-01T00:00:00Z",
+                    "State": {"Status": "running"},
+                    "Config": {"Image": "hardci-gha:abcd", "Labels": {"cwci.gha": "1"}},
+                    "Mounts": [],
+                    "NetworkSettings": {"Networks": {"bridge": {}}},
+                },
+                {
+                    "Id": "cccc111122223333",
+                    "Name": "/our_leaked_dood_job",
+                    "Created": "2020-01-01T00:00:00Z",
+                    "State": {"Status": "running"},
+                    "Config": {"Image": "hardci-gha:abcd", "Labels": {"cwci.gha": "1"}},
+                    "Mounts": [],
+                    "NetworkSettings": {"Networks": {"github_network_123456": {}}},
+                },
+            ]
+            import json
+            def fake_gc_run(cmd, **kwargs):
+                if cmd[:2] == ["docker", "ps"]:
+                    return CompletedProcess(cmd, 0, "aaaa11112222\nbbbb11112222\ncccc11112222\n", "")
+                if cmd[:2] == ["docker", "inspect"]:
+                    return CompletedProcess(cmd, 0, json.dumps(gc_docs), "")
+                return CompletedProcess(cmd, 0, "", "")
+            with patch.object(cwci_gc.subprocess, "run", side_effect=fake_gc_run), patch.object(cwci_gc, "_dedicated_dind", return_value=False):
+                gc_reaped, _ = cwci_gc.reap_containers(fake_store.parent, dry_run=True)
+            self.assertEqual(gc_reaped, ["our_leaked_dood_job"])
+
 
 # === [test_pr_backport_fixes.py] ===
 import unittest

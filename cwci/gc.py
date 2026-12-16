@@ -181,6 +181,20 @@ def reap_containers(
     to_reap: list[tuple[str, str]] = []
     live_mounts: set[str] = set()
 
+    import pwd
+    uname = pwd.getpwuid(os.getuid()).pw_name
+    allowed_roots = tuple(
+        Path(p).resolve()
+        for p in (
+            str(state_dir),
+            os.environ.get("CWCI_GHA_WORK_HOST_DIR", "").strip(),
+            os.environ.get("CWCI_GHA_WORK_ROOT", "").strip(),
+            f"/var/tmp/{uname}-cwci-gha-work",
+            f"/dev/shm/{uname}-cwci-gha-work",
+        )
+        if p and p.startswith("/") and p not in ("/", "/tmp", "/var/tmp", "/dev/shm")
+    )
+
     for doc in docs:
         cid = doc.get("Id", "")[:12]
         name = (doc.get("Name") or "").lstrip("/")
@@ -201,7 +215,6 @@ def reap_containers(
         # cause live Runner.Client evaluation containers to be misclassified as
         # orphaned recording containers and SIGKILLed at 120s!
         is_gha_record = lname.startswith("cwci-rec-")
-        is_gha_child = str(labels.get("cwci.gha") or "") == "1" and not is_gha_record
         is_probe = (
             lname.startswith("hardci-probe-")
             or image.startswith("hardci-probe-cache:")
@@ -218,15 +231,50 @@ def reap_containers(
         )
 
         compose_paths = [
-            str(labels.get(k) or "")
+            tok.strip()
             for k in ("com.docker.compose.project.working_dir", "com.docker.compose.project.config_files", "cwci.fast_eval_jobs")
             if labels.get(k)
+            for tok in str(labels.get(k) or "").split(",")
+            if tok.strip()
         ]
         all_host_paths = [*mount_srcs, *compose_paths]
-        owned_trial = any(lname.startswith(task.lower() + "__") for task in task_names)
-        owned_mount = any(Path(src).is_relative_to(state_dir) for src in all_host_paths if src.startswith("/"))
+        external_bind_paths = [
+            s for s in all_host_paths
+            if s.startswith("/") and s not in ("/var/run/docker.sock", "/run/docker.sock") and not s.startswith("/var/lib/docker/")
+        ]
+        owned_mount = any(
+            any(Path(src).resolve().is_relative_to(rt) for rt in allowed_roots)
+            for src in external_bind_paths
+        )
         owned_probe = lname.startswith("hardci-probe-") or any("/probe-tmp/hardci-probe-" in src for src in mount_srcs)
-        owned = is_gha_record or is_gha_child or owned_probe or owned_mount or owned_trial
+        has_foreign_host_path = bool(external_bind_paths) and not owned_mount and not owned_probe
+        has_foreign_compose = bool(labels.get("com.docker.compose.project")) and not owned_mount
+        net_names = set(((doc.get("NetworkSettings") or {}).get("Networks") or {}).keys())
+        is_our_dood_net = any(
+            n.startswith(("github_network_", "cwci_airgap_")) or n.endswith("-v-airgap")
+            for n in net_names
+        )
+        # Never treat another user's container spawned from our `hardci-gha:*` image (which inherits
+        # `cwci.gha=1` via `docker commit`) as our child unless it has no foreign paths/compose labels
+        # and is attached to our DooD airgap network or mounts our CWCI roots.
+        is_gha_child = (
+            str(labels.get("cwci.gha") or "") == "1"
+            and not is_gha_record
+            and not is_harbor
+            and not has_foreign_host_path
+            and not has_foreign_compose
+            and (owned_mount or is_our_dood_net or not net_names)
+        )
+        owned_trial = (
+            not external_bind_paths
+            and not has_foreign_compose
+            and any(lname.startswith(task.lower() + "__") for task in task_names)
+        )
+        owned = (
+            not has_foreign_host_path
+            and not has_foreign_compose
+            and (is_gha_record or is_gha_child or owned_probe or owned_mount or owned_trial)
+        )
         if os.environ.get("CWCI_GC_STOPPED_ONLY") == "1" and status not in ("exited", "dead"):
             live_mounts.update(mount_srcs)
             continue

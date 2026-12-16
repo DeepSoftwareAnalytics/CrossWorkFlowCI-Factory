@@ -3237,41 +3237,81 @@ def _extract_harbor_cli_prefixes(argv: list[str]) -> set[str]:
     return {p for p in out if p}
 
 
+def _allowed_cwci_host_roots(state_root: str) -> tuple[str, ...]:
+    import pwd
+    uname = pwd.getpwuid(os.getuid()).pw_name
+    candidates = (
+        state_root,
+        os.environ.get("CWCI_GHA_WORK_HOST_DIR", "").strip(),
+        os.environ.get("CWCI_GHA_WORK_ROOT", "").strip(),
+        f"/var/tmp/{uname}-cwci-gha-work",
+        f"/dev/shm/{uname}-cwci-gha-work",
+    )
+    roots: list[str] = []
+    for c in candidates:
+        if c and c.startswith("/") and c not in ("/", "/tmp", "/var/tmp", "/dev/shm"):
+            rc = c.rstrip("/")
+            if rc and rc not in roots:
+                roots.append(rc)
+    return tuple(roots)
+
+
+def _is_ignored_system_mount(src: str) -> bool:
+    return src in ("/var/run/docker.sock", "/run/docker.sock") or src.startswith("/var/lib/docker/")
+
+
 def _is_foreign_harbor_container(cid: str, lname: str, owned_tasks: set[str], state_root: str) -> bool:
-    """Return True if a `*__env-*` Harbor container belongs to another user/workspace outside `state_root`."""
+    """Return True if a container belongs to another user/workspace outside our CWCI roots."""
     task_slug = lname.split("__", 1)[0]
-    if owned_tasks and task_slug in owned_tasks:
-        return False
     insp = subprocess.run(
-        ["docker", "inspect", "--format", "{{json .Mounts}}\t{{json .Config.Labels}}", cid],
+        ["docker", "inspect", "--format", "{{json .Mounts}}\t{{json .Config.Labels}}\t{{json .NetworkSettings.Networks}}", cid],
         capture_output=True,
         text=True,
     )
     if insp.returncode != 0 or "\t" not in insp.stdout:
         # Fallback when `docker inspect` is mocked in unit tests without JSON output:
         # if live `campaign/tasks` exists on disk and doesn't contain `task_slug`, treat as foreign.
+        if "_hardcigha" in lname:
+            return False
         return bool(owned_tasks and task_slug not in owned_tasks)
-    raw_mounts, _, raw_labels = insp.stdout.strip().partition("\t")
+    parts_tab = insp.stdout.strip().split("\t")
+    raw_mounts = parts_tab[0]
+    raw_labels = parts_tab[1] if len(parts_tab) > 1 else "{}"
+    raw_nets = parts_tab[2] if len(parts_tab) > 2 else "{}"
     try:
         mounts = json.loads(raw_mounts) or []
         labels = json.loads(raw_labels) or {}
+        nets = json.loads(raw_nets) or {}
     except Exception:
         return bool(owned_tasks and task_slug not in owned_tasks)
     host_paths: list[str] = []
     for m in mounts:
         if isinstance(m, dict) and m.get("Source"):
-            host_paths.append(str(m["Source"]))
+            src = str(m["Source"])
+            if src.startswith("/") and not _is_ignored_system_mount(src):
+                host_paths.append(src)
     for lk in (
         "com.docker.compose.project.working_dir",
         "com.docker.compose.project.config_files",
         "cwci.fast_eval_jobs",
     ):
         if labels.get(lk):
-            host_paths.append(str(labels[lk]))
-    if any(state_root in hp for hp in host_paths):
+            for tok in str(labels[lk]).split(","):
+                tok = tok.strip()
+                if tok.startswith("/") and not _is_ignored_system_mount(tok):
+                    host_paths.append(tok)
+    allowed_roots = _allowed_cwci_host_roots(state_root)
+    if any(any(hp == rt or hp.startswith(rt + "/") for rt in allowed_roots) for hp in host_paths):
         return False
-    # Strict positive-ownership whitelist on real Docker: if neither Mounts/Labels point into our
-    # `state_root` nor `owned_tasks` contains `task_slug`, treat the container as foreign and NEVER touch it.
+    # If host bind-mounts / compose paths exist and NONE belong to our roots, unconditionally treat as
+    # foreign even if `task_slug` matches one of our benchmark tasks or `_hardcigha` is in the name!
+    if host_paths:
+        return True
+    if "_hardcigha" in lname and isinstance(nets, dict) and nets:
+        if any(n.startswith(("github_network_", "cwci_airgap_")) or n.endswith("-v-airgap") for n in nets):
+            return False
+        return True
+    # Strict positive-ownership whitelist on real Docker: with no owned mounts/networks, treat as foreign.
     return True
 
 
@@ -3311,6 +3351,8 @@ def cleanup_orphaned_containers(active_keys, grace_sec=180):
         cid, name, status = parts
         lname = name.lower()
         if "_hardcigha" in lname:
+            if _is_foreign_harbor_container(cid, lname, owned_tasks, state_root):
+                continue
             is_stopped = status.lower().startswith(("exited", "dead", "created"))
             if is_stopped or _container_age_seconds(cid) >= max(grace_sec, 2760):
                 orphans.append((cid, name))
