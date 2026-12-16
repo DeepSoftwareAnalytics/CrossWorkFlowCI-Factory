@@ -1,0 +1,380 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 8be9d9e..bb21696 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -26,6 +26,11 @@ they are added to, never rewritten.
+ 
+ ### Fixed
+ 
++- Liked Songs now plays as Spotify's own Liked Songs, all of it, so your
++  phone and Spotify's other apps show "Liked Songs" instead of an unnamed
++  list. myx used to send the loaded tracks one by one, which on a remote
++  device meant only the first 500. Sorted by title or artist in myx, Liked
++  Songs still plays in the order shown.
+ - Spotify saw a new device every time myx started or reconnected. librespot
+   makes up a device id per session unless it's given one, so each launch was a
+   stranger that happened to share the name. myx now makes one id per install,
+diff --git a/src/api/player.rs b/src/api/player.rs
+index ab938e3..6fd5916 100644
+--- a/src/api/player.rs
++++ b/src/api/player.rs
+@@ -93,7 +93,7 @@ fn start_body(load: &Load) -> serde_json::Value {
+             position_ms,
+         } => {
+             let mut body = serde_json::json!({ "context_uri": uri, "position_ms": position_ms });
+-            // Spotify takes an offset only into an album or a playlist.
++            // Spotify takes an offset only into an album, a playlist or Liked Songs.
+             if let Some(track) = track.as_ref().filter(|_| takes_offset(uri)) {
+                 body["offset"] = serde_json::json!({ "uri": track });
+             }
+@@ -115,7 +115,9 @@ fn start_body(load: &Load) -> serde_json::Value {
+ }
+ 
+ fn takes_offset(context_uri: &str) -> bool {
+-    context_uri.starts_with("spotify:album:") || context_uri.contains(":playlist:")
++    context_uri.starts_with("spotify:album:")
++        || context_uri.contains(":playlist:")
++        || context_uri.ends_with(":collection")
+ }
+ 
+ /// At most `cap` of `uris`, always with `start` among them when it's in the
+diff --git a/src/app/devices.rs b/src/app/devices.rs
+index 752032f..393eef3 100644
+--- a/src/app/devices.rs
++++ b/src/app/devices.rs
+@@ -85,11 +85,14 @@ pub(crate) fn device_label(name: &str) -> &str {
+ /// the track on screen, so `resume_source` never plays one context's track out
+ /// of another.
+ pub(crate) fn remote_source(context_uri: &str) -> PlaySource {
++    let user = context_uri.starts_with("spotify:user:");
++    if user && context_uri.ends_with(":collection") {
++        return PlaySource::Liked;
++    }
+     let loadable = ["spotify:playlist:", "spotify:album:", "spotify:artist:"]
+         .iter()
+         .any(|kind| context_uri.starts_with(kind))
+-        || (context_uri.starts_with("spotify:user:")
+-            && (context_uri.ends_with(":collection") || context_uri.contains(":playlist:")));
++        || (user && context_uri.contains(":playlist:"));
+     if loadable {
+         PlaySource::Context(context_uri.to_string())
+     } else {
+@@ -224,6 +227,9 @@ fn follow_remote(app: &mut App, p: Playback, meta_tx: &flume::Sender<TrackMeta>)
+                 cover: None,
+             });
+         }
++    }
++    // Another device, or another track, can each mean another context.
++    if changed_device || new_track {
+         follow_context(app, &p);
+     }
+     if let Some(n) = app.playback.now.as_mut() {
+@@ -246,8 +252,8 @@ fn follow_remote(app: &mut App, p: Playback, meta_tx: &flume::Sender<TrackMeta>)
+ }
+ 
+ /// Keep the source in step with the remote's context. A track list started
+-/// from here (Liked Songs, a section's tracks) has none on Spotify's side and
+-/// keeps the one myx gave it.
++/// from here (a section's tracks, Liked Songs sorted here) has none on
++/// Spotify's side and keeps the one myx gave it.
+ fn follow_context(app: &mut App, p: &Playback) {
+     if p.context_uri.is_empty() {
+         return;
+@@ -255,9 +261,12 @@ fn follow_context(app: &mut App, p: &Playback) {
+     let source = remote_source(&p.context_uri);
+     let same = match (&source, &app.transport.source) {
+         (PlaySource::Context(a), PlaySource::Context(b)) => a == b,
++        (PlaySource::Liked, PlaySource::Liked) => true,
+         _ => false,
+     };
+-    if !p.context_name.is_empty() {
++    if matches!(source, PlaySource::Liked) {
++        app.transport.source_name = "Liked Songs".to_string();
++    } else if !p.context_name.is_empty() {
+         app.transport.source_name = p.context_name.clone();
+     } else if !same {
+         app.transport.source_name.clear();
+@@ -319,7 +328,6 @@ mod tests {
+             "spotify:playlist:1",
+             "spotify:album:1",
+             "spotify:artist:1",
+-            "spotify:user:me:collection",
+             "spotify:user:me:playlist:1",
+         ] {
+             assert!(
+@@ -327,6 +335,11 @@ mod tests {
+                 "{uri}"
+             );
+         }
++        // Liked Songs is Liked Songs, as if it had been started here.
++        assert!(matches!(
++            remote_source("spotify:user:me:collection"),
++            PlaySource::Liked
++        ));
+         // A station, a bare track list, nothing: just the track.
+         for uri in ["spotify:station:track:1", "", "spotify:track:1"] {
+             assert!(matches!(remote_source(uri), PlaySource::None), "{uri}");
+diff --git a/src/app/mod.rs b/src/app/mod.rs
+index 368a9a3..a715e85 100644
+--- a/src/app/mod.rs
++++ b/src/app/mod.rs
+@@ -190,6 +190,30 @@ impl App {
+         self.play_load(load, shuffle);
+     }
+ 
++    /// Liked Songs to play, from `start` at `position_ms`. In Spotify's order
++    /// it's Spotify's Liked Songs itself, loaded here or not, which every
++    /// device shows as Liked Songs; sorted another way here, it's the tracks
++    /// in that order. `None` with neither to play.
++    pub(crate) fn liked_load(&self, start: Option<String>, position_ms: u32) -> Option<Load> {
++        let tracks = || self.browse.library.liked.iter().filter(|i| i.is_track());
++        let in_spotify_order = tracks()
++            .zip(tracks().skip(1))
++            .all(|(a, b)| a.order <= b.order);
++        if let Some(uri) = self.svc.liked_uri.as_ref().filter(|_| in_spotify_order) {
++            return Some(Load::Context {
++                uri: uri.clone(),
++                track: start,
++                position_ms,
++            });
++        }
++        let uris: Vec<String> = tracks().map(|i| i.uri.clone()).collect();
++        (!uris.is_empty()).then_some(Load::Tracks {
++            uris,
++            start,
++            position_ms,
++        })
++    }
++
+     /// Play whatever's selected (in the current section, or in search results).
+     /// Act on the selected item. Returns what the caller should do next.
+     pub(crate) fn activate(&mut self) -> Activated {
+@@ -202,24 +226,11 @@ impl App {
+         if item.is_play() {
+             // Special synthetic rows: play the Liked list (optionally shuffled).
+             if item.uri == "myx:action:liked-play" {
+-                let uris: Vec<String> = self
+-                    .browse
+-                    .library
+-                    .liked
+-                    .iter()
+-                    .filter(|i| i.is_track())
+-                    .map(|i| i.uri.clone())
+-                    .collect();
+-                if !uris.is_empty() {
++                if let Some(load) = self.liked_load(None, 0) {
+                     self.transport.source = PlaySource::Liked;
+                     self.transport.source_name = "Liked Songs".to_string();
+                     self.status = "starting Liked Songs…".to_string();
+                     // Honour the current shuffle toggle instead of a dedicated row.
+-                    let load = Load::Tracks {
+-                        uris,
+-                        start: None,
+-                        position_ms: 0,
+-                    };
+                     self.play_load(load, self.transport.shuffle);
+                 }
+                 return Activated::None;
+@@ -276,24 +287,27 @@ impl App {
+                 return Activated::None;
+             }
+             // Section track list.
+-            let uris = self
+-                .cur_items()
+-                .iter()
+-                .filter(|i| i.is_track())
+-                .map(|i| i.uri.clone())
+-                .collect();
+             self.status = format!("starting {}…", item.name);
+-            if self.browse.section == Section::Liked {
++            let liked = (self.browse.section == Section::Liked)
++                .then(|| self.liked_load(Some(item.uri.clone()), 0))
++                .flatten();
++            let load = if let Some(load) = liked {
+                 self.transport.source = PlaySource::Liked;
+                 self.transport.source_name = "Liked Songs".to_string();
++                load
+             } else {
+                 self.transport.source = PlaySource::None;
+                 self.transport.source_name = self.browse.section.label().to_string();
+-            }
+-            let load = Load::Tracks {
+-                uris,
+-                start: Some(item.uri.clone()),
+-                position_ms: 0,
++                Load::Tracks {
++                    uris: self
++                        .cur_items()
++                        .iter()
++                        .filter(|i| i.is_track())
++                        .map(|i| i.uri.clone())
++                        .collect(),
++                    start: Some(item.uri.clone()),
++                    position_ms: 0,
++                }
+             };
+             self.play_load(load, self.transport.shuffle);
+             return Activated::None;
+diff --git a/src/app/state.rs b/src/app/state.rs
+index aee14bc..7e402c6 100644
+--- a/src/app/state.rs
++++ b/src/app/state.rs
+@@ -12,6 +12,8 @@ pub(crate) struct Services {
+     /// The Web API player worker (`api::player`): commands for a remote
+     /// device, in order.
+     pub(crate) player: flume::Sender<PlayerRequest>,
++    /// `Engine::liked_uri`, read once at startup.
++    pub(crate) liked_uri: Option<String>,
+     /// The terminal's cell size in pixels *now*. Starts as the picker's
+     /// startup measurement and is measured again after resizes, because a
+     /// font change mid-session changes it and the picker's copy can't be.
+diff --git a/src/engine/mod.rs b/src/engine/mod.rs
+index 1c5ca55..cdff6be 100644
+--- a/src/engine/mod.rs
++++ b/src/engine/mod.rs
+@@ -421,6 +421,12 @@ impl Engine {
+             .map(|link| link.session.device_id().to_string())
+             .unwrap_or_default()
+     }
++    /// Liked Songs as Spotify's own context, `spotify:user:<name>:collection`:
++    /// the whole library however much of it is loaded, played as Liked Songs.
++    pub fn liked_uri(&self) -> Option<String> {
++        let name = self.link().ok()?.session.username();
++        (!name.is_empty()).then(|| format!("spotify:user:{name}:collection"))
++    }
+     /// The name other devices list this myx under.
+     pub fn device_name(&self) -> String {
+         device::device_name()
+diff --git a/src/main.rs b/src/main.rs
+index e6a7cab..083fbc3 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -435,8 +435,10 @@ async fn boot(
+     // `run_ui` starts.
+     let (player_tx, player_rx) = flume::unbounded::<PlayerRequest>();
+     let devices = DevicesState::new(engine.device_id(), engine.device_name());
++    let liked_uri = engine.liked_uri();
+     let app = App {
+         svc: Services {
++            liked_uri,
+             engine,
+             cell: picker.font_size(),
+             picker,
+@@ -995,6 +997,13 @@ fn resume_source(app: &mut App, radio_tx: &flume::Sender<Result<Radio, String>>)
+         .map(|n| n.position_ms)
+         .unwrap_or(0);
+ 
++    if matches!(app.transport.source, PlaySource::Liked) {
++        if let Some(load) = app.liked_load(track.clone(), pos) {
++            let shuffle = app.transport.shuffle;
++            app.play_load(load, shuffle);
++            return;
++        }
++    }
+     match app.transport.source.clone() {
+         PlaySource::Context(ctx) => {
+             if let Err(e) = app
+@@ -1026,22 +1035,6 @@ fn resume_source(app: &mut App, radio_tx: &flume::Sender<Result<Radio, String>>)
+                 }));
+             });
+         }
+-        PlaySource::Liked if !app.browse.library.liked.is_empty() => {
+-            let uris: Vec<String> = app
+-                .browse
+-                .library
+-                .liked
+-                .iter()
+-                .map(|i| i.uri.clone())
+-                .collect();
+-            if let Err(e) = app
+-                .svc
+-                .engine
+-                .play_tracks(uris, track, pos, app.transport.shuffle)
+-            {
+-                app.status = format!("couldn't play: {e:#}");
+-            }
+-        }
+         _ => {
+             // No known context — resume the last track followed by the saved
+             // queue so playback actually continues past the first song.
+diff --git a/src/main_tests/devices.rs b/src/main_tests/devices.rs
+index 162505a..b4c7c84 100644
+--- a/src/main_tests/devices.rs
++++ b/src/main_tests/devices.rs
+@@ -329,7 +329,7 @@ fn a_scrub_on_the_remote_is_one_seek_once_the_keys_stop() {
+ fn outside_remote_mode_nothing_goes_to_the_web_api() {
+     let mut app = playing_app();
+     let rx = watch_player(&mut app);
+-    for key in [' ', 'n', 'b', '+', '-', 's', 'R'] {
++    for key in [' ', 'n', 'b', '+', '-', '-', 's', 'R'] {
+         press(&mut app, KeyCode::Char(key));
+     }
+     assert!(rx.try_iter().next().is_none());
+@@ -375,6 +375,43 @@ fn picking_a_track_plays_it_on_the_remote_device() {
+     );
+ }
+ 
++#[test]
++fn liked_songs_plays_as_spotifys_own_liked_songs_unless_sorted_here() {
++    let mut app = remote_app();
++    let rx = watch_player(&mut app);
++    app.svc.liked_uri = Some("spotify:user:me:collection".into());
++    app.browse.section = Section::Liked;
++    app.browse.selected = 3;
++    press(&mut app, KeyCode::Enter);
++    assert_eq!(
++        sent(&rx),
++        vec![PlayerCommand::Start(Load::Context {
++            uri: "spotify:user:me:collection".into(),
++            track: Some("spotify:track:3".into()),
++            position_ms: 0,
++        })]
++    );
++    // Sorted by title here, it's the list as shown.
++    for (i, item) in app.browse.library.liked.iter_mut().enumerate() {
++        item.order = 100 - i as u32;
++    }
++    press(&mut app, KeyCode::Enter);
++    assert!(
++        matches!(&sent(&rx)[..], [PlayerCommand::Start(Load::Tracks { uris, .. })] if uris.len() == 40)
++    );
++}
++
++#[tokio::test]
++async fn liked_songs_on_the_phone_is_liked_songs_here() {
++    let mut app = remote_app();
++    let mut liked = phone("spotify:track:1", true);
++    liked.context_uri = "spotify:user:me:collection".into();
++    liked.context_name.clear();
++    apply(&mut app, push(Holder::Elsewhere(liked), 2));
++    assert!(matches!(app.transport.source, PlaySource::Liked));
++    assert_eq!(app.transport.source_name, "Liked Songs");
++}
++
+ #[test]
+ fn shuffle_playing_a_playlist_on_the_remote_shuffles_it_first() {
+     let mut app = remote_app();
+@@ -593,8 +630,10 @@ fn with_no_other_device_the_menu_says_where_they_went() {
+     app.open_devices();
+     assert!(menu_text(&app).contains("looking for your other devices"));
+     apply_device_list(&mut app, Ok(Vec::new()));
++    // The menu wraps it; the words are what matter.
+     let text = menu_text(&app);
+-    assert!(text.contains("open Spotify on your phone"), "{text}");
++    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
++    assert!(words.contains("open Spotify on your phone"), "{text}");
+     // A failed ask is on the status line and in the menu.
+     apply_device_list(&mut app, Err("HTTP 503".into()));
+     assert!(menu_text(&app).contains("couldn't list devices: HTTP 503"));
+diff --git a/src/main_tests/sizes.rs b/src/main_tests/sizes.rs
+index 3e1553c..9e2973d 100644
+--- a/src/main_tests/sizes.rs
++++ b/src/main_tests/sizes.rs
+@@ -20,6 +20,7 @@ pub(crate) fn test_app() -> App {
+             picker: Picker::halfblocks(),
+             webapi: Arc::new(Mutex::new(WebApi::offline())),
+             player: flume::unbounded().0,
++            liked_uri: None,
+         },
+         media_controls: None,
+         #[cfg(all(feature = "mxc", unix))]
