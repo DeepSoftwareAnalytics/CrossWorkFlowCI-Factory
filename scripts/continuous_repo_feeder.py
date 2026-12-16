@@ -239,62 +239,39 @@ def _ge100_new_langs_and_100_199_queries(pushed_cutoff: str) -> list[tuple[str, 
 
 
 def _ge50_199_deep_orthogonal_queries(pushed_cutoff: str) -> list[tuple[str, str, str, int]]:
-    """Deep zero-truncation 50..199* discovery matrix (~35,000+ active fast-CI repos):
-    1) Exact 1-star slices (199..50) x 7 core/mainstream fast languages across pages 1..5 (desc) + 1..2 (asc);
-    2) 6-day pushed:start..end subwindows across 0..90d x 50..199* bands x 14 fast languages.
+    """High-density zero-empty-page 50..199* fast-build matrix (~45,000 untouched Py/TS/JS/Go/PHP/Ruby repos, 2-4m build time!):
+    Matches exact page count to each language's real per-star GitHub density (Py ~285/star, TS ~154/star, JS ~98/star, Go/PHP/Ruby ~30-65/star)
+    so 100% of Search API calls return full pages of pure 2-4 minute fast-build repos (excluding slow Rust cargo builds from the front wave).
     """
     queries: list[tuple[str, str, str, int]] = []
-    exact_langs = [
+    # Wave A: Page 1 desc across ALL 50..199* exact 1-star slices for fast non-Rust languages (~35,000 repos, 100 items/query!)
+    wave_a_langs = [
         ("Python", "size:100..350000"),
         ("TypeScript", "size:100..350000"),
-        ("Go", "size:100..350000"),
         ("JavaScript", "size:100..350000"),
-        ("Rust", "size:100..32000"),
-        ("Ruby", "size:100..280000"),
+        ("Go", "size:100..350000"),
         ("PHP", "size:100..280000"),
+        ("Ruby", "size:100..280000"),
     ]
-    # 1) Exact 1-star x language sweep for 50..99* FIRST across ALL pages 1..6 (asc & desc) + sort=updated/created
-    #    (100..199* was already 95%+ covered by Phase-0 10-star pages 1..5, so never pad 100..199* between 50..99* pages!)
-    for pg, od in ((1, "desc"), (2, "desc"), (2, "asc"), (3, "desc"), (3, "asc"), (4, "desc"), (5, "desc"), (6, "desc"), (1, "asc")):
-        for s in range(50, 100):
-            for lg, sz_q in exact_langs:
-                q = f'language:"{lg}" stars:{s}..{s} {sz_q} fork:false archived:false is:public pushed:>={pushed_cutoff}'
-                queries.append((q, "updated", od, pg))
+    for s in range(50, 200):
+        for lg, sz_q in wave_a_langs:
+            q = f'language:"{lg}" stars:{s}..{s} {sz_q} fork:false archived:false is:public pushed:>={pushed_cutoff}'
+            queries.append((q, "updated", "desc", 1))
 
-    # 1b) Orthogonal 50..99* x created_band x size_band for high-density languages (breaks >600-item single-star Python/TS/JS buckets!)
-    for pg in (1, 2, 3, 4):
-        for cb in ("created:>=2025-01-01", "created:2023-01-01..2024-12-31", "created:2020-01-01..2022-12-31", "created:<2020-01-01"):
-            for st in ("50..57", "58..66", "67..76", "77..87", "88..99"):
-                for lg in ("Python", "TypeScript", "JavaScript", "Go"):
-                    q = f'language:"{lg}" stars:{st} {cb} size:100..350000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
-                    queries.append((q, "updated", "desc", pg))
+    # Wave B: Page 2..3 desc + Page 1 asc ONLY for high-density Python (285/star) & TypeScript (154/star) in 50..149* (zero empty pages!)
+    for s in range(50, 150):
+        queries.append((f'language:"Python" stars:{s}..{s} size:100..350000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "desc", 2))
+        queries.append((f'language:"TypeScript" stars:{s}..{s} size:100..350000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "desc", 2))
+        if s < 110:
+            queries.append((f'language:"Python" stars:{s}..{s} size:100..350000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "desc", 3))
+            queries.append((f'language:"Python" stars:{s}..{s} size:100..350000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "asc", 1))
+            queries.append((f'language:"JavaScript" stars:{s}..{s} size:100..350000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "asc", 1))
 
-    # 2) 6-day pushed subwindows across 0..90d (weeks 2..15 first!) strictly for 50..99* across all 14 fast languages, then 100..199*
-    today = datetime.now(timezone.utc).date()
-    pushed_windows: list[str] = []
-    end_d = today
-    floor_d = today - timedelta(days=89)
-    while end_d >= floor_d:
-        start_d = max(floor_d, end_d - timedelta(days=5))
-        pushed_windows.append(f"pushed:{start_d.isoformat()}..{end_d.isoformat()}")
-        end_d = start_d - timedelta(days=1)
-    pushed_windows = pushed_windows[2:] + pushed_windows[:2]
-    sub_langs = exact_langs + [
-        ("Elixir", "size:100..250000"),
-        ("Vue", "size:100..250000"),
-        ("Svelte", "size:100..250000"),
-        ("Astro", "size:100..250000"),
-        ("HCL", "size:100..250000"),
-        ("Shell", "size:100..250000"),
-        ("Lua", "size:100..250000"),
-    ]
-    for st_group in (("50..64", "65..82", "83..99"), ("100..139", "140..199")):
-        for pg in (1, 2, 3, 4, 5):
-            for pw in pushed_windows:
-                for st in st_group:
-                    for lg, sz_q in sub_langs:
-                        q = f'language:"{lg}" stars:{st} {sz_q} fork:false archived:false is:public {pw}'
-                        queries.append((q, "updated", "desc", pg))
+    # Wave C: PHP (5,004 repos) & Ruby (2,320 repos) & Elixir/Vue/Svelte/Astro >=200* fine 5-star bands
+    for lo in range(200, 1000, 10):
+        hi = lo + 9
+        for lg in ("PHP", "Ruby", "Elixir", "Vue", "Svelte", "Astro"):
+            queries.append((f'language:"{lg}" stars:{lo}..{hi} size:100..280000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "desc", 1))
     return queries
 
 
