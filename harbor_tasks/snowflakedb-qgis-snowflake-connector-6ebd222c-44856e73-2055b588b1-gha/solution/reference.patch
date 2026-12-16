@@ -1,0 +1,2782 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 8507033..93592c2 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -46,6 +46,9 @@ jobs:
+       - name: Run map-extent / Cortex / spatial-filter tests
+         run: python test/test_extent_mode_and_cortex.py -v
+ 
++      - name: Run geometry-filter / spatial-select tests
++        run: python test/test_geometry_filter.py -v
++
+       - name: Run plugin-improvement tests
+         run: python test/test_plugin_improvements.py -v
+ 
+diff --git a/README.md b/README.md
+index 083fa71..014ec97 100644
+--- a/README.md
++++ b/README.md
+@@ -50,7 +50,15 @@ When a non-H3 spatial table exceeds the row cap, the plugin offers four choices:
+ Already-open sampled (limited) layers also re-fetch the current map rectangle on pan/zoom instead of serving a sparse global sample. For dense AOIs, prefer live map-extent loading and add `ADD SEARCH OPTIMIZATION ON GEO(<geom_column>)` on the Snowflake table.
+ 
+ ## One-shot spatial filter
+-For a filtered download (not live map-extent loading), right-click a spatial table and choose **Download with spatial filter…**. Set the extent from the current map canvas, another project layer, or by drawing a rectangle; optionally add a WHERE clause and a row limit. The dialog previews the `ST_INTERSECTS` SQL. On OK the plugin loads the SQL as a Snowflake query layer in the background, reports progress and cancel/empty/failure in the message bar, and zooms to the new layer.
++For a filtered download (not live map-extent loading), right-click a spatial table and choose **Download with spatial filter…**. Choose a filter source:
++
++- **Bounding box** — current map canvas, another layer’s envelope, or a rectangle drawn on the map (coordinates are transformed to the Snowflake column CRS; for `GEOMETRY` that is the column SRID, otherwise EPSG:4326)
++- **Layer geometry** — real geometries from a project vector layer (points, lines, or polygons)
++- **Selected features** — only the selected features on that layer
++
++Choose a spatial predicate (`ST_INTERSECTS`, `ST_CONTAINS`, `ST_WITHIN`, or `ST_DWITHIN` with a distance). Optionally add a WHERE clause and a row limit. The dialog builds server-side SQL (transforming to WGS84 for GEOGRAPHY/H3, or the column SRID for GEOMETRY). Large filter geometries may be simplified after confirmation so the WKT fits Snowflake’s SQL size limit; boundary matches can then be approximate. The SQL preview elides oversized WKT. On OK the plugin loads the SQL as a Snowflake query layer in the background, reports progress and cancel/empty/failure in the message bar, and zooms to the new layer.
++
++The same filter is available as **Processing Toolbox → Snowflake → Extract Snowflake table by location** for models and batch runs (output is a local feature sink).
+ 
+ ## Attribute-only tables
+ Tables without a GEOGRAPHY/GEOMETRY/H3 column appear under **Tables (no geometry)** in the Browser. Double-click one to open it as a read-only Snowflake attribute layer (attribute table and filters).
+diff --git a/dialogs/sf_spatial_filter_dialog.py b/dialogs/sf_spatial_filter_dialog.py
+index 7f4dfa2..5f2b3bd 100644
+--- a/dialogs/sf_spatial_filter_dialog.py
++++ b/dialogs/sf_spatial_filter_dialog.py
+@@ -1,8 +1,10 @@
+-"""Spatial filter dialog for downloading Snowflake data within a map extent.
++"""Spatial filter dialog for downloading Snowflake data within a map extent
++or intersecting a QGIS layer / selected-feature geometry.
+ 
+ Lets users set an extent from the canvas, another layer, or by drawing a
+-rectangle, add an optional SQL WHERE and row limit, then build a filtered
+-SELECT using server-side ST_INTERSECTS.
++rectangle; or use the actual geometry of a project layer (or its selection).
++Optionally choose a spatial predicate, add a SQL WHERE and row limit, then
++build a filtered SELECT using server-side Snowflake spatial functions.
+ """
+ 
+ from __future__ import annotations
+@@ -14,12 +16,18 @@ from qgis.PyQt.QtWidgets import (
+     QLabel,
+     QLineEdit,
+     QSpinBox,
++    QDoubleSpinBox,
++    QComboBox,
+     QPushButton,
+     QDialogButtonBox,
+     QGroupBox,
+     QTextEdit,
+     QMessageBox,
+     QInputDialog,
++    QRadioButton,
++    QButtonGroup,
++    QApplication,
++    QWidget,
+ )
+ from qgis.PyQt.QtCore import Qt
+ from qgis.core import (
+@@ -29,12 +37,16 @@ from qgis.core import (
+     QgsProject,
+     QgsVectorLayer,
+ )
+-from qgis.gui import QgsMapToolExtent
++from qgis.gui import QgsMapToolExtent, QgsMapLayerComboBox
+ 
+ 
+ class SFSpatialFilterDialog(QDialog):
+     """Dialog for spatially-filtered download from a Snowflake table."""
+ 
++    SOURCE_EXTENT = "extent"
++    SOURCE_LAYER = "layer"
++    SOURCE_SELECTION = "selection"
++
+     def __init__(
+         self,
+         connection_name,
+@@ -58,9 +70,12 @@ class SFSpatialFilterDialog(QDialog):
+         self.extent = None
+         self._previous_map_tool = None
+         self._extent_tool = None
++        self._filter_wkt = None
++        self._filter_info = None
++        self._updating_geometry = False
+ 
+         self.setWindowTitle("Download with Spatial Filter")
+-        self.setMinimumWidth(520)
++        self.setMinimumWidth(560)
+         self._build_ui()
+ 
+     def _build_ui(self):
+@@ -72,8 +87,24 @@ class SFSpatialFilterDialog(QDialog):
+         )
+         layout.addWidget(info)
+ 
++        source_group = QGroupBox("Spatial Filter Source")
++        source_layout = QVBoxLayout(source_group)
++        self.source_group = QButtonGroup(self)
++        self.radio_extent = QRadioButton("Bounding box (extent)")
++        self.radio_layer = QRadioButton("Use layer geometry")
++        self.radio_selection = QRadioButton("Use geometry of selected features")
++        self.radio_extent.setChecked(True)
++        for radio in (self.radio_extent, self.radio_layer, self.radio_selection):
++            self.source_group.addButton(radio)
++            source_layout.addWidget(radio)
++        self.radio_extent.toggled.connect(self._on_source_changed)
++        self.radio_layer.toggled.connect(self._on_source_changed)
++        self.radio_selection.toggled.connect(self._on_source_changed)
++        layout.addWidget(source_group)
++
+         extent_group = QGroupBox("Spatial Extent")
+         extent_layout = QVBoxLayout(extent_group)
++        self.extent_group = extent_group
+ 
+         btn_layout = QHBoxLayout()
+         self.btn_canvas = QPushButton("Use current map extent")
+@@ -92,17 +123,85 @@ class SFSpatialFilterDialog(QDialog):
+         self.ymin_edit = QLineEdit()
+         self.xmax_edit = QLineEdit()
+         self.ymax_edit = QLineEdit()
++        self.xmin_label = QLabel("xmin:")
++        self.ymin_label = QLabel("ymin:")
++        self.xmax_label = QLabel("xmax:")
++        self.ymax_label = QLabel("ymax:")
+         for label, edit in [
+-            ("xmin:", self.xmin_edit),
+-            ("ymin:", self.ymin_edit),
+-            ("xmax:", self.xmax_edit),
+-            ("ymax:", self.ymax_edit),
++            (self.xmin_label, self.xmin_edit),
++            (self.ymin_label, self.ymin_edit),
++            (self.xmax_label, self.xmax_edit),
++            (self.ymax_label, self.ymax_edit),
+         ]:
+-            coord_layout.addWidget(QLabel(label))
++            coord_layout.addWidget(label)
+             coord_layout.addWidget(edit)
+         extent_layout.addLayout(coord_layout)
++        self._update_extent_labels()
+         layout.addWidget(extent_group)
+ 
++        geometry_group = QGroupBox("Layer / Selection Geometry")
++        geometry_layout = QVBoxLayout(geometry_group)
++        self.geometry_group = geometry_group
++
++        layer_row = QHBoxLayout()
++        layer_row.addWidget(QLabel("Layer:"))
++        self.layer_combo = QgsMapLayerComboBox()
++        try:
++            from qgis.core import QgsMapLayerProxyModel
++
++            self.layer_combo.setFilters(QgsMapLayerProxyModel.VectorLayer)
++        except Exception:  # nosec B110 - leave default filters if proxy model missing
++            pass
++        self.layer_combo.layerChanged.connect(self._on_layer_changed)
++        layer_row.addWidget(self.layer_combo, stretch=1)
++        geometry_layout.addLayout(layer_row)
++
++        self.selection_label = QLabel("")
++        self.selection_label.setStyleSheet("color: #555;")
++        geometry_layout.addWidget(self.selection_label)
++
++        refresh_row = QHBoxLayout()
++        self.btn_refresh_geometry = QPushButton("Refresh geometry from layer")
++        self.btn_refresh_geometry.clicked.connect(self._refresh_filter_geometry)
++        refresh_row.addWidget(self.btn_refresh_geometry)
++        refresh_row.addStretch()
++        geometry_layout.addLayout(refresh_row)
++
++        self.geometry_status = QLabel("")
++        self.geometry_status.setWordWrap(True)
++        geometry_layout.addWidget(self.geometry_status)
++        layout.addWidget(geometry_group)
++
++        from ..helpers.spatial_predicate import PREDICATES, PREDICATE_LABELS
++
++        predicate_group = QGroupBox("Spatial Predicate")
++        predicate_layout = QVBoxLayout(predicate_group)
++        pred_row = QHBoxLayout()
++        pred_row.addWidget(QLabel("Predicate:"))
++        self.predicate_combo = QComboBox()
++        for code, label in zip(PREDICATES, PREDICATE_LABELS):
++            self.predicate_combo.addItem(label, code)
++        self.predicate_combo.setCurrentIndex(0)
++        self.predicate_combo.currentIndexChanged.connect(self._on_predicate_changed)
++        pred_row.addWidget(self.predicate_combo, stretch=1)
++        predicate_layout.addLayout(pred_row)
++
++        self.distance_row = QWidget()
++        distance_layout = QHBoxLayout(self.distance_row)
++        distance_layout.setContentsMargins(0, 0, 0, 0)
++        self.distance_label = QLabel("Distance:")
++        distance_layout.addWidget(self.distance_label)
++        self.distance_spin = QDoubleSpinBox()
++        self.distance_spin.setDecimals(3)
++        self.distance_spin.setRange(0.0, 1_000_000_000.0)
++        self.distance_spin.setValue(0.0)
++        self.distance_spin.valueChanged.connect(self._update_preview)
++        distance_layout.addWidget(self.distance_spin)
++        distance_layout.addStretch()
++        predicate_layout.addWidget(self.distance_row)
++        self._update_distance_ui()
++        layout.addWidget(predicate_group)
++
+         filter_group = QGroupBox("Additional Filter")
+         filter_layout = QVBoxLayout(filter_group)
+         filter_layout.addWidget(QLabel("WHERE clause (optional):"))
+@@ -123,7 +222,7 @@ class SFSpatialFilterDialog(QDialog):
+ 
+         self.sql_preview = QTextEdit()
+         self.sql_preview.setReadOnly(True)
+-        self.sql_preview.setMaximumHeight(80)
++        self.sql_preview.setMaximumHeight(100)
+         self.sql_preview.setStyleSheet("background-color: #f5f5f5;")
+         layout.addWidget(QLabel("SQL Preview:"))
+         layout.addWidget(self.sql_preview)
+@@ -146,6 +245,8 @@ class SFSpatialFilterDialog(QDialog):
+             edit.textChanged.connect(self._update_preview)
+         self.limit_spin.valueChanged.connect(self._update_preview)
+ 
++        self._on_source_changed()
++        self._update_selection_label()
+         self._update_preview()
+ 
+     def _iface(self):
+@@ -156,19 +257,179 @@ class SFSpatialFilterDialog(QDialog):
+         except Exception:
+             return None
+ 
++    def _filter_source(self) -> str:
++        if self.radio_layer.isChecked():
++            return self.SOURCE_LAYER
++        if self.radio_selection.isChecked():
++            return self.SOURCE_SELECTION
++        return self.SOURCE_EXTENT
++
++    def _uses_geometry_source(self) -> bool:
++        return self._filter_source() in (
++            self.SOURCE_LAYER,
++            self.SOURCE_SELECTION,
++        )
++
++    def _require_lonlat(self) -> bool:
++        return self.geo_column_type != "GEOMETRY"
++
++    def _target_crs(self) -> QgsCoordinateReferenceSystem:
++        if self.geo_column_type == "GEOMETRY":
++            srid = self.srid if self.srid else 0
++            if srid:
++                crs = QgsCoordinateReferenceSystem.fromEpsgId(int(srid))
++                if crs is not None and crs.isValid():
++                    return crs
++                crs = QgsCoordinateReferenceSystem()
++                if crs.createFromSrid(int(srid)) and crs.isValid():
++                    return crs
++        return QgsCoordinateReferenceSystem("EPSG:4326")
++
++    def _on_source_changed(self, *_args):
++        use_extent = self._filter_source() == self.SOURCE_EXTENT
++        self.extent_group.setEnabled(use_extent)
++        self.geometry_group.setEnabled(not use_extent)
++        if not use_extent:
++            self._refresh_filter_geometry()
++        else:
++            self._filter_wkt = None
++            self._filter_info = None
++            self.geometry_status.setText("")
++            self._update_preview()
++        self._update_selection_label()
++
++    def _on_layer_changed(self, *_args):
++        self._update_selection_label()
++        if self._uses_geometry_source():
++            self._refresh_filter_geometry()
++
++    def _update_selection_label(self):
++        layer = self.layer_combo.currentLayer()
++        if layer is None or not isinstance(layer, QgsVectorLayer):
++            self.selection_label.setText("No vector layer selected.")
++            return
++        selected = layer.selectedFeatureCount()
++        total = layer.featureCount()
++        if selected > 0:
++            self.selection_label.setText(
++                f"{selected} selected of {total} features on “{layer.name()}”."
++            )
++        else:
++            self.selection_label.setText(
++                f"No selection on “{layer.name()}” ({total} features)."
++            )
++
++    def _refresh_filter_geometry(self, allow_simplify: bool = False):
++        if not self._uses_geometry_source() or self._updating_geometry:
++            return
++        layer = self.layer_combo.currentLayer()
++        selected_only = self._filter_source() == self.SOURCE_SELECTION
++        self._filter_wkt = None
++        self._filter_info = None
++
++        self._update_selection_label()
++        if layer is None or not isinstance(layer, QgsVectorLayer):
++            self.geometry_status.setText("Choose a vector layer.")
++            self._update_preview()
++            return
++
++        from ..helpers.geometry_filter import (
++            GeometryFilterError,
++            GeometryFilterTooLargeError,
++            collect_filter_geometry,
++        )
++
++        wait_cursor = getattr(
++            getattr(Qt, "CursorShape", Qt), "WaitCursor", Qt.WaitCursor
++        )
++        QApplication.setOverrideCursor(wait_cursor)
++        cursor_overridden = True
++        self._updating_geometry = True
++        retry_with_simplify = False
++        try:
++            wkt, info = collect_filter_geometry(
++                layer,
++                selected_only=selected_only,
++                target_crs=self._target_crs(),
++                require_lonlat=self._require_lonlat(),
++                allow_simplify=allow_simplify,
++            )
++            self._filter_wkt = wkt
++            self._filter_info = info
++            status = (
++                f"Ready: {info.feature_count} feature(s), "
++                f"{info.wkb_type_name or 'geometry'}, "
++                f"{info.wkt_chars:,} WKT characters"
++            )
++            if info.simplified:
++                status += (
++                    f" (simplified, tolerance={info.simplify_tolerance})"
++                )
++            self.geometry_status.setText(status)
++        except GeometryFilterTooLargeError as exc:
++            self.geometry_status.setText(str(exc))
++            # Ask once for simplify consent when the user has not already
++            # opted in for this refresh.
++            if not allow_simplify:
++                # Drop the wait cursor while the modal prompt is open.
++                QApplication.restoreOverrideCursor()
++                cursor_overridden = False
++                reply = QMessageBox.question(
++                    self,
++                    "Simplify filter geometry?",
++                    f"{exc}\n\n"
++                    "Simplify the geometry so it fits? "
++                    "Intersection results near boundaries may become approximate.",
++                    QMessageBox.StandardButton.Yes
++                    | QMessageBox.StandardButton.No,
++                    QMessageBox.StandardButton.Yes,
++                )
++                if reply == QMessageBox.StandardButton.Yes:
++                    retry_with_simplify = True
++        except GeometryFilterError as exc:
++            self.geometry_status.setText(str(exc))
++        except Exception as exc:
++            self.geometry_status.setText(f"Could not build filter geometry: {exc}")
++        finally:
++            self._updating_geometry = False
++            if cursor_overridden:
++                QApplication.restoreOverrideCursor()
++            self._update_preview()
++
++        if retry_with_simplify:
++            self._refresh_filter_geometry(allow_simplify=True)
++
++    def _extent_crs_authid(self) -> str:
++        crs = self._target_crs()
++        authid = crs.authid() if crs is not None and crs.isValid() else ""
++        return authid or "EPSG:4326"
++
++    def _update_extent_labels(self):
++        authid = self._extent_crs_authid()
++        self.xmin_label.setText(f"xmin ({authid}):")
++        self.ymin_label.setText(f"ymin ({authid}):")
++        self.xmax_label.setText(f"xmax ({authid}):")
++        self.ymax_label.setText(f"ymax ({authid}):")
++
+     def _set_extent_fields(self, extent: QgsRectangle) -> None:
+         self.xmin_edit.setText(f"{extent.xMinimum():.6f}")
+         self.ymin_edit.setText(f"{extent.yMinimum():.6f}")
+         self.xmax_edit.setText(f"{extent.xMaximum():.6f}")
+         self.ymax_edit.setText(f"{extent.yMaximum():.6f}")
+ 
+-    def _transform_extent_to_wgs84(
++    def _transform_extent_to_target_crs(
+         self, extent: QgsRectangle, source_crs
+     ) -> QgsRectangle:
+-        wgs84 = QgsCoordinateReferenceSystem("EPSG:4326")
+-        if source_crs is not None and source_crs.isValid() and source_crs != wgs84:
++        target_crs = self._target_crs()
++        if (
++            source_crs is not None
++            and source_crs.isValid()
++            and target_crs is not None
++            and target_crs.isValid()
++            and source_crs != target_crs
++        ):
+             transform = QgsCoordinateTransform(
+-                source_crs, wgs84, QgsProject.instance()
++                source_crs, target_crs, QgsProject.instance()
+             )
+             return transform.transformBoundingBox(extent)
+         return extent
+@@ -179,7 +440,7 @@ class SFSpatialFilterDialog(QDialog):
+             if iface is None or iface.mapCanvas() is None:
+                 raise RuntimeError("No map canvas is available.")
+             canvas = iface.mapCanvas()
+-            extent = self._transform_extent_to_wgs84(
++            extent = self._transform_extent_to_target_crs(
+                 canvas.extent(), canvas.mapSettings().destinationCrs()
+             )
+             self._set_extent_fields(extent)
+@@ -220,7 +481,7 @@ class SFSpatialFilterDialog(QDialog):
+                     "The selected layer has an empty extent.",
+                 )
+                 return
+-            extent = self._transform_extent_to_wgs84(extent, layer.crs())
++            extent = self._transform_extent_to_target_crs(extent, layer.crs())
+             self._set_extent_fields(extent)
+         except Exception as e:
+             QMessageBox.warning(self, "Error", f"Could not use layer extent: {e}")
+@@ -247,7 +508,7 @@ class SFSpatialFilterDialog(QDialog):
+             iface = self._iface()
+             canvas = iface.mapCanvas() if iface is not None else None
+             if canvas is not None:
+-                extent = self._transform_extent_to_wgs84(
++                extent = self._transform_extent_to_target_crs(
+                     extent, canvas.mapSettings().destinationCrs()
+                 )
+                 if self._previous_map_tool is not None:
+@@ -273,28 +534,54 @@ class SFSpatialFilterDialog(QDialog):
+     def _has_complete_extent(self) -> bool:
+         return all(self._extent_coords())
+ 
+-    def _update_preview(self, *args):
+-        self.sql_preview.setPlainText(self.build_sql())
++    def _has_geometry_filter(self) -> bool:
++        return self._uses_geometry_source() and bool(self._filter_wkt)
++
++    def _selected_predicate(self) -> str:
++        data = self.predicate_combo.currentData()
++        if data:
++            return str(data)
++        return "ST_INTERSECTS"
+ 
+-    def _spatial_predicate(self, quoted_geom: str, wkt: str) -> str:
++    def _distance_units_label(self) -> str:
+         if self.geo_column_type == "GEOMETRY":
+-            srid = self.srid if self.srid else 0
+-            if srid:
+-                return (
+-                    f"ST_INTERSECTS({quoted_geom}, "
+-                    f"ST_GEOMETRYFROMWKT('{wkt}', {int(srid)}))"
+-                )
+-            return (
+-                f"ST_INTERSECTS({quoted_geom}, ST_GEOMETRYFROMWKT('{wkt}'))"
+-            )
+-        if self.geo_column_type in ("NUMBER", "TEXT"):
+-            return (
+-                f"ST_INTERSECTS(H3_CELL_TO_BOUNDARY({quoted_geom}), "
+-                f"TO_GEOGRAPHY('{wkt}'))"
+-            )
+-        return f"ST_INTERSECTS({quoted_geom}, TO_GEOGRAPHY('{wkt}'))"
++            return f"units of {self._extent_crs_authid()}"
++        return "meters"
++
++    def _update_distance_ui(self):
++        is_dwithin = self._selected_predicate() == "ST_DWITHIN"
++        self.distance_row.setVisible(is_dwithin)
++        self.distance_label.setText(
++            f"Distance ({self._distance_units_label()}):"
++        )
+ 
+-    def build_sql(self):
++    def _on_predicate_changed(self, *_args):
++        self._update_distance_ui()
++        self._update_preview()
++
++    def _update_preview(self, *args):
++        self.sql_preview.setPlainText(self.build_sql(preview=True))
++
++    def _spatial_predicate(
++        self, quoted_geom: str, wkt: str, preview: bool = False
++    ) -> str:
++        from ..helpers.geometry_filter import format_wkt_sql_literal
++        from ..helpers.spatial_predicate import build_spatial_predicate
++
++        literal = format_wkt_sql_literal(wkt, preview=preview)
++        distance = None
++        if self._selected_predicate() == "ST_DWITHIN":
++            distance = self.distance_spin.value()
++        return build_spatial_predicate(
++            quoted_geom,
++            literal,
++            self.geo_column_type,
++            self.srid,
++            predicate=self._selected_predicate(),
++            distance=distance,
++        )
++
++    def build_sql(self, preview: bool = False):
+         from ..helpers.sql import quote_identifier, predicate_has_statement_breakers
+ 
+         qs = quote_identifier(self.schema)
+@@ -304,19 +591,34 @@ class SFSpatialFilterDialog(QDialog):
+         sql = f"SELECT * FROM {qs}.{qt}"  # nosec B608 - identifiers escaped via quote_identifier
+ 
+         conditions = []
+-        xmin, ymin, xmax, ymax = self._extent_coords()
+-        if all([xmin, ymin, xmax, ymax]):
+-            try:
+-                coords = [float(v) for v in (xmin, ymin, xmax, ymax)]
+-            except ValueError:
+-                coords = None
+-            if coords is not None:
+-                x0, y0, x1, y1 = coords
+-                wkt = (
+-                    f"POLYGON(({x0} {y0}, {x1} {y0}, "
+-                    f"{x1} {y1}, {x0} {y1}, {x0} {y0}))"
+-                )
+-                conditions.append(self._spatial_predicate(qg, wkt))
++        try:
++            if self._uses_geometry_source():
++                if self._filter_wkt:
++                    conditions.append(
++                        self._spatial_predicate(
++                            qg, self._filter_wkt, preview=preview
++                        )
++                    )
++            else:
++                xmin, ymin, xmax, ymax = self._extent_coords()
++                if all([xmin, ymin, xmax, ymax]):
++                    try:
++                        coords = [float(v) for v in (xmin, ymin, xmax, ymax)]
++                    except ValueError:
++                        coords = None
++                    if coords is not None:
++                        x0, y0, x1, y1 = coords
++                        wkt = (
++                            f"POLYGON(({x0} {y0}, {x1} {y0}, "
++                            f"{x1} {y1}, {x0} {y1}, {x0} {y0}))"
++                        )
++                        conditions.append(
++                            self._spatial_predicate(qg, wkt, preview=preview)
++                        )
++        except ValueError as exc:
++            if preview:
++                return f"-- {exc}"
++            raise
+ 
+         where_clause = self.where_edit.toPlainText().strip()
+         if where_clause and not predicate_has_statement_breakers(where_clause):
+@@ -334,21 +636,65 @@ class SFSpatialFilterDialog(QDialog):
+     def _validate_and_accept(self):
+         from ..helpers.sql import predicate_has_statement_breakers
+ 
+-        has_extent = self._has_complete_extent()
+         where_clause = self.where_edit.toPlainText().strip()
+         has_where = bool(where_clause)
+-        if not has_extent and not has_where:
+-            reply = QMessageBox.question(
+-                self,
+-                "No filter selected",
+-                "No spatial extent or WHERE clause is set. "
+-                "The query may scan the whole table (subject to the row limit).\n\n"
+-                "Continue anyway?",
+-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+-                QMessageBox.StandardButton.No,
+-            )
+-            if reply != QMessageBox.StandardButton.Yes:
++
++        if self._selected_predicate() == "ST_DWITHIN":
++            if self.distance_spin.value() <= 0:
++                QMessageBox.warning(
++                    self,
++                    "Distance required",
++                    "ST_DWITHIN requires a Distance greater than zero "
++                    f"({self._distance_units_label()}).",
++                )
+                 return
++
++        if self._uses_geometry_source():
++            if not self._filter_wkt:
++                # Attempt one more refresh in case the user just selected features.
++                self._refresh_filter_geometry()
++            if not self._filter_wkt:
++                QMessageBox.warning(
++                    self,
++                    "No filter geometry",
++                    self.geometry_status.text()
++                    or "Could not build a filter geometry from the chosen layer "
++                    "or selection. Choose another layer, select features, "
++                    "or switch to a bounding-box filter.",
++                )
++                return
++        else:
++            has_extent = self._has_complete_extent()
++            if not has_extent and not has_where:
++                reply = QMessageBox.question(
++                    self,
++                    "No filter selected",
++                    "No spatial extent or WHERE clause is set. "
++                    "The query may scan the whole table (subject to the row limit).\n\n"
++                    "Continue anyway?",
++                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
++                    QMessageBox.StandardButton.No,
++                )
++                if reply != QMessageBox.StandardButton.Yes:
++                    return
++            if has_extent:
++                try:
++                    coords = [float(v) for v in self._extent_coords()]
++                except ValueError:
++                    QMessageBox.warning(
++                        self,
++                        "Invalid extent",
++                        "Extent coordinates must be numbers.",
++                    )
++                    return
++                if coords[0] >= coords[2] or coords[1] >= coords[3]:
++                    QMessageBox.warning(
++                        self,
++                        "Invalid extent",
++                        "Extent must have xmin < xmax and ymin < ymax.",
++                    )
++                    return
++
+         if has_where and predicate_has_statement_breakers(where_clause):
+             QMessageBox.warning(
+                 self,
+@@ -358,23 +704,13 @@ class SFSpatialFilterDialog(QDialog):
+                 "as UNION). Please provide a single boolean predicate.",
+             )
+             return
+-        if has_extent:
+-            try:
+-                coords = [float(v) for v in self._extent_coords()]
+-            except ValueError:
+-                QMessageBox.warning(
+-                    self,
+-                    "Invalid extent",
+-                    "Extent coordinates must be numbers.",
+-                )
+-                return
+-            if coords[0] >= coords[2] or coords[1] >= coords[3]:
+-                QMessageBox.warning(
+-                    self,
+-                    "Invalid extent",
+-                    "Extent must have xmin < xmax and ymin < ymax.",
+-                )
+-                return
++
++        try:
++            # Build once so ValueError from the predicate helper surfaces here.
++            self.build_sql(preview=False)
++        except ValueError as exc:
++            QMessageBox.warning(self, "Invalid spatial predicate", str(exc))
++            return
+         self.accept()
+ 
+     def get_parameters(self):
+@@ -383,7 +719,7 @@ class SFSpatialFilterDialog(QDialog):
+             "schema": self.schema,
+             "table": self.table,
+             "geo_column": self.geo_column,
+-            "sql": self.build_sql(),
++            "sql": self.build_sql(preview=False),
+             "limit": self.limit_spin.value(),
+         }
+ 
+diff --git a/doc/issue-136-followups.md b/doc/issue-136-followups.md
+new file mode 100644
+index 0000000..32d0951
+--- /dev/null
++++ b/doc/issue-136-followups.md
+@@ -0,0 +1,166 @@
++# Issue #136 follow-ups
++
++Backlog of work that follows the shipped "Download with spatial filter" feature
++(issue #136: spatial select by layer / selected-feature geometry). Written so a
++fresh agent can implement remaining items without re-reading the GitHub issue or
++prior chat.
++
++## Status of shipped work
++
++- Dialog [`dialogs/sf_spatial_filter_dialog.py`](../dialogs/sf_spatial_filter_dialog.py)
++  supports three filter sources: bounding box (`SOURCE_EXTENT`), layer geometry
++  (`SOURCE_LAYER`), and selected features (`SOURCE_SELECTION`).
++- Helper [`helpers/geometry_filter.py`](../helpers/geometry_filter.py):
++  `collect_filter_geometry` (collect, transform, union, size cap, simplify),
++  `format_wkt_sql_literal`, `simplify_to_fit`, `GeometryFilterError`,
++  `GeometryFilterTooLargeError`.
++- Shared predicates [`helpers/spatial_predicate.py`](../helpers/spatial_predicate.py):
++  `PREDICATES`, `PREDICATE_LABELS`, `build_spatial_predicate` (also used by
++  spatial join and Extract-by-location).
++- Browser entry: `on_download_with_spatial_filter_triggered` in
++  [`entities/sf_data_item.py`](../entities/sf_data_item.py) opens the dialog and
++  runs `SFConvertSQLQueryToLayerTask`.
++- **P0 shipped:** bbox/canvas/draw extents transform via
++  `_transform_extent_to_target_crs` using `_target_crs()` (column SRID for
++  `GEOMETRY`, else EPSG:4326). Extent field labels show the CRS auth id.
++- **P1 shipped:** dialog predicate combo (`ST_INTERSECTS`, `ST_CONTAINS`,
++  `ST_WITHIN`, `ST_DWITHIN` + distance) and Processing algorithm
++  [`processing/extract_by_location.py`](../processing/extract_by_location.py)
++  (`extractbylocation`), registered in
++  [`qgis_snowflake_connector_provider.py`](../qgis_snowflake_connector_provider.py).
++  It subclasses `ImportFromSnowflakeAlgorithm` via `_extra_where`.
++- Tests: [`test/test_geometry_filter.py`](../test/test_geometry_filter.py),
++  `test/test_plugin_improvements.py`, `test/test_extent_mode_and_cortex.py`.
++
++## Priority table (P0–P3)
++
++| Pri | Item | Status | Main files |
++|---|---|---|---|
++| P0 | GEOMETRY bbox SRID alignment | **Shipped** | `dialogs/sf_spatial_filter_dialog.py` |
++| P1 | Processing: Extract Snowflake table by location | **Shipped** | `processing/extract_by_location.py`, provider |
++| P1 | Predicate choice (dialog and algorithm) | **Shipped** | `helpers/spatial_predicate.py`, dialog, algorithm |
++| P2 | Large geometry: temp-table fallback | Open | `helpers/geometry_filter.py` (or new helper), `managers/sf_connection_manager.py`, dialog |
++| P3 | UX polish | Open | dialog |
++
++Suggested remaining order: P2, then P3 as batchable polish.
++
++---
++
++## P0 — Correctness: GEOMETRY bbox SRID alignment (shipped)
++
++**Summary.** Extent/canvas/draw filters now transform to `_target_crs()` and keep
++coordinates consistent with `ST_GEOMETRYFROMWKT(..., srid)`.
++
++**Acceptance criteria** (met)
++- `_transform_extent_to_target_crs` replaces `_transform_extent_to_wgs84`.
++- Extent labels show the target CRS auth id.
++- GEOGRAPHY / H3 / GEOMETRY-without-SRID still use EPSG:4326 via `_target_crs()`.
++
++---
++
++## P1 — Processing: Extract Snowflake table by location (shipped)
++
++**Summary.** Toolbox algorithm filters a Snowflake table by a QGIS vector layer
++(or selection) and writes a feature sink, same download path as Import from
++Snowflake.
++
++**Acceptance criteria** (met)
++- Registered as `extractbylocation`.
++- Inputs: connection, schema, table, geo column, filter layer, selected-only,
++  predicate, distance, optional WHERE, limit, output sink.
++- Reuses `collect_filter_geometry` + `build_spatial_predicate`.
++- Oversized WKT raises a clear Processing error (no simplify consent in batch;
++  temp-table path is P2).
++
++---
++
++## P1 — Predicate choice (dialog and algorithm) (shipped)
++
++**Summary.** Shared `PREDICATES` list drives the dialog combo and the algorithm
++enum. Argument order is `PRED(table_column, filter_geometry)`.
++
++**Acceptance criteria** (met)
++- `ST_INTERSECTS`, `ST_CONTAINS`, `ST_WITHIN`, `ST_DWITHIN` (+ distance > 0).
++- Dialog distance field visible only for `ST_DWITHIN`; units labelled
++  metres (GEOGRAPHY/H3) or column CRS units (GEOMETRY).
++- `spatial_join.py` imports `PREDICATES` from the shared helper.
++
++---
++
++## P2 — Large geometry: temp-table fallback
++
++**Summary.** Inline WKT plus simplify still fails for province-scale dense
++boundaries (called out in #136). Fall back to uploading the filter geometry to a
++session `TEMPORARY` table and referencing it in a subquery.
++
++**Acceptance criteria**
++- When WKT exceeds the cap (user declines simplify, or simplify fails), the
++  dialog offers the temp-table path instead of just failing.
++- Filter geometry is written to a `TEMPORARY` table with a single
++  `GEOGRAPHY`/`GEOMETRY` column; the predicate becomes
++  `ST_INTERSECTS(src, (SELECT geom FROM <temp>))` or an equivalent join.
++- User consent and the connection's trust policy are checked before any write.
++- Best-effort `DROP TABLE` after success, cancel and error.
++- No leftover tables after success/cancel where possible.
++
++**Key files**
++- New helper near [`helpers/geometry_filter.py`](../helpers/geometry_filter.py)
++- [`managers/sf_connection_manager.py`](../managers/sf_connection_manager.py):
++  `execute_query` / `execute_query_with_params` (the same session must be used
++  for create, query and drop, since temp tables are session-scoped)
++- Dialog `_refresh_filter_geometry` / `_validate_and_accept`
++- Optionally wire the same fallback into
++  [`processing/extract_by_location.py`](../processing/extract_by_location.py)
++
++**Implementation notes**
++- Session scoping is the main risk: the download task must run on the same
++  Snowflake session/connection as the temp-table creation, or the table is
++  invisible. Verify how `SFConvertSQLQueryToLayerTask` opens connections before
++  choosing the design. If the session cannot be shared, use a short-lived
++  regular table in a scratch schema instead and say so in the consent text.
++- Pass the WKT as a bound parameter (`execute_query_with_params`) rather than
++  inlining it; the statement size limit is what we are avoiding.
++- Parsing very large WKT may still hit limits; consider chunked inserts of
++  per-feature geometries and a `ST_COLLECT` / `ST_UNION_AGG` subquery.
++
++**Test plan**
++- Unit tests with a mocked connection: statements issued in order
++  (create, insert, query, drop); drop runs on failure paths.
++- Manual: dense polygon that fails inline succeeds through the temp table; list
++  tables afterwards to confirm cleanup.
++
++---
++
++## P3 — UX polish (batchable later)
++
++- Listen to the layer's `selectionChanged` to refresh the selection count and the
++  cached WKT while the dialog is open.
++- "Use active layer" / "Use current selection" shortcuts.
++- Optional pre-OK `COUNT(*)` estimate.
++- Remember the last filter source in plugin QSettings.
++
++Each item is independent and small; one PR can bundle them. Disconnect signals
++on dialog close (`reject`/`accept`) to avoid dangling connections.
++
++---
++
++## Out of scope / non-goals
++
++- No change to the existing layer/selection geometry path beyond what the items
++  above require.
++- No server-side geometry upload for small filters; inline WKT stays the default.
++- No new spatial operators beyond the four listed predicates.
++- Not handling multi-layer filter unions in one dialog run.
++
++## How to resume in a fresh agent session
++
++Read this file, then confirm baseline with
++`rg "TEMPORARY|temp.table|GeometryFilterTooLarge" helpers/ dialogs/`. Paste a
++prompt such as:
++
++```text
++Implement P2 from doc/issue-136-followups.md (temp-table fallback for oversized
++filter geometry). Wire it into the spatial-filter dialog first; only add
++Processing support if session sharing is solved. Do not implement P3 in this
++pass. Update doc/manual-qa-runbook.md if the manual steps change.
++```
+diff --git a/doc/manual-qa-runbook.md b/doc/manual-qa-runbook.md
+index b08633d..a204082 100644
+--- a/doc/manual-qa-runbook.md
++++ b/doc/manual-qa-runbook.md
+@@ -76,6 +76,23 @@ Pass criteria: SRID in target data matches expected source SRID handling.
+ 
+ Pass criteria: no `QgsField` constructor overload error.
+ 
++### #136 Spatial select by layer / selected-feature geometry
++1. Add a local province/admin polygon layer (or any polygon layer) to the project.
++2. Right-click a large Snowflake spatial table → **Download with spatial filter…**.
++3. Choose **Use layer geometry**, pick the polygon layer, confirm SQL preview shows `ST_INTERSECTS` (not a bbox envelope), OK, and verify only intersecting rows load.
++4. Select one feature on the polygon layer, reopen the dialog, choose **Use geometry of selected features**, confirm the selection count label, and verify the filtered download matches that feature.
++5. With an empty selection and **Selected features** chosen, confirm a clear error and that OK is blocked.
++6. (Optional) Use a very dense polygon; confirm the simplify consent prompt appears when WKT is too large, and that declining leaves a clear error while accepting still loads a layer.
++7. Save the project with the filtered query layer, reopen, and confirm the layer reloads (URI stores the SQL including WKT).
++8. (Optional / GEOGRAPHY) Try a polygon that crosses the antimeridian and confirm Snowflake accepts the predicate or the dialog reports a clear CRS/lon-lat error.
++9. **P0 / GEOMETRY bbox SRID:** on a non-4326 `GEOMETRY` table (e.g. SRID 3857), choose **Bounding box**, use canvas or draw extent, confirm the extent labels show `EPSG:3857` (or the column CRS) and the SQL preview wraps WKT with `ST_GEOMETRYFROMWKT(..., 3857)` using projected coordinates (not degrees).
++10. **P1 / predicates:** in the dialog, switch the predicate combo through Intersects / Contains / Within / Within distance; confirm the SQL preview updates. For Within distance, leave Distance at 0 and confirm OK is blocked; set a positive distance and confirm `ST_DWITHIN(..., <distance>)` appears.
++11. **P1 / Processing:** open **Processing Toolbox → Snowflake → Extract Snowflake table by location**. Run it against a CARTO / `SNOWFLAKE` sample table with a memory polygon filter layer (once with all features, once with selected-only). Confirm the output sink has only matching rows.
++
++Remaining follow-ups (temp-table fallback, UX polish) are tracked in [`issue-136-followups.md`](issue-136-followups.md).
++
++Pass criteria: layer and selection geometry filters work without hand-written SQL; empty selection and oversized WKT produce clear errors; GEOGRAPHY/GEOMETRY/H3 predicates are formed correctly; bbox extents match the column CRS; dialog and Processing share the four predicates.
++
+ ## Feature Requests (Tracking, Not Pass/Fail Bug Fixes)
+ 
+ - #106 dynamic map-driven query pushdown
+diff --git a/helpers/geometry_filter.py b/helpers/geometry_filter.py
+new file mode 100644
+index 0000000..949ddff
+--- /dev/null
++++ b/helpers/geometry_filter.py
+@@ -0,0 +1,353 @@
++"""Collect QGIS layer / selection geometry as WKT for Snowflake ST_INTERSECTS.
++
++Used by the spatial-filter dialog to build a server-side geometry predicate
++from a project layer or its selected features (issue #136).
++
++Pure helpers (``elide_wkt_for_preview``, ``format_wkt_sql_literal``,
++``is_valid_lonlat_extent``) intentionally avoid importing PyQGIS so they can
++be unit-tested in CI without a QGIS runtime.
++"""
++
++from __future__ import annotations
++
++from dataclasses import dataclass
++from typing import List, Optional, Sequence, Tuple
++
++# Leave headroom under Snowflake's ~1 MB SQL text limit for the rest of the
++# SELECT / WHERE / LIMIT statement and for project URI storage.
++DEFAULT_MAX_WKT_CHARS = 800_000
++DEFAULT_MAX_FEATURES = 50_000
++WKT_PRECISION = 6
++
++# Progressive Douglas-Peucker tolerances (in target CRS units). For EPSG:4326
++# these are degrees; for projected CRS they are map units.
++SIMPLIFY_TOLERANCES: Tuple[float, ...] = (
++    1e-6,
++    1e-5,
++    1e-4,
++    1e-3,
++    1e-2,
++    0.05,
++    0.1,
++    0.5,
++    1.0,
++    5.0,
++)
++
++
++class GeometryFilterError(Exception):
++    """Raised when a filter geometry cannot be built for the user."""
++
++
++class GeometryFilterTooLargeError(GeometryFilterError):
++    """Raised when the assembled WKT exceeds ``max_wkt_chars``."""
++
++    def __init__(self, message: str, wkt_chars: int):
++        super().__init__(message)
++        self.wkt_chars = wkt_chars
++
++
++@dataclass(frozen=True)
++class GeometryFilterInfo:
++    """Metadata about a collected filter geometry."""
++
++    feature_count: int
++    wkt_chars: int
++    simplified: bool
++    simplify_tolerance: Optional[float] = None
++    wkb_type_name: str = ""
++
++
++def is_valid_lonlat_extent(
++    xmin: float, ymin: float, xmax: float, ymax: float
++) -> bool:
++    """True when the bounding box fits WGS84 lon/lat ranges."""
++    return (
++        -180.0 <= xmin <= 180.0
++        and -180.0 <= xmax <= 180.0
++        and -90.0 <= ymin <= 90.0
++        and -90.0 <= ymax <= 90.0
++    )
++
++
++def elide_wkt_for_preview(wkt: str, max_show: int = 72) -> str:
++    """Shorten a WKT value for display (type prefix + ellipsis only)."""
++    if not wkt:
++        return ""
++    if len(wkt) <= max_show:
++        return wkt
++    paren = wkt.find("(")
++    prefix = wkt[:paren] if paren > 0 else wkt[:16]
++    return f"{prefix}((…))"
++
++
++def format_wkt_sql_literal(wkt: str, preview: bool = False, max_show: int = 72) -> str:
++    """Return a SQL string literal for ``wkt``, optionally elided for preview.
++
++    Preview form keeps the size comment *outside* the quotes, e.g.
++    ``'MULTIPOLYGON((…))' /* 123 KB */``.
++    """
++    from .sql import quote_literal
++
++    if not wkt:
++        return quote_literal("")
++    if preview and len(wkt) > max_show:
++        chars = len(wkt)
++        size_label = (
++            f"{chars // 1024} KB" if chars >= 1024 else f"{chars} B"
++        )
++        return f"'{elide_wkt_for_preview(wkt, max_show)}' /* {size_label} */"
++    return quote_literal(wkt)
++
++
++def geometry_as_wkt(geom, precision: int = WKT_PRECISION) -> str:
++    """Export ``geom`` as WKT with a stable precision."""
++    if geom is None or geom.isEmpty():
++        return ""
++    # QgsGeometry.asWkt(precision) is available in modern QGIS; fall back
++    # without precision when running against older APIs in tests/stubs.
++    try:
++        return geom.asWkt(precision)
++    except TypeError:
++        return geom.asWkt()
++
++
++def simplify_to_fit(
++    geom,
++    max_wkt_chars: int = DEFAULT_MAX_WKT_CHARS,
++    tolerances: Sequence[float] = SIMPLIFY_TOLERANCES,
++) -> Tuple[object, Optional[float], str]:
++    """Simplify ``geom`` until its WKT fits ``max_wkt_chars``.
++
++    Returns ``(geometry, tolerance_used_or_None, wkt)``. Raises
++    ``GeometryFilterTooLargeError`` when no tolerance is enough.
++    """
++    if geom is None or geom.isEmpty():
++        raise GeometryFilterError("Cannot simplify an empty geometry.")
++
++    wkt = geometry_as_wkt(geom)
++    if len(wkt) <= max_wkt_chars:
++        return geom, None, wkt
++
++    last = geom
++    for tol in tolerances:
++        simplified = last.simplify(tol)
++        if simplified is None or simplified.isEmpty():
++            continue
++        # Prefer a valid result when the simplify step introduces issues.
++        if not simplified.isGeosValid():
++            try:
++                simplified = simplified.makeValid()
++            except Exception:  # nosec B110 - keep last valid candidate
++                continue
++        if simplified is None or simplified.isEmpty():
++            continue
++        wkt = geometry_as_wkt(simplified)
++        if len(wkt) <= max_wkt_chars:
++            return simplified, float(tol), wkt
++        last = simplified
++
++    raise GeometryFilterTooLargeError(
++        f"Filter geometry is still too large after simplification "
++        f"({len(wkt):,} characters; limit is {max_wkt_chars:,}). "
++        f"Select fewer features or a simpler layer.",
++        wkt_chars=len(wkt),
++    )
++
++
++def _target_crs_or_raise(target_crs):
++    from qgis.core import QgsCoordinateReferenceSystem
++
++    if target_crs is None:
++        raise GeometryFilterError("A target CRS is required for the filter geometry.")
++    if isinstance(target_crs, int):
++        crs = QgsCoordinateReferenceSystem.fromEpsgId(int(target_crs))
++    elif isinstance(target_crs, str):
++        crs = QgsCoordinateReferenceSystem(target_crs)
++    else:
++        crs = target_crs
++    if crs is None or not crs.isValid():
++        raise GeometryFilterError(
++            f"Invalid target CRS for the filter geometry: {target_crs!r}."
++        )
++    return crs
++
++
++def _iter_source_features(layer, selected_only: bool):
++    if selected_only:
++        return layer.getSelectedFeatures()
++    return layer.getFeatures()
++
++
++def collect_filter_geometry(
++    layer,
++    selected_only: bool,
++    target_crs,
++    *,
++    max_features: int = DEFAULT_MAX_FEATURES,
++    max_wkt_chars: int = DEFAULT_MAX_WKT_CHARS,
++    require_lonlat: bool = False,
++    allow_simplify: bool = False,
++) -> Tuple[str, GeometryFilterInfo]:
++    """Build a single WKT filter geometry from a vector layer.
++
++    Parameters
++    ----------
++    layer:
++        Source vector layer (must be valid and have a geometry type).
++    selected_only:
++        When True, only selected features are used.
++    target_crs:
++        Destination CRS (``QgsCoordinateReferenceSystem``, EPSG id, or auth id
++        string). For GEOGRAPHY / H3 columns this should be EPSG:4326; for
++        GEOMETRY columns it should match the Snowflake column SRID.
++    max_features:
++        Hard cap to keep the dialog responsive.
++    max_wkt_chars:
++        Maximum accepted WKT length.
++    require_lonlat:
++        When True, reject results whose bounding box falls outside WGS84
++        lon/lat (GEOGRAPHY / H3 predicates).
++    allow_simplify:
++        When True and the WKT is oversized, apply ``simplify_to_fit``.
++        When False, raise ``GeometryFilterTooLargeError`` so the UI can ask
++        for consent first.
++
++    Returns
++    -------
++    (wkt, info)
++    """
++    from qgis.core import (
++        QgsCoordinateTransform,
++        QgsCsException,
++        QgsGeometry,
++        QgsProject,
++        QgsVectorLayer,
++        QgsWkbTypes,
++    )
++
++    if layer is None or not isinstance(layer, QgsVectorLayer) or not layer.isValid():
++        raise GeometryFilterError("The selected layer is missing or invalid.")
++
++    null_geometry = getattr(
++        getattr(QgsWkbTypes, "GeometryType", QgsWkbTypes),
++        "NullGeometry",
++        getattr(QgsWkbTypes, "NullGeometry", None),
++    )
++    if null_geometry is not None and layer.geometryType() == null_geometry:
++        raise GeometryFilterError(
++            "The selected layer has no geometry column."
++        )
++
++    if selected_only and layer.selectedFeatureCount() == 0:
++        raise GeometryFilterError(
++            "No features are selected on the chosen layer."
++        )
++
++    dest_crs = _target_crs_or_raise(target_crs)
++    source_crs = layer.crs()
++    transform = None
++    if source_crs is not None and source_crs.isValid() and source_crs != dest_crs:
++        transform = QgsCoordinateTransform(
++            source_crs, dest_crs, QgsProject.instance()
++        )
++
++    geoms: List = []
++    count = 0
++    for feature in _iter_source_features(layer, selected_only):
++        geom = feature.geometry()
++        if geom is None or geom.isEmpty():
++            continue
++        count += 1
++        if count > max_features:
++            raise GeometryFilterError(
++                f"Too many features to use as a spatial filter "
++                f"(limit is {max_features:,}). "
++                f"Select fewer features or use a layer extent instead."
++            )
++        g = QgsGeometry(geom)
++        if transform is not None:
++            try:
++                g.transform(transform)
++            except QgsCsException as exc:
++                raise GeometryFilterError(
++                    f"Could not transform feature geometry to the target CRS: {exc}"
++                ) from exc
++        if not g.isGeosValid():
++            try:
++                g = g.makeValid()
++            except Exception:  # nosec B110 - skip irreparable geometries
++                continue
++        if g is None or g.isEmpty():
++            continue
++        geoms.append(g)
++
++    if not geoms:
++        if selected_only:
++            raise GeometryFilterError(
++                "The selection has no usable (non-empty) geometries."
++            )
++        raise GeometryFilterError(
++            "The selected layer has no usable (non-empty) geometries."
++        )
++
++    if len(geoms) == 1:
++        combined = geoms[0]
++    else:
++        combined = QgsGeometry.unaryUnion(geoms)
++        if combined is None or combined.isEmpty():
++            # Fallback when unaryUnion fails (e.g. mixed types): collect.
++            combined = QgsGeometry.collectGeometry(geoms)
++        if combined is not None and not combined.isEmpty() and not combined.isGeosValid():
++            try:
++                combined = combined.makeValid()
++            except Exception:  # nosec B110 - keep combined as-is for WKT export
++                pass
++
++    if combined is None or combined.isEmpty():
++        raise GeometryFilterError(
++            "Could not combine the selected geometries into a filter shape."
++        )
++
++    if require_lonlat:
++        bbox = combined.boundingBox()
++        if bbox is None or not is_valid_lonlat_extent(
++            bbox.xMinimum(), bbox.yMinimum(), bbox.xMaximum(), bbox.yMaximum()
++        ):
++            raise GeometryFilterError(
++                "Filter geometry is outside the valid WGS84 longitude/latitude "
++                "range after CRS transform. Check the layer CRS."
++            )
++
++    wkt = geometry_as_wkt(combined)
++    simplified = False
++    tolerance_used: Optional[float] = None
++
++    if len(wkt) > max_wkt_chars:
++        if not allow_simplify:
++            raise GeometryFilterTooLargeError(
++                f"Filter geometry WKT is too large ({len(wkt):,} characters; "
++                f"limit is {max_wkt_chars:,}). "
++                f"You can simplify the geometry (boundaries become approximate) "
++                f"or select fewer / simpler features.",
++                wkt_chars=len(wkt),
++            )
++        combined, tolerance_used, wkt = simplify_to_fit(
++            combined, max_wkt_chars=max_wkt_chars
++        )
++        simplified = tolerance_used is not None
++
++    type_name = ""
++    try:
++        type_name = QgsWkbTypes.displayString(combined.wkbType())
++    except Exception:  # nosec B110 - display name is informational only
++        type_name = ""
++
++    info = GeometryFilterInfo(
++        feature_count=count,
++        wkt_chars=len(wkt),
++        simplified=simplified,
++        simplify_tolerance=tolerance_used,
++        wkb_type_name=type_name,
++    )
++    return wkt, info
+diff --git a/helpers/spatial_predicate.py b/helpers/spatial_predicate.py
+new file mode 100644
+index 0000000..8f70391
+--- /dev/null
++++ b/helpers/spatial_predicate.py
+@@ -0,0 +1,109 @@
++"""Shared spatial predicate builders for dialog and Processing algorithms.
++
++Predicates operate as ``PRED(table_column, filter_geometry)`` (and distance for
++``ST_DWITHIN``), matching the left/right argument order used by the
++server-side spatial join algorithm.
++"""
++
++from __future__ import annotations
++
++from typing import Optional, Sequence
++
++PREDICATES: Sequence[str] = (
++    "ST_INTERSECTS",
++    "ST_CONTAINS",
++    "ST_WITHIN",
++    "ST_DWITHIN",
++)
++
++# Human-readable labels for dialog / Processing UI. Index matches PREDICATES.
++PREDICATE_LABELS: Sequence[str] = (
++    "Intersects",
++    "Table feature contains filter",
++    "Table feature is within filter",
++    "Within distance of filter",
++)
++
++
++def _filter_expression(literal: str, geo_column_type: str, srid) -> str:
++    """Build the filter-geometry SQL expression from a WKT literal."""
++    column_type = (geo_column_type or "GEOGRAPHY").upper()
++    if column_type == "GEOMETRY":
++        try:
++            srid_int = int(srid) if srid else 0
++        except (TypeError, ValueError):
++            srid_int = 0
++        if srid_int:
++            return f"ST_GEOMETRYFROMWKT({literal}, {srid_int})"
++        return f"ST_GEOMETRYFROMWKT({literal})"
++    return f"TO_GEOGRAPHY({literal})"
++
++
++def _left_expression(quoted_geom: str, geo_column_type: str) -> str:
++    """Build the table-side geometry expression (unwrap H3 when needed)."""
++    column_type = (geo_column_type or "GEOGRAPHY").upper()
++    if column_type in ("NUMBER", "TEXT"):
++        return f"H3_CELL_TO_BOUNDARY({quoted_geom})"
++    return quoted_geom
++
++
++def build_spatial_predicate(
++    quoted_geom: str,
++    literal: str,
++    geo_column_type: str,
++    srid=None,
++    predicate: str = "ST_INTERSECTS",
++    distance: Optional[float] = None,
++) -> str:
++    """Return a SQL spatial predicate comparing a table column to a filter WKT.
++
++    Parameters
++    ----------
++    quoted_geom:
++        Already-quoted identifier for the Snowflake geometry column.
++    literal:
++        Already-quoted (or preview-elided) WKT string literal.
++    geo_column_type:
++        ``GEOGRAPHY``, ``GEOMETRY``, ``NUMBER`` or ``TEXT`` (H3).
++    srid:
++        Column SRID; used only for ``GEOMETRY`` with ``ST_GEOMETRYFROMWKT``.
++    predicate:
++        One of ``PREDICATES``. Default ``ST_INTERSECTS``.
++    distance:
++        Required when ``predicate`` is ``ST_DWITHIN``; must be ``> 0``.
++        Units are metres for GEOGRAPHY/H3 and the column CRS units for
++        GEOMETRY.
++
++    Raises
++    ------
++    ValueError
++        Unknown predicate, or ``ST_DWITHIN`` without a positive distance.
++    """
++    pred = (predicate or "ST_INTERSECTS").upper()
++    if pred not in PREDICATES:
++        raise ValueError(
++            f"Unknown spatial predicate {predicate!r}. "
++            f"Choose one of: {', '.join(PREDICATES)}."
++        )
++
++    left = _left_expression(quoted_geom, geo_column_type)
++    right = _filter_expression(literal, geo_column_type, srid)
++
++    if pred == "ST_DWITHIN":
++        if distance is None:
++            raise ValueError(
++                "ST_DWITHIN requires a Distance value."
++            )
++        try:
++            dist = float(distance)
++        except (TypeError, ValueError) as exc:
++            raise ValueError(
++                "ST_DWITHIN distance must be a number."
++            ) from exc
++        if dist <= 0:
++            raise ValueError(
++                "ST_DWITHIN requires a Distance greater than zero."
++            )
++        return f"ST_DWITHIN({left}, {right}, {dist})"
++
++    return f"{pred}({left}, {right})"
+diff --git a/processing/extract_by_location.py b/processing/extract_by_location.py
+new file mode 100644
+index 0000000..77c70a7
+--- /dev/null
++++ b/processing/extract_by_location.py
+@@ -0,0 +1,207 @@
++"""Extract Snowflake table rows by location of a QGIS vector layer."""
++
++import os
++
++from qgis.core import (
++    QgsCoordinateReferenceSystem,
++    QgsProcessingException,
++    QgsProcessingParameterBoolean,
++    QgsProcessingParameterEnum,
++    QgsProcessingParameterFeatureSink,
++    QgsProcessingParameterNumber,
++    QgsProcessingParameterString,
++    QgsProcessingParameterVectorLayer,
++)
++from qgis.PyQt.QtCore import QCoreApplication
++from qgis.PyQt.QtGui import QIcon
++
++from .import_from_snowflake import ImportFromSnowflakeAlgorithm
++from ..helpers.spatial_predicate import PREDICATES, PREDICATE_LABELS
++
++_IMAGES_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "ui", "images")
++
++
++class ExtractByLocationAlgorithm(ImportFromSnowflakeAlgorithm):
++    """Download Snowflake features that match a local filter geometry."""
++
++    FILTER_LAYER = "FILTER_LAYER"
++    SELECTED_ONLY = "SELECTED_ONLY"
++    PREDICATE = "PREDICATE"
++    DISTANCE = "DISTANCE"
++
++    def name(self):
++        return "extractbylocation"
++
++    def displayName(self):
++        return self.tr("Extract Snowflake table by location")
++
++    def shortHelpString(self):
++        return self.tr(
++            "Downloads features from a Snowflake table into a local vector "
++            "layer, filtered by a spatial predicate against a QGIS vector "
++            "layer (or its selected features). Predicates are "
++            "PRED(table_column, filter_geometry). ST_DWITHIN requires a "
++            "positive distance (metres for GEOGRAPHY/H3; column CRS units "
++            "for GEOMETRY)."
++        )
++
++    def icon(self):
++        return QIcon(os.path.join(_IMAGES_DIR, "qgis_logo.svg"))
++
++    def tr(self, string):
++        return QCoreApplication.translate("Processing", string)
++
++    def createInstance(self):
++        return ExtractByLocationAlgorithm()
++
++    def initAlgorithm(self, config=None):
++        # Rebuild parameters so the filter-layer inputs appear before OUTPUT.
++        self.addParameter(QgsProcessingParameterString(
++            self.CONNECTION, self.tr("Connection name"),
++        ))
++        self.addParameter(QgsProcessingParameterString(
++            self.SCHEMA, self.tr("Schema name"), defaultValue="PUBLIC",
++        ))
++        self.addParameter(QgsProcessingParameterString(
++            self.TABLE, self.tr("Table name"),
++        ))
++        self.addParameter(QgsProcessingParameterString(
++            self.GEO_COLUMN, self.tr("Geometry column name"), defaultValue="GEO",
++        ))
++        self.addParameter(QgsProcessingParameterVectorLayer(
++            self.FILTER_LAYER, self.tr("Filter layer"),
++        ))
++        self.addParameter(QgsProcessingParameterBoolean(
++            self.SELECTED_ONLY,
++            self.tr("Use selected features only"),
++            defaultValue=False,
++        ))
++        self.addParameter(QgsProcessingParameterEnum(
++            self.PREDICATE,
++            self.tr("Spatial predicate"),
++            options=list(PREDICATE_LABELS),
++            defaultValue=0,
++        ))
++        self.addParameter(QgsProcessingParameterNumber(
++            self.DISTANCE,
++            self.tr(
++                "Distance (metres for GEOGRAPHY/H3; CRS units for GEOMETRY; "
++                "required for Within distance)"
++            ),
++            type=QgsProcessingParameterNumber.Type.Double,
++            minValue=0,
++            optional=True,
++        ))
++        self.addParameter(QgsProcessingParameterString(
++            self.WHERE_CLAUSE, self.tr("WHERE clause (optional)"),
++            optional=True, defaultValue="",
++        ))
++        self.addParameter(QgsProcessingParameterNumber(
++            self.LIMIT, self.tr("Row limit (0 = no limit)"),
++            type=QgsProcessingParameterNumber.Type.Integer,
++            defaultValue=50000, minValue=0,
++        ))
++        self.addParameter(QgsProcessingParameterFeatureSink(
++            self.OUTPUT, self.tr("Output layer"),
++        ))
++
++    def checkParameterValues(self, parameters, context):
++        ok, msg = super().checkParameterValues(parameters, context)
++        if not ok:
++            return ok, msg
++        pred_idx = self.parameterAsEnum(parameters, self.PREDICATE, context)
++        if 0 <= pred_idx < len(PREDICATES) and PREDICATES[pred_idx] == "ST_DWITHIN":
++            if parameters.get(self.DISTANCE) is None:
++                return False, self.tr(
++                    "ST_DWITHIN requires a Distance greater than zero."
++                )
++            distance = self.parameterAsDouble(parameters, self.DISTANCE, context)
++            if distance <= 0:
++                return False, self.tr(
++                    "ST_DWITHIN requires a Distance greater than zero."
++                )
++        return True, ""
++
++    def _extra_where(self, parameters, context, feedback, geo_column_type, srid):
++        from ..helpers.geometry_filter import (
++            GeometryFilterError,
++            GeometryFilterTooLargeError,
++            collect_filter_geometry,
++            format_wkt_sql_literal,
++        )
++        from ..helpers.spatial_predicate import build_spatial_predicate
++        from ..helpers.sql import quote_identifier
++
++        layer = self.parameterAsVectorLayer(parameters, self.FILTER_LAYER, context)
++        if layer is None or not layer.isValid():
++            raise QgsProcessingException(
++                "A valid filter vector layer is required."
++            )
++
++        selected_only = self.parameterAsBoolean(
++            parameters, self.SELECTED_ONLY, context
++        )
++        pred_idx = self.parameterAsEnum(parameters, self.PREDICATE, context)
++        if pred_idx < 0 or pred_idx >= len(PREDICATES):
++            raise QgsProcessingException("Invalid spatial predicate.")
++        predicate = PREDICATES[pred_idx]
++
++        distance = None
++        if predicate == "ST_DWITHIN":
++            if parameters.get(self.DISTANCE) is None:
++                raise QgsProcessingException(
++                    "ST_DWITHIN requires a Distance greater than zero."
++                )
++            distance = self.parameterAsDouble(parameters, self.DISTANCE, context)
++            if distance <= 0:
++                raise QgsProcessingException(
++                    "ST_DWITHIN requires a Distance greater than zero."
++                )
++
++        if geo_column_type == "GEOMETRY":
++            try:
++                target_crs = QgsCoordinateReferenceSystem.fromEpsgId(int(srid))
++            except Exception:
++                target_crs = QgsCoordinateReferenceSystem("EPSG:4326")
++            if target_crs is None or not target_crs.isValid():
++                target_crs = QgsCoordinateReferenceSystem("EPSG:4326")
++            require_lonlat = False
++        else:
++            target_crs = QgsCoordinateReferenceSystem("EPSG:4326")
++            require_lonlat = True
++
++        try:
++            wkt, info = collect_filter_geometry(
++                layer,
++                selected_only=selected_only,
++                target_crs=target_crs,
++                require_lonlat=require_lonlat,
++                allow_simplify=False,
++            )
++        except GeometryFilterTooLargeError as exc:
++            raise QgsProcessingException(
++                f"{exc} Simplify the filter layer or select fewer features "
++                f"(temp-table upload is not available in Processing yet)."
++            ) from exc
++        except GeometryFilterError as exc:
++            raise QgsProcessingException(str(exc)) from exc
++
++        feedback.pushInfo(
++            f"Filter geometry: {info.feature_count} feature(s), "
++            f"{info.wkb_type_name or 'geometry'}, {info.wkt_chars:,} WKT characters"
++        )
++
++        geo_col = self.parameterAsString(parameters, self.GEO_COLUMN, context)
++        quoted_geom = quote_identifier(geo_col)
++        literal = format_wkt_sql_literal(wkt, preview=False)
++        try:
++            return build_spatial_predicate(
++                quoted_geom,
++                literal,
++                geo_column_type,
++                srid,
++                predicate=predicate,
++                distance=distance,
++            )
++        except ValueError as exc:
++            raise QgsProcessingException(str(exc)) from exc
+diff --git a/processing/import_from_snowflake.py b/processing/import_from_snowflake.py
+index 091e7e6..a2c6f7d 100644
+--- a/processing/import_from_snowflake.py
++++ b/processing/import_from_snowflake.py
+@@ -14,6 +14,7 @@ from qgis.core import (
+     QgsField,
+     QgsFeature,
+     QgsGeometry,
++    QgsGeometryCollection,
+     QgsWkbTypes,
+     QgsCoordinateReferenceSystem,
+ )
+@@ -57,9 +58,21 @@ def _pick_wkb_type(geo_types):
+         return QgsWkbTypes.Type.MultiLineString
+     if categories == {"polygon"}:
+         return QgsWkbTypes.Type.MultiPolygon
++    # Memory sinks reject Unknown, and a GeometryCollection sink rejects plain
++    # Point/Polygon features, so the write loop wraps each geometry in a
++    # one-part collection (see _wrap_in_collection).
+     return QgsWkbTypes.Type.GeometryCollection
+ 
+ 
++def _wrap_in_collection(geom):
++    """Wrap a geometry in a one-part GeometryCollection (no-op if already one)."""
++    if geom.isNull() or QgsWkbTypes.flatType(geom.wkbType()) == QgsWkbTypes.Type.GeometryCollection:
++        return geom
++    collection = QgsGeometryCollection()
++    collection.addGeometry(geom.constGet().clone())
++    return QgsGeometry(collection)
++
++
+ class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
+ 
+     CONNECTION = "CONNECTION"
+@@ -123,6 +136,14 @@ class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
+             self.OUTPUT, self.tr("Output layer"),
+         ))
+ 
++    def _extra_where(self, parameters, context, feedback, geo_column_type, srid):
++        """Optional spatial (or other) WHERE fragment AND-combined with the user WHERE.
++
++        Subclasses override this. The returned string must be a single boolean
++        SQL predicate with no leading WHERE. Default is no extra filter.
++        """
++        return ""
++
+     def processAlgorithm(self, parameters, context, feedback):
+         from ..helpers.data_base import (
+             get_geo_column_type,
+@@ -177,6 +198,10 @@ class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
+             f"geometry types={geo_types or 'unknown'}"
+         )
+ 
++        extra_where = self._extra_where(
++            parameters, context, feedback, geo_column_type, srid
++        )
++
+         fq_table = f"{quote_identifier(schema)}.{quote_identifier(table)}"
+ 
+         col_query = (
+@@ -221,6 +246,12 @@ class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
+             parameters, self.OUTPUT, context,
+             fields, wkb_type, crs,
+         )
++        if wkb_type == QgsWkbTypes.Type.GeometryCollection:
++            # QGIS leaves GeometryCollection memory layers without a layer CRS
++            # (only the provider has it), so set it explicitly.
++            out_layer = context.getMapLayer(dest_id)
++            if out_layer is not None:
++                out_layer.setCrs(crs)
+ 
+         select_cols = ", ".join(quote_identifier(c) for c in col_names)
+         geo_select = f"ST_ASWKB({quote_identifier(geo_col)}) AS _wkb"
+@@ -228,6 +259,10 @@ class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
+             sql = f"SELECT {select_cols}, {geo_select} FROM {fq_table}"  # nosec B608 - select_cols and fq_table built from quote_identifier; geo_select uses quote_identifier
+         else:
+             sql = f"SELECT {geo_select} FROM {fq_table}"  # nosec B608 - fq_table and geo_select built from quote_identifier
++
++        conditions = []
++        if extra_where:
++            conditions.append(f"({extra_where})")
+         if where:
+             if predicate_has_statement_breakers(where):
+                 raise QgsProcessingException(
+@@ -235,7 +270,9 @@ class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
+                     "(comments, statement terminators, or set operators such "
+                     "as UNION). Please provide a single boolean predicate."
+                 )
+-            sql += f" WHERE {where}"
++            conditions.append(f"({where})")
++        if conditions:
++            sql += " WHERE " + " AND ".join(conditions)
+         if limit > 0:
+             sql += f" LIMIT {limit}"
+ 
+@@ -249,6 +286,8 @@ class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
+             row_cursor.close()
+ 
+         total = len(rows)
++        written = 0
++        skipped = 0
+         for i, row in enumerate(rows):
+             if feedback.isCanceled():
+                 break
+@@ -279,10 +318,28 @@ class ImportFromSnowflakeAlgorithm(QgsProcessingAlgorithm):
+             if wkb is not None:
+                 geom = QgsGeometry()
+                 geom.fromWkb(bytes(wkb) if not isinstance(wkb, bytes) else wkb)
++                if wkb_type == QgsWkbTypes.Type.GeometryCollection:
++                    geom = _wrap_in_collection(geom)
+                 feat.setGeometry(geom)
+ 
+-            sink.addFeature(feat)
++            if sink.addFeature(feat):
++                written += 1
++            else:
++                skipped += 1
++                if skipped <= 5:
++                    feedback.reportError(
++                        f"Could not write feature at row {i + 1} to the output layer"
++                    )
+             feedback.setProgress(int((i + 1) / total * 100) if total else 100)
+ 
+-        feedback.pushInfo(f"Imported {total} features from {fq_table}")
++        if skipped > 5:
++            feedback.reportError(f"{skipped} features in total could not be written")
++        if written == 0 and total > 0:
++            raise QgsProcessingException(
++                f"None of the {total} fetched features could be written to the output layer"
++            )
++        if skipped:
++            feedback.pushInfo(f"Imported {written} of {total} features from {fq_table}")
++        else:
++            feedback.pushInfo(f"Imported {total} features from {fq_table}")
+         return {self.OUTPUT: dest_id}
+diff --git a/processing/spatial_join.py b/processing/spatial_join.py
+index 828f5eb..3b1262f 100644
+--- a/processing/spatial_join.py
++++ b/processing/spatial_join.py
+@@ -14,14 +14,9 @@ from qgis.core import (
+ from qgis.PyQt.QtCore import QCoreApplication
+ from qgis.PyQt.QtGui import QIcon
+ 
+-_IMAGES_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "ui", "images")
++from ..helpers.spatial_predicate import PREDICATES
+ 
+-PREDICATES = [
+-    "ST_INTERSECTS",
+-    "ST_CONTAINS",
+-    "ST_WITHIN",
+-    "ST_DWITHIN",
+-]
++_IMAGES_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "ui", "images")
+ 
+ 
+ class SpatialJoinAlgorithm(QgsProcessingAlgorithm):
+diff --git a/providers/sf_feature_iterator.py b/providers/sf_feature_iterator.py
+index 7531413..c9ab8d2 100644
+--- a/providers/sf_feature_iterator.py
++++ b/providers/sf_feature_iterator.py
+@@ -178,6 +178,9 @@ class SFFeatureIterator(QgsAbstractFeatureIterator):
+                 and not self._provider.subsetString()
+                 and len(self._request.subsetOfAttributes()) > 0
+             ):
++                # A column subset (graduated/categorized classification) is not
++                # a full load and must not be written to the shared cache.
++                self._partial_attributes = True
+                 idx_required = [idx for idx in self._request.subsetOfAttributes()]
+ 
+                 # The primary key column must be added if it is not present in the field list.
+@@ -192,6 +195,7 @@ class SFFeatureIterator(QgsAbstractFeatureIterator):
+                     for idx in idx_required
+                 ]
+             else:
++                self._partial_attributes = False
+                 list_field_names = [
+                     field.name() for field in self._provider.fields()
+                 ]
+@@ -316,19 +320,32 @@ class SFFeatureIterator(QgsAbstractFeatureIterator):
+                 return
+ 
+             # A query is only safe to cache into the provider-shared feature
+-            # list when it carried no per-request row filter. Otherwise a
+-            # filtered render/identify would poison the cache and cap every
+-            # later full-extent request to that subset. subsetString() is a
+-            # stable provider-level filter (reloadData() clears the cache when
+-            # it changes), so it is intentionally not part of this check.
+-            # Map-extent / viewport-style loading never writes the shared cache.
++            # list when it carried no per-request row filter and returned the
++            # full geometry and attribute set. Otherwise a filtered render, a
++            # NoGeometry scan, or a single-column classification pass would
++            # poison the cache and cap every later request to that subset.
++            # subsetString() is a stable provider-level filter (reloadData()
++            # clears the cache when it changes), so it is intentionally not
++            # part of this check. Map-extent / viewport-style loading never
++            # writes the shared cache.
++            self._request_no_geometry = (
++                not has_geometry
++                or bool(self._request.flags() & QgsFeatureRequest.Flag.NoGeometry)
++            )
+             self._should_cache_features = (
+                 not self._use_extent_style_fetch
+                 and not getattr(self._provider, "_load_all_rows", False)
+                 and self._target_fids is None
+                 and self._expression == ""
+                 and filter_geom_clause == ""
++                and not self._request_no_geometry
++                and not self._partial_attributes
+             )
++            # Feature ids are this fetch's 0-based order. Drop rows left by an
++            # earlier fetch that was closed before it finished, or cache index
++            # N would no longer be feature id N.
++            if self._should_cache_features:
++                self._provider._features = []
+             # Accumulate locally; publish only when the cursor is exhausted.
+             self._populate_extent_cache = (
+                 self._use_extent_style_fetch
+@@ -351,11 +368,6 @@ class SFFeatureIterator(QgsAbstractFeatureIterator):
+                     for clause in where_clause_list[1:]:
+                         where_clause += f" and {clause}"
+ 
+-            self._request_no_geometry = (
+-                not has_geometry
+-                or bool(self._request.flags() & QgsFeatureRequest.Flag.NoGeometry)
+-            )
+-
+             # Geometry projection. For H3 (NUMBER/TEXT) the layer renders the
+             # cell boundary, so the WKB comes from H3_CELL_TO_BOUNDARY and the
+             # raw cell id/value follows it; otherwise it is a single ST_ASWKB.
+diff --git a/providers/sf_vector_data_provider.py b/providers/sf_vector_data_provider.py
+index 304453c..c249ace 100644
+--- a/providers/sf_vector_data_provider.py
++++ b/providers/sf_vector_data_provider.py
+@@ -82,6 +82,9 @@ class SFVectorDataProvider(QgsVectorDataProvider):
+         self._wkb_type = None
+         self._extent = None
+         self._column_geom = None
++        # Default so createProvider() can inspect an invalid provider whose URI
++        # failed to parse (the early return below skips parse_uri's assignment).
++        self._geo_column_type = None
+         self._fields = None
+         self._feature_count = None
+         self.filter_where_clause = None
+diff --git a/qgis_snowflake_connector_provider.py b/qgis_snowflake_connector_provider.py
+index 893c9b5..34a96e7 100644
+--- a/qgis_snowflake_connector_provider.py
++++ b/qgis_snowflake_connector_provider.py
+@@ -44,12 +44,14 @@ class QGISSnowflakeConnectorProvider(QgsProcessingProvider):
+         self.addAlgorithm(QGISSnowflakeConnectorAlgorithm())
+ 
+         from .processing.import_from_snowflake import ImportFromSnowflakeAlgorithm
++        from .processing.extract_by_location import ExtractByLocationAlgorithm
+         from .processing.execute_sql import ExecuteSQLAlgorithm
+         from .processing.spatial_join import SpatialJoinAlgorithm
+         from .processing.buffer_table import BufferTableAlgorithm
+         from .processing.h3_index import H3IndexAlgorithm
+ 
+         self.addAlgorithm(ImportFromSnowflakeAlgorithm())
++        self.addAlgorithm(ExtractByLocationAlgorithm())
+         self.addAlgorithm(ExecuteSQLAlgorithm())
+         self.addAlgorithm(SpatialJoinAlgorithm())
+         self.addAlgorithm(BufferTableAlgorithm())
+diff --git a/skill/SKILL.md b/skill/SKILL.md
+index ce06c6f..7bf343e 100644
+--- a/skill/SKILL.md
++++ b/skill/SKILL.md
+@@ -12,6 +12,7 @@ __init__.py                          # classFactory entry point, dependency chec
+ qgis_snowflake_connector.py          # Plugin class (initGui / unload / update check)
+ qgis_snowflake_connector_algorithm.py # "Export to Snowflake" processing algorithm
+ qgis_snowflake_connector_provider.py  # Processing provider registration
++processing/                           # Import, Extract-by-location, SQL, join, buffer, H3
+ 
+ managers/
+   sf_connection_manager.py           # Singleton Snowflake connection pool
+@@ -30,6 +31,8 @@ entities/
+ 
+ helpers/
+   sql.py          # quote_identifier, quote_literal, qualified_table_name
++  geometry_filter.py # Layer/selection → WKT for spatial filter (#136)
++  spatial_predicate.py # Shared ST_* predicate builder (dialog + Processing)
+   utils.py        # Settings, auth, URI parsing, dependency install
+   mappings.py     # Snowflake type -> QMetaType/QgsWkbTypes maps
+   limits.py       # Row-fetch limits (DEFAULT_ROW_LIMIT, H3_ROW_LIMIT)
+@@ -47,6 +50,7 @@ dialogs/
+   sf_connection_string_dialog.py     # Connection settings (auth, key pair, SSO)
+   sf_data_source_manager_widget.py   # Data Source Manager tab
+   sf_sql_query_dialog.py             # SQL query execution dialog
++  sf_spatial_filter_dialog.py        # Download with spatial filter (#136)
+   sf_ask_dialog.py                   # Ask Snowflake (Cortex) question -> SQL
+   sf_map_brief_dialog.py             # Map brief (Cortex)
+   sf_new_table_dialog.py / sf_new_schema_dialog.py
+diff --git a/test/test_extent_mode_and_cortex.py b/test/test_extent_mode_and_cortex.py
+index f43052e..21e7cfe 100644
+--- a/test/test_extent_mode_and_cortex.py
++++ b/test/test_extent_mode_and_cortex.py
+@@ -18,6 +18,65 @@ def _read(filename: str) -> str:
+         return f.read()
+ 
+ 
++def _ensure_qgis_stub(testcase: unittest.TestCase) -> None:
++    """Register minimal qgis stubs so helpers can import without QGIS installed.
++
++    No-op when a real ``qgis`` package is already importable. Restores
++    ``sys.modules`` via ``addCleanup`` so other tests are not perturbed.
++    """
++    import types
++
++    try:
++        import qgis  # noqa: F401
++        return
++    except ImportError:
++        pass
++
++    names = (
++        "qgis",
++        "qgis.core",
++        "qgis.PyQt",
++        "qgis.PyQt.QtCore",
++        "qgis.PyQt.QtWidgets",
++    )
++    saved = {n: sys.modules.get(n) for n in names}
++
++    def _restore():
++        for n, prev in saved.items():
++            if prev is None:
++                sys.modules.pop(n, None)
++            else:
++                sys.modules[n] = prev
++
++    testcase.addCleanup(_restore)
++
++    qgis = types.ModuleType("qgis")
++    core = types.ModuleType("qgis.core")
++    core.QgsApplication = type("QgsApplication", (), {})
++    core.QgsAuthMethodConfig = type("QgsAuthMethodConfig", (), {})
++    core.QgsMessageLog = type(
++        "QgsMessageLog", (), {"logMessage": staticmethod(lambda *a, **k: None)}
++    )
++    core.Qgis = type(
++        "Qgis", (), {"MessageLevel": type("MessageLevel", (), {"Warning": 1})}
++    )
++    qgis.core = core
++    pyqt = types.ModuleType("qgis.PyQt")
++    qtcore = types.ModuleType("qgis.PyQt.QtCore")
++    qtcore.QSettings = type("QSettings", (), {})
++    pyqt.QtCore = qtcore
++    qtwidgets = types.ModuleType("qgis.PyQt.QtWidgets")
++    qtwidgets.QMessageBox = type("QMessageBox", (), {})
++    qtwidgets.QWidget = type("QWidget", (), {})
++    pyqt.QtWidgets = qtwidgets
++    qgis.PyQt = pyqt
++    sys.modules["qgis"] = qgis
++    sys.modules["qgis.core"] = core
++    sys.modules["qgis.PyQt"] = pyqt
++    sys.modules["qgis.PyQt.QtCore"] = qtcore
++    sys.modules["qgis.PyQt.QtWidgets"] = qtwidgets
++
++
+ class TestExtentModeUri(unittest.TestCase):
+     """URI parsing and provider wiring for extent_mode (#106)."""
+ 
+@@ -181,6 +240,9 @@ class TestAttributeOnlyLayers(unittest.TestCase):
+ class TestLargeDatasetDialog(unittest.TestCase):
+     """Four-button oversized spatial dialog (#135 / #137)."""
+ 
++    def setUp(self):
++        _ensure_qgis_stub(self)
++
+     def test_choice_enum_has_extent_options(self):
+         from helpers.messages import LargeDatasetChoice
+ 
+@@ -262,6 +324,9 @@ class TestSubsetFilterPersistence(unittest.TestCase):
+ 
+     """Layer definition query / filter persistence in the provider URI (#138)."""
+ 
++    def setUp(self):
++        _ensure_qgis_stub(self)
++
+     def test_decode_uri_supports_filter(self):
+         from helpers.utils import decodeUri, set_uri_filter, encode_uri_filter_value
+ 
+diff --git a/test/test_geometry_filter.py b/test/test_geometry_filter.py
+new file mode 100644
+index 0000000..7c22549
+--- /dev/null
++++ b/test/test_geometry_filter.py
+@@ -0,0 +1,674 @@
++"""Unit tests for helpers/geometry_filter.py and spatial-filter dialog wiring.
++
++CI runs these without a QGIS runtime. Pure helpers are imported directly;
++collect / simplify paths use lightweight duck-typed geometry stubs.
++"""
++
++from __future__ import annotations
++
++import importlib.util
++import pathlib
++import sys
++import types
++import unittest
++import warnings
++
++
++ROOT = pathlib.Path(__file__).resolve().parents[1]
++if str(ROOT) not in sys.path:
++    sys.path.insert(0, str(ROOT))
++
++
++def _load_geometry_filter_with_qgis_stubs(testcase):
++    """Load geometry_filter against a self-contained qgis.core stub."""
++    names = (
++        "qgis",
++        "qgis.core",
++    )
++    saved = {n: sys.modules.get(n) for n in names}
++
++    def _restore():
++        for n, prev in saved.items():
++            if prev is None:
++                sys.modules.pop(n, None)
++            else:
++                sys.modules[n] = prev
++        sys.modules.pop("helpers.geometry_filter", None)
++
++    testcase.addCleanup(_restore)
++
++    class _FakeCsException(Exception):
++        pass
++
++    class _FakeRect:
++        def __init__(self, xmin, ymin, xmax, ymax):
++            self._b = (xmin, ymin, xmax, ymax)
++
++        def xMinimum(self):
++            return self._b[0]
++
++        def yMinimum(self):
++            return self._b[1]
++
++        def xMaximum(self):
++            return self._b[2]
++
++        def yMaximum(self):
++            return self._b[3]
++
++    class _FakeGeometry:
++        def __init__(self, wkt="POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))", empty=False, valid=True):
++            self._wkt = wkt
++            self._empty = empty
++            self._valid = valid
++            self._bbox = _FakeRect(0, 0, 1, 1)
++
++        def isEmpty(self):
++            return self._empty
++
++        def isGeosValid(self):
++            return self._valid
++
++        def makeValid(self):
++            return _FakeGeometry(self._wkt, empty=self._empty, valid=True)
++
++        def asWkt(self, precision=None):
++            return self._wkt
++
++        def simplify(self, tol):
++            # Shrink synthetic WKT so simplify_to_fit can succeed in tests.
++            if "LARGE" in self._wkt:
++                return _FakeGeometry("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))")
++            return _FakeGeometry(self._wkt)
++
++        def transform(self, _xform):
++            return 0
++
++        def boundingBox(self):
++            return self._bbox
++
++        def wkbType(self):
++            return 3
++
++        def __copy__(self):
++            return _FakeGeometry(self._wkt, self._empty, self._valid)
++
++    class _FakeCrs:
++        def __init__(self, auth="EPSG:4326", valid=True):
++            self._auth = auth
++            self._valid = valid
++
++        def isValid(self):
++            return self._valid
++
++        def __eq__(self, other):
++            return isinstance(other, _FakeCrs) and self._auth == other._auth
++
++        @staticmethod
++        def fromEpsgId(epsg):
++            return _FakeCrs(f"EPSG:{epsg}", valid=bool(epsg))
++
++    class _FakeTransform:
++        def __init__(self, *args, **kwargs):
++            pass
++
++    class _FakeProject:
++        @staticmethod
++        def instance():
++            return object()
++
++    class _FakeWkbTypes:
++        class GeometryType:
++            NullGeometry = 4
++            PointGeometry = 0
++            LineGeometry = 1
++            PolygonGeometry = 2
++
++        @staticmethod
++        def displayString(_t):
++            return "Polygon"
++
++    class _FakeFeature:
++        def __init__(self, geom):
++            self._geom = geom
++
++        def geometry(self):
++            return self._geom
++
++    class _FakeVectorLayer:
++        def __init__(
++            self,
++            geoms=None,
++            selected=None,
++            valid=True,
++            geom_type=None,
++            crs=None,
++            name="layer",
++        ):
++            self._geoms = list(geoms or [])
++            self._selected = list(selected) if selected is not None else list(self._geoms)
++            self._valid = valid
++            self._geom_type = (
++                geom_type
++                if geom_type is not None
++                else _FakeWkbTypes.GeometryType.PolygonGeometry
++            )
++            self._crs = crs if crs is not None else _FakeCrs()
++            self._name = name
++
++        def isValid(self):
++            return self._valid
++
++        def geometryType(self):
++            return self._geom_type
++
++        def selectedFeatureCount(self):
++            return len(self._selected)
++
++        def featureCount(self):
++            return len(self._geoms)
++
++        def name(self):
++            return self._name
++
++        def crs(self):
++            return self._crs
++
++        def getFeatures(self):
++            return (_FakeFeature(g) for g in self._geoms)
++
++        def getSelectedFeatures(self):
++            return (_FakeFeature(g) for g in self._selected)
++
++    # Patch QgsGeometry constructor used as QgsGeometry(geom) copy.
++    def _geom_factory(other=None):
++        if other is None:
++            return _FakeGeometry(empty=True)
++        if isinstance(other, _FakeGeometry):
++            copied = _FakeGeometry(other._wkt, other._empty, other._valid)
++            copied._bbox = other._bbox
++            return copied
++        return _FakeGeometry()
++
++    _geom_factory.unaryUnion = staticmethod(
++        lambda geoms: geoms[0] if geoms else _FakeGeometry(empty=True)
++    )
++    _geom_factory.collectGeometry = staticmethod(
++        lambda geoms: geoms[0] if geoms else _FakeGeometry(empty=True)
++    )
++
++    qgis = types.ModuleType("qgis")
++    core = types.ModuleType("qgis.core")
++    core.QgsCoordinateReferenceSystem = _FakeCrs
++    core.QgsCoordinateTransform = _FakeTransform
++    core.QgsCsException = _FakeCsException
++    core.QgsGeometry = _geom_factory
++    core.QgsProject = _FakeProject
++    core.QgsVectorLayer = _FakeVectorLayer
++    core.QgsWkbTypes = _FakeWkbTypes
++    qgis.core = core
++    sys.modules["qgis"] = qgis
++    sys.modules["qgis.core"] = core
++
++    # Ensure helpers.sql is importable as a package sibling.
++    if "helpers" not in sys.modules:
++        helpers_pkg = types.ModuleType("helpers")
++        helpers_pkg.__path__ = [str(ROOT / "helpers")]
++        sys.modules["helpers"] = helpers_pkg
++
++    if "helpers.sql" not in sys.modules:
++        sql_spec = importlib.util.spec_from_file_location(
++            "helpers.sql", ROOT / "helpers" / "sql.py"
++        )
++        sql_mod = importlib.util.module_from_spec(sql_spec)
++        sys.modules["helpers.sql"] = sql_mod
++        sql_spec.loader.exec_module(sql_mod)
++
++    spec = importlib.util.spec_from_file_location(
++        "helpers.geometry_filter",
++        ROOT / "helpers" / "geometry_filter.py",
++        submodule_search_locations=[str(ROOT / "helpers")],
++    )
++    mod = importlib.util.module_from_spec(spec)
++    mod.__package__ = "helpers"
++    sys.modules["helpers.geometry_filter"] = mod
++    with warnings.catch_warnings():
++        warnings.filterwarnings(
++            "ignore",
++            message="__package__ != __spec__.parent",
++            category=ImportWarning,
++        )
++        spec.loader.exec_module(mod)
++    mod._FakeGeometry = _FakeGeometry
++    mod._FakeVectorLayer = _FakeVectorLayer
++    mod._FakeCrs = _FakeCrs
++    mod._FakeWkbTypes = _FakeWkbTypes
++
++    _orig_format = mod.format_wkt_sql_literal
++
++    def _format_quiet(*args, **kwargs):
++        with warnings.catch_warnings():
++            warnings.filterwarnings(
++                "ignore",
++                message="__package__ != __spec__.parent",
++                category=ImportWarning,
++            )
++            return _orig_format(*args, **kwargs)
++
++    mod.format_wkt_sql_literal = _format_quiet
++    return mod
++
++
++class TestPureGeometryFilterHelpers(unittest.TestCase):
++    def setUp(self):
++        self.mod = _load_geometry_filter_with_qgis_stubs(self)
++
++    def test_is_valid_lonlat_extent(self):
++        self.assertTrue(self.mod.is_valid_lonlat_extent(-10, -10, 10, 10))
++        self.assertFalse(self.mod.is_valid_lonlat_extent(-200, -10, 10, 10))
++        self.assertFalse(self.mod.is_valid_lonlat_extent(-10, -100, 10, 10))
++
++    def test_elide_wkt_short_unchanged(self):
++        wkt = "POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))"
++        self.assertEqual(self.mod.elide_wkt_for_preview(wkt), wkt)
++
++    def test_elide_wkt_long(self):
++        wkt = "MULTIPOLYGON(" + ("(0 0, 1 0, 1 1, 0 1, 0 0)," * 20) + ")"
++        elided = self.mod.elide_wkt_for_preview(wkt, max_show=40)
++        self.assertTrue(elided.startswith("MULTIPOLYGON"))
++        self.assertIn("…", elided)
++        self.assertLess(len(elided), len(wkt))
++
++    def test_format_wkt_sql_literal_quotes(self):
++        lit = self.mod.format_wkt_sql_literal("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))")
++        self.assertTrue(lit.startswith("'"))
++        self.assertTrue(lit.endswith("'"))
++        self.assertNotIn("/*", lit)
++
++    def test_format_wkt_sql_literal_escapes_quote(self):
++        lit = self.mod.format_wkt_sql_literal("TEXT('O''Brien')")
++        # quote_literal doubles single quotes after escaping backslashes.
++        self.assertIn("''", lit)
++
++    def test_format_wkt_sql_literal_preview_elides(self):
++        wkt = "MULTIPOLYGON(" + ("(0 0, 1 0, 1 1, 0 1, 0 0)," * 30) + ")"
++        lit = self.mod.format_wkt_sql_literal(wkt, preview=True, max_show=40)
++        self.assertIn("/*", lit)
++        self.assertIn("*/", lit)
++        self.assertIn("…", lit)
++        # Comment must be outside the quoted literal.
++        self.assertRegex(lit, r"'MULTIPOLYGON\(\(…\)\)' /\*")
++
++
++class TestSimplifyToFit(unittest.TestCase):
++    def setUp(self):
++        self.mod = _load_geometry_filter_with_qgis_stubs(self)
++
++    def test_already_fits(self):
++        geom = self.mod._FakeGeometry("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))")
++        out, tol, wkt = self.mod.simplify_to_fit(geom, max_wkt_chars=10_000)
++        self.assertIsNone(tol)
++        self.assertEqual(wkt, geom.asWkt())
++
++    def test_simplify_reduces_large_wkt(self):
++        large = self.mod._FakeGeometry("POLYGON((LARGE " + ("0 0," * 5000) + "0 0))")
++        self.assertGreater(len(large.asWkt()), 100)
++        out, tol, wkt = self.mod.simplify_to_fit(large, max_wkt_chars=100)
++        self.assertIsNotNone(tol)
++        self.assertLessEqual(len(wkt), 100)
++
++    def test_simplify_still_too_large_raises(self):
++        FakeGeometry = self.mod._FakeGeometry
++
++        class Stubborn(FakeGeometry):
++            def simplify(self, tol):
++                return FakeGeometry(self._wkt)
++
++        stubborn = Stubborn("X" * 500)
++        with self.assertRaises(self.mod.GeometryFilterTooLargeError) as ctx:
++            self.mod.simplify_to_fit(stubborn, max_wkt_chars=50, tolerances=(0.1, 1.0))
++        self.assertGreaterEqual(ctx.exception.wkt_chars, 50)
++
++
++class TestCollectFilterGeometry(unittest.TestCase):
++    def setUp(self):
++        self.mod = _load_geometry_filter_with_qgis_stubs(self)
++
++    def test_single_polygon(self):
++        layer = self.mod._FakeVectorLayer(
++            geoms=[self.mod._FakeGeometry("POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))")]
++        )
++        wkt, info = self.mod.collect_filter_geometry(
++            layer, selected_only=False, target_crs=4326
++        )
++        self.assertIn("POLYGON", wkt)
++        self.assertEqual(info.feature_count, 1)
++        self.assertFalse(info.simplified)
++
++    def test_selected_features_only(self):
++        g1 = self.mod._FakeGeometry("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))")
++        g2 = self.mod._FakeGeometry("POLYGON((5 5, 6 5, 6 6, 5 6, 5 5))")
++        layer = self.mod._FakeVectorLayer(geoms=[g1, g2], selected=[g2])
++        wkt, info = self.mod.collect_filter_geometry(
++            layer, selected_only=True, target_crs="EPSG:4326"
++        )
++        self.assertEqual(info.feature_count, 1)
++        self.assertIn("5 5", wkt)
++
++    def test_empty_selection_raises(self):
++        layer = self.mod._FakeVectorLayer(
++            geoms=[self.mod._FakeGeometry()], selected=[]
++        )
++        with self.assertRaises(self.mod.GeometryFilterError) as ctx:
++            self.mod.collect_filter_geometry(
++                layer, selected_only=True, target_crs=4326
++            )
++        self.assertIn("No features are selected", str(ctx.exception))
++
++    def test_empty_layer_raises(self):
++        layer = self.mod._FakeVectorLayer(geoms=[])
++        with self.assertRaises(self.mod.GeometryFilterError) as ctx:
++            self.mod.collect_filter_geometry(
++                layer, selected_only=False, target_crs=4326
++            )
++        self.assertIn("no usable", str(ctx.exception).lower())
++
++    def test_null_geometry_layer_raises(self):
++        layer = self.mod._FakeVectorLayer(
++            geoms=[],
++            geom_type=self.mod._FakeWkbTypes.GeometryType.NullGeometry,
++        )
++        with self.assertRaises(self.mod.GeometryFilterError) as ctx:
++            self.mod.collect_filter_geometry(
++                layer, selected_only=False, target_crs=4326
++            )
++        self.assertIn("no geometry column", str(ctx.exception).lower())
++
++    def test_invalid_layer_raises(self):
++        layer = self.mod._FakeVectorLayer(valid=False)
++        with self.assertRaises(self.mod.GeometryFilterError):
++            self.mod.collect_filter_geometry(
++                layer, selected_only=False, target_crs=4326
++            )
++
++    def test_too_many_features_raises(self):
++        geoms = [self.mod._FakeGeometry() for _ in range(5)]
++        layer = self.mod._FakeVectorLayer(geoms=geoms)
++        with self.assertRaises(self.mod.GeometryFilterError) as ctx:
++            self.mod.collect_filter_geometry(
++                layer, selected_only=False, target_crs=4326, max_features=3
++            )
++        self.assertIn("Too many features", str(ctx.exception))
++
++    def test_oversized_without_simplify_raises(self):
++        large = self.mod._FakeGeometry("POLYGON((LARGE " + ("0 0," * 2000) + "0 0))")
++        layer = self.mod._FakeVectorLayer(geoms=[large])
++        with self.assertRaises(self.mod.GeometryFilterTooLargeError):
++            self.mod.collect_filter_geometry(
++                layer,
++                selected_only=False,
++                target_crs=4326,
++                max_wkt_chars=100,
++                allow_simplify=False,
++            )
++
++    def test_oversized_with_simplify_succeeds(self):
++        large = self.mod._FakeGeometry("POLYGON((LARGE " + ("0 0," * 2000) + "0 0))")
++        layer = self.mod._FakeVectorLayer(geoms=[large])
++        wkt, info = self.mod.collect_filter_geometry(
++            layer,
++            selected_only=False,
++            target_crs=4326,
++            max_wkt_chars=100,
++            allow_simplify=True,
++        )
++        self.assertTrue(info.simplified)
++        self.assertLessEqual(len(wkt), 100)
++
++    def test_require_lonlat_rejects_out_of_range(self):
++        class BadBBox:
++            def xMinimum(self):
++                return -200.0
++
++            def yMinimum(self):
++                return -10.0
++
++            def xMaximum(self):
++                return 10.0
++
++            def yMaximum(self):
++                return 10.0
++
++        geom = self.mod._FakeGeometry()
++        geom._bbox = BadBBox()
++        layer = self.mod._FakeVectorLayer(geoms=[geom])
++        with self.assertRaises(self.mod.GeometryFilterError) as ctx:
++            self.mod.collect_filter_geometry(
++                layer,
++                selected_only=False,
++                target_crs=4326,
++                require_lonlat=True,
++            )
++        self.assertIn("WGS84", str(ctx.exception))
++
++    def test_multi_feature_union(self):
++        g1 = self.mod._FakeGeometry("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))")
++        g2 = self.mod._FakeGeometry("POLYGON((1 0, 2 0, 2 1, 1 1, 1 0))")
++        layer = self.mod._FakeVectorLayer(geoms=[g1, g2])
++        wkt, info = self.mod.collect_filter_geometry(
++            layer, selected_only=False, target_crs=4326
++        )
++        self.assertEqual(info.feature_count, 2)
++        self.assertTrue(wkt)
++
++
++class TestSpatialFilterDialogSource(unittest.TestCase):
++    """Source-inspection coverage for dialog geometry-filter wiring."""
++
++    def _read(self):
++        return (ROOT / "dialogs" / "sf_spatial_filter_dialog.py").read_text()
++
++    def test_dialog_has_geometry_source_radios(self):
++        source = self._read()
++        self.assertIn("Use layer geometry", source)
++        self.assertIn("Use geometry of selected features", source)
++        self.assertIn("Bounding box (extent)", source)
++        self.assertIn("QgsMapLayerComboBox", source)
++
++    def test_dialog_keeps_extent_controls(self):
++        source = self._read()
++        self.assertIn("Use current map extent", source)
++        self.assertIn("Use layer extent", source)
++        self.assertIn("Draw extent on map", source)
++
++    def test_dialog_uses_geometry_filter_helper(self):
++        source = self._read()
++        self.assertIn("collect_filter_geometry", source)
++        self.assertIn("GeometryFilterTooLargeError", source)
++        self.assertIn("format_wkt_sql_literal", source)
++        self.assertIn("Simplify filter geometry?", source)
++
++    def test_build_sql_supports_preview_flag(self):
++        source = self._read()
++        self.assertIn("def build_sql(self, preview: bool = False)", source)
++        self.assertIn("preview=preview", source)
++        self.assertIn("build_sql(preview=False)", source)
++
++    def test_geometry_target_crs_for_geometry_columns(self):
++        source = self._read()
++        self.assertIn("def _target_crs(self)", source)
++        self.assertIn('geo_column_type == "GEOMETRY"', source)
++        self.assertIn("fromEpsgId", source)
++
++    def test_extent_transforms_to_target_crs(self):
++        source = self._read()
++        self.assertIn("def _transform_extent_to_target_crs", source)
++        self.assertNotIn("_transform_extent_to_wgs84", source)
++        self.assertIn("self._target_crs()", source)
++        self.assertIn("_update_extent_labels", source)
++        self.assertIn("xmin_label", source)
++
++    def test_dialog_has_predicate_picker(self):
++        source = self._read()
++        self.assertIn("predicate_combo", source)
++        self.assertIn("distance_spin", source)
++        self.assertIn("build_spatial_predicate", source)
++        self.assertIn("ST_DWITHIN requires a Distance", source)
++
++    def test_validate_requires_geometry_when_selected(self):
++        source = self._read()
++        self.assertIn("No filter geometry", source)
++        self.assertIn("_uses_geometry_source", source)
++
++
++class TestSpatialPredicateHelper(unittest.TestCase):
++    """Unit tests for helpers.spatial_predicate.build_spatial_predicate."""
++
++    @classmethod
++    def setUpClass(cls):
++        import importlib.util
++
++        path = ROOT / "helpers" / "spatial_predicate.py"
++        spec = importlib.util.spec_from_file_location(
++            "spatial_predicate_under_test", path
++        )
++        mod = importlib.util.module_from_spec(spec)
++        spec.loader.exec_module(mod)
++        cls.mod = mod
++
++    def _literal(self, wkt, preview=False):
++        gf = _load_geometry_filter_with_qgis_stubs(self)
++        return gf.format_wkt_sql_literal(wkt, preview=preview)
++
++    def test_geography_intersects(self):
++        lit = self._literal("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))")
++        sql = self.mod.build_spatial_predicate(
++            "GEOM", lit, "GEOGRAPHY", 4326, predicate="ST_INTERSECTS"
++        )
++        self.assertEqual(sql, f"ST_INTERSECTS(GEOM, TO_GEOGRAPHY({lit}))")
++
++    def test_geometry_contains_with_srid(self):
++        lit = self._literal("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))")
++        sql = self.mod.build_spatial_predicate(
++            "GEOM", lit, "GEOMETRY", 3857, predicate="ST_CONTAINS"
++        )
++        self.assertEqual(
++            sql, f"ST_CONTAINS(GEOM, ST_GEOMETRYFROMWKT({lit}, 3857))"
++        )
++
++    def test_geometry_within_without_srid(self):
++        lit = self._literal("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))")
++        sql = self.mod.build_spatial_predicate(
++            "GEOM", lit, "GEOMETRY", 0, predicate="ST_WITHIN"
++        )
++        self.assertEqual(sql, f"ST_WITHIN(GEOM, ST_GEOMETRYFROMWKT({lit}))")
++
++    def test_h3_intersects(self):
++        lit = self._literal("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))")
++        sql = self.mod.build_spatial_predicate(
++            "GEOM", lit, "NUMBER", 4326, predicate="ST_INTERSECTS"
++        )
++        self.assertEqual(
++            sql,
++            f"ST_INTERSECTS(H3_CELL_TO_BOUNDARY(GEOM), TO_GEOGRAPHY({lit}))",
++        )
++
++    def test_dwithin_geography(self):
++        lit = self._literal("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))")
++        sql = self.mod.build_spatial_predicate(
++            "GEOM",
++            lit,
++            "GEOGRAPHY",
++            4326,
++            predicate="ST_DWITHIN",
++            distance=100.5,
++        )
++        self.assertEqual(
++            sql, f"ST_DWITHIN(GEOM, TO_GEOGRAPHY({lit}), 100.5)"
++        )
++
++    def test_dwithin_requires_positive_distance(self):
++        lit = self._literal("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))")
++        for bad in (None, 0, -1, "x"):
++            with self.assertRaises(ValueError):
++                self.mod.build_spatial_predicate(
++                    "GEOM",
++                    lit,
++                    "GEOGRAPHY",
++                    4326,
++                    predicate="ST_DWITHIN",
++                    distance=bad,
++                )
++
++    def test_unknown_predicate_raises(self):
++        lit = self._literal("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))")
++        with self.assertRaises(ValueError):
++            self.mod.build_spatial_predicate(
++                "GEOM", lit, "GEOGRAPHY", 4326, predicate="ST_OVERLAPS"
++            )
++
++    def test_bbox_geometry_srid_ends_with_srid(self):
++        """P0: GEOMETRY bbox WKT is wrapped with the column SRID."""
++        lit = self._literal(
++            "POLYGON((0.0 0.0, 1000.0 0.0, 1000.0 1000.0, 0.0 1000.0, 0.0 0.0))"
++        )
++        sql = self.mod.build_spatial_predicate(
++            "GEOM", lit, "GEOMETRY", 3857, predicate="ST_INTERSECTS"
++        )
++        self.assertIn(", 3857)", sql)
++        self.assertIn("ST_GEOMETRYFROMWKT(", sql)
++        self.assertTrue(sql.startswith("ST_INTERSECTS("))
++
++
++class TestSpatialPredicateSqlShapes(unittest.TestCase):
++    """Verify predicate SQL shapes via the shared helper."""
++
++    def setUp(self):
++        self.mod = _load_geometry_filter_with_qgis_stubs(self)
++        import importlib.util
++
++        path = ROOT / "helpers" / "spatial_predicate.py"
++        spec = importlib.util.spec_from_file_location(
++            "spatial_predicate_shapes", path
++        )
++        self.pred = importlib.util.module_from_spec(spec)
++        spec.loader.exec_module(self.pred)
++
++    def _predicate(self, geo_column_type, srid, wkt, preview=False):
++        literal = self.mod.format_wkt_sql_literal(wkt, preview=preview)
++        return self.pred.build_spatial_predicate(
++            "GEOM",
++            literal,
++            geo_column_type,
++            srid,
++            predicate="ST_INTERSECTS",
++        )
++
++    def test_geography_predicate(self):
++        sql = self._predicate("GEOGRAPHY", 4326, "POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))")
++        self.assertIn("TO_GEOGRAPHY(", sql)
++        self.assertIn("ST_INTERSECTS(GEOM", sql)
++        self.assertNotIn("H3_CELL", sql)
++
++    def test_geometry_predicate_with_srid(self):
++        sql = self._predicate("GEOMETRY", 3857, "POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))")
++        self.assertIn("ST_GEOMETRYFROMWKT(", sql)
++        self.assertIn(", 3857)", sql)
++
++    def test_h3_predicate(self):
++        sql = self._predicate("NUMBER", 4326, "POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))")
++        self.assertIn("H3_CELL_TO_BOUNDARY(GEOM)", sql)
++        self.assertIn("TO_GEOGRAPHY(", sql)
++
++    def test_preview_elides_large_wkt_in_predicate(self):
++        wkt = "MULTIPOLYGON(" + ("(0 0, 1 0, 1 1, 0 1, 0 0)," * 40) + ")"
++        preview = self._predicate("GEOGRAPHY", 4326, wkt, preview=True)
++        real = self._predicate("GEOGRAPHY", 4326, wkt, preview=False)
++        self.assertIn("/*", preview)
++        self.assertNotIn("/*", real)
++        self.assertLess(len(preview), len(real))
++        self.assertIn(wkt[:20], real)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/test_issue_regressions.py b/test/test_issue_regressions.py
+index 9c3cd11..1eeb209 100644
+--- a/test/test_issue_regressions.py
++++ b/test/test_issue_regressions.py
+@@ -829,11 +829,14 @@ class TestPhase3PredicateInjection(unittest.TestCase):
+         self.assertIn("predicate_has_statement_breakers", content)
+         self.assertIn("QgsProcessingException", content)
+         guard_idx = content.index("predicate_has_statement_breakers(where)")
+-        append_idx = content.index('sql += f" WHERE {where}"')
++        append_idx = content.index('conditions.append(f"({where})")')
+         self.assertLess(
+             guard_idx, append_idx,
+             "WHERE clause must be validated before being appended",
+         )
++        # Combined WHERE is only built after the user clause is guarded.
++        join_idx = content.index('sql += " WHERE " + " AND ".join(conditions)')
++        self.assertLess(guard_idx, join_idx)
+ 
+     def test_spatial_filter_where_clause_is_guarded(self):
+         """Spatial-filter free-text WHERE must be validated before it is
+@@ -2260,6 +2263,29 @@ class TestFeatureCachePoisoning(unittest.TestCase):
+             content,
+         )
+ 
++    def test_cache_gate_rejects_partial_requests(self):
++        """NoGeometry and attribute-subset scans must not fill the shared cache.
++
++        Graduated/categorized classification issues exactly that request, and
++        caching it drops geometry from every later render.
++        """
++        content = self._iterator_content()
++        idx = content.index("self._should_cache_features = (")
++        block = content[idx:idx + 500]
++        self.assertIn("and not self._request_no_geometry", block)
++        self.assertIn("and not self._partial_attributes", block)
++        self.assertLess(
++            content.index("self._request_no_geometry = ("),
++            idx,
++        )
++
++    def test_cacheable_fetch_resets_shared_feature_list(self):
++        """A full load must start from an empty list so index N stays fid N."""
++        content = self._iterator_content()
++        idx = content.index("if self._should_cache_features:")
++        window = content[idx:idx + 250]
++        self.assertIn("self._provider._features = []", window)
++
+ 
+ class TestGeometryTypeCountFilter(unittest.TestCase):
+     """Regression: featureCount() and extent() must restrict to the layer's
+diff --git a/test/test_plugin_improvements.py b/test/test_plugin_improvements.py
+index 69bb88c..47d52ac 100644
+--- a/test/test_plugin_improvements.py
++++ b/test/test_plugin_improvements.py
+@@ -35,6 +35,7 @@ class TestProcessingProvider(unittest.TestCase):
+         source = self._read("qgis_snowflake_connector_provider.py")
+         for algo_class in [
+             "ImportFromSnowflakeAlgorithm",
++            "ExtractByLocationAlgorithm",
+             "ExecuteSQLAlgorithm",
+             "SpatialJoinAlgorithm",
+             "BufferTableAlgorithm",
+@@ -76,8 +77,24 @@ class TestProcessingAlgorithms(unittest.TestCase):
+         self.assertIn("class SpatialJoinAlgorithm", source)
+         self.assertIn("spatialjoin", source)
+         self.assertIn("ST_INTERSECTS", source)
+-        self.assertIn("ST_CONTAINS", source)
+-        self.assertIn("ST_WITHIN", source)
++        self.assertIn("from ..helpers.spatial_predicate import PREDICATES", source)
++        predicates = self._read("helpers/spatial_predicate.py")
++        self.assertIn("ST_INTERSECTS", predicates)
++        self.assertIn("ST_CONTAINS", predicates)
++        self.assertIn("ST_WITHIN", predicates)
++        self.assertIn("ST_DWITHIN", predicates)
++
++    def test_extract_by_location_algorithm(self):
++        source = self._read("processing/extract_by_location.py")
++        self.assertIn("class ExtractByLocationAlgorithm", source)
++        self.assertIn("extractbylocation", source)
++        self.assertIn("FILTER_LAYER", source)
++        self.assertIn("SELECTED_ONLY", source)
++        self.assertIn("PREDICATE", source)
++        self.assertIn("collect_filter_geometry", source)
++        self.assertIn("build_spatial_predicate", source)
++        provider = self._read("qgis_snowflake_connector_provider.py")
++        self.assertIn("ExtractByLocationAlgorithm", provider)
+ 
+     def test_buffer_table_algorithm(self):
+         source = self._read("processing/buffer_table.py")
+@@ -95,6 +112,7 @@ class TestProcessingAlgorithms(unittest.TestCase):
+     def test_all_algorithms_have_create_instance(self):
+         for filename in [
+             "processing/import_from_snowflake.py",
++            "processing/extract_by_location.py",
+             "processing/execute_sql.py",
+             "processing/spatial_join.py",
+             "processing/buffer_table.py",
+@@ -243,11 +261,24 @@ class TestSpatialFilterDialog(unittest.TestCase):
+         self.assertIn("Draw extent on map", source)
+         self.assertIn("QgsMapToolExtent", source)
+ 
++    def test_dialog_has_layer_geometry_sources(self):
++        source = self._read("dialogs/sf_spatial_filter_dialog.py")
++        self.assertIn("Use layer geometry", source)
++        self.assertIn("Use geometry of selected features", source)
++        self.assertIn("QgsMapLayerComboBox", source)
++        self.assertIn("collect_filter_geometry", source)
++        self.assertIn("_filter_wkt", source)
++
+     def test_dialog_uses_st_intersects(self):
+         source = self._read("dialogs/sf_spatial_filter_dialog.py")
+-        self.assertIn("ST_INTERSECTS", source)
+-        self.assertIn("TO_GEOGRAPHY", source)
+-        self.assertIn("ST_GEOMETRYFROMWKT", source)
++        self.assertIn("build_spatial_predicate", source)
++        self.assertIn("predicate_combo", source)
++        self.assertIn("format_wkt_sql_literal", source)
++        helper = self._read("helpers/spatial_predicate.py")
++        self.assertIn("ST_INTERSECTS", helper)
++        self.assertIn("TO_GEOGRAPHY", helper)
++        self.assertIn("ST_GEOMETRYFROMWKT", helper)
++        self.assertIn("ST_DWITHIN", helper)
+ 
+     def test_dialog_has_sql_preview(self):
+         source = self._read("dialogs/sf_spatial_filter_dialog.py")
+@@ -353,6 +384,19 @@ class TestDevCorrectnessFixes(unittest.TestCase):
+         self.assertIn("get_srid_from_table_geo_column", source)
+         self.assertIn("get_type_from_table_geo_column", source)
+ 
++    def test_import_from_snowflake_mixed_geometry_sink(self):
++        source = self._read("processing/import_from_snowflake.py")
++        start = source.index("def _pick_wkb_type")
++        body = source[start:source.index("class ImportFromSnowflakeAlgorithm")]
++        # Memory sinks reject Unknown; mixed geometries are wrapped instead.
++        self.assertIn("def _wrap_in_collection", body)
++        self.assertIn("_wrap_in_collection(geom)", source)
++        self.assertIn("out_layer.setCrs(crs)", source,
++                      "GeometryCollection memory layers need an explicit layer CRS")
++        self.assertIn("if sink.addFeature(feat):", source,
++                      "addFeature result must be checked")
++        self.assertIn("raise QgsProcessingException", source[source.index("written == 0"):])
++
+     def test_import_from_snowflake_crs_not_hardcoded(self):
+         source = self._read("processing/import_from_snowflake.py")
+         self.assertNotIn('QgsCoordinateReferenceSystem("EPSG:4326")', source)
