@@ -2902,7 +2902,7 @@ _CLEAN_000_LOOKALIKE_META_RE = re.compile(
 )
 
 _HEAVY_COMPILE_SCAN_SKIP_LANGS = frozenset({
-    "c++", "java", "kotlin", "scala", "c#", "cuda", "fortran",
+    "cuda", "fortran",
 })
 
 _HEAVY_COMPILE_SCAN_SKIP_REPO_RE = re.compile(

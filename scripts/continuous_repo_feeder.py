@@ -61,7 +61,8 @@ ALLOWED_FAST_CI_LANGS = {
     "Julia", "R", "Perl", "Nix", "Erlang", "Crystal", "Groovy",
     "Solidity", "Zig", "MDX", "Dockerfile", "Makefile",
     "Starlark", "Jsonnet", "CUE", "Typst",
-    "", "C", "ReScript", "Elm", "PureScript", "Nim", "V", "Odin",
+    "", "C", "C#", "F#", "Java", "Kotlin", "Scala", "C++",
+    "ReScript", "Elm", "PureScript", "Nim", "V", "Odin",
     "GraphQL", "Jinja", "Liquid", "Handlebars", "EJS", "Pug",
     "Cython", "Racket", "Rego", "Dhall", "Haxe",
 }
@@ -75,7 +76,13 @@ def is_miner_scannable_fast_repo(full_name: str, md: dict) -> bool:
     if stars < 50 or sz < 100 or sz > 350000:
         return False
     lang_raw = str(md.get("language") or "").strip()
-    if lang_raw == "C" and sz > 80000:
+    if lang_raw == "C" and sz > 250000:
+        return False
+    if lang_raw == "C++" and sz > 80000:
+        return False
+    if lang_raw in ("Java", "Kotlin") and sz > 120000:
+        return False
+    if lang_raw in ("C#", "F#", "Scala") and sz > 150000:
         return False
     if lang_raw == "Rust" and sz > 220000:
         return False
@@ -427,6 +434,29 @@ def _ge50_199_deep_orthogonal_queries(pushed_cutoff: str) -> list[tuple[str, str
         for lg in ("Python", "TypeScript", "JavaScript", "Go", "PHP", "Ruby"):
             for sb, od, pg in (("forks", "desc", 1), ("forks", "asc", 1), ("stars", "asc", 1), ("stars", "asc", 2)):
                 queries.append((f'language:"{lg}" stars:{s}..{s} size:100..350000 fork:false archived:false is:public pushed:>={pushed_cutoff}', sb, od, pg))
+
+    # Wave L (16,000+ TRULY UNSEEN <90d >=50* LIGHTWEIGHT .NET / C / JVM / C++ BACKFALL POOL, strictly ranked behind fast languages in miner & packager!):
+    wave_l_specs = [
+        ("C#", "size:100..150000"),
+        ("C", "size:80001..250000"),
+        ("F#", "size:100..150000"),
+        ("Scala", "size:100..150000"),
+        ("Kotlin", "size:100..120000"),
+        ("Java", "size:100..120000"),
+        ("C++", "size:100..80000"),
+    ]
+    wave_l_stars = [
+        "200..349", "350..699", "700..1999", "2000..350000",
+        "140..199", "105..139", "82..104", "66..81", "56..65", "50..55",
+    ]
+    for pg in (1, 2, 3, 4, 5):
+        for lg, sz_q in wave_l_specs:
+            for st in wave_l_stars:
+                queries.append((f'language:"{lg}" stars:{st} {sz_q} fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "desc", pg))
+    for lo in range(50, 200, 2):
+        hi = min(199, lo + 1)
+        for lg, sz_q in wave_l_specs:
+            queries.append((f'language:"{lg}" stars:{lo}..{hi} {sz_q} fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "desc", 1))
 
     # Wave J2 (BACKFALL RUST 50..199* PAGES 2..3 & UPDATED-ASC <=220MB, strictly behind fast languages):
     for lo in range(50, 200, 2):
