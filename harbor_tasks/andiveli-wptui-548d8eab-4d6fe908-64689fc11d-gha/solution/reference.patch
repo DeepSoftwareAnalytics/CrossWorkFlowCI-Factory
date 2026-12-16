@@ -1,0 +1,218 @@
+diff --git a/src/app/chat_store/hydration.rs b/src/app/chat_store/hydration.rs
+index 603f7f5..874f21f 100644
+--- a/src/app/chat_store/hydration.rs
++++ b/src/app/chat_store/hydration.rs
+@@ -180,6 +180,30 @@ impl App<'_> {
+         }
+     }
+ 
++    /// Merge a partial local alias snapshot without treating it as authority
++    /// over cached groups or writing it to the app database. Only WhatsMeow's
++    /// server-confirmed PN/LID map may persist after the bounded lookup.
++    pub(crate) fn refresh_contact_aliases(&mut self) {
++        let mut changed = false;
++        for (jid, name) in self.contact_source.get_contact_aliases() {
++            if !(jid.0.ends_with("@s.whatsapp.net") || jid.0.ends_with("@lid"))
++                || name.trim().is_empty()
++                || raw_lid_name(&name)
++            {
++                continue;
++            }
++            if let Some(fresh) = self.fresh_contact_jids.as_mut() {
++                changed |= fresh.insert(jid.clone());
++            }
++            changed |= self.contacts.get(&jid) != Some(&name);
++            self.contacts.insert(jid, name);
++        }
++        if changed {
++            self.invalidate_chat_list();
++            self.refresh_status_contacts();
++        }
++    }
++
+     pub(crate) fn get_contacts(&mut self) {
+         let contacts = self.contact_source.get_contacts();
+         self.apply_contact_refresh(contacts);
+diff --git a/src/app/contact_source_port.rs b/src/app/contact_source_port.rs
+index 2fc590a..8137619 100644
+--- a/src/app/contact_source_port.rs
++++ b/src/app/contact_source_port.rs
+@@ -6,4 +6,6 @@ pub trait ContactSourcePort {
+     fn get_contacts(&self) -> Vec<(wr::JID, Arc<str>)>;
+     /// Authenticated self aliases only; safe before joined-group hydration.
+     fn get_self_contacts(&self) -> Vec<(wr::JID, Arc<str>)>;
++    /// Local contact aliases only; never queries joined groups.
++    fn get_contact_aliases(&self) -> Vec<(wr::JID, Arc<str>)>;
+ }
+diff --git a/src/app/test_support.rs b/src/app/test_support.rs
+index 32fa07c..a27b377 100644
+--- a/src/app/test_support.rs
++++ b/src/app/test_support.rs
+@@ -83,6 +83,10 @@ impl ContactSourcePort for FakeContactSource {
+             .clone()
+             .unwrap_or_else(|| self.rows.lock().unwrap().clone())
+     }
++
++    fn get_contact_aliases(&self) -> Vec<(wr::JID, Arc<str>)> {
++        self.rows.lock().unwrap().clone()
++    }
+ }
+ 
+ #[derive(Default)]
+diff --git a/src/app/whatsapp_events.rs b/src/app/whatsapp_events.rs
+index bb69aed..f88c226 100644
+--- a/src/app/whatsapp_events.rs
++++ b/src/app/whatsapp_events.rs
+@@ -80,13 +80,17 @@ pub(crate) fn handle(app: &mut App<'_>, event: wr::Event) -> bool {
+             app.apply_reaction(&target_message_id, participant, text);
+             true
+         }
+-        wr::Event::ContactAliasesUpdated => true,
++        wr::Event::ContactAliasesUpdated => {
++            app.refresh_contact_aliases();
++            true
++        }
+         wr::Event::Connected => {
+             app.set_read_receipt_readiness(crate::app::read_receipts::Readiness::Connected);
+             // Own names are available from the authenticated store even before
+             // group metadata is queryable; a partial refresh must not hide
+             // cached names for other contacts or groups.
+             app.refresh_self_contacts();
++            app.refresh_contact_aliases();
+             // Connected is emitted again after reconnects. The first group
+             // probe may race metadata hydration, so AppStateSyncComplete
+             // below remains the authoritative full follow-up refresh.
+diff --git a/src/contact_source.rs b/src/contact_source.rs
+index 876fb8b..27a2d30 100644
+--- a/src/contact_source.rs
++++ b/src/contact_source.rs
+@@ -13,4 +13,8 @@ impl ContactSourcePort for WhatsRustContactSource {
+     fn get_self_contacts(&self) -> Vec<(wr::JID, Arc<str>)> {
+         wr::get_self_contacts()
+     }
++
++    fn get_contact_aliases(&self) -> Vec<(wr::JID, Arc<str>)> {
++        wr::get_contact_aliases()
++    }
+ }
+diff --git a/whatsrust/lib/connection_events.go b/whatsrust/lib/connection_events.go
+index 0f1b9a1..de0104c 100644
+--- a/whatsrust/lib/connection_events.go
++++ b/whatsrust/lib/connection_events.go
+@@ -37,6 +37,18 @@ func dispatchConnectedEvent() {
+ 	})
+ }
+ 
++// A confirmed mapping only signals Rust to read local contacts; no PN/LID
++// or display name crosses the event payload boundary.
++func dispatchContactAliasesUpdatedEvent() {
++	if eventHandler.callback == nil {
++		return
++	}
++	C.callConnectionEventCallback(eventHandler, &C.Event{
++		kind: C.uint8_t(EventTypeContactAliasesUpdated),
++		data: nil,
++	})
++}
++
+ func emitLogoutResult(status uint8) {
+ 	if eventHandler.callback == nil {
+ 		return
+diff --git a/whatsrust/lib/event_connection_wiring.go b/whatsrust/lib/event_connection_wiring.go
+index a541c2e..2b7d1df 100644
+--- a/whatsrust/lib/event_connection_wiring.go
++++ b/whatsrust/lib/event_connection_wiring.go
+@@ -3,5 +3,17 @@ package main
+ import "go.mau.fi/whatsmeow"
+ 
+ func dispatchConnectionFamily(client *whatsmeow.Client) {
+-	handleConnected(client.SendPresence, dispatchConnectedEvent, LOG_WARN)
++	if !handleConnected(client.SendPresence, dispatchConnectedEvent, LOG_WARN) {
++		return
++	}
++	if client.Store == nil || client.Store.Contacts == nil || client.Store.LIDs == nil {
++		return
++	}
++	lifecycleState.startSavedAliasLookupFor(
++		client,
++		client.Store.Contacts.GetAllContacts,
++		client.Store.LIDs,
++		client.IsOnWhatsApp,
++		dispatchContactAliasesUpdatedEvent,
++	)
+ }
+diff --git a/whatsrust/lib/event_protocol.go b/whatsrust/lib/event_protocol.go
+index 633d940..0a1764d 100644
+--- a/whatsrust/lib/event_protocol.go
++++ b/whatsrust/lib/event_protocol.go
+@@ -6,9 +6,10 @@ const (
+ 	EventTypeReceipt              = 2
+ 	EventTypeReaction             = 3
+ 	// Event type 4 is reserved for the removed multiplexed Presence event.
+-	EventTypeConnected      = 5
+-	EventTypeMessageAction  = 6
+-	EventTypeChat           = 7
+-	EventTypeLogoutResult   = 8
+-	EventTypeMarkChatAsRead = 9
++	EventTypeConnected             = 5
++	EventTypeMessageAction         = 6
++	EventTypeChat                  = 7
++	EventTypeLogoutResult          = 8
++	EventTypeMarkChatAsRead        = 9
++	EventTypeContactAliasesUpdated = 10
+ )
+diff --git a/whatsrust/src/abi.rs b/whatsrust/src/abi.rs
+index 937445f..319a43c 100644
+--- a/whatsrust/src/abi.rs
++++ b/whatsrust/src/abi.rs
+@@ -48,6 +48,7 @@ unsafe extern "C" {
+         forward_source_len: usize,
+     ) -> CForwardResult;
+     pub(super) fn C_GetContacts() -> CGetContactsResult;
++    pub(super) fn C_GetContactAliases() -> CGetContactsResult;
+     pub(super) fn C_GetSelfContacts() -> CGetContactsResult;
+     pub(super) fn C_FreeContacts(result: CGetContactsResult);
+     pub(super) fn C_GetCommunities() -> CGetCommunitiesResult;
+diff --git a/whatsrust/src/lib.rs b/whatsrust/src/lib.rs
+index ea2edb5..cb81ad3 100644
+--- a/whatsrust/src/lib.rs
++++ b/whatsrust/src/lib.rs
+@@ -39,8 +39,8 @@ pub use models::{
+ };
+ pub use presence::{SubscribePresenceResult, drain_raw_presence_diagnostics, subscribe_presence};
+ pub use queries::{
+-    get_chat_settings, get_communities, get_contacts, get_group_info, get_group_participants,
+-    get_self_contacts, resolve_dm_chat,
++    get_chat_settings, get_communities, get_contact_aliases, get_contacts, get_group_info,
++    get_group_participants, get_self_contacts, resolve_dm_chat,
+ };
+ pub use read_sync::{MarkAsReadError, ReadSyncWorker, mark_as_read, sync_chat_read};
+ pub use registrations::{
+diff --git a/whatsrust/src/queries.rs b/whatsrust/src/queries.rs
+index 2a6593e..8d8ba00 100644
+--- a/whatsrust/src/queries.rs
++++ b/whatsrust/src/queries.rs
+@@ -6,8 +6,9 @@ use super::{
+ };
+ use crate::abi::{
+     C_FreeCommunities, C_FreeContacts, C_FreeGroupParticipants, C_FreeResolveDmChatId,
+-    C_GetChatSettings, C_GetCommunities, C_GetContacts, C_GetGroupInfo, C_GetGroupParticipants,
+-    C_GetSelfContacts, C_ResolveDmChatId, CContactEntry, CGetContactsResult,
++    C_GetChatSettings, C_GetCommunities, C_GetContactAliases, C_GetContacts, C_GetGroupInfo,
++    C_GetGroupParticipants, C_GetSelfContacts, C_ResolveDmChatId, CContactEntry,
++    CGetContactsResult,
+ };
+ use crate::models::CJIDOwner;
+ 
+@@ -24,6 +25,11 @@ pub fn get_contacts() -> Vec<(JID, Arc<str>)> {
+     copy_contact_entries(unsafe { C_GetContacts() })
+ }
+ 
++/// Reads local contact aliases without joined-group hydration.
++pub fn get_contact_aliases() -> Vec<(JID, Arc<str>)> {
++    copy_contact_entries(unsafe { C_GetContactAliases() })
++}
++
+ /// Reads only authenticated self aliases; never queries joined groups.
+ pub fn get_self_contacts() -> Vec<(JID, Arc<str>)> {
+     copy_contact_entries(unsafe { C_GetSelfContacts() })
