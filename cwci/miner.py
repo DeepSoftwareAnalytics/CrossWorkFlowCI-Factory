@@ -3054,17 +3054,39 @@ def schedule(progress, now, polling):
 
     fast_refresh_sec = max(3600, int((MINING_CONFIG.get("mining") or {}).get("fast_scan_refresh_sec", 14400) or 14400))
 
+    today_utc = datetime.now(timezone.utc).date()
+    _first_chunk_cache: dict[str, int] = {}
+
+    def _repo_first_active_chunk(rname: str) -> int:
+        if rname in _first_chunk_cache:
+            return _first_chunk_cache[rname]
+        fc = 0
+        mp = CACHE / (hashlib.sha256(rname.encode()).hexdigest() + ".json")
+        if mp.is_file():
+            try:
+                p_str = str((json.loads(mp.read_bytes()) or {}).get("pushed_at") or "")[:10]
+                if len(p_str) == 10:
+                    d_ago = max(0, (today_utc - datetime.strptime(p_str, "%Y-%m-%d").date()).days - 1)
+                    fc = min(5, max(0, d_ago // 15))
+            except Exception:
+                fc = 0
+        _first_chunk_cache[rname] = fc
+        return fc
+
     def _enqueue_fast15(repos_list, chunks=range(6), refresh_sec=fast_refresh_sec):
-        for chunk_idx in chunks:
-            tag = f"fast15-{chunk_idx}"
-            # Refresh slice 0 (most recent 15 days) daily; older historical slices refresh weekly.
-            eff_refresh = refresh_sec if chunk_idx == 0 else max(refresh_sec, 7 * 86400)
+        chunk_set = set(chunks)
+        for offset in range(6):
             for repo in repos_list:
                 if not core.repo_in_shard(repo):
                     continue
                 rcf = repo.casefold()
                 if rcf in queued_repos or rcf in flaky_blocked or rcf in EXCLUDE_REPOS:
                     continue
+                chunk_idx = _repo_first_active_chunk(repo) + offset
+                if chunk_idx not in chunk_set:
+                    continue
+                tag = f"fast15-{chunk_idx}"
+                eff_refresh = refresh_sec if offset == 0 else max(refresh_sec, 7 * 86400)
                 cov_path = HARVEST_STORE / "coverage" / (repo.replace("/", "__", 1) + ".json")
                 cov = read(cov_path, {})
                 if cov.get("policy") == COVERAGE_POLICY and cov.get("workflows") == 0:
