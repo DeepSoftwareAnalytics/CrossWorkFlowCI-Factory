@@ -1,0 +1,924 @@
+diff --git a/backends/cuda/runtime/paged/paged_runtime.cpp b/backends/cuda/runtime/paged/paged_runtime.cpp
+index 4bfa688..d09d76f 100644
+--- a/backends/cuda/runtime/paged/paged_runtime.cpp
++++ b/backends/cuda/runtime/paged/paged_runtime.cpp
+@@ -381,6 +381,7 @@ void PagedRuntime::unpin_resident_object(int tid) {
+   for (const StepPiece& p : to_rel) {
+     if (p.bytes > 0) table_.release_device_range(p.object, p.offset, p.bytes, &load_vmm_stats_);
+   }
++  runtime_populated_.erase(tid);
+ }
+ 
+ bool PagedRuntime::grow_resident_span(int tid, size_t offset, size_t bytes) {
+@@ -506,6 +507,7 @@ bool PagedRuntime::trim_resident_object_spans(int tid, const std::vector<std::pa
+   for (const auto& [lo, len] : release_runs) {
+     table_.release_device_range(tid, lo, len, &load_vmm_stats_);
+   }
++  runtime_populated_.erase(tid);
+   std::vector<StepPiece> kept;
+   for (size_t g = 0; g < n_gran;) {
+     if (!(old_g[g] && keep_g[g])) {
+@@ -1155,6 +1157,7 @@ PagedRuntime::SeesawTransitionStats PagedRuntime::execute_seesaw_transition(cons
+                            d2h_stream_));
+         CK(cudaStreamSynchronize(d2h_stream_));
+         table_.release_device_range(dm.tid, off, d_chunk, &load_vmm_stats_);
++        runtime_populated_.erase(dm.tid);
+       }
+       if (h_chunk > 0) {
+         table_.acquire_device_range(hm.tid, off, h_chunk, &load_vmm_stats_);
+@@ -3029,10 +3032,12 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
+     try {
+       for (const auto& old : to_retire) {
+         table_.release_device_range(old.object, old.offset, old.bytes, &load_vmm_stats_);
++        runtime_populated_.erase(old.object);
+         retired_before.push_back(old);
+       }
+       for (const auto& shrink : to_shrink) {
+         table_.release_device_range(shrink.object, shrink.offset, shrink.bytes, &load_vmm_stats_);
++        runtime_populated_.erase(shrink.object);
+         shrunk_before.push_back(shrink);
+       }
+       table_.clear_all_resident_pool_bindings();
+@@ -3542,6 +3547,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
+       for (auto it = rollback_acquired.rbegin(); it != rollback_acquired.rend(); ++it) {
+         try {
+           table_.release_device_range(it->object, it->offset, it->bytes, nullptr);
++          runtime_populated_.erase(it->object);
+         } catch (...) {
+         }
+       }
+diff --git a/core/exec/engine.cpp b/core/exec/engine.cpp
+index 65f58b3..7b93846 100644
+--- a/core/exec/engine.cpp
++++ b/core/exec/engine.cpp
+@@ -31,6 +31,7 @@
+ #include "core/plan/offload_planner.h"
+ #include "core/exec/budget.h"
+ #include "core/exec/generation.h"
++#include "core/exec/unified_session_capacity.h"
+ #include "core/plan/load_placement.h"
+ #include "core/exec/load_layer_groups.h"
+ #include "core/exec/load_manifests.h"
+@@ -15922,6 +15923,8 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
+ 
+   default_resource_layers_.clear();
+   active_resource_phase_ = -1;
++  active_resource_session_ = 0;
++  active_resource_kv_geometry_.reset();
+   cached_decode_plan_.valid = false;
+   cached_prefill_plan_.valid = false;
+   {
+@@ -16695,18 +16698,25 @@ bool layer_shapes_equal(std::span<const LayerShape> a, std::span<const LayerShap
+ }
+ }  // namespace
+ 
+-bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, std::string* err, bool seed_only) {
++bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, std::string* err, bool seed_only,
++                                          uint64_t session_id,
++                                          std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry,
++                                          int64_t session_capacity) {
+   std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
+   if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_)) return true;
+   if (!seed_only && !hand_plan_ && !resource_plan_error_.empty() &&
+       (active_resource_phase_ < 0 || active_resource_phase_ == 3))
+     return true;
++  const auto geom = kv_geometry ? std::move(kv_geometry)
++                                : (unified_manifest_load_ ? load_kv_geometry_.get() : nullptr);
+   interfaces::ManifestRequest req;
+   req.phase = interfaces::ManifestPhase::decode;
++  req.session_id = session_id;
++  req.kv_geometry = geom;
+   req.rows = 1;
+   req.pass_rows = 1;
+   req.round_rows = 1;
+-  req.context = std::max<int64_t>(opt_.max_ctx, 1);
++  req.context = std::max<int64_t>(unified_session_context_cap(geom.get(), session_capacity, opt_.max_ctx), 1);
+   req.speculation = (drafter_ != "none" && model_->drafters() > 0);
+   req.kv_fp8 = (opt_.kv == FLYX_KV_FP8);
+   req.kv_draft = uses_kv_indexer();
+@@ -16717,14 +16727,18 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
+                                 ? resource_vmm_cost_->granule_bytes
+                                 : 0;
+   const bool cache_hit = !seed_only && cached_decode_plan_.valid && active_resource_phase_ != 2 &&
+-                         cached_decode_plan_.bm == bm_ && cached_decode_plan_.context == req.context &&
++                         cached_decode_plan_.bm == bm_ && cached_decode_plan_.session_id == req.session_id &&
++                         cached_decode_plan_.kv_geometry == req.kv_geometry &&
++                         cached_decode_plan_.context == req.context &&
+                          cached_decode_plan_.speculation == req.speculation &&
+                          cached_decode_plan_.kv_fp8 == req.kv_fp8 && cached_decode_plan_.kv_draft == req.kv_draft &&
+                          cached_decode_plan_.active_classes_mask == resource_active_classes_mask_ &&
+                          cached_decode_plan_.vmm_granule_bytes == vmm_gran &&
+                          layer_shapes_equal(cached_decode_plan_.layers, target);
+   if (cache_hit) {
+-    if (active_resource_phase_ == 1 && plan_allocator_.active_phase() != 0) return true;
++    if (active_resource_phase_ == 1 && plan_allocator_.active_phase() != 0 &&
++        active_resource_session_ == req.session_id && active_resource_kv_geometry_ == req.kv_geometry)
++      return true;
+     plan_allocator_.invalidate();
+     if (api_->set_resource_plan(bm_, cached_decode_plan_.flat.c_plan()) != 0) {
+       const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
+@@ -16734,6 +16748,8 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
+     }
+     for (uint64_t k : cached_decode_plan_.host_read_keys) session_pinned_keys_.insert(k);
+     active_resource_phase_ = 1;
++    active_resource_session_ = req.session_id;
++    active_resource_kv_geometry_ = req.kv_geometry;
+     active_prefill_res_rows_ = 0;
+     active_prefill_res_layers_.clear();
+     return true;
+@@ -16824,6 +16840,8 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
+   if (seed_only || active_resource_phase_ != 2) {
+     cached_decode_plan_.valid = true;
+     cached_decode_plan_.bm = bm_;
++    cached_decode_plan_.session_id = req.session_id;
++    cached_decode_plan_.kv_geometry = req.kv_geometry;
+     cached_decode_plan_.context = req.context;
+     cached_decode_plan_.speculation = req.speculation;
+     cached_decode_plan_.kv_fp8 = req.kv_fp8;
+@@ -16836,39 +16854,66 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
+   }
+   if (!seed_only) {
+     active_resource_phase_ = 1;
++    active_resource_session_ = req.session_id;
++    active_resource_kv_geometry_ = req.kv_geometry;
+     active_prefill_res_rows_ = 0;
+     active_prefill_res_layers_.clear();
+   }
+   return true;
+ }
+ 
+-void Engine::note_resource_phase(int phase) {
++void Engine::note_resource_phase(int phase, uint64_t session_id) {
+   std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
+   active_resource_phase_ = phase;
++  active_resource_session_ = session_id;
++  active_resource_kv_geometry_.reset();
+   if (phase != 0) {
+     active_prefill_res_rows_ = 0;
+     active_prefill_res_layers_.clear();
+   }
+ }
+ 
+-bool Engine::ensure_decode_resource_plan(std::string* err) {
++bool Engine::ensure_decode_resource_plan(std::string* err, const Session* session) {
+   std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
+   if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_)) return true;
+   if (generations() <= 1) release_unified_prefill_plans();
++  const uint64_t sid = session ? session->plan_session_id() : 0;
++  const auto kv_geom = session ? (unified_manifest_load_ ? session->kv_geometry() : nullptr)
++                               : (unified_manifest_load_ ? load_kv_geometry_.get() : nullptr);
++  const int64_t sess_cap = session ? session->capacity() : 0;
++  if (session && active_resource_phase_ == 1 && plan_allocator_.active_phase() != 0 &&
++      active_resource_session_ == sid && active_resource_kv_geometry_ == kv_geom) {
++    return true;
++  }
++  if (session && owns_forced_shape(*session)) {
++    const auto target = (forced_.shape.decode == DecodeLayout::stay_in_prefill && !forced_.shape.layers.empty())
++                            ? std::span<const LayerShape>(forced_.shape.layers)
++                            : std::span<const LayerShape>(default_resource_layers_);
++    return publish_decode_resource_plan(target, err, /*seed_only=*/false, sid, kv_geom, sess_cap);
++  }
+   if (unified_loop_available() && !plan::use_new_planner()) {
+-    if (plan_allocator_.active_phase() == 1) {
++    if (!session && plan_allocator_.active_phase() == 1) {
+       active_resource_phase_ = 1;
+       active_prefill_res_rows_ = 0;
+       active_prefill_res_layers_.clear();
+       return true;
+     }
+-    const plan::WorkBatch dec_work = make_unified_work_batch(/*rows=*/1, /*pos_begin=*/0, /*is_decode_round=*/true);
+-    const exec::LoopContext lctx = make_unified_loop_context();
++    const int64_t live_pos =
++        session ? std::max<int64_t>({int64_t(session->state_pos()), int64_t(session->tokens().size()), 1}) : 0;
++    const plan::WorkBatch dec_work = unified_session_work_batch(
++        make_unified_work_batch(/*rows=*/1, live_pos, /*is_decode_round=*/true, sid), kv_geom.get(), sess_cap);
++    const exec::LoopContext lctx = make_unified_loop_context(sid);
+     interfaces::BoundModelTree load_binding;
+-    const auto kv_geom = load_kv_geometry_.get();
+     const interfaces::BoundModelTree* binding_ptr = nullptr;
+     if (unified_manifest_load_ && kv_geom) {
++      load_binding.session.session_id = sid;
++      load_binding.session.pos_begin = int(live_pos);
++      load_binding.session.kv_fp8 = (opt_.kv == FLYX_KV_FP8);
++      load_binding.session.kv_draft = uses_kv_indexer();
++      load_binding.session.speculation = (drafter_ != "none" && model_->drafters() > 0);
++      load_binding.session.expert_group_size = default_expert_group_size();
+       load_binding.session.kv_geometry = kv_geom;
++      load_binding.session.context_cap = unified_session_context_cap(kv_geom.get(), sess_cap, opt_.max_ctx);
+       binding_ptr = &load_binding;
+     }
+     plan::PlanRequest hreq;
+@@ -16905,29 +16950,39 @@ bool Engine::ensure_decode_resource_plan(std::string* err) {
+       return false;
+     }
+     active_resource_phase_ = 1;
++    active_resource_session_ = sid;
++    active_resource_kv_geometry_ = kv_geom;
+     active_prefill_res_rows_ = 0;
+     active_prefill_res_layers_.clear();
+     return true;
+   }
+-  if (active_resource_phase_ == 1 && plan_allocator_.active_phase() != 0) return true;
++  if (active_resource_phase_ == 1 && plan_allocator_.active_phase() != 0 &&
++      active_resource_session_ == sid && active_resource_kv_geometry_ == kv_geom)
++    return true;
+   if (active_resource_phase_ < 0 && default_resource_layers_.empty()) return true;
+-  return publish_decode_resource_plan(default_resource_layers_, err);
++  return publish_decode_resource_plan(default_resource_layers_, err, /*seed_only=*/false, sid, kv_geom, sess_cap);
+ }
+ 
+-bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::PrefillOrder order, int sub_rows,
+-                                                     std::span<const LayerShape> layers, std::string* err,
+-                                                     int64_t pos_begin, int request_rows) {
++bool Engine::publish_prefill_resource_plan_for_shape(
++    int width, interfaces::PrefillOrder order, int sub_rows, std::span<const LayerShape> layers, std::string* err,
++    int64_t pos_begin, int request_rows, uint64_t session_id,
++    std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry, int64_t session_capacity) {
+   std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
+   if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_) || width <= 0) return true;
+   if (!hand_plan_ && !resource_plan_error_.empty() &&
+       (active_resource_phase_ < 0 || active_resource_phase_ == 3))
+     return true;
++  const auto geom = kv_geometry ? std::move(kv_geometry)
++                                : (unified_manifest_load_ ? load_kv_geometry_.get() : nullptr);
++  const int64_t ctx_cap = std::max<int64_t>(unified_session_context_cap(geom.get(), session_capacity, opt_.max_ctx), 1);
+   interfaces::ManifestRequest req;
+   req.phase = interfaces::ManifestPhase::prefill;
++  req.session_id = session_id;
++  req.kv_geometry = geom;
+   req.rows = width;
+   req.pass_rows = width;
+   req.pos_begin = std::max<int64_t>(pos_begin, 0);
+-  req.context = std::max<int64_t>(opt_.max_ctx, req.pos_begin + width);
++  req.context = std::max<int64_t>(ctx_cap, req.pos_begin + width);
+   req.speculation = (drafter_ != "none" && model_->drafters() > 0);
+   req.kv_fp8 = (opt_.kv == FLYX_KV_FP8);
+   req.kv_draft = uses_kv_indexer();
+@@ -16965,6 +17020,8 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
+   // publish (the cache key carries only a pinned count), so every manual pass re-projects, re-walks and
+   // re-checks against the live facts and budgets below, as PlanAllocator::prepare binds a manual plan.
+   const bool cache_hit = !hand_plan_ && cached_prefill_plan_.valid && cached_prefill_plan_.bm == bm_ &&
++                         cached_prefill_plan_.session_id == req.session_id &&
++                         cached_prefill_plan_.kv_geometry == req.kv_geometry &&
+                          cached_prefill_plan_.width == width && cached_prefill_plan_.order == order &&
+                          cached_prefill_plan_.sub_rows == sub_rows &&
+                          (cached_prefill_plan_.pos_invariant || cached_prefill_plan_.pos_begin == req.pos_begin) &&
+@@ -16977,7 +17034,8 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
+                          cached_prefill_plan_.session_pinned_count == session_pinned_keys_.size() &&
+                          layer_shapes_equal(cached_prefill_plan_.layers, target);
+   if (cache_hit) {
+-    if (active_resource_phase_ == 0 && active_prefill_res_rows_ == width &&
++    if (active_resource_phase_ == 0 && active_resource_session_ == req.session_id &&
++        active_resource_kv_geometry_ == req.kv_geometry && active_prefill_res_rows_ == width &&
+         (active_prefill_pos_invariant_ || active_prefill_res_pos_ == req.pos_begin) &&
+         active_prefill_res_order_ == order && active_prefill_res_sub_ == sub_rows &&
+         layer_shapes_equal(active_prefill_res_layers_, target)) {
+@@ -16991,6 +17049,8 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
+       return false;
+     }
+     active_resource_phase_ = 0;
++    active_resource_session_ = req.session_id;
++    active_resource_kv_geometry_ = req.kv_geometry;
+     active_prefill_res_rows_ = width;
+     active_prefill_res_pos_ = req.pos_begin;
+     active_prefill_pos_invariant_ = cached_prefill_plan_.pos_invariant;
+@@ -17132,6 +17192,8 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
+   }
+   cached_prefill_plan_.valid = true;
+   cached_prefill_plan_.bm = bm_;
++  cached_prefill_plan_.session_id = req.session_id;
++  cached_prefill_plan_.kv_geometry = req.kv_geometry;
+   cached_prefill_plan_.width = width;
+   cached_prefill_plan_.order = order;
+   cached_prefill_plan_.sub_rows = sub_rows;
+@@ -17148,6 +17210,8 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
+   cached_prefill_plan_.layers.assign(target.begin(), target.end());
+   cached_prefill_plan_.flat = std::move(flat);
+   active_resource_phase_ = 0;
++  active_resource_session_ = req.session_id;
++  active_resource_kv_geometry_ = req.kv_geometry;
+   active_prefill_res_rows_ = width;
+   active_prefill_res_pos_ = req.pos_begin;
+   active_prefill_pos_invariant_ = pos_invariant;
+@@ -17180,18 +17244,22 @@ bool Engine::publish_prefill_resource_plan(const Session& s, int rows, int64_t p
+   const auto target = layers.empty() ? std::span<const LayerShape>(default_resource_layers_)
+                                      : std::span<const LayerShape>(layers);
+   const int64_t pos0 = std::max<int64_t>(pos_begin, 0);
++  const uint64_t sid = s.plan_session_id();
++  const auto kv_geom = unified_manifest_load_ ? (s.kv_geometry() ? s.kv_geometry() : load_kv_geometry_.get()) : nullptr;
+   const bool req_rows_ok =
+       !hand_plan_ || request_rows <= 0 || request_rows == hand_plan_->shape.rows ||
+       hand_plan_->shape.pass_rows <= 0 || hand_plan_->shape.pass_rows >= hand_plan_->shape.rows;
+   // No active-binding fast path for a manual plan: the binding was priced under earlier facts and budgets, so
+   // every manual pass goes through publish_prefill_resource_plan_for_shape's re-projection and live-budget check.
+-  if (!hand_plan_ && active_resource_phase_ == 0 && active_prefill_res_rows_ == rows &&
++  if (!hand_plan_ && active_resource_phase_ == 0 && active_resource_session_ == sid &&
++      active_resource_kv_geometry_ == kv_geom && active_prefill_res_rows_ == rows &&
+       (active_prefill_pos_invariant_ || active_prefill_res_pos_ == pos0) &&
+       active_prefill_res_order_ == order && active_prefill_res_sub_ == sub_rows && req_rows_ok &&
+       (hand_plan_ || layer_shapes_equal(target, active_prefill_res_layers_))) {
+     return true;
+   }
+-  return publish_prefill_resource_plan_for_shape(rows, order, sub_rows, layers, err, pos0, request_rows);
++  return publish_prefill_resource_plan_for_shape(rows, order, sub_rows, layers, err, pos0, request_rows, sid, kv_geom,
++                                                 s.capacity());
+ }
+ 
+ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudgets* out, std::string* err) const {
+diff --git a/core/exec/engine.h b/core/exec/engine.h
+index bc18ff2..2a001fd 100644
+--- a/core/exec/engine.h
++++ b/core/exec/engine.h
+@@ -610,15 +610,18 @@ class Engine {
+   // manifest applies (the pass runs as it always did).
+   bool publish_prefill_resource_plan(const Session& s, int rows, int64_t pos_begin, const plan::OffloadPlan* planned,
+                                      std::string* err = nullptr, int request_rows = 0);
+-  bool publish_prefill_resource_plan_for_shape(int width, interfaces::PrefillOrder order, int sub_rows,
+-                                               std::span<const LayerShape> layers, std::string* err = nullptr,
+-                                               int64_t pos_begin = 0, int request_rows = 0);
++  bool publish_prefill_resource_plan_for_shape(
++      int width, interfaces::PrefillOrder order, int sub_rows, std::span<const LayerShape> layers,
++      std::string* err = nullptr, int64_t pos_begin = 0, int request_rows = 0, uint64_t session_id = 0,
++      std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry = nullptr, int64_t session_capacity = 0);
+   bool publish_decode_resource_plan(std::span<const LayerShape> layers, std::string* err = nullptr,
+-                                    bool seed_only = false);
+-  bool ensure_decode_resource_plan(std::string* err = nullptr);
++                                    bool seed_only = false, uint64_t session_id = 0,
++                                    std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry = nullptr,
++                                    int64_t session_capacity = 0);
++  bool ensure_decode_resource_plan(std::string* err = nullptr, const Session* session = nullptr);
+   bool has_paged_resource_plan() const { return !default_resource_layers_.empty(); }
+   std::recursive_mutex& resource_plan_mu() const { return resource_plan_mu_; }
+-  void note_resource_phase(int phase);
++  void note_resource_phase(int phase, uint64_t session_id = 0);
+ 
+   // Unified execution loop entry points (core/exec/execution_loop.h):
+   // Single path combining ModelTree::bind_session -> UnifiedPlanner -> PlanAllocator -> StepExecutor / CUDA Graph.
+@@ -1333,7 +1336,9 @@ class Engine {
+   mutable std::vector<flyx_node> shape_nodes_;
+   // The forced shape's open and return, under borrow_mu_ then session_mu_ (open_request's locks).
+   std::optional<int> begin_forced_shape_locked(Session& s, std::string* note);
+-  bool settle_forced_return_locked(std::string* note);
++  bool settle_forced_return_locked(std::string* note, uint64_t session_id = 0,
++                                   std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry = nullptr,
++                                   int64_t session_capacity = 0);
+   void note_forced_memory(int point);
+   // The per-layer residency a movable open binds for the placement `oo`'s scalar caps name (engine.cpp).
+   void append_prefill_workspaces(plan::PlanFacts& facts, int width) const;
+@@ -1777,6 +1782,8 @@ class Engine {
+   mutable std::recursive_mutex resource_plan_mu_;
+   const flyx_bmodel* resource_plan_bm_ = nullptr;
+   int active_resource_phase_ = -1;
++  uint64_t active_resource_session_ = 0;
++  std::shared_ptr<const interfaces::SessionKvGeometry> active_resource_kv_geometry_;
+   int active_prefill_res_rows_ = 0;
+   int64_t active_prefill_res_pos_ = 0;
+   bool active_prefill_pos_invariant_ = false;
+@@ -1786,6 +1793,8 @@ class Engine {
+   struct CachedDecodeResourcePlan {
+     bool valid = false;
+     const flyx_bmodel* bm = nullptr;
++    uint64_t session_id = 0;
++    std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry;
+     int64_t context = 0;
+     bool speculation = false;
+     bool kv_fp8 = false;
+@@ -1799,6 +1808,8 @@ class Engine {
+   struct CachedPrefillResourcePlan {
+     bool valid = false;
+     const flyx_bmodel* bm = nullptr;
++    uint64_t session_id = 0;
++    std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry;
+     int width = 0;
+     interfaces::PrefillOrder order = interfaces::PrefillOrder::pass_by_pass;
+     int sub_rows = 0;
+diff --git a/core/exec/forced_shape.cpp b/core/exec/forced_shape.cpp
+index 7b83892..948437d 100644
+--- a/core/exec/forced_shape.cpp
++++ b/core/exec/forced_shape.cpp
+@@ -141,11 +141,15 @@ std::optional<int> Engine::begin_forced_shape_locked(Session& s, std::string* no
+   forced_.report = rep;
+   note_forced_memory(0);
+   ex.graph_captures(&forced_.captures_before, &forced_.capture_s_before);
++  const uint64_t sid = s.plan_session_id();
++  const auto kv_geom = unified_manifest_load_ ? s.kv_geometry() : nullptr;
++  const int64_t sess_cap = s.capacity();
+   ShapeMoveReport out_move;
+   if (has_paged_resource_plan()) {
+     const double mt0 = os::now_ms();
+     if (!publish_prefill_resource_plan_for_shape(forced_.shape.width, forced_.shape.order, forced_.shape.sub_rows,
+-                                                 forced_.shape.layers, &err)) {
++                                                 forced_.shape.layers, &err, /*pos_begin=*/0, /*request_rows=*/0, sid,
++                                                 kv_geom, sess_cap)) {
+       rep = forced_.report;
+       return refuse(err);
+     }
+@@ -180,7 +184,7 @@ std::optional<int> Engine::begin_forced_shape_locked(Session& s, std::string* no
+       // Put the residency back where it was before refusing, so the refusal leaves nothing moved.
+       if (has_paged_resource_plan()) {
+         std::string back_err;
+-        if (!publish_decode_resource_plan(facts.current, &back_err)) {
++        if (!publish_decode_resource_plan(facts.current, &back_err, /*seed_only=*/false, sid, kv_geom, sess_cap)) {
+           err += "; restoring the initial decode resource plan failed: " + back_err;
+         }
+       } else if (out_move.moved) {
+@@ -204,14 +208,17 @@ std::optional<int> Engine::begin_forced_shape_locked(Session& s, std::string* no
+   return 0;
+ }
+ 
+-bool Engine::settle_forced_return_locked(std::string* note) {
++bool Engine::settle_forced_return_locked(std::string* note, uint64_t session_id,
++                                         std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry,
++                                         int64_t session_capacity) {
+   if (!forced_.return_due || !forced_.has_default) return true;
+   const ShapeExecutor ex = shape_executor();
+   std::string err;
+   ShapeMoveReport back;
+   if (has_paged_resource_plan()) {
+     const double t0 = os::now_ms();
+-    if (!publish_decode_resource_plan(forced_.default_layers, &err)) {
++    if (!publish_decode_resource_plan(forced_.default_layers, &err, /*seed_only=*/false, session_id,
++                                      std::move(kv_geometry), session_capacity)) {
+       forced_.report.refused = "return to the default decode resource plan refused: " + err;
+       if (note) *note = forced_.report.refused;
+       return false;
+@@ -257,6 +264,9 @@ bool Engine::end_forced_shape(Session& s, bool inside_request) {
+   }
+   forced_.width = 0;
+   bool ok = true;
++  const uint64_t sid = s.plan_session_id();
++  const auto kv_geom = unified_manifest_load_ ? s.kv_geometry() : nullptr;
++  const int64_t sess_cap = s.capacity();
+   if (forced_.shape.decode == DecodeLayout::return_to_default && forced_.has_default &&
+       (!forced_.shape.layers.empty() || has_paged_resource_plan())) {
+     const bool another = inside_request && api_->request_boundary && s.seq() && api_->request_boundary(s.seq(), 2) != 0;
+@@ -265,7 +275,15 @@ bool Engine::end_forced_shape(Session& s, bool inside_request) {
+       forced_.report.refused = "return to the default residency deferred: another request is open";
+     } else {
+       std::string note;
+-      ok = settle_forced_return_locked(&note);
++      ok = settle_forced_return_locked(&note, sid, kv_geom, sess_cap);
++    }
++  } else if (forced_.shape.decode == DecodeLayout::stay_in_prefill && has_paged_resource_plan()) {
++    std::string stay_err;
++    const auto target = forced_.shape.layers.empty() ? std::span<const LayerShape>(default_resource_layers_)
++                                                     : std::span<const LayerShape>(forced_.shape.layers);
++    if (!publish_decode_resource_plan(target, &stay_err, /*seed_only=*/false, sid, kv_geom, sess_cap)) {
++      forced_.report.refused = "decode resource plan (stay_in_prefill) refused: " + stay_err;
++      ok = false;
+     }
+   }
+   note_forced_memory(3);
+@@ -294,9 +312,13 @@ bool Engine::begin_planned_shape(Session& s, const plan::OffloadPlan& plan, flyx
+   shape.decode = DecodeLayout::planner_choice;
+   for (const auto& layer : plan.layers) shape.layers.push_back({layer.dense_on_device, layer.resident_experts});
+   if (!executor.check(shape, facts, err)) return false;
++  const uint64_t sid = s.plan_session_id();
++  const auto kv_geom = unified_manifest_load_ ? s.kv_geometry() : nullptr;
++  const int64_t sess_cap = s.capacity();
+   if (has_paged_resource_plan()) {
+     const double mt0 = os::now_ms();
+-    if (!publish_prefill_resource_plan_for_shape(shape.width, shape.order, shape.sub_rows, shape.layers, err))
++    if (!publish_prefill_resource_plan_for_shape(shape.width, shape.order, shape.sub_rows, shape.layers, err,
++                                                 /*pos_begin=*/0, /*request_rows=*/0, sid, kv_geom, sess_cap))
+       return false;
+     moved->wall_ms = os::now_ms() - mt0;
+     moved->call_ms = moved->wall_ms;
+@@ -308,7 +330,7 @@ bool Engine::begin_planned_shape(Session& s, const plan::OffloadPlan& plan, flyx
+     ShapeMoveReport back;
+     std::string restoration;
+     if (has_paged_resource_plan()) {
+-      if (!publish_decode_resource_plan(facts.current, &restoration)) {
++      if (!publish_decode_resource_plan(facts.current, &restoration, /*seed_only=*/false, sid, kv_geom, sess_cap)) {
+         *err += "; restoring the initial decode resource plan failed: " + restoration;
+       }
+     } else if (moved->moved && !executor.apply_residency(facts.current, &back, &restoration)) {
+@@ -334,10 +356,13 @@ bool Engine::end_planned_shape(Session& s, flyx_plan* handle, std::span<const pl
+   for (const auto& layer : decode_layers) decode.push_back({layer.dense_on_device, layer.resident_experts});
+   const auto& target = decode.empty() ? planned_shape_return_ : decode;
+   const auto executor = shape_executor();
++  const uint64_t sid = s.plan_session_id();
++  const auto kv_geom = unified_manifest_load_ ? s.kv_geometry() : nullptr;
++  const int64_t sess_cap = s.capacity();
+   auto apply = [&] {
+     if (has_paged_resource_plan()) {
+       const double t0 = os::now_ms();
+-      if (!publish_decode_resource_plan(target, err)) return false;
++      if (!publish_decode_resource_plan(target, err, /*seed_only=*/false, sid, kv_geom, sess_cap)) return false;
+       moved->wall_ms = os::now_ms() - t0;
+       moved->call_ms = moved->wall_ms;
+       moved->moved = true;
+diff --git a/core/exec/generation.cpp b/core/exec/generation.cpp
+index 9035022..3613347 100644
+--- a/core/exec/generation.cpp
++++ b/core/exec/generation.cpp
+@@ -374,6 +374,10 @@ bool Generation::admit(bool wait) {
+       std::string home_err;
+       if (!unified_ensure_decode_home(&home_err))
+         return fail(home_err.empty() ? "the replayed prompt's decode resource plan failed" : home_err, false);
++    } else if (req_.prefill_only || api_->replay_head) {
++      std::string home_err;
++      if (!e_->ensure_decode_resource_plan(&home_err, s_))
++        return fail(home_err.empty() ? "the replayed prompt's decode resource plan failed" : home_err, false);
+     }
+     if (!req_.prefill_only) {
+       if (!api_->replay_head) {
+@@ -930,7 +934,7 @@ bool Generation::finish_prefill() {
+       std::string dec_err;
+       if (unified_active_) {
+         if (!unified_ensure_decode_home(&dec_err)) return fail(dec_err, false);
+-      } else if (!e_->ensure_decode_resource_plan(&dec_err)) {
++      } else if (!e_->ensure_decode_resource_plan(&dec_err, s_)) {
+         return fail(dec_err, false);
+       }
+     }
+@@ -1000,7 +1004,7 @@ bool Generation::finish_prefill() {
+         e_->ingest_router_hits(/*is_decode=*/false);
+       }
+       if (!unified_ensure_decode_home(&dec_err)) return fail(dec_err, false);
+-    } else if (!e_->ensure_decode_resource_plan(&dec_err)) {
++    } else if (!e_->ensure_decode_resource_plan(&dec_err, s_)) {
+       return fail(dec_err, false);
+     }
+   }
+@@ -1641,8 +1645,8 @@ bool Generation::launch(const RoundChoice& round, bool masked, bool again) {
+         fail(prep.error.empty() ? "unified decode resource plan failed" : prep.error, false);
+         return false;
+       }
+-      e_->note_resource_phase(prep.allocated.phase);
+-    } else if (!e_->ensure_decode_resource_plan(&dec_err)) {
++      e_->note_resource_phase(prep.allocated.phase, s_->plan_session_id());
++    } else if (!e_->ensure_decode_resource_plan(&dec_err, s_)) {
+       if (has_decode_trace) e_->step4_write_unit_trace(decode_trace);
+       fail(dec_err.empty() ? "decode resource plan is not active before round launch" : dec_err, false);
+       return false;
+@@ -1699,7 +1703,7 @@ bool Generation::next_round(NextRound* out) {
+ bool Generation::ensure_decode_resource_plan(std::string* err) {
+   std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());
+   if (unified_active_) return unified_ensure_decode_home(err);
+-  return e_->ensure_decode_resource_plan(err);
++  return e_->ensure_decode_resource_plan(err, s_);
+ }
+ 
+ bool Generation::round_candidates(std::vector<RoundCandidate>* out) {
+@@ -2022,7 +2026,7 @@ bool publish_session_decode_home(Session& s, std::string* err) {
+   if (e->generations() <= 1) e->release_unified_prefill_plans();
+   // Generation::unified_bindable: a session whose requests run elsewhere launches under the engine's decode plan.
+   if (!e->unified_loop_available() || e->owns_forced_shape(s) || plan::use_new_planner())
+-    return e->ensure_decode_resource_plan(err);
++    return e->ensure_decode_resource_plan(err, &s);
+   // Generation::unified_ensure_decode_home at the session's live position, outside any request: the same binding,
+   // work batch and engine-owned planner/allocator, so a home already active is the allocator's fast path.
+   const int64_t live_pos = std::max<int64_t>({int64_t(s.state_pos()), int64_t(s.tokens().size()), 1});
+@@ -2035,7 +2039,7 @@ bool publish_session_decode_home(Session& s, std::string* err) {
+     if (err) *err = prep.error.empty() ? "decode home: unified decode resource plan failed" : prep.error;
+     return false;
+   }
+-  e->note_resource_phase(prep.allocated.phase);
++  e->note_resource_phase(prep.allocated.phase, s.plan_session_id());
+   return true;
+ }
+ 
+@@ -2081,7 +2085,7 @@ bool Generation::unified_ensure_decode_home(std::string* err) {
+     if (err) *err = prep.error;
+     return false;
+   }
+-  e_->note_resource_phase(prep.allocated.phase);
++  e_->note_resource_phase(prep.allocated.phase, s_->plan_session_id());
+   unified_decode_bucket_pos_ = live_pos;
+   const int64_t headroom = std::max<int64_t>(2 * FLYX_MAX_WIDE_ROWS, 64);
+   const int64_t cap_ctx = std::max<int64_t>(e_->options().max_ctx, 1);
+@@ -2206,7 +2210,7 @@ bool Generation::unified_prepare_prefill_pass(int align, int* end_out, int* cros
+ 
+   // Records the bound state's epoch and lowers the pass's prefill plan with the shape it was bound with.
+   auto adopt = [&](const exec::PreparedStep& prep) -> bool {
+-    e_->note_resource_phase(prep.allocated.phase);
++    e_->note_resource_phase(prep.allocated.phase, s_->plan_session_id());
+     sched.epoch = live_epoch();
+     unified_prefill_pass_shape_ = prep.bound_shape;
+     std::string low_err;
+diff --git a/tests/backends/cuda/paged_test.cpp b/tests/backends/cuda/paged_test.cpp
+index 31b1f8b..9066e18 100644
+--- a/tests/backends/cuda/paged_test.cpp
++++ b/tests/backends/cuda/paged_test.cpp
+@@ -7476,7 +7476,8 @@ void test_sparse_kv_home_moves_share_one_path() {
+     uint8_t *k = nullptr, *v = nullptr;
+     float *ks = nullptr, *vs = nullptr;
+     int cells = 0;
+-    explicit Planes(int n) : cells(n) {
++    cudaStream_t stream = nullptr;
++    Planes(int n, cudaStream_t s) : cells(n), stream(s) {
+       CK(cudaMalloc(&k, size_t(n) * kRowB));
+       CK(cudaMalloc(&v, size_t(n) * kRowB));
+       CK(cudaMalloc(&ks, size_t(n) * kNkv * sizeof(float)));
+@@ -7484,22 +7485,33 @@ void test_sparse_kv_home_moves_share_one_path() {
+       clear();
+     }
+     void clear() {
+-      CK(cudaMemset(k, 0, size_t(cells) * kRowB));
+-      CK(cudaMemset(v, 0, size_t(cells) * kRowB));
+-      CK(cudaMemset(ks, 0, size_t(cells) * kNkv * sizeof(float)));
+-      CK(cudaMemset(vs, 0, size_t(cells) * kNkv * sizeof(float)));
++      CK(cudaMemsetAsync(k, 0, size_t(cells) * kRowB, stream));
++      CK(cudaMemsetAsync(v, 0, size_t(cells) * kRowB, stream));
++      CK(cudaMemsetAsync(ks, 0, size_t(cells) * kNkv * sizeof(float), stream));
++      CK(cudaMemsetAsync(vs, 0, size_t(cells) * kNkv * sizeof(float), stream));
++    }
++    void write(const std::vector<uint8_t>& rk, const std::vector<uint8_t>& rv,
++               const std::vector<float>* rks = nullptr, const std::vector<float>* rvs = nullptr) const {
++      CK(cudaMemcpyAsync(k, rk.data(), rk.size(), cudaMemcpyHostToDevice, stream));
++      CK(cudaMemcpyAsync(v, rv.data(), rv.size(), cudaMemcpyHostToDevice, stream));
++      if (rks) CK(cudaMemcpyAsync(ks, rks->data(), rks->size() * sizeof(float), cudaMemcpyHostToDevice, stream));
++      if (rvs) CK(cudaMemcpyAsync(vs, rvs->data(), rvs->size() * sizeof(float), cudaMemcpyHostToDevice, stream));
++      CK(cudaStreamSynchronize(stream));
+     }
+     std::vector<uint8_t> read(const uint8_t* p) const {
+       std::vector<uint8_t> out(size_t(cells) * kRowB);
+-      CK(cudaMemcpy(out.data(), p, out.size(), cudaMemcpyDeviceToHost));
++      CK(cudaMemcpyAsync(out.data(), p, out.size(), cudaMemcpyDeviceToHost, stream));
++      CK(cudaStreamSynchronize(stream));
+       return out;
+     }
+     std::vector<float> read_scales(const float* p) const {
+       std::vector<float> out(size_t(cells) * kNkv);
+-      CK(cudaMemcpy(out.data(), p, out.size() * sizeof(float), cudaMemcpyDeviceToHost));
++      CK(cudaMemcpyAsync(out.data(), p, out.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
++      CK(cudaStreamSynchronize(stream));
+       return out;
+     }
+     ~Planes() {
++      (void)cudaStreamSynchronize(stream);
+       (void)cudaFree(k);
+       (void)cudaFree(v);
+       (void)cudaFree(ks);
+@@ -7510,7 +7522,7 @@ void test_sparse_kv_home_moves_share_one_path() {
+   // ---- Strata: 16 positions on the device, a pad cell, a tail ring of 12; its pageable home from position 16 ----
+   {
+     constexpr int kDp = 16, kBase = kDp + 1, kTail = 12, kRingCells = kBase + kTail, kCap = 64;
+-    Planes dev(kRingCells);
++    Planes dev(kRingCells, st);
+     std::vector<uint8_t> hk(size_t(kCap - kDp) * kRowB, 0), hv(hk.size(), 0);
+     std::vector<float> hks(size_t(kCap - kDp) * kNkv, 0.f), hvs(hks.size(), 0.f);
+     flyx_seq seq;
+@@ -7547,10 +7559,7 @@ void test_sparse_kv_home_moves_share_one_path() {
+       for (size_t i = 0; i < kRowB; ++i) rk[c * kRowB + i] = value(p, 0, i), rv[c * kRowB + i] = value(p, 1, i);
+       for (int h = 0; h < kNkv; ++h) rks[c * kNkv + h] = scale(p, 0, h), rvs[c * kNkv + h] = scale(p, 1, h);
+     }
+-    CK(cudaMemcpy(dev.k, rk.data(), rk.size(), cudaMemcpyHostToDevice));
+-    CK(cudaMemcpy(dev.v, rv.data(), rv.size(), cudaMemcpyHostToDevice));
+-    CK(cudaMemcpy(dev.ks, rks.data(), rks.size() * sizeof(float), cudaMemcpyHostToDevice));
+-    CK(cudaMemcpy(dev.vs, rvs.data(), rvs.size() * sizeof(float), cudaMemcpyHostToDevice));
++    dev.write(rk, rv, &rks, &rvs);
+     const uint64_t paged0 = home_moves_for_test(SparseKvTier::pageable_staged);
+     const uint64_t pinned0 = home_moves_for_test(SparseKvTier::pinned_zero_copy);
+     seq.flush_page_layer(0, 34, 10);
+@@ -7602,7 +7611,7 @@ void test_sparse_kv_home_moves_share_one_path() {
+   {
+     constexpr int kSink = 8, kGroup = 4, kSlotsQ = 2, kQTail = 12, kCells = kSink + kSlotsQ * kGroup + kQTail;
+     constexpr int kCap = 64;
+-    Planes dev(kCells);
++    Planes dev(kCells, st);
+     flyx_seq seq;
+     seq.st = st;
+     KvBuf b;
+@@ -7667,8 +7676,7 @@ void test_sparse_kv_home_moves_share_one_path() {
+       const size_t cell = size_t(cells.slot_of(p));
+       for (size_t i = 0; i < kRowB; ++i) rk[cell * kRowB + i] = value(p, 6, i), rv[cell * kRowB + i] = value(p, 7, i);
+     }
+-    CK(cudaMemcpy(dev.k, rk.data(), rk.size(), cudaMemcpyHostToDevice));
+-    CK(cudaMemcpy(dev.v, rv.data(), rv.size(), cudaMemcpyHostToDevice));
++    dev.write(rk, rv);
+     seq.qsa_copy(c, cells, 40, 46, /*to_host=*/true, st);
+     CK(cudaStreamSynchronize(st));
+     bool copied = true;
+@@ -8755,6 +8763,88 @@ void test_demand_paged_resident_spans_and_vmm_demand_buf() {
+   bm.active_seqs.clear();
+ }
+ 
++// Regression: retiring a fixed-VA weight object that already holds a valid host copy must clear
++// runtime_populated_ so a later resident publish repopulates its newly mapped device granules instead
++// of trusting uninitialized/reused granules from dev_pool_.
++static void test_fixed_va_retire_clears_runtime_populated() {
++  using namespace flyx::cuda::paged;
++  using namespace flyx::interfaces;
++  using namespace flyx::plan;
++
++  PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
++  const size_t bytes = 256u << 10;
++  constexpr uint64_t kWeightKey = 9951ull;
++
++  auto make_plan = [&](bool resident, uint32_t phase) {
++    ResourceManifest m;
++    ResourceObject o;
++    o.id = 0;
++    o.key = kWeightKey;
++    o.name = "L0 dense";
++    o.kind = ObjectKind::dense_weights;
++    o.owner = {OwnerKind::layer, 0};
++    o.bytes = bytes;
++    m.objects.push_back(o);
++    ResourceStep s;
++    s.kind = StepKind::layer;
++    s.visit = 0;
++    s.physical_layer = 0;
++    StepUse u;
++    u.object = 0;
++    u.bytes = bytes;
++    u.access = Access::read;
++    s.uses.push_back(u);
++    m.steps.push_back(s);
++
++    WalkPlan wp = floor_plan(m);
++    wp.keep[0] = resident ? Keep::resident : Keep::streamed;
++    WalkOptions wopt;
++    wopt.held_granule_bytes = rt.device_pool().granule();
++    wopt.stream_arena_kind_mask = 0;
++    wopt.include_workspace_in_arena = false;
++    wopt.pack_resident_weights_in_pool = false;
++    const WalkResult wr = walk(m, wp, wopt);
++    EXPECT(wr.valid);
++    ManifestRequest req;
++    req.phase = phase == 1u ? ManifestPhase::decode : ManifestPhase::prefill;
++    req.rows = phase == 1u ? 1 : 64;
++    req.pass_rows = req.rows;
++    req.context = 512;
++    return flatten_resource_plan(m, wr, req, 0, nullptr, &wp, nullptr);
++  };
++
++  // 1. First resident publish on fixed VA with valid host backing (phase 0 without stream arena stays fixed-VA).
++  const FlatResourcePlan p_res = make_plan(/*resident=*/true, /*phase=*/0u);
++  const FlatResourcePlan p_str = make_plan(/*resident=*/false, /*phase=*/0u);
++  rt.load_plan(p_res.c_plan());
++  const int tid = rt.find_object_by_key(kWeightKey);
++  EXPECT(tid >= 0);
++  if (tid < 0) return;
++  EXPECT(rt.is_resident_object(tid) && !rt.is_pool_resident_object(tid));
++  rt.objects().ensure_host_backing(tid, bytes, HostTier::pinned);
++  rt.objects().add_host_valid_range(tid, 0, bytes);
++  rt.mark_runtime_populated(tid, bytes);
++  EXPECT(rt.is_runtime_populated(tid, bytes));
++
++  // 2. Retire to streamed when host backing is already valid (skips D2H save path).
++  rt.load_plan(p_str.c_plan());
++  EXPECT(!rt.is_resident_object(tid));
++  EXPECT(!rt.is_runtime_populated(tid, bytes));
++
++  // 3. Re-acquire residency on fresh device granules: must NOT claim already populated!
++  rt.load_plan(p_res.c_plan());
++  EXPECT(rt.is_resident_object(tid) && !rt.is_pool_resident_object(tid));
++  EXPECT(!rt.is_runtime_populated(tid, bytes));
++
++  // 4. Direct unpin_resident_object must also clear runtime_populated_.
++  rt.mark_runtime_populated(tid, bytes);
++  EXPECT(rt.is_runtime_populated(tid, bytes));
++  rt.unpin_resident_object(tid);
++  EXPECT(!rt.is_resident_object(tid));
++  EXPECT(!rt.is_runtime_populated(tid, bytes));
++  rt.load_plan(nullptr);
++}
++
+ int main() {
+   int count = 0;
+   if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
+@@ -8848,6 +8938,7 @@ int main() {
+   run("test_paged_skeleton_materialize_and_parity", test_paged_skeleton_materialize_and_parity);
+   run("test_paged_separate_gate_up_cpu_cold_parity", test_paged_separate_gate_up_cpu_cold_parity);
+   run("test_demand_paged_resident_spans_and_vmm_demand_buf", test_demand_paged_resident_spans_and_vmm_demand_buf);
++  run("test_fixed_va_retire_clears_runtime_populated", test_fixed_va_retire_clears_runtime_populated);
+   if (g_failed) {
+     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
+     return 1;
+diff --git a/tests/core/session/ple_recovery_test.cpp b/tests/core/session/ple_recovery_test.cpp
+index 507ed45..dea9849 100644
+--- a/tests/core/session/ple_recovery_test.cpp
++++ b/tests/core/session/ple_recovery_test.cpp
+@@ -334,8 +334,8 @@ bool auto_keeps_fallback(const char* file, const char* backend_name, std::string
+     open_placement = -1;
+     Engine engine;
+     if (!engine.load(file, options, err)) return false;
+-    const bool unified_disk = engine.unified_manifest_load() && std::string(backend_name) == "cuda";
+-    const int expected = placement == FLYX_PLE_AUTO && unified_disk ? FLYX_PLE_DISK : placement;
++    // load_unified resolves FLYX_PLE_AUTO to FLYX_PLE_DISK on file-backed PLE tables for every backend.
++    const int expected = placement == FLYX_PLE_AUTO ? FLYX_PLE_DISK : placement;
+     check(open_placement == expected,
+           "the file-backed table follows the load's default or explicit home (expected " +
+               std::to_string(expected) + ", saw " + std::to_string(open_placement) + ")");
+diff --git a/tests/e2e/inkling2_test.cpp b/tests/e2e/inkling2_test.cpp
+index 18d492f..d10c9e1 100644
+--- a/tests/e2e/inkling2_test.cpp
++++ b/tests/e2e/inkling2_test.cpp
+@@ -5474,10 +5474,12 @@ int main(int argc, char** argv) {
+                 "inkling2 zero-legacy guard (" + tag + " plain): unified load & loop");
+           check(plain->plan_shadow() == nullptr && !plain->new_planner_active() && !plain->forced_shape_active(),
+                 "inkling2 zero-legacy guard (" + tag + " plain): zero legacy shadow/planner/forced_shape");
+-          uint64_t mig = 1;
+-          check(plain->api()->legacy_migratable_host_bytes &&
+-                    plain->api()->legacy_migratable_host_bytes(plain->bmodel(), &mig) == 0 && mig == 0,
+-                "inkling2 zero-legacy guard (" + tag + " plain): zero legacy offload buffers");
++          check(!plain->api()->legacy_migratable_host_bytes,
++                "inkling2 zero-legacy guard (" + tag + " plain): no legacy migration callback");
++          flyx_memory_info mi{};
++          check(plain->api()->memory && plain->api()->memory(plain->bmodel(), &mi) == 0 && !mi.reclaimable_device &&
++                    !mi.reclaimable_pinned,
++                "inkling2 zero-legacy guard (" + tag + " plain): zero legacy migration credits");
+         }
+         // Passes of 32 rows, where some restarts have no passes longer than a round's rows: the first case only.
+         LoadOpts small_o = o;
+@@ -5491,10 +5493,12 @@ int main(int argc, char** argv) {
+           const std::string tag(c.tag);
+           check(drafted->unified_manifest_load() && drafted->unified_loop_available(),
+                 "inkling2 zero-legacy guard (" + tag + " dspark): unified load & loop");
+-          uint64_t mig = 1;
+-          check(drafted->api()->legacy_migratable_host_bytes &&
+-                    drafted->api()->legacy_migratable_host_bytes(drafted->bmodel(), &mig) == 0 && mig == 0,
+-                "inkling2 zero-legacy guard (" + tag + " dspark): zero legacy offload buffers");
++          check(!drafted->api()->legacy_migratable_host_bytes,
++                "inkling2 zero-legacy guard (" + tag + " dspark): no legacy migration callback");
++          flyx_memory_info mi{};
++          check(drafted->api()->memory && drafted->api()->memory(drafted->bmodel(), &mi) == 0 &&
++                    !mi.reclaimable_device && !mi.reclaimable_pinned,
++                "inkling2 zero-legacy guard (" + tag + " dspark): zero legacy migration credits");
+         }
+         test_extended_prompt(*plain, drafted.get(), backend + " " + c.tag, 200, 700, 24);
+         test_round_tails(*plain, small.get(), backend + " " + c.tag, 24);
+diff --git a/tests/e2e/qwen4exp_test.cpp b/tests/e2e/qwen4exp_test.cpp
+index 465d6bc..276af72 100644
+--- a/tests/e2e/qwen4exp_test.cpp
++++ b/tests/e2e/qwen4exp_test.cpp
+@@ -40,8 +40,10 @@
+ using namespace flyx;
+ using flyx::test::check;
+ namespace {
+-void require(bool ok, const std::string& message) {
+-  if (!ok) throw std::runtime_error(message);
++void require(bool ok, const std::string& message, std::source_location where = std::source_location::current()) {
++  if (!ok)
++    throw std::runtime_error(std::string(flyx::test::repo_path(where.file_name())) + ":" +
++                             std::to_string(where.line()) + ": " + message);
+ }
+ bool same_bits(const std::vector<float>& a, const std::vector<float>& b) {
+   return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
+@@ -60,18 +62,29 @@ void check_rounds(Engine& engine, const std::vector<int32_t>& prompt, bool sampl
+   g.seed = 1123;
+   auto read = [&](Session& s) {
+     flyx_round_result r{};
+-    require(api->read(s.seq(), &r) == 0, api->last_error());
++    const int rc = api->read(s.seq(), &r);
++    require(rc == 0, api->last_error());
+     return r;
+   };
+   auto round = [&](Session& s, flyx_plan* plan, const flyx_gen_params& gen) {
+-    require(api->launch(plan, s.seq(), &gen) == 0, api->last_error());
++    std::lock_guard<std::recursive_mutex> hold(engine.resource_plan_mu());
++    std::string pub_err;
++    require(publish_session_decode_home(s, &pub_err), pub_err);
++    const int rc = api->launch(plan, s.seq(), &gen);
++    require(rc == 0, api->last_error());
+     return read(s);
+   };
+   auto plain_plan = engine.round_plan(0);
+   std::vector<int> want;
+   int anchor = -1;
+   for (auto* s : {&plain, &spec}) {
+-    require(api->prefill(engine.prefill_plan(), s->seq(), prompt.data(), at, &g) == 0, api->last_error());
++    {
++      std::lock_guard<std::recursive_mutex> hold(engine.resource_plan_mu());
++      std::string pub_err;
++      require(publish_session_decode_home(*s, &pub_err), pub_err);
++      const int rc = api->prefill(engine.prefill_plan(), s->seq(), prompt.data(), at, &g);
++      require(rc == 0, api->last_error());
++    }
+     auto r = read(*s);
+     require(r.n_tokens == 1, "prefill returns an anchor");
+     if (anchor >= 0) require(r.tokens[0] == anchor, "same prefix anchor");
+@@ -198,10 +211,11 @@ void fixture(const std::string& stem, bool parent, const std::string& backend, b
+             "qwen4exp zero-legacy guard: unified load & loop");
+       check(engine.plan_shadow() == nullptr && !engine.new_planner_active() && !engine.forced_shape_active(),
+             "qwen4exp zero-legacy guard: zero legacy shadow/planner/forced_shape");
+-      uint64_t mig = 1;
+-      check(engine.api()->legacy_migratable_host_bytes &&
+-                engine.api()->legacy_migratable_host_bytes(engine.bmodel(), &mig) == 0 && mig == 0,
+-            "qwen4exp zero-legacy guard: zero legacy offload buffers");
++      check(!engine.api()->legacy_migratable_host_bytes, "qwen4exp zero-legacy guard: no legacy migration callback");
++      flyx_memory_info mi{};
++      check(engine.api()->memory && engine.api()->memory(engine.bmodel(), &mi) == 0 && !mi.reclaimable_device &&
++                !mi.reclaimable_pinned,
++            "qwen4exp zero-legacy guard: zero legacy migration credits");
+     }
+     const auto& desc = engine.model().desc();
+     const auto states_of = [&](int kind) {
+@@ -2033,9 +2047,11 @@ flyx_plan* publish_unified_pass(Engine& engine, Session& s, int at, int n, const
+   require(engine.unified_loop_available() && !engine.owns_forced_shape(s) && !plan::use_new_planner(),
+           pass + ": the session's prompt passes run through the unified loop (Generation::unified_bindable)");
+   exec::UnifiedExecutionLoop loop;
+-  loop.bind(engine.make_unified_loop_context(), unified_session_binding(engine, s, at));
+-  plan::WorkBatch work = unified_session_work_batch(engine.make_unified_work_batch(n, at, /*is_decode_round=*/false),
+-                                                    loop.bound_model().session.kv_geometry.get(), s.capacity());
++  loop.bind(engine.make_unified_loop_context(s.plan_session_id(), int64_t(at) + n),
++            unified_session_binding(engine, s, at));
++  plan::WorkBatch work = unified_session_work_batch(
++      engine.make_unified_work_batch(n, at, /*is_decode_round=*/false, s.plan_session_id()),
++      loop.bound_model().session.kv_geometry.get(), s.capacity());
+   plan::PrefillPassInputs in;  // Generation::unified_prefill_inputs, for a prompt that ends with this pass
+   in.begin = at;
+   in.end = int64_t(at) + n;
