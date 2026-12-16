@@ -1,0 +1,975 @@
+diff --git a/parakeet/lib/random_lib.py b/parakeet/lib/random_lib.py
+index 046e233..c694a28 100644
+--- a/parakeet/lib/random_lib.py
++++ b/parakeet/lib/random_lib.py
+@@ -24,7 +24,7 @@ TWO_PI = 2.0 * math.pi
+ 
+ 
+ def _key(el) -> Expr:
+-  return el.tmp(RtCall("rng_key", (), I), "key")
++  return el.tmp(RtCall("rng_key", (), I, pure=False), "key")
+ 
+ 
+ def _flat(el, idx, strides) -> Expr:
+diff --git a/parakeet/transforms/algebraic_properties.py b/parakeet/transforms/algebraic_properties.py
+index d3d22d7..6490806 100644
+--- a/parakeet/transforms/algebraic_properties.py
++++ b/parakeet/transforms/algebraic_properties.py
+@@ -38,7 +38,7 @@ import math
+ import threading
+ import types as pytypes
+ from collections import defaultdict
+-from collections.abc import Iterable, Sequence
++from collections.abc import Iterable, Iterator, Sequence
+ from dataclasses import dataclass, field
+ from enum import Enum
+ from fractions import Fraction
+@@ -863,7 +863,9 @@ def is_associative_primitive(
+   *,
+   fast_math: bool = False,
+ ) -> bool:
+-  """Return True iff primitive ``op`` is proven associative for ``dtype`` by :data:`PRIMITIVE_AXIOMS`."""
++  """Return True iff scalar IR primitive ``op`` is proven associative for ``dtype`` by :data:`PRIMITIVE_AXIOMS`."""
++  if op not in ops.ALL_OPS:
++    return False
+   ax = lookup_primitive_axiom(op, dtype, fast_math=fast_math)
+   return ax is not None and ax.arity == 2 and ax.associative.holds
+ 
+@@ -874,7 +876,9 @@ def is_commutative_primitive(
+   *,
+   fast_math: bool = False,
+ ) -> bool:
+-  """Return True iff primitive ``op`` is proven commutative for ``dtype`` by :data:`PRIMITIVE_AXIOMS`."""
++  """Return True iff scalar IR primitive ``op`` is proven commutative for ``dtype`` by :data:`PRIMITIVE_AXIOMS`."""
++  if op not in ops.ALL_OPS:
++    return False
+   ax = lookup_primitive_axiom(op, dtype, fast_math=fast_math)
+   return ax is not None and ax.arity == 2 and ax.commutative.holds
+ 
+@@ -2570,6 +2574,8 @@ def _collect_outer_buf_signs(outer_stmts: Sequence[ir.Stmt]) -> tuple[dict[int,
+       if isinstance(st.var.type, ir.BufType):
+         if isinstance(st.value, ir.Var) and st.value.uid in buf_signs:
+           buf_signs[st.var.uid] = buf_signs[st.value.uid]
++        else:
++          buf_signs.pop(st.var.uid, None)
+       else:
+         s = infer_expr_sign(st.value, var_signs, buf_signs)
+         if s is not None:
+@@ -2595,8 +2601,21 @@ def _collect_outer_buf_signs(outer_stmts: Sequence[ir.Stmt]) -> tuple[dict[int,
+             if uid in alloc_uids and uid not in tainted_bufs and writer_counts.get(uid) == 1:
+               store_signs[uid].append(infer_expr_sign(sub.value, vs, buf_signs))
+           elif isinstance(sub, ir.If):
+-            _walk_map_body(sub.then, dict(vs))
+-            _walk_map_body(sub.orelse, dict(vs))
++            t_vs, e_vs = dict(vs), dict(vs)
++            _walk_map_body(sub.then, t_vs)
++            _walk_map_body(sub.orelse, e_vs)
++            for uid in set(vs) | set(t_vs) | set(e_vs):
++              j = _join_sign(t_vs.get(uid), e_vs.get(uid))
++              if j is not None:
++                vs[uid] = j
++              else:
++                vs.pop(uid, None)
++          elif isinstance(sub, (ir.Comment, ir.Check, ir.Alloc, ir.Incref, ir.Release, ir.ReleaseScope)):
++            continue
++          else:
++            for inner in ir.walk_stmts([sub]):
++              for d in ir.stmt_defs(inner):
++                vs.pop(d.uid, None)
+ 
+       _walk_map_body(st.body, m_vs)
+       for uid, signs in store_signs.items():
+@@ -2606,6 +2625,13 @@ def _collect_outer_buf_signs(outer_stmts: Sequence[ir.Stmt]) -> tuple[dict[int,
+             acc = _join_sign(acc, s)
+           if acc is not None:
+             buf_signs[uid] = acc
++    elif isinstance(st, (ir.Comment, ir.Check, ir.Alloc, ir.Incref, ir.Release, ir.ReleaseScope)):
++      continue
++    else:
++      for sub in ir.walk_stmts([st]):
++        for d in ir.stmt_defs(sub):
++          var_signs.pop(d.uid, None)
++          buf_signs.pop(d.uid, None)
+   return var_signs, buf_signs
+ 
+ 
+@@ -5742,6 +5768,7 @@ def infer_expr_monotonicity(
+   var_signs: dict[int, str] | None = None,
+   *,
+   body_defs: dict[int, ir.Expr] | None = None,
++  const_var_uids: Iterable[int] | None = None,
+ ) -> PropertyProof:
+   """Compositionally infer monotonicity of pure scalar IR ``expr`` with respect to ``var_uid``.
+ 
+@@ -5750,19 +5777,29 @@ def infer_expr_monotonicity(
+   (with ``holds=True`` whenever proven constant/nondecreasing/nonincreasing),
+   explicitly tracking ``nan-propagation``, ``modular-wraparound``,
+   ``signed-int-min-overflow``, and ``domain-restriction`` caveats.
++
++  An unresolved :class:`~parakeet.syntax.ir.Var` whose ``uid != var_uid`` is
++  only treated as ``"constant"`` with respect to ``var_uid`` when explicitly
++  certified invariant via ``const_var_uids`` (e.g. a distinct function
++  parameter). Any other unresolved local variable yields ``"unknown"``.
+   """
+   vsigns = dict(var_signs or {})
+   defs = dict(body_defs or {})
++  invariant_uids = frozenset(const_var_uids) if const_var_uids is not None else frozenset()
+ 
+   def _analyze(e: ir.Expr, seen: frozenset[int]) -> tuple[str, str, tuple[str, ...]]:
+     if isinstance(e, ir.Const):
+       return "constant", "exact", ()
+     if isinstance(e, ir.Var):
++      if e.uid in defs:
++        if e.uid in seen:
++          return "unknown", "unknown", ()
++        return _analyze(defs[e.uid], seen | {e.uid})
+       if e.uid == var_uid:
+         return "nondecreasing", "exact", ()
+-      if e.uid in defs and e.uid not in seen:
+-        return _analyze(defs[e.uid], seen | {e.uid})
+-      return "constant", "exact", ()
++      if e.uid in invariant_uids:
++        return "constant", "exact", ()
++      return "unknown", "unknown", ()
+     if isinstance(e, ir.Cast):
+       d, ex, cavs = _analyze(e.arg, seen)
+       if d in ("constant", "unknown"):
+@@ -7752,6 +7789,8 @@ def _analyze_function_dataflow(
+         uid_ops[s.var.uid] = uid_ops.get(s.var.uid, set()) | ambient_ops | expr_ops(s.value)
+         if is_pure_expr(s.value):
+           cur_defs[s.var.uid] = s.value
++        else:
++          cur_defs.pop(s.var.uid, None)
+       elif isinstance(s, ir.Alloc):
+         uid_to_in[s.var.uid] = set(ambient_deps) | expr_in_deps(s.count)
+         uid_ops[s.var.uid] = set(ambient_ops)
+@@ -7781,8 +7820,15 @@ def _analyze_function_dataflow(
+         walk_block(s.body, ambient_ops | {"IndexReduce"}, ambient_deps, red_coords, cur_defs)
+         local_defs = dict(cur_defs)
+         for t in s.body:
+-          if isinstance(t, ir.Assign) and is_pure_expr(t.value):
+-            local_defs[t.var.uid] = t.value
++          if isinstance(t, ir.Assign):
++            if is_pure_expr(t.value):
++              local_defs[t.var.uid] = t.value
++            else:
++              local_defs.pop(t.var.uid, None)
++          elif not isinstance(t, (ir.Comment, ir.Check, ir.ReleaseScope, ir.Incref, ir.Release)):
++            for sub_t in ir.walk_stmts([t]):
++              for d in ir.stmt_defs(sub_t):
++                local_defs.pop(d.uid, None)
+         for f in s.folds:
+           deps = ambient_deps | expr_in_deps(f.value)
+           for cy in f.carries:
+@@ -7836,13 +7882,26 @@ def _analyze_function_dataflow(
+       elif isinstance(s, ir.ForRange):
+         all_op_kinds.add("ForRange")
+         walk_block(s.body, ambient_ops | {"ForRange"}, ambient_deps)
++        for sub_s in ir.walk_stmts([s]):
++          for d in ir.stmt_defs(sub_s):
++            cur_defs.pop(d.uid, None)
+       elif isinstance(s, ir.While):
+         all_op_kinds.add("While")
+         walk_block(s.body, ambient_ops | {"While"}, ambient_deps)
++        for sub_s in ir.walk_stmts([s]):
++          for d in ir.stmt_defs(sub_s):
++            cur_defs.pop(d.uid, None)
+       elif isinstance(s, ir.If):
+         cdeps = ambient_deps | expr_in_deps(s.cond)
+         walk_block(s.then, ambient_ops, cdeps)
+         walk_block(s.orelse, ambient_ops, cdeps)
++        for sub_s in ir.walk_stmts([s]):
++          for d in ir.stmt_defs(sub_s):
++            cur_defs.pop(d.uid, None)
++      elif isinstance(s, (ir.ParLoop, ir.CallSub)):
++        for sub_s in ir.walk_stmts([s]):
++          for d in ir.stmt_defs(sub_s):
++            cur_defs.pop(d.uid, None)
+ 
+   walk_block(fn.body, set(), set())
+ 
+@@ -8402,7 +8461,178 @@ def inspect_algebraic_properties(fn: Any, *example_args: Any, **example_kwargs:
+ # Post-specialization algebraic type signatures (AlgebraicSignature)
+ # ---------------------------------------------------------------------------
+ 
+-_IMPURE_RTCALLS = frozenset({"rand", "randn", "randint", "rng_next", "print", "printf"})
++
++def _result_exprs(r: Any) -> Iterator[ir.Expr]:
++  if isinstance(r, ir.Expr):
++    yield r
++  elif isinstance(r, ir.ArrayResult):
++    if isinstance(r.offset, ir.Expr):
++      yield r.offset
++    for d in r.shape:
++      if isinstance(d, ir.Expr):
++        yield d
++    if r.strides is not None:
++      for s in r.strides:
++        if isinstance(s, ir.Expr):
++          yield s
++
++
++def has_impure_rtcall(fn: ir.Function) -> bool:
++  """Return ``True`` if ``fn`` or any nested subfunction contains an impure :class:`~parakeet.syntax.ir.RtCall`.
++
++  Purity is determined solely from the IR node's ``expr.pure`` attribute (never
++  a hardcoded allowlist or blocklist of runtime call names).
++  """
++  visited: set[int] = set()
++
++  def _scan(f: ir.Function) -> bool:
++    fid = id(f)
++    if fid in visited:
++      return False
++    visited.add(fid)
++    for st in ir.walk_stmts(f.body):
++      for ex in ir.stmt_exprs(st):
++        for node in ir.walk_expr(ex):
++          if isinstance(node, ir.RtCall) and not node.pure:
++            return True
++    for r in f.results:
++      for ex in _result_exprs(r):
++        for node in ir.walk_expr(ex):
++          if isinstance(node, ir.RtCall) and not node.pure:
++            return True
++    return any(_scan(sub) for sub in f.subfunctions)
++
++  return _scan(fn)
++
++
++def _expr_node_count(e: ir.Expr, limit: int) -> int:
++  count = 0
++  for _ in ir.walk_expr(e):
++    count += 1
++    if count > limit:
++      return count
++  return count
++
++
++def _subst_scalar_expr(
++  expr: ir.Expr,
++  env: dict[int, ir.Expr | None],
++  init_uids: frozenset[int] | set[int],
++  *,
++  max_nodes: int = 256,
++) -> ir.Expr | None:
++  """Substitute reaching definitions from ``env`` into scalar ``expr``.
++
++  Returns ``None`` if ``expr`` references an unresolved/invalidated variable,
++  loads from memory, invokes an impure ``RtCall``, or exceeds ``max_nodes``.
++  """
++  budget = [max_nodes]
++
++  def _go(e: ir.Expr) -> ir.Expr | None:
++    budget[0] -= 1
++    if budget[0] < 0:
++      return None
++    if isinstance(e, ir.Const):
++      return e
++    if isinstance(e, ir.Var):
++      if e.uid in init_uids:
++        return e
++      val = env.get(e.uid)
++      if val is None:
++        return None
++      cost = _expr_node_count(val, budget[0] + 1) - 1
++      budget[0] -= cost
++      if budget[0] < 0:
++        return None
++      return val
++    if isinstance(e, ir.Cast):
++      arg = _go(e.arg)
++      if arg is None:
++        return None
++      return e if arg is e.arg else ir.Cast(arg, e.type)
++    if isinstance(e, ir.Prim):
++      args: list[ir.Expr] = []
++      changed = False
++      for a in e.args:
++        na = _go(a)
++        if na is None:
++          return None
++        if na is not a:
++          changed = True
++        args.append(na)
++      return ir.Prim(e.op, tuple(args), e.type) if changed else e
++    if isinstance(e, ir.RtCall):
++      if not e.pure:
++        return None
++      args = []
++      changed = False
++      for a in e.args:
++        na = _go(a)
++        if na is None:
++          return None
++        if na is not a:
++          changed = True
++        args.append(na)
++      return ir.RtCall(e.name, tuple(args), e.type, pure=True) if changed else e
++    return None
++
++  return _go(expr)
++
++
++def _resolve_scalar_reaching_defs(
++  stmts: Sequence[ir.Stmt],
++  params: Sequence[ir.Var],
++  *,
++  max_nodes: int = 256,
++) -> tuple[list[ir.Var], dict[int, ir.Expr | None]]:
++  """Forward control-flow-sound reaching-definition analysis for scalar IR blocks.
++
++  Assigns each entry parameter a fresh immutable symbolic ``ir.Var`` so
++  reassignments to parameter variables (in straight-line code, branches, or
++  loops) are never confused with the original entry value.
++  """
++  init_params = [ir.Var(p.name, p.type) for p in params]
++  init_uids = frozenset(ip.uid for ip in init_params)
++  init_env: dict[int, ir.Expr | None] = {p.uid: ip for p, ip in zip(params, init_params, strict=True)}
++
++  def _walk(block: Sequence[ir.Stmt], cur_env: dict[int, ir.Expr | None]) -> tuple[dict[int, ir.Expr | None], bool]:
++    for st in block:
++      if isinstance(st, (ir.Comment, ir.ReleaseScope, ir.Incref, ir.Release, ir.Check)):
++        continue
++      if isinstance(st, (ir.Break, ir.Continue)):
++        return cur_env, False
++      if isinstance(st, ir.Assign):
++        if isinstance(st.var.type, ir.BufType):
++          cur_env[st.var.uid] = None
++        else:
++          cur_env[st.var.uid] = _subst_scalar_expr(st.value, cur_env, init_uids, max_nodes=max_nodes)
++      elif isinstance(st, ir.If):
++        t_env, t_ft = _walk(st.then, dict(cur_env))
++        e_env, e_ft = _walk(st.orelse, dict(cur_env))
++        if not t_ft and not e_ft:
++          return cur_env, False
++        if t_ft and not e_ft:
++          cur_env = t_env
++        elif e_ft and not t_ft:
++          cur_env = e_env
++        else:
++          merged: dict[int, ir.Expr | None] = {}
++          for uid in set(t_env) | set(e_env):
++            tv = t_env.get(uid)
++            ev = e_env.get(uid)
++            if tv is not None and ev is not None and _expr_struct_key(tv) == _expr_struct_key(ev):
++              merged[uid] = tv
++            else:
++              merged[uid] = None
++          cur_env = merged
++      else:
++        for sub in ir.walk_stmts([st]):
++          for d in ir.stmt_defs(sub):
++            cur_env[d.uid] = None
++    return cur_env, True
++
++  final_env, _ = _walk(stmts, init_env)
++  return init_params, final_env
+ 
+ 
+ def collect_operator_folds(fn: ir.Function) -> tuple[tuple[str, Any, tuple[ir.Stmt, ...]], ...]:
+@@ -8742,28 +8972,55 @@ def analyze_function_algebraic_signature(
+   in_buf_uids = {p.buf.uid for p in fn.params if isinstance(p, ir.ArrayParam)}
+   mutates_inputs = any(isinstance(p, ir.ArrayParam) and p.writes for p in fn.params)
+   may_raise = False
+-  has_impure_rtcall = False
+-
+-  def _scan_effects(f: ir.Function) -> None:
+-    nonlocal mutates_inputs, may_raise, has_impure_rtcall
++  pre_lower_impure = getattr(fn, "_pre_lower_impure_rtcall", None)
++  has_impure = bool(pre_lower_impure) if pre_lower_impure is not None else False
++  scan_rtcalls = pre_lower_impure is None
++  visited_subs: set[tuple[int, frozenset[int]]] = set()
++
++  def _scan_effects(f: ir.Function, tracked_bufs: frozenset[int]) -> None:
++    nonlocal mutates_inputs, may_raise, has_impure
++    key = (id(f), tracked_bufs)
++    if key in visited_subs:
++      return
++    visited_subs.add(key)
+     for st in ir.walk_stmts(f.body):
+       if isinstance(st, ir.Check):
+         may_raise = True
+-      elif isinstance(st, ir.Store) and isinstance(st.buf, ir.Var) and st.buf.uid in in_buf_uids:
++      elif isinstance(st, ir.Store) and isinstance(st.buf, ir.Var) and st.buf.uid in tracked_bufs:
+         mutates_inputs = True
+       elif isinstance(st, ir.IndexScatter):
+         for upd in st.updates:
+-          if upd.buf.uid in in_buf_uids:
++          if upd.buf.uid in tracked_bufs:
+             mutates_inputs = True
+-      for ex in ir.stmt_exprs(st):
+-        for node in ir.walk_expr(ex):
+-          if isinstance(node, ir.RtCall) and node.name in _IMPURE_RTCALLS:
+-            has_impure_rtcall = True
++      elif isinstance(st, ir.CallSub) and 0 <= st.sub_idx < len(f.subfunctions):
++        sub = f.subfunctions[st.sub_idx]
++        sub_tracked: set[int] = set()
++        for arg, param in zip(st.args, sub.params):
++          if isinstance(arg, ir.Var) and arg.uid in tracked_bufs:
++            if isinstance(param, ir.ArrayParam):
++              if param.writes:
++                mutates_inputs = True
++              sub_tracked.add(param.buf.uid)
++            elif isinstance(param, ir.Var):
++              sub_tracked.add(param.uid)
++        _scan_effects(sub, frozenset(sub_tracked))
++      if scan_rtcalls:
++        for ex in ir.stmt_exprs(st):
++          for node in ir.walk_expr(ex):
++            if isinstance(node, ir.RtCall) and not node.pure:
++              has_impure = True
++    if scan_rtcalls:
++      for r in f.results:
++        for ex in _result_exprs(r):
++          for node in ir.walk_expr(ex):
++            if isinstance(node, ir.RtCall) and not node.pure:
++              has_impure = True
+     for sub in f.subfunctions:
+-      _scan_effects(sub)
++      _scan_effects(sub, frozenset())
+ 
+-  _scan_effects(fn)
+-  pure = (not mutates_inputs) and (not has_impure_rtcall)
++  _scan_effects(fn, frozenset(in_buf_uids))
++  pure = (not mutates_inputs) and (not has_impure)
++  effect_caveats = ("impure-runtime-call",) if has_impure else ()
+ 
+   # Operator profiles: prefer explicitly provided op_folds, else pre-lowering fn._op_folds, else walk IR
+   raw_folds = op_folds if op_folds is not None else getattr(fn, "_op_folds", None)
+@@ -8775,7 +9032,7 @@ def analyze_function_algebraic_signature(
+     isinstance(r, ir.ArrayResult) for r in fn.results
+   )
+   if has_arrays or op_profiles:
+-    cavs = _merge_caveats(*(p.caveats for p in op_profiles))
++    cavs = _merge_caveats(*(p.caveats for p in op_profiles), effect_caveats)
+     return AlgebraicSignature(
+       name=name,
+       arg_types=arg_t,
+@@ -8838,7 +9095,7 @@ def analyze_function_algebraic_signature(
+       counterexample=fs.counterexample,
+       canonical_op=fs.canonical_op,
+       combiner_laws=fs.laws,
+-      caveats=_merge_caveats(fs.caveats, comm_p.caveats if comm_p.holds else ()),
++      caveats=_merge_caveats(fs.caveats, comm_p.caveats if comm_p.holds else (), effect_caveats),
+       fast_math=fast_math,
+     )
+ 
+@@ -8846,19 +9103,17 @@ def analyze_function_algebraic_signature(
+   if len(scalar_params) == 1 and len(scalar_results) == 1:
+     x_var = scalar_params[0]
+     res_expr = scalar_results[0]
+-    has_branch = any(isinstance(st, ir.If) for st in ir.walk_stmts(scalar_body))
+-    body_defs: dict[int, ir.Expr] = {}
+-    if not has_branch:
+-      counts: dict[int, int] = {}
+-      for st in scalar_body:
+-        if isinstance(st, ir.Assign):
+-          counts[st.var.uid] = counts.get(st.var.uid, 0) + 1
+-          body_defs[st.var.uid] = st.value
+-      body_defs = {uid: val for uid, val in body_defs.items() if counts.get(uid, 0) == 1 and is_pure_expr(val)}
+-    sign_p = infer_expr_sign_proof(res_expr, body_defs=body_defs, fast_math=fast_math)
+-    mono_p = infer_expr_monotonicity(res_expr, x_var.uid, body_defs=body_defs)
+-    homs = _probe_unary_homomorphisms(res_expr, x_var, scalar_body, fast_math=fast_math)
+-    cavs = _merge_caveats(sign_p.caveats if sign_p.holds else (), mono_p.caveats)
++    init_params, reaching_env = _resolve_scalar_reaching_defs(scalar_body, [x_var])
++    init_x = init_params[0]
++    resolved_res = _subst_scalar_expr(res_expr, reaching_env, {init_x.uid})
++    if resolved_res is not None:
++      sign_p = infer_expr_sign_proof(resolved_res, fast_math=fast_math)
++      mono_p = infer_expr_monotonicity(resolved_res, init_x.uid)
++    else:
++      sign_p = PropertyProof(False, "unknown", (), "ir_sign", "unknown")
++      mono_p = PropertyProof(False, "unknown", (), "compositional_monotonicity", "unknown")
++    homs = _probe_unary_homomorphisms(res_expr, x_var, scalar_body, fast_math=fast_math) if pure else ()
++    cavs = _merge_caveats(sign_p.caveats if sign_p.holds else (), mono_p.caveats, effect_caveats)
+     return AlgebraicSignature(
+       name=name,
+       arg_types=arg_t,
+@@ -8877,9 +9132,14 @@ def analyze_function_algebraic_signature(
+ 
+   # 3. General scalar function
+   sign_p_gen: PropertyProof | None = None
+-  if len(scalar_results) == 1 and not any(isinstance(st, ir.If) for st in ir.walk_stmts(scalar_body)):
+-    body_defs = {st.var.uid: st.value for st in scalar_body if isinstance(st, ir.Assign) and is_pure_expr(st.value)}
+-    sign_p_gen = infer_expr_sign_proof(scalar_results[0], body_defs=body_defs, fast_math=fast_math)
++  if len(scalar_results) == 1:
++    init_params, reaching_env = _resolve_scalar_reaching_defs(scalar_body, scalar_params)
++    init_uids = {ip.uid for ip in init_params}
++    resolved_gen = _subst_scalar_expr(scalar_results[0], reaching_env, init_uids)
++    if resolved_gen is not None:
++      sign_p_gen = infer_expr_sign_proof(resolved_gen, fast_math=fast_math)
++    else:
++      sign_p_gen = PropertyProof(False, "unknown", (), "ir_sign", "unknown")
+   return AlgebraicSignature(
+     name=name,
+     arg_types=arg_t,
+@@ -8890,6 +9150,6 @@ def analyze_function_algebraic_signature(
+     may_raise=may_raise,
+     sign=sign_p_gen.detail if (sign_p_gen is not None and sign_p_gen.holds) else None,
+     sign_proof=sign_p_gen,
+-    caveats=sign_p_gen.caveats if (sign_p_gen is not None and sign_p_gen.holds) else (),
++    caveats=_merge_caveats(sign_p_gen.caveats if (sign_p_gen is not None and sign_p_gen.holds) else (), effect_caveats),
+     fast_math=fast_math,
+   )
+diff --git a/parakeet/transforms/loop_lift.py b/parakeet/transforms/loop_lift.py
+index f093dbd..d76ae6f 100644
+--- a/parakeet/transforms/loop_lift.py
++++ b/parakeet/transforms/loop_lift.py
+@@ -540,8 +540,16 @@ def _match_rmw_expr(
+       return e
+ 
+     cand_expr = _subst_old(val)
++    # Floating-point select(cond, x, y) (e.g. select(v > old, v, old)) has
++    # asymmetric IEEE-754 NaN tie-breaking and is neither associative nor
++    # commutative when NaN is present; keep it sequential rather than lifting
++    # to unordered IndexScatter.
++    has_float_select = buf_elt.kind == "f" and any(
++      isinstance(n, Prim) and n.op == "select" for n in ir.walk_expr(cand_expr)
++    )
+     if (
+       valid_custom
++      and not has_float_select
+       and rmw_uids_custom
+       and len(ext_vars) == 1
+       and ext_vars[0].type.strong is buf_elt.strong
+@@ -577,6 +585,7 @@ def _try_lift_scatter(
+   buffers: BufferInfo,
+   alloc_map: dict[int, Alloc],
+   facts: IndexFacts,
++  in_parallel: bool = False,
+ ) -> list[Stmt] | None:
+   """Lift ``for i in range(0, n): [if cond:] h[idx] op= val`` into :class:`IndexScatter`."""
+   if not (_is_const_int(loop.start, 0) and _is_const_int(loop.step, 1)):
+@@ -762,7 +771,7 @@ def _try_lift_scatter(
+       target=new_target,
+       updates=new_updates,
+       scope=sc,
+-      parallel=all(u.associative and u.commutative for u in new_updates),
++      parallel=(not in_parallel) and all(u.associative and u.commutative for u in new_updates),
+       loc=None,
+       where=new_where,
+     ),
+@@ -2853,7 +2862,7 @@ def _lift_block(
+ 
+       # Now try lifting this ForRange:
+       # 1. Indexed associative scatter (h[idx[i]] += val[i])
+-      lifted = _try_lift_scatter(s, fn, owner, cur_vars, live_after, buffers, alloc_map, facts)
++      lifted = _try_lift_scatter(s, fn, owner, cur_vars, live_after, buffers, alloc_map, facts, in_parallel)
+       if lifted is not None:
+         if changed_flag is not None:
+           changed_flag[0] = True
+diff --git a/parakeet/transforms/pipeline.py b/parakeet/transforms/pipeline.py
+index ffb06c7..980fddd 100644
+--- a/parakeet/transforms/pipeline.py
++++ b/parakeet/transforms/pipeline.py
+@@ -37,7 +37,7 @@ from . import (
+   tile_scan,
+   tiling,
+ )
+-from .algebraic_properties import collect_operator_folds
++from .algebraic_properties import collect_operator_folds, has_impure_rtcall
+ from .analysis_context import AnalysisContext, current_analysis_context
+ from .verify import LoweringLevel, verify, verify_level, verify_target_hull
+ 
+@@ -206,6 +206,8 @@ def run(fn: ir.Function, options, trace=None) -> None:
+     outlined = outline.outline_repeated_blocks(fn)
+   if check:
+     verify(fn, "after block outlining" if outlined else "before passes")
++  if not hasattr(fn, "_pre_lower_impure_rtcall"):
++    fn._pre_lower_impure_rtcall = has_impure_rtcall(fn)
+   parent_ctx = current_analysis_context()
+   ctx = AnalysisContext(fn, algebraic_laws=parent_ctx.algebraic_laws if parent_ctx is not None else None)
+   with ctx.activate():
+diff --git a/parakeet/transforms/private_storage.py b/parakeet/transforms/private_storage.py
+index 994ce85..a0231a1 100644
+--- a/parakeet/transforms/private_storage.py
++++ b/parakeet/transforms/private_storage.py
+@@ -476,6 +476,116 @@ class _ScratchCloner(Cloner):
+       return ir.RtCall(e.name, tuple(self.expr(a) for a in e.args), e.type, e.pure)
+     return super().expr(e)
+ 
++  def _lower_private_scatter(self, s):
++    if (
++      not s.shape
++      or len(s.shape) != len(s.index)
++      or not s.updates
++      or any(u.buf.uid not in self.bases for u in s.updates)
++    ):
++      raise _CannotLift
++    dims = [self.expr(d) for d in s.shape]
++    parent_sc = self.scopes.get(id(s.scope.parent), self.home)
++    loop_scopes = []
++    for _ in dims:
++      sc = ir.Scope("loop", parent_sc if not loop_scopes else loop_scopes[-1])
++      loop_scopes.append(sc)
++    inner_scope = loop_scopes[-1]
++    self.scopes[id(s.scope)] = inner_scope
++    ivs = [self.var(iv) for iv in s.index]
++
++    body = self.block(s.body)
++    trailing_release = None
++    if body and isinstance(body[-1], ir.ReleaseScope) and body[-1].scope is inner_scope:
++      trailing_release = body.pop()
++
++    stores = []
++    pos_v = ir.Var("sc_idx", ops.I)
++    stores.append(ir.Assign(pos_v, self.expr(s.target)))
++    idx = 0
++    while idx < len(s.updates):
++      u = s.updates[idx]
++      if u.op == "fold":
++        if u.fold is None:
++          raise _CannotLift
++        f = self.fold(u.fold)
++        n_carries = len(f.carries)
++        if n_carries == 0:
++          elt = u.buf.type.elt
++          dst = self.buffers[elt]
++          addr_v = ir.Var("sc_addr", ops.I)
++          cur_v = ir.Var("sc_cur", elt)
++          rhs_v = ir.Var("sc_rhs", elt)
++          stores.append(ir.Assign(addr_v, self.address(u.buf, pos_v)))
++          stores.append(ir.Assign(cur_v, ir.Load(dst, addr_v)))
++          stores.append(ir.Assign(rhs_v, ops.cast(self.expr(u.value), elt)))
++          ccl = Cloner({f.a.uid: cur_v, f.b.uid: rhs_v}, home=inner_scope)
++          stores.extend(ccl.block(f.combine))
++          stores.append(ir.Store(dst, addr_v, ops.cast(ccl.expr(f.combined), elt)))
++        else:
++          grp_u = s.updates[idx : idx + 1 + n_carries]
++          if len(grp_u) != 1 + n_carries:
++            raise _CannotLift
++          addr_vars = []
++          cur_vars = []
++          rhs_vars = []
++          for k, uk in enumerate(grp_u):
++            kelt = uk.buf.type.elt
++            kdst = self.buffers[kelt]
++            av = ir.Var(f"sc_addr_{k}", ops.I)
++            cv = ir.Var(f"sc_cur_{k}", kelt)
++            rv = ir.Var(f"sc_rhs_{k}", kelt)
++            stores.append(ir.Assign(av, self.address(uk.buf, pos_v)))
++            stores.append(ir.Assign(cv, ir.Load(kdst, av)))
++            stores.append(ir.Assign(rv, ops.cast(self.expr(uk.value), kelt)))
++            addr_vars.append(av)
++            cur_vars.append(cv)
++            rhs_vars.append(rv)
++          ccl_map = {f.a.uid: cur_vars[0], f.b.uid: rhs_vars[0]}
++          for k, ck in enumerate(f.carries):
++            ccl_map[ck.a.uid] = cur_vars[k + 1]
++            ccl_map[ck.b.uid] = rhs_vars[k + 1]
++          ccl = Cloner(ccl_map, home=inner_scope)
++          stores.extend(ccl.block(f.combine))
++          comb_exprs = [f.combined, *(ck.combined for ck in f.carries)]
++          nxt_vars = []
++          for k, (ce, uk) in enumerate(zip(comb_exprs, grp_u, strict=True)):
++            nv = ir.Var(f"sc_nxt_{k}", uk.buf.type.elt)
++            stores.append(ir.Assign(nv, ops.cast(ccl.expr(ce), uk.buf.type.elt)))
++            nxt_vars.append(nv)
++          for uk, av, nv in zip(grp_u, addr_vars, nxt_vars, strict=True):
++            stores.append(ir.Store(self.buffers[uk.buf.type.elt], av, nv))
++        idx += 1 + n_carries
++        continue
++      if u.op == "fold_carry":
++        raise _CannotLift
++      elt = u.buf.type.elt
++      dst = self.buffers[elt]
++      addr_v = ir.Var("sc_addr", ops.I)
++      val = ops.cast(self.expr(u.value), elt)
++      stores.append(ir.Assign(addr_v, self.address(u.buf, pos_v)))
++      if u.op == "assign":
++        stores.append(ir.Store(dst, addr_v, val))
++      elif u.op in ops.ALL_OPS:
++        stores.append(ir.Store(dst, addr_v, ops.prim(u.op, (ir.Load(dst, addr_v), val), elt)))
++      else:
++        raise _CannotLift
++      idx += 1
++
++    if s.where is not None:
++      body.append(ir.If(self.expr(s.where), stores, []))
++    else:
++      body.extend(stores)
++    if trailing_release is not None or inner_scope.owned:
++      body.append(trailing_release or ir.ReleaseScope(inner_scope))
++
++    cur_body = body
++    node = None
++    for iv, dim, sc in reversed(list(zip(ivs, dims, loop_scopes, strict=True))):
++      node = ir.ForRange(iv, ops.ZERO, dim, ops.ONE, cur_body, sc)
++      cur_body = [node]
++    return node
++
+   def stmt(self, s):
+     if isinstance(s, ir.Alloc):
+       if not s.zero:
+@@ -493,9 +603,9 @@ class _ScratchCloner(Cloner):
+       return ir.Comment("workspace lifetime belongs to the outer tile")
+     if isinstance(s, ir.Store) and s.buf.uid in self.bases:
+       return ir.Store(self.buffers[s.buf.type.elt], self.address(s.buf, s.index), self.expr(s.value), s.atomic)
+-    if isinstance(
+-      s, (ir.IndexScatter, ir.IndexScan, ir.IndexTile, ir.IndexExpand, ir.IndexFilter, ir.IndexWavefront, ir.ParLoop)
+-    ):
++    if isinstance(s, ir.IndexScatter):
++      return self._lower_private_scatter(s)
++    if isinstance(s, (ir.IndexScan, ir.IndexTile, ir.IndexExpand, ir.IndexFilter, ir.IndexWavefront, ir.ParLoop)):
+       raise _CannotLift
+     return super().stmt(s)
+ 
+diff --git a/tests/test_algebraic_signatures_and_axioms.py b/tests/test_algebraic_signatures_and_axioms.py
+index da0a97d..16337c6 100644
+--- a/tests/test_algebraic_signatures_and_axioms.py
++++ b/tests/test_algebraic_signatures_and_axioms.py
+@@ -12,7 +12,7 @@ import pytest
+ import parakeet as par
+ from parakeet.ndtypes import Bool, Float32, Float64, Int8, Int64, UInt8
+ from parakeet.syntax import ir, ops
+-from parakeet.transforms import loop_lift, tiling
++from parakeet.transforms import algebraic_properties, loop_lift, tiling
+ from parakeet.transforms.algebraic_properties import (
+   PRIMITIVE_AXIOMS,
+   AlgebraicSignature,
+@@ -21,6 +21,7 @@ from parakeet.transforms.algebraic_properties import (
+   OperatorAlgebraicProfile,
+   PropertyProof,
+   analyze_fold_properties,
++  analyze_function_algebraic_signature,
+   infer_expr_monotonicity,
+   infer_fold_absorbing,
+   infer_fold_identity,
+@@ -499,6 +500,7 @@ def test_hardcoded_allowlists_eliminated():
+   assert not hasattr(tiling, "COMMUTATIVE_OPS")
+   assert not hasattr(tiling, "SAFE_IDENTITY_OPS")
+   assert not hasattr(loop_lift, "_SCATTER_OPS")
++  assert not hasattr(algebraic_properties, "_IMPURE_RTCALLS")
+ 
+ 
+ def test_custom_commutative_fold_tiling_and_interchange():
+@@ -569,3 +571,228 @@ def test_scalar_combiner_compiled_specialization_signature():
+   assert sig.identity is not None and sig.identity.value == 0
+   assert sig.absorbing is not None and sig.absorbing.value == -1
+   assert compiled_por(np.int64(3), np.int64(4)) == 19
++
++
++# ---------------------------------------------------------------------------
++# 5. Control-flow soundness & impure runtime-call effect tracking
++# ---------------------------------------------------------------------------
++
++
++def _absolute_branch(x):
++  if x < 0:
++    y = -x
++  else:
++    y = x
++  return y
++
++
++def _repeated_square_loop(x):
++  for i in range(4):
++    x = x * x
++  return x
++
++
++def _while_reassign_param(x):
++  i = 0
++  while i < 3:
++    x = -x
++    i = i + 1
++  return x
++
++
++def _straight_line_reassign_sq(x):
++  x = x * x
++  return x
++
++
++def _straight_line_reassign_neg(x):
++  x = x + 1.0
++  x = -x
++  return x
++
++
++def _general_scalar_loop_mut(x, n):
++  z = np.exp(x)
++  for i in range(n):
++    z = z - 10.0
++  return z
++
++
++def _add_one_unary(x):
++  return x + 1.0
++
++
++def _const_five_unary(x):
++  return 5.0
++
++
++def _draw_scalar(x):
++  return x + np.random.random()
++
++
++def _draw_array(x):
++  return x + np.random.random(x.shape)
++
++
++def test_algebraic_signature_control_flow_soundness():
++  # Branching absolute(x): must NOT falsely report constant / nondecreasing / nonincreasing
++  for sig in (
++    par.algebraic_signature(_absolute_branch, 1.0),
++    par.jit(_absolute_branch).specialize(1.0).algebraic_signature,
++  ):
++    assert sig.kind == "unary_scalar" and sig.pure
++    assert sig.monotonicity is not None
++    assert not sig.monotonicity.holds
++    assert sig.monotonicity.detail == "unknown"
++
++  # Loop parameter reassignment repeated_square(x): must NOT report nondecreasing / constant
++  for sig in (
++    par.algebraic_signature(_repeated_square_loop, 1.0),
++    par.jit(_repeated_square_loop).specialize(1.0).algebraic_signature,
++  ):
++    assert sig.kind == "unary_scalar" and sig.pure
++    assert sig.monotonicity is not None
++    assert not sig.monotonicity.holds
++    assert sig.monotonicity.detail == "unknown"
++
++  # While-loop parameter reassignment: must NOT report nondecreasing / constant
++  for sig in (
++    par.algebraic_signature(_while_reassign_param, 1.0),
++    par.jit(_while_reassign_param).specialize(1.0).algebraic_signature,
++  ):
++    assert sig.kind == "unary_scalar" and sig.pure
++    assert sig.monotonicity is not None
++    assert not sig.monotonicity.holds
++    assert sig.monotonicity.detail == "unknown"
++
++  # Straight-line parameter reassignments track the updated value, not the entry param
++  for sig in (
++    par.algebraic_signature(_straight_line_reassign_sq, 1.0),
++    par.jit(_straight_line_reassign_sq).specialize(1.0).algebraic_signature,
++  ):
++    assert sig.kind == "unary_scalar" and sig.pure
++    assert sig.sign == "nonneg"
++    assert sig.monotonicity is not None and not sig.monotonicity.holds and sig.monotonicity.detail == "unknown"
++
++  for sig in (
++    par.algebraic_signature(_straight_line_reassign_neg, 1.0),
++    par.jit(_straight_line_reassign_neg).specialize(1.0).algebraic_signature,
++  ):
++    assert sig.kind == "unary_scalar" and sig.pure
++    assert sig.monotonicity is not None and sig.monotonicity.holds and sig.monotonicity.detail == "nonincreasing"
++
++  # Lambda x * x is never monotonic on all reals
++  s_sq_lam = par.algebraic_signature(lambda x: x * x, 1.0)
++  assert s_sq_lam.monotonicity is not None and not s_sq_lam.monotonicity.holds
++  assert s_sq_lam.monotonicity.detail == "unknown"
++
++  # Multi-param general scalar with loop mutation must NOT keep stale positive sign
++  for sig in (
++    par.algebraic_signature(_general_scalar_loop_mut, 1.0, np.int64(4)),
++    par.jit(_general_scalar_loop_mut).specialize(1.0, np.int64(4)).algebraic_signature,
++  ):
++    assert sig.kind == "scalar_function" and sig.pure
++    assert sig.sign is None
++    assert sig.sign_proof is not None and not sig.sign_proof.holds and sig.sign_proof.detail == "unknown"
++
++
++def test_infer_expr_monotonicity_unresolved_var_soundness():
++  x = ir.Var("x", Float64)
++  y = ir.Var("y", Float64)
++  c = ir.Var("c", Float64)
++
++  # Unresolved local Var (not in body_defs and not in const_var_uids) -> unknown, NEVER constant!
++  m_unres = infer_expr_monotonicity(y, x.uid)
++  assert not m_unres.holds and m_unres.detail == "unknown"
++
++  # Cyclic definition -> unknown, NEVER constant!
++  m_cyc = infer_expr_monotonicity(y, x.uid, body_defs={y.uid: y})
++  assert not m_cyc.holds and m_cyc.detail == "unknown"
++
++  # Distinct certified-invariant parameter IS constant w.r.t. x
++  m_inv = infer_expr_monotonicity(c, x.uid, const_var_uids={c.uid})
++  assert m_inv.holds and m_inv.detail == "constant"
++  m_add_inv = infer_expr_monotonicity(ops.prim("add", (x, c), Float64), x.uid, const_var_uids={c.uid})
++  assert m_add_inv.holds and m_add_inv.detail == "nondecreasing"
++
++
++def test_algebraic_signature_impure_rtcalls_and_rng():
++  # Scalar RNG draw: pure=False via both par.algebraic_signature and compiled Specialization
++  for sig in (
++    par.algebraic_signature(_draw_scalar, 1.0),
++    par.jit(_draw_scalar).specialize(1.0).algebraic_signature,
++  ):
++    assert sig.kind == "unary_scalar"
++    assert sig.pure is False
++    assert "impure-runtime-call" in sig.caveats
++    assert sig.monotonicity is not None and not sig.monotonicity.holds and sig.monotonicity.detail == "unknown"
++    assert sig.homomorphisms == ()
++
++  # Array RNG draw: pure=False via both par.algebraic_signature and compiled Specialization
++  arr = np.ones(8, dtype=np.float64)
++  for sig in (
++    par.algebraic_signature(_draw_array, arr),
++    par.jit(_draw_array).specialize(arr).algebraic_signature,
++  ):
++    assert sig.kind == "array_kernel"
++    assert sig.pure is False
++    assert "impure-runtime-call" in sig.caveats
++
++  # Arbitrary impure RtCall (any name, pure=False) inside a nested subfunction called via CallSub
++  sub_in = ir.Var("sx", Float64)
++  sub_out = ir.Var("sy", Float64)
++  sub_fn = ir.Function(
++    name="impure_sub",
++    params=[sub_in],
++    body=[ir.Assign(sub_out, ir.RtCall("arbitrary_stateful_rtcall", (sub_in,), Float64, pure=False))],
++    results=[sub_out],
++    scope=ir.Scope("sub"),
++  )
++  top_in = ir.Var("x", Float64)
++  top_out = ir.Var("y", Float64)
++  top_fn = ir.Function(
++    name="calls_impure_sub",
++    params=[top_in],
++    body=[ir.CallSub(0, (top_in,), (top_out,))],
++    results=[top_out],
++    scope=ir.Scope("top"),
++    subfunctions=[sub_fn],
++  )
++  sig_sub = analyze_function_algebraic_signature(top_fn)
++  assert sig_sub.pure is False
++  assert "impure-runtime-call" in sig_sub.caveats
++  assert (
++    sig_sub.monotonicity is not None and not sig_sub.monotonicity.holds and sig_sub.monotonicity.detail == "unknown"
++  )
++
++
++def test_algebraic_signature_pure_straight_line_sanity():
++  # Positive sanity checks via both par.algebraic_signature and compiled Specialization
++  for sig in (
++    par.algebraic_signature(_exp_unary, 1.0),
++    par.jit(_exp_unary).specialize(1.0).algebraic_signature,
++  ):
++    assert sig.pure is True
++    assert sig.sign == "positive"
++    assert sig.monotonicity is not None and sig.monotonicity.holds and sig.monotonicity.detail == "nondecreasing"
++
++  for sig in (
++    par.algebraic_signature(_add_one_unary, 1.0),
++    par.jit(_add_one_unary).specialize(1.0).algebraic_signature,
++  ):
++    assert sig.pure is True
++    assert sig.monotonicity is not None and sig.monotonicity.holds and sig.monotonicity.detail == "nondecreasing"
++
++  for sig in (
++    par.algebraic_signature(_const_five_unary, 1.0),
++    par.jit(_const_five_unary).specialize(1.0).algebraic_signature,
++    par.algebraic_signature(lambda x: 5.0, 1.0),
++  ):
++    assert sig.pure is True
++    assert sig.sign == "positive"
++    assert sig.monotonicity is not None and sig.monotonicity.holds and sig.monotonicity.detail == "constant"
++
++  # Pure array reduction remains pure=True even after lowering synthesizes num_chunks
++  arr = np.ones(16, dtype=np.float64)
++  assert par.algebraic_signature(_sum_kernel, arr).pure is True
++  assert par.jit(_sum_kernel).specialize(arr).algebraic_signature.pure is True
