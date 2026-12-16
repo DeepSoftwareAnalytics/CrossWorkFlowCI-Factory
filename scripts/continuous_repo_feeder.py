@@ -30,9 +30,10 @@ from cwci import auditor, core, miner, packager
 
 STATE_205 = Path("/var/tmp/huangy956-cwci-state")
 FEEDER_STATE_P = STATE_205 / "repo_feeder_cursor.json"
-MIN_ZERO_COV = 6000
-MIN_GE80_ZERO_COV = 0
-POLL_SEC = 8
+MIN_ZERO_COV = 1200
+MIN_ZERO_COV_205 = 2600
+MIN_GE80_ZERO_COV = 600
+POLL_SEC = 15
 
 STAR_BUCKETS = [
     "475..499", "450..474", "425..449", "400..424", "380..399", "360..379", "340..359",
@@ -45,7 +46,7 @@ STAR_BUCKETS = [
     "5901..8000", "8001..11800", "11801..20000", "20001..55000", "55001..250000",
 ]
 # High-density fast-buildable ecosystems aligned 100% with cwci.miner._rank_discovered_repos
-FAST_LANGS = ["Python", "TypeScript", "Go", "JavaScript", "PHP", "Ruby"]
+FAST_LANGS = ["Python", "TypeScript", "Go", "JavaScript"]
 FAST_TOPICS = [
     "nextjs", "fastapi", "pytest", "vitest", "nodejs", "typescript", "golang", "python",
     "django", "flask", "graphql", "mcp", "cli", "sdk", "orm", "monorepo", "cloudflare-workers",
@@ -53,9 +54,9 @@ FAST_TOPICS = [
 
 
 ALLOWED_FAST_CI_LANGS = {
-    "Python", "Go", "TypeScript", "JavaScript", "PHP", "Ruby",
-    "Vue", "Svelte", "Astro", "Elixir", "Shell", "Lua", "Clojure", "Julia",
-    "Kotlin", "C#", "Scala", "Dart", "HCL", "Nix", "OCaml", "Gleam", "Rust",
+    "Python", "Go", "TypeScript", "JavaScript", "Rust", "Ruby",
+    "PHP", "Vue", "Svelte", "Astro", "Elixir", "HCL",
+    "OCaml", "Gleam", "Clojure", "Lua", "Shell", "Kotlin", "Java", "C#", "Scala",
 }
 
 
@@ -64,7 +65,7 @@ def is_miner_scannable_fast_repo(full_name: str, md: dict) -> bool:
         return False
     stars = int(md.get("stargazers_count") or 0)
     sz = int(md.get("size") or 0)
-    if stars < 200 or sz < 100 or sz > 350000:
+    if stars < 100 or sz < 100 or sz > 350000:
         return False
     lang_raw = str(md.get("language") or "").strip()
     if lang_raw == "Rust" and sz > 35000:
@@ -144,7 +145,7 @@ def _ge200_pushed_subwindow_queries() -> list[tuple[str, str, str, int]]:
         pushed_windows.append(f"pushed:{start_d.isoformat()}..{end_d.isoformat()}")
         end_d = start_d - timedelta(days=1)
     star_bands = ["200..349", "350..699", "700..2499", "2500..350000"]
-    extra_langs = ["Vue", "Elixir", "Shell", "Svelte", "Astro", "Clojure", "Lua", "Julia"]
+    extra_langs = ["Rust"]
     for pg in (1, 2, 3, 4, 5, 6):
         for pw in pushed_windows:
             for st in star_bands:
@@ -169,7 +170,7 @@ def _ge200_orthogonal_queries(pushed_cutoff: str) -> list[tuple[str, str, str, i
         "created:2019-01-01..2021-12-31",
         "created:<2019-01-01",
     ]
-    size_bands = ["size:180001..350000", "size:250..3500", "size:3501..25000", "size:25001..180000", "size:100..249"]
+    size_bands = ["size:3501..25000", "size:250..3500", "size:25001..180000", "size:100..249", "size:180001..350000"]
     star_bands = [
         "200..229", "230..269", "270..319", "320..399", "400..499",
         "500..699", "700..999", "1000..1799", "1800..3999", "4000..350000",
@@ -184,10 +185,116 @@ def _ge200_orthogonal_queries(pushed_cutoff: str) -> list[tuple[str, str, str, i
     return queries
 
 
+def _ge100_new_langs_and_100_199_queries(pushed_cutoff: str) -> list[tuple[str, str, str, int]]:
+    """Phase 0-GOLD-100:
+    (A) 6 untouched mainstream >=100* languages (Ruby/PHP/Java/Kotlin/C#/Scala) + polyglot fast languages;
+    (B) 100..199* core fast languages (Python/TS/Go/JS/light-Rust) across 6-day pushed windows & 2-star bands.
+    Interleaved so every 42-query batch feeds both >=200* new-lang repos and 100..199* core fast repos!
+    """
+    queries: list[tuple[str, str, str, int]] = []
+    new_mainstream_langs = [
+        ("Ruby", "size:100..280000"),
+        ("PHP", "size:100..280000"),
+        ("Kotlin", "size:100..250000"),
+        ("Java", "size:100..250000"),
+        ("C#", "size:100..250000"),
+        ("Scala", "size:100..250000"),
+        ("Elixir", "size:100..250000"),
+        ("Vue", "size:100..250000"),
+        ("Svelte", "size:100..250000"),
+        ("Astro", "size:100..250000"),
+        ("HCL", "size:100..250000"),
+        ("Shell", "size:100..250000"),
+        ("Lua", "size:100..250000"),
+    ]
+    ge100_star_slices = [
+        "200..299", "300..499", "500..999", "1000..2999", "3000..350000",
+        "150..199", "120..149", "100..119",
+    ]
+    core_100_199_slices = [
+        "185..199", "170..184", "155..169", "140..154",
+        "128..139", "118..127", "109..117", "100..108",
+    ]
+    core_langs_100 = [
+        ("Python", "size:100..350000"),
+        ("TypeScript", "size:100..350000"),
+        ("Go", "size:100..350000"),
+        ("JavaScript", "size:100..350000"),
+        ("Rust", "size:100..32000"),
+    ]
+    # Interleave (A) untouched mainstream >=100* and (B) 100..199* core fast languages across pages 1..5
+    for pg in (1, 2, 3, 4, 5):
+        for st in core_100_199_slices:
+            for lg, sz_q in core_langs_100:
+                q = f'language:"{lg}" stars:{st} {sz_q} fork:false archived:false is:public pushed:>={pushed_cutoff}'
+                queries.append((q, "updated", "desc", pg))
+        for lg, sz_q in new_mainstream_langs:
+            for st in ge100_star_slices:
+                q = f'language:"{lg}" stars:{st} {sz_q} fork:false archived:false is:public pushed:>={pushed_cutoff}'
+                queries.append((q, "updated", "desc", pg))
+    # Fine 2-star sweep across 100..199* (language-unrestricted + per fast language)
+    fine_100_199 = [f"{lo}..{min(199, lo+1)}" for lo in range(198, 99, -2)]
+    for pg in (1, 2, 3, 4):
+        for st in fine_100_199:
+            q = f"stars:{st} size:100..350000 fork:false archived:false is:public pushed:>={pushed_cutoff}"
+            queries.append((q, "updated", "desc", pg))
+    return queries
+
+
+def _ge200_untouched_fast_queries(pushed_cutoff: str) -> list[tuple[str, str, str, int]]:
+    """Fresh >=200* fast-CI queries across untouched light-Rust/polyglot ecosystems & today's active PR pushes."""
+    queries: list[tuple[str, str, str, int]] = []
+    recent_2d = (datetime.now(timezone.utc).date() - timedelta(days=2)).isoformat()
+    star_slices = [
+        "100..149", "150..199", "200..249", "250..319", "320..419", "420..579", "580..849",
+        "850..1399", "1400..2799", "2800..7999", "8000..350000",
+    ]
+    # 1) Untouched fast/light languages (including light Rust <=35MB!) across >=100*
+    untouched_langs = [
+        ("Rust", "size:100..32000"),
+        ("Ruby", "size:100..280000"),
+        ("PHP", "size:100..280000"),
+        ("Kotlin", "size:100..250000"),
+        ("Java", "size:100..250000"),
+        ("C#", "size:100..250000"),
+        ("Scala", "size:100..250000"),
+        ("HCL", "size:100..250000"),
+        ("Elixir", "size:100..250000"),
+        ("Vue", "size:100..250000"),
+        ("Svelte", "size:100..250000"),
+        ("Astro", "size:100..250000"),
+        ("OCaml", "size:100..250000"),
+        ("Gleam", "size:100..250000"),
+        ("Clojure", "size:100..250000"),
+        ("Lua", "size:100..250000"),
+        ("Shell", "size:100..250000"),
+    ]
+    for pg in (1, 2, 3):
+        for lg, sz_q in untouched_langs:
+            for st in star_slices:
+                q = f'language:"{lg}" stars:{st} {sz_q} fork:false archived:false is:public pushed:>={pushed_cutoff}'
+                queries.append((q, "updated", "desc", pg))
+    # 2) Topic-orthogonal >=100* fast repos
+    for pg in (1, 2):
+        for tp in FAST_TOPICS:
+            for st in ("100..199", "200..499", "500..1999", "2000..350000"):
+                q = f"topic:{tp} stars:{st} size:100..280000 fork:false archived:false is:public pushed:>={pushed_cutoff}"
+                queries.append((q, "updated", "desc", pg))
+    # 3) Last-48h freshly pushed >=100* core fast repos
+    for pg in (1, 2, 3, 4, 5):
+        for lg in FAST_LANGS:
+            for st in star_slices:
+                q = f'language:"{lg}" stars:{st} size:100..350000 fork:false archived:false is:public pushed:>={recent_2d}'
+                queries.append((q, "updated", "desc", pg))
+    return queries
+
+
 def build_all_queries() -> list[tuple[str, str, str, int]]:
     pushed_cutoff = (datetime.now(timezone.utc).date() - timedelta(days=90)).isoformat()
     out: list[tuple[str, str, str, int]] = []
-    # Strictly >=200* ONLY across every single phase (matching policy.json minimum_stars=200)!
+    # Strictly >=100* across every single phase (matching policy.json minimum_stars=100)!
+    out.extend(_ge100_new_langs_and_100_199_queries(pushed_cutoff))
+    out.extend(_ge200_untouched_fast_queries(pushed_cutoff))
     out.extend(_ge200_pushed_subwindow_queries())
     out.extend(_ge200_orthogonal_queries(pushed_cutoff))
     # Phase 2: 200..499* & >=500* fine star-slice sweep across all pages 1..6 (desc & asc)
@@ -259,21 +366,42 @@ def usable_tokens(tokens: list[str]) -> list[str]:
 
 def count_cached_ge1000_zero_cov() -> tuple[int, int, int, int, set[str]]:
     cov_seen: set[str] = set()
+    done_205_90d: set[str] = set()
     w205_dir = STATE_205 / "harvest" / "windows"
+    c205_dir = STATE_205 / "harvest" / "coverage"
     up205_dir = STATE_205 / "upstream"
     if w205_dir.is_dir():
-        for fn in os.listdir(w205_dir):
-            if fn.endswith("-fast15-5.json"):
-                cov_seen.add(fn[:-len("-fast15-5.json")].replace("__", "/").casefold())
-            elif fn.endswith("-fast90.json"):
-                cov_seen.add(fn[:-len("-fast90.json")].replace("__", "/").casefold())
+        with os.scandir(w205_dir) as it:
+            for ent in it:
+                fn = ent.name
+                if fn.endswith("-fast15-5.json"):
+                    stem = fn[:-len("-fast15-5.json")].replace("__", "/").casefold()
+                    cov_seen.add(stem)
+                    done_205_90d.add(stem)
+                elif fn.endswith("-fast90.json"):
+                    stem = fn[:-len("-fast90.json")].replace("__", "/").casefold()
+                    cov_seen.add(stem)
+                    done_205_90d.add(stem)
+    rem205_ge80 = 0
     d205 = json.loads((STATE_205 / "harvest" / "repositories.json").read_text(encoding="utf-8"))
     rem205 = 0
-    rem205_ge80 = 0
     for r in (d205.get("repos") or []):
         rn = (r if isinstance(r, str) else r.get("full_name", "")).strip()
-        if not rn or rn.casefold() in cov_seen:
+        if not rn:
             continue
+        rcf = rn.casefold()
+        cov_seen.add(rcf)
+        if rcf in done_205_90d:
+            continue
+        sl = rn.replace("/", "__")
+        cp = c205_dir / f"{sl}.json"
+        if cp.is_file():
+            try:
+                if int(json.loads(cp.read_text(encoding="utf-8")).get("workflows", 1) or 0) == 0:
+                    done_205_90d.add(rcf)
+                    continue
+            except Exception:
+                pass
         mp = up205_dir / (hashlib.sha256(rn.encode()).hexdigest() + ".json")
         if mp.is_file():
             try:
@@ -281,29 +409,57 @@ def count_cached_ge1000_zero_cov() -> tuple[int, int, int, int, set[str]]:
                 if is_miner_scannable_fast_repo(rn, md):
                     rem205 += 1
                     rem205_ge80 += 1
-                    cov_seen.add(rn.casefold())
+                    done_205_90d.add(rcf)
             except Exception:
                 pass
 
+    r236_py = r'''
+import hashlib, json, os
+st = "/var/tmp/jiangty9-cwci-state"
+b = st + "/harvest"
+up = st + "/upstream"
+all_seen = set()
+done90 = set()
+with os.scandir(b + "/windows") as it:
+    for e in it:
+        fn = e.name
+        if fn.endswith("-fast15-5.json"):
+            s = fn[:-14].replace("__", "/").casefold()
+            all_seen.add(s)
+            done90.add(s)
+        elif fn.endswith("-fast90.json"):
+            s = fn[:-12].replace("__", "/").casefold()
+            all_seen.add(s)
+            done90.add(s)
+raw_rs = [r.strip() for r in json.load(open(b + "/repositories.json")).get("repos", []) if isinstance(r, str) and r.strip()]
+for r in raw_rs:
+    all_seen.add(r.casefold())
+rs = [r for r in raw_rs if r.casefold() not in done90]
+rem = 0
+ge80 = 0
+for r in rs:
+    cp = b + "/coverage/" + r.replace("/", "__") + ".json"
+    if os.path.isfile(cp):
+        try:
+            if int(json.load(open(cp)).get("workflows", 1) or 0) == 0:
+                continue
+        except Exception:
+            pass
+    mp = up + "/" + hashlib.sha256(r.encode()).hexdigest() + ".json"
+    if os.path.isfile(mp):
+        try:
+            _md = json.load(open(mp))
+            if int(_md.get("stargazers_count") or _md.get("stars") or (_md.get("data") or {}).get("stargazers_count") or 0) >= 100:
+                rem += 1
+                ge80 += 1
+                done90.add(r.casefold())
+        except Exception:
+            pass
+print(json.dumps({"rem": rem, "ge80": ge80, "cov": list(all_seen)}))
+'''
     r236 = subprocess.run(
-        [
-            "ssh", "-o", "ConnectTimeout=8", "jiangty9@172.16.108.236",
-            "python3 -c 'import hashlib,json,os; "
-            "st=\"/var/tmp/jiangty9-cwci-state\"; b=st+\"/harvest\"; up=st+\"/upstream\"; "
-            "c={f[:-14].replace(\"__\",\"/\").casefold() for f in os.listdir(b+\"/windows\") if f.endswith(\"-fast15-5.json\")}; "
-            "c|={f[:-12].replace(\"__\",\"/\").casefold() for f in os.listdir(b+\"/windows\") if f.endswith(\"-fast90.json\")}; "
-            "rs=[r.strip() for r in json.load(open(b+\"/repositories.json\")).get(\"repos\",[]) if isinstance(r,str) and r.strip().casefold() not in c]; "
-            "rem=0; ge80=0;\n"
-            "for r in rs:\n"
-            "  mp=up+\"/\"+hashlib.sha256(r.encode()).hexdigest()+\".json\"\n"
-            "  if os.path.isfile(mp):\n"
-            "    try:\n"
-            "      if int(json.load(open(mp)).get(\"stargazers_count\") or 0)>=200:\n"
-            "        rem+=1; ge80+=1; c.add(r.casefold())\n"
-            "    except Exception: pass\n"
-            "print(json.dumps({\"rem\":rem, \"ge80\":ge80, \"cov\":list(c)}))'"
-        ],
-        capture_output=True, text=True, timeout=35,
+        ["ssh", "-o", "ConnectTimeout=8", "jiangty9@172.16.108.236", "/usr/bin/python3 -"],
+        input=r236_py, capture_output=True, text=True, timeout=35,
     )
     rem236 = 9999
     rem236_ge80 = 9999
@@ -318,14 +474,24 @@ def count_cached_ge1000_zero_cov() -> tuple[int, int, int, int, set[str]]:
 def write_upstream_md(up_dir: Path, full_name: str, item: dict) -> None:
     up_dir.mkdir(parents=True, exist_ok=True)
     mp = up_dir / (hashlib.sha256(full_name.encode()).hexdigest() + ".json")
-    if not mp.is_file():
+    need_write = not mp.is_file()
+    if not need_write:
+        try:
+            need_write = "stargazers_count" not in json.loads(mp.read_text(encoding="utf-8"))
+        except Exception:
+            need_write = True
+    if need_write:
         tmp = mp.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(item), encoding="utf-8")
         os.replace(tmp, mp)
 
 
+ZERO_WF_236: set[str] = set()
+
+
 def run_cycle(*, force: bool = False) -> None:
     rem205, rem236, rem205_ge80, rem236_ge80, cov_seen = count_cached_ge1000_zero_cov()
+    cov_seen.update(ZERO_WF_236)
     ts = time.strftime("%H:%M:%S")
     print(
         f"[repofeeder {ts}] scannable zero-cov remaining: "
@@ -335,7 +501,7 @@ def run_cycle(*, force: bool = False) -> None:
     )
     if (
         not force
-        and rem205 >= MIN_ZERO_COV
+        and rem205 >= MIN_ZERO_COV_205
         and rem236 >= MIN_ZERO_COV
         and rem205_ge80 >= MIN_GE80_ZERO_COV
         and rem236_ge80 >= MIN_GE80_ZERO_COV
@@ -350,8 +516,9 @@ def run_cycle(*, force: bool = False) -> None:
     fstate = json.loads(FEEDER_STATE_P.read_text()) if FEEDER_STATE_P.is_file() else {"q_cursor": 0}
     q_cur = int(fstate.get("q_cursor") or 0) % len(ALL_QUERIES)
     max_pg: dict[str, int] = dict(fstate.get("max_pg") or {})
-    # Pace Search API at 27 queries / cycle across max_workers=3, skipping known-exhausted pg>=2 in 0ms!
-    batch_size = min(len(toks), 27)
+    # Tilt Search API batch upward (up to 40 queries across 27 tokens, <=2 queries/token) when 205 needs extra Shard-0 repos!
+    target_q = min(len(toks) * 2, 42) if rem205 < MIN_ZERO_COV_205 else min(len(toks), 27)
+    batch_size = max(1, target_q)
     batch: list[tuple[str, str, str, int]] = []
     scanned_steps = 0
     while len(batch) < batch_size and scanned_steps < len(ALL_QUERIES):
@@ -370,7 +537,7 @@ def run_cycle(*, force: bool = False) -> None:
             + urllib.parse.quote(q)
             + f"&sort={sb}&order={od}&per_page=100&page={pg}"
         )
-        time.sleep(0.25 * (ix % 3))
+        time.sleep(0.05 * (ix % 3))
         for attempt in range(2):
             try:
                 return True, (gh_get(url, tok).get("items") or [])
@@ -386,7 +553,7 @@ def run_cycle(*, force: bool = False) -> None:
     s1_items: list[tuple[str, dict]] = []
     seen = set(cov_seen)
     ok_cnt = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=9) as ex:
         for q_tuple, (ok, items) in zip(batch, ex.map(fetch_one, enumerate(batch))):
             if ok:
                 ok_cnt += 1
@@ -443,20 +610,25 @@ def run_cycle(*, force: bool = False) -> None:
             cp = STATE_205 / "harvest" / "coverage" / f"{sl}.json"
             if cp.is_file():
                 try:
-                    return json.loads(cp.read_text()).get("workflows", 1) == 0
-                except Exception:
-                    return False
-            mp = up205 / (hashlib.sha256(rname.strip().encode()).hexdigest() + ".json")
-            if mp.is_file():
-                try:
-                    if not is_miner_scannable_fast_repo(rname.strip(), json.loads(mp.read_text(encoding="utf-8"))):
+                    if int(json.loads(cp.read_text()).get("workflows", 1) or 0) == 0:
                         return True
                 except Exception:
                     pass
+            mp = up205 / (hashlib.sha256(rname.strip().encode()).hexdigest() + ".json")
+            if not mp.is_file():
+                return True
+            try:
+                if not is_miner_scannable_fast_repo(rname.strip(), json.loads(mp.read_text(encoding="utf-8"))):
+                    return True
+            except Exception:
+                return True
             return False
 
+        add_names = [fn for fn in add_names if not _done90_local(fn)]
+        add_set = {fn.casefold() for fn in add_names}
         kept_old = [r for r in old if isinstance(r, str) and r.strip().casefold() not in add_set and not _done90_local(r)]
         d205["repos"] = add_names + kept_old
+        d205["cursor"] = 0
         tmp = p205.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(d205), encoding="utf-8")
         os.replace(tmp, p205)
@@ -466,49 +638,80 @@ def run_cycle(*, force: bool = False) -> None:
         tmp_f.write_text(json.dumps(s1_items), encoding="utf-8")
         subprocess.run(["scp", "-q", str(tmp_f), "jiangty9@172.16.108.236:/tmp/_feeder_s1_items.json"], timeout=20, check=False)
         tmp_f.unlink(missing_ok=True)
-        remote_apply = (
-            "python3 -c 'import hashlib,json,os,sys; from pathlib import Path; "
-            "os.environ[\"HARDCI_STATE_DIR\"]=\"/var/tmp/jiangty9-cwci-state\"; "
-            "os.environ[\"CWCI_MAX_HEAVY_COMPILE_SLOTS\"]=\"0\"; "
-            "sys.path.insert(0,\"/home/jiangty9/CrossWorkFlowCI-Factory-publish\"); "
-            "from cwci import miner; "
-            "items=json.load(open(\"/tmp/_feeder_s1_items.json\")); os.remove(\"/tmp/_feeder_s1_items.json\"); "
-            "st=Path(\"/var/tmp/jiangty9-cwci-state\"); up=st/\"upstream\"; up.mkdir(parents=True,exist_ok=True); "
-            "add_names=[]; "
-            "\nfor fn,md in items:\n"
-            "  add_names.append(fn)\n"
-            "  mp=up/(hashlib.sha256(fn.encode()).hexdigest()+\".json\")\n"
-            "  if not mp.is_file():\n"
-            "    t=mp.with_suffix(\".json.tmp\"); t.write_text(json.dumps(md)); os.replace(t,mp)\n"
-            "p=st/\"harvest\"/\"repositories.json\"; d=json.loads(p.read_text()); "
-            "wdir=st/\"harvest\"/\"windows\"; cdir=st/\"harvest\"/\"coverage\"\n"
-            "def d90(rn):\n"
-            "  sl=rn.strip().replace(\"/\",\"__\")\n"
-            "  if (wdir/f\"{sl}-fast15-5.json\").is_file() or (wdir/f\"{sl}-fast90.json\").is_file(): return True\n"
-            "  cp=cdir/f\"{sl}.json\"\n"
-            "  if cp.is_file():\n"
-            "    try: return json.loads(cp.read_text()).get(\"workflows\",1)==0\n"
-            "    except Exception: return False\n"
-            "  mp=up/(hashlib.sha256(rn.strip().encode()).hexdigest()+\".json\")\n"
-            "  if mp.is_file():\n"
-            "    try:\n"
-            "      if int(json.loads(mp.read_text()).get(\"stargazers_count\") or 0)<200: return True\n"
-            "    except Exception: pass\n"
-            "  return False\n"
-            "add_names=[fn for fn in add_names if not d90(fn)]; "
-            "old=d.get(\"repos\",[]); aset={fn.casefold() for fn in add_names}; "
-            "cand_old=[r.strip() for r in old if isinstance(r,str) and r.strip().casefold() not in aset and not d90(r)]; "
-            "d[\"repos\"]=add_names+cand_old; t=p.with_suffix(\".json.tmp\"); t.write_text(json.dumps(d)); os.replace(t,p)'"
-        )
-        subprocess.run(["ssh", "-o", "ConnectTimeout=8", "jiangty9@172.16.108.236", remote_apply], timeout=35, check=False)
+        remote_py = r'''
+import hashlib, json, os, sys
+from pathlib import Path
+items = json.load(open("/tmp/_feeder_s1_items.json"))
+os.remove("/tmp/_feeder_s1_items.json")
+st = Path("/var/tmp/jiangty9-cwci-state")
+up = st / "upstream"
+up.mkdir(parents=True, exist_ok=True)
+add_names = []
+for fn, md in items:
+    add_names.append(fn)
+    mp = up / (hashlib.sha256(fn.encode()).hexdigest() + ".json")
+    t = mp.with_suffix(".json.tmp")
+    t.write_text(json.dumps(md))
+    os.replace(t, mp)
+p = st / "harvest" / "repositories.json"
+d = json.loads(p.read_text())
+wdir = st / "harvest" / "windows"
+cdir = st / "harvest" / "coverage"
+def d90(rn):
+    sl = rn.strip().replace("/", "__")
+    if (wdir / f"{sl}-fast15-5.json").is_file() or (wdir / f"{sl}-fast90.json").is_file():
+        return True
+    cp = cdir / f"{sl}.json"
+    if cp.is_file():
+        try:
+            if int(json.loads(cp.read_text()).get("workflows", 1) or 0) == 0:
+                return True
+        except Exception:
+            pass
+    mp = up / (hashlib.sha256(rn.strip().encode()).hexdigest() + ".json")
+    if not mp.is_file():
+        return True
+    try:
+        _md = json.loads(mp.read_text())
+        if int(_md.get("stargazers_count") or _md.get("stars") or (_md.get("data") or {}).get("stargazers_count") or 0) < 100:
+            return True
+    except Exception:
+        return True
+    return False
+add_names = [fn for fn in add_names if not d90(fn)]
+old = d.get("repos", [])
+aset = {fn.casefold() for fn in add_names}
+skip_cf = [fn.casefold() for fn, _ in items if fn.casefold() not in aset]
+cand_old = [r.strip() for r in old if isinstance(r, str) and r.strip().casefold() not in aset and not d90(r)]
+d["repos"] = add_names + cand_old
+d["cursor"] = 0
+t = p.with_suffix(".json.tmp")
+t.write_text(json.dumps(d))
+os.replace(t, p)
+print(json.dumps({"added": len(add_names), "total": len(d["repos"]), "skip": skip_cf}))
+'''
+        r_ap = subprocess.run(["ssh", "-o", "ConnectTimeout=8", "jiangty9@172.16.108.236", "/usr/bin/python3 -"], input=remote_py, text=True, capture_output=True, timeout=35, check=False)
+        net_236 = 0
+        if r_ap.returncode != 0:
+            print(f"[repofeeder] 236 apply err: {r_ap.stderr[:200]}", flush=True)
+        elif r_ap.stdout.strip():
+            try:
+                ap_info = json.loads(r_ap.stdout.strip().splitlines()[-1])
+                net_236 = int(ap_info.get("added", 0))
+                ZERO_WF_236.update(ap_info.get("skip") or ())
+            except Exception:
+                pass
+    else:
+        net_236 = 0
 
+    net_205 = len(add_names) if s0_items else 0
     if ok_cnt > 0:
         fstate["q_cursor"] = (q_cur + max(scanned_steps, 1)) % len(ALL_QUERIES)
         if len(max_pg) > 20000:
             max_pg = dict(list(max_pg.items())[-12000:])
         fstate["max_pg"] = max_pg
         FEEDER_STATE_P.write_text(json.dumps(fstate))
-    print(f"[repofeeder {ts}] ok_queries={ok_cnt}/{batch_size} topped up +{len(s0_items)} (205 Shard 0/2) and +{len(s1_items)} (236 Shard 1/2) >=200* fast repos!", flush=True)
+    print(f"[repofeeder {ts}] ok_queries={ok_cnt}/{batch_size} net_topped_up +{net_205} (205 Shard 0/2) and +{net_236} (236 Shard 1/2) >=100* fast repos!", flush=True)
 
 
 def main() -> None:
