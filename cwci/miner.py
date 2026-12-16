@@ -3419,9 +3419,19 @@ def supervise(reset=None):
     if not ACCOUNT and not _tokens_only_mode():
         raise SystemExit("Set HARDCI_OWNER to the authenticated GitHub account.")
     STORE.mkdir(parents=True, exist_ok=True)
-    with (STORE / "scanner.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        pass
+    with (STORE / "scanner.lock").open("a+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock.seek(0)
+            holder = lock.read().strip() or "unknown"
+            print(f"[scan] scanner.lock already held by active scanner (pid={holder}); skipping duplicate start.", flush=True)
+            time.sleep(15)
+            return
+        lock.seek(0)
+        lock.truncate()
+        lock.write(f"{os.getpid()}\n")
+        lock.flush()
         while True:
             if _campaign_target_reached():
                 return

@@ -2732,6 +2732,31 @@ jobs:
         self.assertIn("pip:wheels:PyYAML,pydub", rsn)
         self.assertTrue(any("CWCI_PY_BATCH_WARM" in c and "ast.parse" in c for c in cmds))
 
+    def test_auditor_invalid_collection_identity_isolation(self) -> None:
+        from cwci import auditor
+
+        self.assertFalse(auditor._is_valid_collection_identity({}))
+        self.assertFalse(
+            auditor._is_valid_collection_identity(
+                {"repository": "bad/repo/extra", "wrong": "a" * 40, "right": "b" * 40, "workflows": {"ci.yml": "/x"}}
+            )
+        )
+        self.assertFalse(
+            auditor._is_valid_collection_identity(
+                {"repository": "org/repo", "wrong": "short", "right": "b" * 40, "workflows": {"ci.yml": "/x"}}
+            )
+        )
+        self.assertFalse(
+            auditor._is_valid_collection_identity(
+                {"repository": "org/repo", "wrong": "a" * 40, "right": "b" * 40, "workflows": {}}
+            )
+        )
+        self.assertTrue(
+            auditor._is_valid_collection_identity(
+                {"repository": "org/repo", "wrong": "a" * 40, "right": "b" * 40, "workflows": {"ci.yml": "/x"}}
+            )
+        )
+
 
 if __name__ == "__main__":
     import unittest

@@ -1849,13 +1849,16 @@ def _classify_repo_build_fs(bdir: Path, wrong_sha: str = "HEAD") -> tuple[bool, 
         os.environ.get("CWCI_GHA_FAST_WARM", "0").strip().lower() not in ("0", "false", "no")
         or int(os.environ.get("HARDCI_GHA_RECORD_TIMEOUT", "480") or 480) <= 600
     )
-    _thr_zero = False
+    _hc_thr = None
     try:
         if (STORE / "throttle.json").is_file():
-            _thr_zero = int((read(STORE / "throttle.json") or {}).get("max_heavy_compile_slots", 1)) <= 0
+            _hc_thr = (read(STORE / "throttle.json") or {}).get("max_heavy_compile_slots")
     except Exception:
-        _thr_zero = False
-    _strict_zero_heavy = os.environ.get("CWCI_MAX_HEAVY_COMPILE_SLOTS", "").strip() == "0" or _thr_zero
+        _hc_thr = None
+    if _hc_thr is not None:
+        _strict_zero_heavy = int(_hc_thr) <= 0
+    else:
+        _strict_zero_heavy = os.environ.get("CWCI_MAX_HEAVY_COMPILE_SLOTS", "").strip() == "0"
     ck = f"{bdir}:{wrong_sha[:12]}:{int(_fast_rec)}:{int(_strict_zero_heavy)}"
     if ck in _BUILD_FS_CLASS_CACHE:
         return _BUILD_FS_CLASS_CACHE[ck]

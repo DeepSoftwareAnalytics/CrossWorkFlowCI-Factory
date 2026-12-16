@@ -2706,9 +2706,19 @@ from pathlib import Path
 STORE = ROOT / "harbor-intake"
 
 
+def _is_valid_collection_identity(row) -> bool:
+    return (
+        isinstance(row, dict)
+        and isinstance(row.get("workflows"), dict)
+        and bool(row.get("workflows"))
+        and bool(re.fullmatch(r"[\w.-]+/[\w.-]+", str(row.get("repository") or "")))
+        and all(bool(re.fullmatch(r"[0-9a-f]{40}", str(row.get(side) or ""))) for side in ("wrong", "right"))
+    )
+
+
 def directory(row, stage):
-    if not re.fullmatch(r"[\w.-]+/[\w.-]+", row["repository"]) or not all(
-        re.fullmatch("[0-9a-f]{40}", row[side]) for side in ("wrong", "right")
+    if not isinstance(row, dict) or not re.fullmatch(r"[\w.-]+/[\w.-]+", str(row.get("repository") or "")) or not all(
+        re.fullmatch(r"[0-9a-f]{40}", str(row.get(side) or "")) for side in ("wrong", "right")
     ):
         raise ValueError("Invalid collection identity")
     return STORE / stage / row["repository"].replace("/", "__") / (row["wrong"] + ".." + row["right"])
@@ -2828,7 +2838,7 @@ def stage(row):
                 fetched_via_mirror = False
             if not fetched_via_mirror:
                 git("-c", "credential.helper=", "fetch", "--no-tags", "--depth=2",
-                    "https://github.com/" + row["repository"] + ".git", *missing)
+                    "https://github.com/" + row["repository"] + ".git", *missing, timeout=180)
         trees = {}
         configs = {}
         for side in ("wrong", "right"):
@@ -2848,13 +2858,14 @@ def stage(row):
         save(receipt, dict(state="sources_ready", pair=key, workflows=paths, trees=trees,
                            workflow_sha256=configs, patch_sha256=hashlib.sha256(diff).hexdigest(), updated=time.time()))
     except (OSError, subprocess.SubprocessError) as exc:
-        save(receipt, dict(state="source_error", pair=key, workflows=paths, error=str(exc), retry_after=time.time()+900))
+        save(receipt, dict(state="source_error", pair=key, workflows=paths, error=str(exc), retry_after=time.time()+180))
 
 
 def collect_packets(queue):
     groups, errors = {}, {}
+    valid_pending = [row for row in (queue.get("pending_causal_review") or ()) if _is_valid_collection_identity(row)]
     with ThreadPoolExecutor(max_workers=6) as readers:
-        futures = {readers.submit(review_packet_evidence, row): pair_key(row) for row in queue["pending_causal_review"]}
+        futures = {readers.submit(review_packet_evidence, row): pair_key(row) for row in valid_pending}
         for future in as_completed(futures):
             key = futures[future]
             try:
@@ -2893,8 +2904,13 @@ class ScopeQueue:
             return False
 
     def observe(self, row):
+        if not _is_valid_collection_identity(row):
+            return
         key = pair_key(row)
-        dest = directory(row, "builds")
+        try:
+            dest = directory(row, "builds")
+        except ValueError:
+            return
         src = dest/"source-status.json"
         if not src.is_file() or ((dest / "workflow-build" / "status.json").is_file() and not (dest / "source.git").is_dir()):
             return
@@ -2973,20 +2989,35 @@ def run_review_queue(follow):
                 )
 
             hard_policy = read(STORE / "policy.json") if (STORE / "policy.json").is_file() else {}
-            merged_ready_rows = list(queue["build_ready"])
+            min_star_gate = max(200, int(hard_policy.get("minimum_stars") or 200))
+            merged_ready_rows = [r for r in (queue.get("build_ready") or ()) if _is_valid_collection_identity(r)]
+            _pkg_mod = None
             try:
                 from cwci import packager as _pkg_mod
                 seen_ready_keys = {pair_key(r) for r in merged_ready_rows}
                 for extra_row in _pkg_mod._load_build_ready_rows(STORE):
+                    if not _is_valid_collection_identity(extra_row):
+                        continue
                     ek = pair_key(extra_row)
                     if ek not in seen_ready_keys:
                         seen_ready_keys.add(ek)
                         merged_ready_rows.append(extra_row)
             except Exception:
                 pass
+
+            def _is_fast_source_row(r):
+                if _pkg_mod is None:
+                    return True
+                try:
+                    return not _pkg_mod._is_slow_build_pool_row(r, False)
+                except Exception:
+                    return True
+
             ordered_ready = sorted(
                 merged_ready_rows,
                 key=lambda r: (
+                    0 if int(r.get("stars") or 0) >= min_star_gate else 1,
+                    0 if _is_fast_source_row(r) else 1,
                     0 if pair_in_runtime_shard(r, hard_policy) else 1,
                     0 if _is_clean_env_000_candidate(r) else 1,
                     false_green_trap_priority_rank(r),
@@ -2995,9 +3026,16 @@ def run_review_queue(follow):
                     -int(r.get("non_test_lines_count") or 0),
                 ),
             )
+            flaky_blk = blocked_repos(STORE.parent)
             for row in ordered_ready:
+                if not _is_valid_collection_identity(row):
+                    continue
                 key = (pair_key(row), tuple(sorted(row["workflows"])))
-                bdest = directory(row, "builds")
+                try:
+                    bdest = directory(row, "builds")
+                except ValueError:
+                    logging.warning("Skipping invalid collection identity in review-packets: %r", row.get("repository"))
+                    continue
                 receipt = bdest / "source-status.json"
                 pkg_st_path = bdest / "workflow-build" / "status.json"
                 pkg_state = (read(pkg_st_path).get("state") if pkg_st_path.is_file() else None)
@@ -3005,7 +3043,7 @@ def run_review_queue(follow):
                 is_terminal_build = (
                     pkg_state in ("image_ready", "filtered_out", "build_failed", "unsupported")
                     or acc_path.is_file()
-                    or row["repository"].casefold() in blocked_repos(STORE.parent)
+                    or row["repository"].casefold() in flaky_blk
                 )
                 has_source_git = (bdest / "source.git").is_dir()
                 if key in staged:
@@ -3025,13 +3063,15 @@ def run_review_queue(follow):
                         continue
                 if is_terminal_build:
                     continue
+                if len(running) >= source_workers:
+                    continue
                 running[key] = sources.submit(stage, row)
 
             # Pre-stage git sources for S-tier (`>=350L` / `multi_failed_jobs`) candidates in
             # `pending_causal_review` so `semantic` gets full local git source context (breaking the
             # `no_src -> insufficient / awaiting_source` deadlock on 500-2000L PRs!).
             stier_pending = sorted(
-                list(queue.get("pending_causal_review", ())),
+                [r for r in (queue.get("pending_causal_review") or ()) if _is_valid_collection_identity(r)],
                 key=lambda r: (
                     0 if _is_stier_row(r) else 1,
                     false_green_trap_priority_rank(r),
@@ -3046,7 +3086,10 @@ def run_review_queue(follow):
                 key = (pair_key(row), tuple(sorted(row["workflows"])))
                 if key in staged or key in running:
                     continue
-                receipt = directory(row, "builds") / "source-status.json"
+                try:
+                    receipt = directory(row, "builds") / "source-status.json"
+                except ValueError:
+                    continue
                 state = read(receipt) if receipt.exists() else {}
                 if state.get("pair") == key[0] and state.get("workflows") == list(key[1]):
                     if state.get("state") == "sources_ready":
