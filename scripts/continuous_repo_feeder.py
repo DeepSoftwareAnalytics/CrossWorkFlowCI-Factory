@@ -59,6 +59,8 @@ ALLOWED_FAST_CI_LANGS = {
     "OCaml", "Gleam", "Clojure", "Lua", "Shell",
     "Jupyter Notebook", "HTML", "CSS", "SCSS", "Dart",
     "Julia", "R", "Perl", "Nix", "Erlang", "Crystal", "Groovy",
+    "Solidity", "Zig", "MDX", "Dockerfile", "Makefile",
+    "Starlark", "Jsonnet", "CUE", "Typst",
 }
 
 
@@ -326,6 +328,26 @@ def _ge50_199_deep_orthogonal_queries(pushed_cutoff: str) -> list[tuple[str, str
             if pg == 1:
                 for lg in ("Jupyter Notebook", "CSS", "SCSS", "Dart", "Julia", "R", "Nix", "Perl"):
                     queries.append((f'language:"{lg}" stars:{lo}..{hi} size:100..350000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "desc", 1))
+
+    # Wave G (UNTOUCHED >=50* FAST POLYGLOT / SOLIDITY / ZIG / MAKEFILE / DOCKERFILE / MDX + 50..199* 6-DAY PUSHED SUBWINDOWS):
+    wave_g_langs = ["Solidity", "Zig", "MDX", "Dockerfile", "Makefile", "Starlark", "Jsonnet", "CUE", "Typst"]
+    for pg in (1, 2, 3, 4):
+        for st in ("200..999", "1000..350000", "120..199", "80..119", "62..79", "50..61"):
+            for lg in wave_g_langs:
+                queries.append((f'language:"{lg}" stars:{st} size:100..350000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "desc", pg))
+    today_d = datetime.now(timezone.utc).date()
+    floor_d = today_d - timedelta(days=89)
+    end_d = today_d - timedelta(days=6)
+    sub_windows_50_199: list[str] = []
+    while end_d >= floor_d:
+        start_d = max(floor_d, end_d - timedelta(days=5))
+        sub_windows_50_199.append(f"pushed:{start_d.isoformat()}..{end_d.isoformat()}")
+        end_d = start_d - timedelta(days=1)
+    for pg in (2, 3, 4, 1):
+        for pw in sub_windows_50_199:
+            for st in ("50..69", "70..109", "110..199"):
+                for lg in FAST_LANGS:
+                    queries.append((f'language:"{lg}" stars:{st} size:100..350000 fork:false archived:false is:public {pw}', "updated", "desc", pg))
 
     # Wave E (BACKFALL LIGHT-RUST <=32MB, strictly ranked behind all fast languages in queue dispatcher so idle slots stay utilized):
     for s in range(50, 200):
