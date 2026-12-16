@@ -1,0 +1,427 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 5e4e806..d7fba0c 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -26,6 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
+ - **Mirrored Networking Auto-Configuration:** Deploys `networkingMode=mirrored`, `dnsTunneling=true`, and `autoProxy=true` in `%USERPROFILE%\.wslconfig` cleanly while preserving all existing user settings.
+ - **Dynamic Shell Bridge Injection:** Injects dynamic proxy environment variables idempotently into `.bashrc` and `.zshrc` across all WSL distribution users.
+ 
++#### 🛡️ Dynamic Binary Flag Probing & Exit Status 2 Crash Prevention (#48)
++- **Runtime Flag Probing:** Dynamically probes binary `--help` output before injecting `-stubby_auth_mode` or `-use_snapshot_mendelfp` flags into enterprise and wrapper profiles.
++- **Fail-Safe Startup:** Prevents `language_server` crashes with `exit status 2: flags provided but not defined` on newer and older Google Antigravity core engine builds.
++
+ ---
+ 
+ ## [5.4.7] - 2026-11-08
+diff --git a/install.ps1 b/install.ps1
+index ccc2ac4..de620f0 100644
+--- a/install.ps1
++++ b/install.ps1
+@@ -1,4 +1,4 @@
+-﻿$ErrorActionPreference = "SilentlyContinue"
++$ErrorActionPreference = "SilentlyContinue"
+ $GithubBaseUrl = "https://github.com/dalroot/antigravity-cleaner/releases/latest/download"
+ $ExeName = "antigravity-cleaner-windows-amd64.exe"
+ 
+diff --git a/install.sh b/install.sh
+index 078fecc..80be1cd 100755
+--- a/install.sh
++++ b/install.sh
+@@ -4,7 +4,7 @@ set -e
+ APP_NAME="antigravity-cleaner"
+ INSTALL_DIR="${HOME}/.local/bin"
+ REPO="dalroot/antigravity-cleaner"
+-VERSION="v5.4.7"
++VERSION="v5.4.8"
+ 
+ echo "===================================================="
+ echo "  ⚡ Antigravity Cleaner — Universal AI Freedom Toolkit (${VERSION})"
+diff --git a/pkg/patcher/flags.go b/pkg/patcher/flags.go
+index 873764b..79f86f7 100644
+--- a/pkg/patcher/flags.go
++++ b/pkg/patcher/flags.go
+@@ -1,8 +1,16 @@
+ package patcher
+ 
+ import (
++	"bufio"
++	"bytes"
++	"context"
++	"fmt"
+ 	"log"
++	"os"
++	"os/exec"
++	"path/filepath"
+ 	"strings"
++	"time"
+ )
+ 
+ // defaultFlagsLogger provides structured logging with [FLAGS] tag
+@@ -136,6 +144,105 @@ func BuildServerFlags(opts EnterpriseFlagsOptions, logger LogFunc) []string {
+ 	return flags
+ }
+ 
++// DetectSupportedFlags inspects a language_server binary to determine which CLI flags it natively supports.
++// It executes '<binPath> --help' with a short timeout and parses the usage declaration.
++// This prevents fatal Go runtime exits (status 2: 'flags provided but not defined') across different core builds (Issue #48).
++func DetectSupportedFlags(binPath string) (map[string]bool, error) {
++	if binPath == "" {
++		return nil, fmt.Errorf("empty binary path")
++	}
++	if fi, err := os.Stat(binPath); err != nil || fi.IsDir() {
++		return nil, fmt.Errorf("invalid binary path %q: %w", binPath, err)
++	}
++
++	supported := make(map[string]bool)
++
++	// 1. Proactive execution probe with --help
++	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
++	defer cancel()
++
++	cmd := exec.CommandContext(ctx, binPath, "--help")
++	output, _ := cmd.CombinedOutput()
++	if len(output) > 0 {
++		scanner := bufio.NewScanner(bytes.NewReader(output))
++		for scanner.Scan() {
++			line := strings.TrimSpace(scanner.Text())
++			if strings.HasPrefix(line, "-") {
++				parts := strings.SplitN(line, ":", 2)
++				flagPart := strings.TrimLeft(parts[0], "-")
++				flagName := strings.TrimSpace(strings.SplitN(flagPart, "=", 2)[0])
++				if flagName != "" {
++					supported[flagName] = true
++				}
++			}
++		}
++	}
++
++	if len(supported) > 0 {
++		return supported, nil
++	}
++
++	// 2. Fallback: Scan binary content for known flag string markers if --help yielded nothing
++	data, err := os.ReadFile(binPath)
++	if err != nil {
++		return nil, err
++	}
++
++	candidateMarkers := []string{
++		"disable_telemetry",
++		"is_google_internal",
++		"jetbox_release_channel",
++		"stubby_auth_mode",
++		"use_stubby_auth",
++		"use_local_chrome",
++		"browser_eval_env",
++		"local_chrome_headless",
++	}
++
++	for _, m := range candidateMarkers {
++		if bytes.Contains(data, []byte(m)) {
++			supported[m] = true
++		}
++	}
++
++	return supported, nil
++}
++
++// FilterSupportedFlags validates candidate flags against the binary's actual registered flags.
++// If supported flags cannot be probed (e.g. non-binary or mock test file), candidates are retained.
++func FilterSupportedFlags(binPath string, candidateFlags []string, logger LogFunc) []string {
++	if binPath == "" || len(candidateFlags) == 0 {
++		return candidateFlags
++	}
++
++	supported, err := DetectSupportedFlags(binPath)
++	if err != nil || len(supported) == 0 {
++		return candidateFlags
++	}
++
++	binBase := filepath.Base(binPath)
++	var filtered []string
++	for _, flag := range candidateFlags {
++		flagName := strings.TrimLeft(flag, "-")
++		flagName = strings.TrimSpace(strings.SplitN(flagName, "=", 2)[0])
++		if supported[flagName] {
++			filtered = append(filtered, flag)
++		} else {
++			if logger != nil {
++				logger("Probed %s: filtered unsupported runtime flag %s (preventing status 2 crash, closes #48)", binBase, flag)
++			}
++		}
++	}
++
++	return filtered
++}
++
++// BuildServerFlagsForBinary generates safe, verified CLI arguments specifically tailored for the target binary.
++func BuildServerFlagsForBinary(binPath string, opts EnterpriseFlagsOptions, logger LogFunc) []string {
++	candidateFlags := BuildServerFlags(opts, logger)
++	return FilterSupportedFlags(binPath, candidateFlags, logger)
++}
++
+ 
+ // MergeLaunchArguments merges recommended flags into an existing argument list without duplicates
+ func MergeLaunchArguments(existingArgs []string, opts EnterpriseFlagsOptions, logger LogFunc) []string {
+diff --git a/pkg/patcher/flags_test.go b/pkg/patcher/flags_test.go
+index 797316e..3062eb9 100644
+--- a/pkg/patcher/flags_test.go
++++ b/pkg/patcher/flags_test.go
+@@ -2,6 +2,9 @@ package patcher
+ 
+ import (
+ 	"fmt"
++	"os"
++	"path/filepath"
++	"strings"
+ 	"testing"
+ )
+ 
+@@ -170,3 +173,101 @@ func BenchmarkMergeLaunchArguments(b *testing.B) {
+ 		}
+ 	}
+ }
++
++func TestDetectAndFilterSupportedFlags(t *testing.T) {
++	tempDir := t.TempDir()
++	mockBin := filepath.Join(tempDir, "mock_language_server")
++
++	// Create a mock executable that returns standard Go flag usage on --help
++	mockUsage := `#!/bin/sh
++if [ "$1" = "--help" ]; then
++  echo "Usage of mock_language_server:"
++  echo "  -disable_telemetry=false: If true, disable telemetry logging"
++  echo "  -is_google_internal=false: Whether running in internal environment"
++  echo "  -jetbox_release_channel=\"stable\": Release channel"
++  echo "  -use_local_chrome=false: Whether to use local chrome"
++  exit 0
++fi
++exit 0
++`
++	if err := os.WriteFile(mockBin, []byte(mockUsage), 0755); err != nil {
++		t.Fatalf("failed to write mock binary: %v", err)
++	}
++
++	supported, err := DetectSupportedFlags(mockBin)
++	if err != nil {
++		t.Fatalf("DetectSupportedFlags failed: %v", err)
++	}
++
++	if !supported["disable_telemetry"] {
++		t.Errorf("expected disable_telemetry to be detected")
++	}
++	if !supported["is_google_internal"] {
++		t.Errorf("expected is_google_internal to be detected")
++	}
++	if supported["stubby_auth_mode"] {
++		t.Errorf("did not expect stubby_auth_mode in mock usage")
++	}
++	if supported["use_snapshot_mendelfp"] {
++		t.Errorf("did not expect use_snapshot_mendelfp in mock usage")
++	}
++
++	// Test FilterSupportedFlags
++	candidates := []string{
++		"--disable_telemetry=true",
++		"--is_google_internal=true",
++		"--stubby_auth_mode=business_licensed_enterprise",
++		"--use_snapshot_mendelfp=true",
++	}
++
++	var logs []string
++	filtered := FilterSupportedFlags(mockBin, candidates, func(format string, args ...interface{}) {
++		logs = append(logs, fmt.Sprintf(format, args...))
++	})
++
++	if len(filtered) != 2 {
++		t.Fatalf("expected 2 filtered flags, got %d: %v", len(filtered), filtered)
++	}
++	if filtered[0] != "--disable_telemetry=true" || filtered[1] != "--is_google_internal=true" {
++		t.Errorf("unexpected filtered flags: %v", filtered)
++	}
++
++	if len(logs) != 2 {
++		t.Errorf("expected 2 log messages for filtered flags, got %d: %v", len(logs), logs)
++	}
++}
++
++func TestBuildServerFlagsForBinaryRealHostTargets(t *testing.T) {
++	opts := DefaultEnterpriseFlagsOptions()
++	targets := []string{
++		"/opt/antigravity/resources/bin/language_server",
++		"/home/hokar/Applications/Antigravity/resources/bin/language_server",
++	}
++
++	for _, target := range targets {
++		if _, err := os.Stat(target); err != nil {
++			continue
++		}
++
++		var filteredLogs []string
++		safeFlags := BuildServerFlagsForBinary(target, opts, func(format string, args ...interface{}) {
++			filteredLogs = append(filteredLogs, fmt.Sprintf(format, args...))
++		})
++
++		if len(safeFlags) == 0 {
++			t.Errorf("expected non-empty safe flags for %s", target)
++		}
++
++		// Ensure that unsupported flags are NEVER present for the older binary (/opt/antigravity)
++		if strings.Contains(target, "/opt/antigravity") {
++			for _, f := range safeFlags {
++				if strings.Contains(f, "stubby_auth_mode") {
++					t.Errorf("target %s should not have stubby_auth_mode flag: %s", target, f)
++				}
++				if strings.Contains(f, "use_snapshot_mendelfp") {
++					t.Errorf("target %s should not have use_snapshot_mendelfp flag: %s", target, f)
++				}
++			}
++		}
++	}
++}
+diff --git a/pkg/patcher/wrapper.go b/pkg/patcher/wrapper.go
+index b3b3fea..2f051f9 100644
+--- a/pkg/patcher/wrapper.go
++++ b/pkg/patcher/wrapper.go
+@@ -204,8 +204,8 @@ func (m *WrapperManager) InstallWrapper(opts EnterpriseFlagsOptions) error {
+ 		_ = ResignDarwinBinary(originalBin)
+ 	}
+ 
+-	// 2. Build flags
+-	flags := BuildServerFlags(opts, m.logger)
++	// 2. Build flags dynamically tailored to target binary (prevents Issue #48 status 2 flag crashes)
++	flags := BuildServerFlagsForBinary(originalBin, opts, m.logger)
+ 	flagsStr := strings.Join(flags, " ")
+ 
+ 	// Execute post-install hooks (e.g. bi-directional token bridge synchronization)
+diff --git a/pkg/proxy/launcher.go b/pkg/proxy/launcher.go
+index 82b821a..54b527f 100644
+--- a/pkg/proxy/launcher.go
++++ b/pkg/proxy/launcher.go
+@@ -182,13 +182,6 @@ func BuildProxyEnv(proxyURL string) []string {
+ 		overrides["HTTP_PROXY"] = httpProxy
+ 		overrides["http_proxy"] = httpProxy
+ 		overrides["GRPC_PROXY"] = httpProxy
+-	} else if isSocks {
+-		cleanAddr := CleanHostPort(proxyURL)
+-		httpLoopback := fmt.Sprintf("http://%s", cleanAddr)
+-		overrides["HTTPS_PROXY"] = httpLoopback
+-		overrides["https_proxy"] = httpLoopback
+-		overrides["HTTP_PROXY"] = httpLoopback
+-		overrides["http_proxy"] = httpLoopback
+ 	}
+ 
+ 	// Filter existing proxy envs and sensitive leak variables
+@@ -508,12 +501,13 @@ exec "$APP_PATH" --proxy-server="${PROXY_TYPE}://127.0.0.1:${ACTIVE_PORT}" "$@"
+ 		batPath := filepath.Join(cleanerAppDir, "launcher.bat")
+ 
+ 		// 1. Dynamic silent PowerShell launcher with auto-port detection and full env injection
+-		launcherPs1Content := fmt.Sprintf(`$ErrorActionPreference = 'SilentlyContinue'
++		launcherPs1Content := fmt.Sprintf(`param([string]$TargetAppPath = "%s")
++$ErrorActionPreference = 'SilentlyContinue'
+ 
+ $candidates = @(
+     @{ Port = 10808; Scheme = "socks5" },
+     @{ Port = 2080;  Scheme = "socks5" },
+-    @{ Port = 7890;  Scheme = "socks5" },
++    @{ Port = 7890;  Scheme = "http" },
+     @{ Port = 1080;  Scheme = "socks5" },
+     @{ Port = 10809; Scheme = "http" },
+     @{ Port = 2081;  Scheme = "http" }
+@@ -539,16 +533,26 @@ foreach ($c in $candidates) {
+ 
+ $env:ALL_PROXY   = "$($activeScheme)://127.0.0.1:$activePort"
+ $env:all_proxy   = "$($activeScheme)://127.0.0.1:$activePort"
+-$env:HTTP_PROXY  = "http://127.0.0.1:$activePort"
+-$env:http_proxy  = "http://127.0.0.1:$activePort"
+-$env:HTTPS_PROXY = "http://127.0.0.1:$activePort"
+-$env:https_proxy = "http://127.0.0.1:$activePort"
++if ($activeScheme -eq "http") {
++    $env:HTTP_PROXY  = "http://127.0.0.1:$activePort"
++    $env:http_proxy  = "http://127.0.0.1:$activePort"
++    $env:HTTPS_PROXY = "http://127.0.0.1:$activePort"
++    $env:https_proxy = "http://127.0.0.1:$activePort"
++} else {
++    $env:HTTP_PROXY  = ""
++    $env:http_proxy  = ""
++    $env:HTTPS_PROXY = ""
++    $env:https_proxy = ""
++}
+ $env:NO_PROXY    = "localhost,127.0.0.1"
+ $env:no_proxy    = "localhost,127.0.0.1"
+ $env:SSH_CONNECTION = "127.0.0.1 1234 127.0.0.1 22"
+ $env:SSH_CLIENT     = "127.0.0.1 1234 22"
+ 
+-$appPath = "%s"
++$appPath = $TargetAppPath
++if (-not $appPath -or -not (Test-Path $appPath)) {
++    $appPath = "%s"
++}
+ if (-not (Test-Path $appPath)) {
+     $appPath = "$env:LOCALAPPDATA\Programs\antigravity\Antigravity.exe"
+ }
+@@ -557,13 +561,17 @@ $arg1 = "--proxy-server=$($activeScheme)://127.0.0.1:$activePort"
+ $arg2 = '--proxy-bypass-list=<-loopback>'
+ 
+ Start-Process -FilePath $appPath -ArgumentList @($arg1, $arg2) -WorkingDirectory (Split-Path $appPath)
+-`, appPath)
++`, appPath, appPath)
+ 		_ = os.WriteFile(ps1Path, []byte(launcherPs1Content), 0755)
+ 
+ 		// 2. Silent VBS runner (Zero console window flash)
+ 		vbsContent := fmt.Sprintf(`Set shell = CreateObject("WScript.Shell")
+ ps1Path = "%s"
+-cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File """ & ps1Path & """"
++targetApp = ""
++If WScript.Arguments.Count > 0 Then
++    targetApp = WScript.Arguments(0)
++End If
++cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File """ & ps1Path & """ -TargetAppPath """ & targetApp & """"
+ shell.Run cmd, 0, False
+ `, ps1Path)
+ 		_ = os.WriteFile(vbsPath, []byte(vbsContent), 0755)
+@@ -574,10 +582,10 @@ title Antigravity - No TUN Proxy
+ 
+ set "ALL_PROXY=socks5://127.0.0.1:10808"
+ set "all_proxy=socks5://127.0.0.1:10808"
+-set "HTTP_PROXY=http://127.0.0.1:10808"
+-set "http_proxy=http://127.0.0.1:10808"
+-set "HTTPS_PROXY=http://127.0.0.1:10808"
+-set "https_proxy=http://127.0.0.1:10808"
++set "HTTP_PROXY="
++set "http_proxy="
++set "HTTPS_PROXY="
++set "https_proxy="
+ set "NO_PROXY=localhost,127.0.0.1"
+ set "no_proxy=localhost,127.0.0.1"
+ set "SSH_CONNECTION=127.0.0.1 1234 127.0.0.1 22"
+@@ -599,12 +607,12 @@ start "" "%s" --proxy-server="socks5://127.0.0.1:10808" --proxy-bypass-list="<-l
+ $WshShell = New-Object -comObject WScript.Shell
+ $Shortcut = $WshShell.CreateShortcut("%s")
+ $Shortcut.TargetPath = "wscript.exe"
+-$Shortcut.Arguments = """%s"""
++$Shortcut.Arguments = """%s"" ""%s"""
+ $Shortcut.WorkingDirectory = "%s"
+ $Shortcut.IconLocation = "%s,0"
+ $Shortcut.Description = "Google %s with Smart Proxy"
+ $Shortcut.Save()
+-`, lnkPath, vbsPath, filepath.Dir(t.ExePath), t.ExePath, t.Name)
++`, lnkPath, vbsPath, t.ExePath, filepath.Dir(t.ExePath), t.ExePath, t.Name)
+ 			_ = exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", lnkScript).Run()
+ 
+ 			// Also patch Start Menu shortcut if exists
+@@ -614,12 +622,12 @@ $Shortcut.Save()
+ $WshShell = New-Object -comObject WScript.Shell
+ $Shortcut = $WshShell.CreateShortcut("%s")
+ $Shortcut.TargetPath = "wscript.exe"
+-$Shortcut.Arguments = """%s"""
++$Shortcut.Arguments = """%s"" ""%s"""
+ $Shortcut.WorkingDirectory = "%s"
+ $Shortcut.IconLocation = "%s,0"
+ $Shortcut.Description = "Google %s with Smart Proxy"
+ $Shortcut.Save()
+-`, startMenuLnk, vbsPath, filepath.Dir(t.ExePath), t.ExePath, t.Name)
++`, startMenuLnk, vbsPath, t.ExePath, filepath.Dir(t.ExePath), t.ExePath, t.Name)
+ 				_ = exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", startMenuScript).Run()
+ 			}
+ 		}
