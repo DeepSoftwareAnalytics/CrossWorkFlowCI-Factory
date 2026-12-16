@@ -253,16 +253,23 @@ def _ge50_199_deep_orthogonal_queries(pushed_cutoff: str) -> list[tuple[str, str
         ("Ruby", "size:100..280000"),
         ("PHP", "size:100..280000"),
     ]
-    # 1) Exact 1-star x language sweep starting at 50..99* (where 10-star slices truncated >80% of repos!) then 100..199*,
-    #    sweeping BOTH asc (unseen older-within-90d pushes!) and desc pages 1..6!
-    star_order = list(range(50, 100)) + list(range(100, 200))
-    for pg, od in ((1, "asc"), (1, "desc"), (2, "asc"), (2, "desc"), (3, "desc"), (3, "asc"), (4, "desc"), (5, "desc"), (6, "desc")):
-        for s in star_order:
+    # 1) Exact 1-star x language sweep for 50..99* FIRST across ALL pages 1..6 (asc & desc) + sort=updated/created
+    #    (100..199* was already 95%+ covered by Phase-0 10-star pages 1..5, so never pad 100..199* between 50..99* pages!)
+    for pg, od in ((1, "desc"), (2, "desc"), (2, "asc"), (3, "desc"), (3, "asc"), (4, "desc"), (5, "desc"), (6, "desc"), (1, "asc")):
+        for s in range(50, 100):
             for lg, sz_q in exact_langs:
                 q = f'language:"{lg}" stars:{s}..{s} {sz_q} fork:false archived:false is:public pushed:>={pushed_cutoff}'
                 queries.append((q, "updated", od, pg))
 
-    # 2) 6-day pushed subwindows across 0..90d (starting from weeks 2..15 that page 1..5 of 90d missed!) for 50..199*
+    # 1b) Orthogonal 50..99* x created_band x size_band for high-density languages (breaks >600-item single-star Python/TS/JS buckets!)
+    for pg in (1, 2, 3, 4):
+        for cb in ("created:>=2025-01-01", "created:2023-01-01..2024-12-31", "created:2020-01-01..2022-12-31", "created:<2020-01-01"):
+            for st in ("50..57", "58..66", "67..76", "77..87", "88..99"):
+                for lg in ("Python", "TypeScript", "JavaScript", "Go"):
+                    q = f'language:"{lg}" stars:{st} {cb} size:100..350000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
+                    queries.append((q, "updated", "desc", pg))
+
+    # 2) 6-day pushed subwindows across 0..90d (weeks 2..15 first!) strictly for 50..99* across all 14 fast languages, then 100..199*
     today = datetime.now(timezone.utc).date()
     pushed_windows: list[str] = []
     end_d = today
@@ -271,7 +278,6 @@ def _ge50_199_deep_orthogonal_queries(pushed_cutoff: str) -> list[tuple[str, str
         start_d = max(floor_d, end_d - timedelta(days=5))
         pushed_windows.append(f"pushed:{start_d.isoformat()}..{end_d.isoformat()}")
         end_d = start_d - timedelta(days=1)
-    # Put weeks 2..15 ahead of week 1 so we immediately hit repos outside recent top-500!
     pushed_windows = pushed_windows[2:] + pushed_windows[:2]
     sub_langs = exact_langs + [
         ("Elixir", "size:100..250000"),
@@ -282,12 +288,13 @@ def _ge50_199_deep_orthogonal_queries(pushed_cutoff: str) -> list[tuple[str, str
         ("Shell", "size:100..250000"),
         ("Lua", "size:100..250000"),
     ]
-    for pg in (1, 2, 3, 4, 5):
-        for pw in pushed_windows:
-            for st in ("50..64", "65..82", "83..99", "100..139", "140..199"):
-                for lg, sz_q in sub_langs:
-                    q = f'language:"{lg}" stars:{st} {sz_q} fork:false archived:false is:public {pw}'
-                    queries.append((q, "updated", "desc", pg))
+    for st_group in (("50..64", "65..82", "83..99"), ("100..139", "140..199")):
+        for pg in (1, 2, 3, 4, 5):
+            for pw in pushed_windows:
+                for st in st_group:
+                    for lg, sz_q in sub_langs:
+                        q = f'language:"{lg}" stars:{st} {sz_q} fork:false archived:false is:public {pw}'
+                        queries.append((q, "updated", "desc", pg))
     return queries
 
 
