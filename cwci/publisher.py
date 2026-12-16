@@ -37,6 +37,23 @@ def normalized_patch_hash(patch_text: str) -> str:
     return hashlib.sha256("\n".join(lines).encode("utf-8", errors="replace")).hexdigest()
 
 
+def patch_diff_lineset(patch_text: str) -> frozenset[str]:
+    """Extract normalized +/- changed lines (>3 chars) for fuzzy rebase+amend Jaccard dedup."""
+    return frozenset(
+        ln.strip()
+        for ln in (patch_text or "").splitlines()
+        if ((ln.startswith("+") and not ln.startswith("+++")) or (ln.startswith("-") and not ln.startswith("---")))
+        and len(ln.strip()) > 3
+    )
+
+
+def is_fuzzy_duplicate_patch(lines_a: frozenset[str], lines_b: frozenset[str], threshold: float = 0.70) -> bool:
+    if len(lines_a) < 8 or len(lines_b) < 8:
+        return False
+    union_n = len(lines_a | lines_b)
+    return union_n > 0 and (len(lines_a & lines_b) / union_n) >= threshold
+
+
 def is_single_job_non_sidecar_task(task_dir: Path) -> bool:
     """Return True if a built GHA Harbor task only runs <=1 workflow and <=1 job without service containers."""
     vspec_p = task_dir / "tests" / "verify_spec.json"
@@ -451,6 +468,7 @@ def publish_once(
         tasks_out.mkdir(parents=True, exist_ok=True)
         existing_pairs: set[tuple[str, str, str]] = set()
         existing_repo_patch_hashes: set[tuple[str, str]] = set()
+        existing_repo_linesets: dict[str, list[frozenset[str]]] = {}
         for lk_p in tasks_out.glob("*/environment.lock.json"):
             try:
                 lk = json.loads(lk_p.read_bytes())
@@ -462,9 +480,13 @@ def publish_once(
                 ))
                 p_ref = lk_p.parent / "solution" / "reference.patch"
                 if r_cf and p_ref.is_file():
-                    ph = normalized_patch_hash(p_ref.read_text(encoding="utf-8", errors="replace"))
+                    ptxt = p_ref.read_text(encoding="utf-8", errors="replace")
+                    ph = normalized_patch_hash(ptxt)
                     if ph:
                         existing_repo_patch_hashes.add((r_cf, ph))
+                    pls = patch_diff_lineset(ptxt)
+                    if pls:
+                        existing_repo_linesets.setdefault(r_cf, []).append(pls)
             except Exception:
                 continue
         policy_path = state_dir / "harbor-intake" / "policy.json"
@@ -497,10 +519,16 @@ def publish_once(
                 continue
             src_patch_file = src_task / "solution" / "reference.patch"
             src_patch_hash = ""
+            src_patch_ls: frozenset[str] = frozenset()
             if pair_sig[0] and src_patch_file.is_file():
-                src_patch_hash = normalized_patch_hash(src_patch_file.read_text(encoding="utf-8", errors="replace"))
+                src_ptxt = src_patch_file.read_text(encoding="utf-8", errors="replace")
+                src_patch_hash = normalized_patch_hash(src_ptxt)
+                src_patch_ls = patch_diff_lineset(src_ptxt)
                 if src_patch_hash and (pair_sig[0], src_patch_hash) in existing_repo_patch_hashes:
                     logging.info("Skipping rebase/force-push duplicate patch publish %s (%s)", slug, pair_sig[0])
+                    continue
+                if src_patch_ls and any(is_fuzzy_duplicate_patch(src_patch_ls, prev_ls) for prev_ls in existing_repo_linesets.get(pair_sig[0], ())):
+                    logging.info("Skipping fuzzy rebase+amend duplicate patch publish %s (%s)", slug, pair_sig[0])
                     continue
             effective_repo_cap = hard_repo_max_accepted(pair_sig[0], policy) if repo_cap else 0
             if effective_repo_cap and sum(sig[0] == pair_sig[0] for sig in existing_pairs) >= effective_repo_cap:
@@ -535,6 +563,8 @@ def publish_once(
                 existing_pairs.add(pair_sig)
                 if pair_sig[0] and src_patch_hash:
                     existing_repo_patch_hashes.add((pair_sig[0], src_patch_hash))
+                if pair_sig[0] and src_patch_ls:
+                    existing_repo_linesets.setdefault(pair_sig[0], []).append(src_patch_ls)
                 newly_added.append((slug, str(doc.get("repository") or "")))
             except Exception:
                 shutil.rmtree(tmp_dst, ignore_errors=True)

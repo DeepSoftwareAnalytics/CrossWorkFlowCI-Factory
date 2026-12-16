@@ -2116,7 +2116,7 @@ def _has_heavy_ml_deps(bdir: Path, wrong_sha: str = "HEAD") -> bool:
     return False
 
 
-_PUBLISHED_REPO_PATCH_CACHE: tuple[int, set[tuple[str, str]], set[str]] = (0, set(), set())
+_PUBLISHED_REPO_PATCH_CACHE: tuple[int, set[tuple[str, str]], set[str], dict[str, list[frozenset[str]]]] = (0, set(), set(), {})
 
 
 def _published_harbor_repo_patches() -> tuple[set[tuple[str, str]], set[str]]:
@@ -2130,9 +2130,10 @@ def _published_harbor_repo_patches() -> tuple[set[tuple[str, str]], set[str]]:
         return _PUBLISHED_REPO_PATCH_CACHE[1], _PUBLISHED_REPO_PATCH_CACHE[2]
     if mt == _PUBLISHED_REPO_PATCH_CACHE[0]:
         return _PUBLISHED_REPO_PATCH_CACHE[1], _PUBLISHED_REPO_PATCH_CACHE[2]
-    from cwci.publisher import normalized_patch_hash
+    from cwci.publisher import normalized_patch_hash, patch_diff_lineset
     pairs: set[tuple[str, str]] = set()
     repos: set[str] = set()
+    linesets: dict[str, list[frozenset[str]]] = {}
     for lk_p in ht_root.glob("*/environment.lock.json"):
         try:
             lk = read(lk_p)
@@ -2142,29 +2143,44 @@ def _published_harbor_repo_patches() -> tuple[set[tuple[str, str]], set[str]]:
             repos.add(rcf)
             pf = lk_p.parent / "solution" / "reference.patch"
             if pf.is_file():
-                ph = normalized_patch_hash(pf.read_text(encoding="utf-8", errors="replace"))
+                ptxt = pf.read_text(encoding="utf-8", errors="replace")
+                ph = normalized_patch_hash(ptxt)
                 if ph:
                     pairs.add((rcf, ph))
+                pls = patch_diff_lineset(ptxt)
+                if pls:
+                    linesets.setdefault(rcf, []).append(pls)
         except Exception:
             continue
-    _PUBLISHED_REPO_PATCH_CACHE = (mt, pairs, repos)
+    _PUBLISHED_REPO_PATCH_CACHE = (mt, pairs, repos, linesets)
     return pairs, repos
 
 
-def is_task_patch_published_in_harbor_tasks(repo: str, task_dir: Path) -> bool:
+def is_patch_text_published_in_harbor_tasks(repo: str, patch_text: str) -> bool:
     rcf = str(repo or "").strip().casefold()
+    if not rcf or not patch_text:
+        return False
+    from cwci.publisher import is_fuzzy_duplicate_patch, normalized_patch_hash, patch_diff_lineset
+    pub_patches, _ = _published_harbor_repo_patches()
+    ph = normalized_patch_hash(patch_text)
+    if ph and (rcf, ph) in pub_patches:
+        return True
+    pls = patch_diff_lineset(patch_text)
+    if pls:
+        for prev_ls in _PUBLISHED_REPO_PATCH_CACHE[3].get(rcf, ()):
+            if is_fuzzy_duplicate_patch(pls, prev_ls):
+                return True
+    return False
+
+
+def is_task_patch_published_in_harbor_tasks(repo: str, task_dir: Path) -> bool:
     pf = Path(task_dir) / "solution" / "reference.patch"
-    if not rcf or not pf.is_file():
+    if not pf.is_file():
         return False
     try:
-        from cwci.publisher import normalized_patch_hash
-        ph = normalized_patch_hash(pf.read_text(encoding="utf-8", errors="replace"))
+        return is_patch_text_published_in_harbor_tasks(repo, pf.read_text(encoding="utf-8", errors="replace"))
     except Exception:
         return False
-    if not ph:
-        return False
-    pub_patches, _ = _published_harbor_repo_patches()
-    return (rcf, ph) in pub_patches
 
 
 def _is_non_transient_eval_failure(status: str) -> bool:

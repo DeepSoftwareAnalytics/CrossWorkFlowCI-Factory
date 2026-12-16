@@ -11681,17 +11681,14 @@ def build_gha_image(
 
     # Pre-Build Timing-Assertion Flake Elimination (#46 early filter: 0s wasted on sub-second wall-clock race flakes)
     _pre_patch_txt = (dest / "developer.patch").read_text(encoding="utf-8", errors="replace") if (dest / "developer.patch").is_file() else ""
-    if _pre_patch_txt:
+    if _pre_patch_txt and os.environ.get("CWCI_ALLOW_REBUILD_PUBLISHED") != "1":
         try:
             from cwci import packager as _pkg_mod
-            from cwci.publisher import normalized_patch_hash as _norm_ph
-            _ph_val = _norm_ph(_pre_patch_txt)
-            _pub_ph_set, _ = _pkg_mod._published_harbor_repo_patches()
-            if _ph_val and (str(row.get("repository") or "").casefold(), _ph_val) in _pub_ph_set:
+            if _pkg_mod.is_patch_text_published_in_harbor_tasks(str(row.get("repository") or ""), _pre_patch_txt):
                 out = dict(
                     pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
                     recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
-                    reason="duplicate_published_normalized_patch",
+                    reason="duplicate_published_normalized_or_fuzzy_patch",
                     updated=time.time(),
                 )
                 save(receipt, out)
