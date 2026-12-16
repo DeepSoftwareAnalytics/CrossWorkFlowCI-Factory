@@ -1,0 +1,424 @@
+diff --git a/src/huawei_solar/device/sun2000.py b/src/huawei_solar/device/sun2000.py
+index f69eb5e..1e46063 100644
+--- a/src/huawei_solar/device/sun2000.py
++++ b/src/huawei_solar/device/sun2000.py
+@@ -60,6 +60,11 @@ class SUN2000Device(HuaweiSolarDeviceWithLogin):
+     Combine registers: set STORAGE_RECHARGE_TARGET_SOC (47783) between 40% - 60%,
+     then write 1 to STORAGE_RECHARGE_SIGNAL (47780) to start charging.
+     """
++    parameters_held_by_energy_manager: rv.ParameterLockFlags = rv.ParameterLockFlags(0)
++    """Inverter settings an energy manager (EMMA) holds. The FusionSolar app shows them read-only.
++
++    Read once during setup (30341 bit 12, then 30298); reload the device to pick up a change.
++    """
+     power_meter_online = False
+     power_meter_type: rv.MeterType | None = None
+ 
+@@ -141,6 +146,8 @@ class SUN2000Device(HuaweiSolarDeviceWithLogin):
+ 
+         await self._populate_backup_support()
+ 
++        await self._populate_parameters_held_by_energy_manager()
++
+         await self._populate_battery_feature_support(feature_mask_3)
+ 
+         with suppress(ReadException):
+@@ -232,6 +239,16 @@ class SUN2000Device(HuaweiSolarDeviceWithLogin):
+             and bool(feature_mask_30320 & rv.FeatureMask30320.VOLTAGE_IN_INDEPENDENT_OPERATION)
+         )
+ 
++    async def _populate_parameters_held_by_energy_manager(self) -> None:
++        """Read which settings an energy manager holds (30298), only in force while bit 12 of 30341 is set."""
++        feature_mask_30341 = await self._read_feature_mask(rn.FEATURE_MASK_30341)
++        if feature_mask_30341 is None or not feature_mask_30341 & rv.FeatureMask30341.PARAMETER_LOCK:
++            return
++
++        parameter_lock_flags = await self._read_feature_mask(rn.PARAMETER_LOCK_FLAGS)
++        if parameter_lock_flags is not None:
++            self.parameters_held_by_energy_manager = rv.ParameterLockFlags(parameter_lock_flags)
++
+     def _update_matched_timezone(self) -> None:
+         if self._time_zone is None:
+             return
+diff --git a/src/huawei_solar/register_names.py b/src/huawei_solar/register_names.py
+index c4be64c..95c0d20 100644
+--- a/src/huawei_solar/register_names.py
++++ b/src/huawei_solar/register_names.py
+@@ -39,8 +39,16 @@ FEATURE_MASK_30308 = RegisterName("feature_mask_30308")
+ FEATURE_MASK_30315 = RegisterName("feature_mask_30315")
+ FEATURE_MASK_30316 = RegisterName("feature_mask_30316")
+ FEATURE_MASK_30320 = RegisterName("feature_mask_30320")
++FEATURE_MASK_30341 = RegisterName("feature_mask_30341")
++"""Feature mask 30341; bit 12 (FeatureMask30341.PARAMETER_LOCK) puts PARAMETER_LOCK_FLAGS in force."""
+ FEATURE_MASK_30342 = RegisterName("feature_mask_30342")
+ FEATURE_MASK_30350 = RegisterName("feature_mask_30350")
++PARAMETER_LOCK_FLAGS = RegisterName("parameter_lock_flags")
++"""Inverter settings that an energy manager (EMMA) holds (see ParameterLockFlags).
++
++They only apply while FeatureMask30341.PARAMETER_LOCK is set in FEATURE_MASK_30341: the FusionSolar app then shows
++these settings read-only and points to the energy manager. Read-only: the energy manager writes it.
++"""
+ REALTIME_MAX_ACTIVE_CAPABILITY = RegisterName("realtime_max_active_capability")
+ REALTIME_MAX_INDUCTIVE_REACTIVE_CAPACITY = RegisterName("realtime_max_inductive_reactive_capacity")
+ OFFERING_NAME_OF_SOUTHBOUND_DEVICE_1 = RegisterName("offering_name_of_southbound_device_1")
+diff --git a/src/huawei_solar/register_values.py b/src/huawei_solar/register_values.py
+index 78de288..cfd2240 100644
+--- a/src/huawei_solar/register_values.py
++++ b/src/huawei_solar/register_values.py
+@@ -102,6 +102,8 @@ class StorageWorkingModesB(_IntEnumWithPrettyString):
+     REMOTE_SCHEDULING_TOU = 9
+     AI_ENERGY_MANAGEMENT_AND_SCHEDULING = 10
+     REMOTE_SCHEDULING_AI_CONTROL = 11
++    THIRD_PARTY_DISPATCH = 12
++    """Shown as "Third-party dispatch" by the FusionSolar app."""
+ 
+ 
+ class StorageWorkingModesC(_IntEnumWithPrettyString):
+@@ -154,6 +156,8 @@ class ActivePowerControlMode(_IntEnumWithPrettyString):
+     ZERO_POWER_GRID_CONNECTION = 5
+     POWER_LIMITED_GRID_CONNECTION_WATT = 6
+     POWER_LIMITED_GRID_CONNECTION_PERCENT = 7
++    REMOTE_OUTPUT_CONTROL = 200
++    """Shown as "Remote output control" by the FusionSolar app, which offers it when bit 11 of 30215 is set."""
+ 
+ 
+ class MeterStatus(_IntEnumWithPrettyString):
+@@ -2159,3 +2163,38 @@ class EmmaSystemState(_IntEnumWithPrettyString):
+     """The system runs off-grid (backup)."""
+     STANDBY_OR_EXCEPTION = 3
+     """Standby or an exception."""
++
++
++class FeatureMask30341(IntFlag):
++    """Feature mask flags (register 30341), from the FusionSolar app. Only the bits used here are named."""
++
++    PARAMETER_LOCK = 1 << 12
++    """The settings in ParameterLockFlags (register 30298) are held by the energy manager."""
++
++
++class ParameterLockFlags(IntFlag):
++    """Inverter settings held by the energy manager (register 30298), from the FusionSolar app.
++
++    Only in force while FeatureMask30341.PARAMETER_LOCK is set. The register is written by the energy manager.
++    """
++
++    ACTIVE_POWER_PERCENTAGE_DERATING = 1 << 0
++    """Derating by active power percentage (40125)."""
++    ACTIVE_POWER_DERATING_KW = 1 << 1
++    """Active power derating in kW (40120)."""
++    ACTIVE_POWER_FIXED_VALUE_DERATING = 1 << 2
++    """Active power derating by a fixed value in W (40126)."""
++    REACTIVE_POWER_COMPENSATION = 1 << 3
++    """Reactive power compensation Q/S (40123)."""
++    POWER_FACTOR = 1 << 4
++    """Power factor (40122)."""
++    CHARGE_FROM_GRID = 1 << 5
++    """Charge from grid (47087)."""
++    GRID_CHARGE_MAXIMUM_POWER = 1 << 6
++    """Maximum power for charging from the grid (47242)."""
++    GRID_CHARGE_CUTOFF_SOC = 1 << 7
++    """Grid charge cutoff SOC (47088)."""
++    END_OF_CHARGE_SOC = 1 << 8
++    """End-of-charge SOC (47081)."""
++    END_OF_DISCHARGE_SOC = 1 << 9
++    """End-of-discharge SOC (47082)."""
+diff --git a/src/huawei_solar/registers.py b/src/huawei_solar/registers.py
+index 97931a2..127ce7b 100644
+--- a/src/huawei_solar/registers.py
++++ b/src/huawei_solar/registers.py
+@@ -87,6 +87,7 @@ REGISTERS: dict[rn.RegisterName, RegisterDefinition[Any]] = {
+     rn.FEATURE_MASK_3: U32Register(rv.FeatureMask3, 1, 30215),
+     rn.FEATURE_MASK_4: U32Register(rv.FeatureMask4, 1, 30217),
+     rn.FEATURE_MASK_30283: U32Register(rv.FeatureMask30283, 1, 30283, target_device=TargetDevice.SUN2000),
++    rn.PARAMETER_LOCK_FLAGS: U16Register(rv.ParameterLockFlags, 1, 30298, target_device=TargetDevice.SUN2000),
+     rn.FEATURE_MASK_30306: U16Register(rv.FeatureMask30306, 1, 30306, target_device=TargetDevice.SUN2000),
+     rn.FEATURE_MASK_30308: U16Register(rv.FeatureMask30308, 1, 30308, target_device=TargetDevice.SUN2000),
+     rn.FEATURE_MASK_30315: U16Register(rv.FeatureMask30315, 1, 30315, target_device=TargetDevice.SUN2000),
+@@ -94,6 +95,7 @@ REGISTERS: dict[rn.RegisterName, RegisterDefinition[Any]] = {
+         rv.FeatureMask30316, 1, 30316, ignore_invalid=True, target_device=TargetDevice.SUN2000
+     ),
+     rn.FEATURE_MASK_30320: U16Register(rv.FeatureMask30320, 1, 30320, target_device=TargetDevice.SUN2000),
++    rn.FEATURE_MASK_30341: U16Register(rv.FeatureMask30341, 1, 30341, target_device=TargetDevice.SUN2000),
+     rn.FEATURE_MASK_30342: U16Register(rv.FeatureMask30342, 1, 30342, target_device=TargetDevice.SUN2000),
+     rn.FEATURE_MASK_30350: U16Register(rv.FeatureMask30350, 1, 30350, target_device=TargetDevice.SUN2000),
+     rn.REALTIME_MAX_ACTIVE_CAPABILITY: I32Register(None, 1, 30366),
+diff --git a/tests/huawei_solar/device/test_device_detection.py b/tests/huawei_solar/device/test_device_detection.py
+index 41646b8..345161b 100644
+--- a/tests/huawei_solar/device/test_device_detection.py
++++ b/tests/huawei_solar/device/test_device_detection.py
+@@ -444,6 +444,7 @@ async def test_create_sub_device_instance_sun2000_does_not_deadlock(
+         rn.FEATURE_MASK_3: ReadException(_READ_FAILED_MSG),
+         rn.FEATURE_MASK_30308: ReadException(_READ_FAILED_MSG),
+         rn.FEATURE_MASK_30320: ReadException(_READ_FAILED_MSG),
++        rn.FEATURE_MASK_30341: ReadException(_READ_FAILED_MSG),
+         rn.METER_STATUS: ReadException(_READ_FAILED_MSG),
+         rn.DAYLIGHT_SAVING_TIME: ReadException(_READ_FAILED_MSG),
+         rn.TIME_ZONE: ReadException(_READ_FAILED_MSG),
+diff --git a/tests/huawei_solar/device/test_emma_status.py b/tests/huawei_solar/device/test_emma_status.py
+index 659c8a2..0410224 100644
+--- a/tests/huawei_solar/device/test_emma_status.py
++++ b/tests/huawei_solar/device/test_emma_status.py
+@@ -28,6 +28,9 @@ def _emma_client(*, system_state: Any, alarm_counts: Any) -> Mock:  # noqa: ANN4
+         rn.EMMA_LOCAL_TIME: not_supported,
+         rn.EMMA_SYSTEM_TIME: not_supported,
+         rn.EMMA_BATTERY_PRODUCT_MODEL: not_supported,
++        rn.RATED_ESS_CAPACITY: not_supported,
++        rn.STATE_OF_CAPACITY: not_supported,
++        rn.EMMA_CAPACITY_CONTROL_MODE: not_supported,
+         rn.EMMA_FEATURE_MASK_30164: not_supported,
+         rn.EMMA_SYSTEM_STATE: system_state if isinstance(system_state, Exception) else Result(system_state, None),
+     }
+diff --git a/tests/huawei_solar/device/test_sun2000.py b/tests/huawei_solar/device/test_sun2000.py
+index bf03276..079998a 100644
+--- a/tests/huawei_solar/device/test_sun2000.py
++++ b/tests/huawei_solar/device/test_sun2000.py
+@@ -190,6 +190,7 @@ async def test_supports_ess_low_power_when_bit_set(
+         rn.FEATURE_MASK_30316: Result(rv.FeatureMask30316.GRID_TIED_OFF_GRID_SWITCHING, None),
+         rn.FEATURE_MASK_30320: Result(rv.FeatureMask30320.VOLTAGE_IN_INDEPENDENT_OPERATION, None),
+         rn.FEATURE_MASK_30342: Result(rv.FeatureMask30342.ESS_LOW_POWER, None),
++        rn.FEATURE_MASK_30341: Result(rv.FeatureMask30341(0), None),
+         rn.METER_STATUS: ReadException(_READ_FAILED_MSG),
+         rn.DAYLIGHT_SAVING_TIME: Result(value=False, unit=None),
+         rn.TIME_ZONE: Result(60, "min"),
+@@ -242,6 +243,7 @@ async def test_supports_ess_low_power_when_bit_cleared(
+         rn.FEATURE_MASK_30308: Result(rv.FeatureMask30308(0), None),
+         rn.FEATURE_MASK_30320: Result(rv.FeatureMask30320(0), None),
+         rn.FEATURE_MASK_30342: Result(rv.FeatureMask30342(0), None),
++        rn.FEATURE_MASK_30341: Result(rv.FeatureMask30341(0), None),
+         rn.METER_STATUS: ReadException(_READ_FAILED_MSG),
+         rn.DAYLIGHT_SAVING_TIME: ReadException(_READ_FAILED_MSG),
+         rn.TIME_ZONE: ReadException(_READ_FAILED_MSG),
+@@ -296,6 +298,7 @@ async def test_supports_ess_low_power_when_connected_through_emma(
+         rn.FEATURE_MASK_30308: ReadException(_READ_FAILED_MSG),
+         rn.FEATURE_MASK_30320: ReadException(_READ_FAILED_MSG),
+         rn.FEATURE_MASK_30342: Result(rv.FeatureMask30342.ESS_LOW_POWER, None),
++        rn.FEATURE_MASK_30341: Result(rv.FeatureMask30341(0), None),
+         rn.METER_STATUS: ReadException(_READ_FAILED_MSG),
+         rn.DAYLIGHT_SAVING_TIME: Result(value=False, unit=None),
+         rn.TIME_ZONE: Result(60, "min"),
+@@ -359,6 +362,7 @@ async def test_off_grid_switch_needs_feature_mask_30316(
+         rn.FEATURE_MASK_30316: feature_mask_30316,
+         rn.FEATURE_MASK_30320: Result(rv.FeatureMask30320.VOLTAGE_IN_INDEPENDENT_OPERATION, None),
+         rn.FEATURE_MASK_30342: Result(rv.FeatureMask30342(0), None),
++        rn.FEATURE_MASK_30341: Result(rv.FeatureMask30341(0), None),
+         rn.METER_STATUS: ReadException(_READ_FAILED_MSG),
+         rn.DAYLIGHT_SAVING_TIME: ReadException(_READ_FAILED_MSG),
+         rn.TIME_ZONE: ReadException(_READ_FAILED_MSG),
+@@ -402,6 +406,7 @@ async def test_supports_ess_low_power_when_read_exception(
+         rn.FEATURE_MASK_30308: ReadException(_READ_FAILED_MSG, modbus_exception_code=0x02),
+         rn.FEATURE_MASK_30320: ReadException(_READ_FAILED_MSG, modbus_exception_code=0x02),
+         rn.FEATURE_MASK_30342: ReadException(_READ_FAILED_MSG, modbus_exception_code=0x02),
++        rn.FEATURE_MASK_30341: Result(rv.FeatureMask30341(0), None),
+         rn.METER_STATUS: ReadException(_READ_FAILED_MSG),
+         rn.DAYLIGHT_SAVING_TIME: ReadException(_READ_FAILED_MSG),
+         rn.TIME_ZONE: ReadException(_READ_FAILED_MSG),
+@@ -455,6 +460,7 @@ async def _populate_with_mocked_responses(
+         rn.FEATURE_MASK_30308: Result(rv.FeatureMask30308(0), None),
+         rn.FEATURE_MASK_30320: Result(rv.FeatureMask30320(0), None),
+         rn.FEATURE_MASK_30342: Result(rv.FeatureMask30342(0), None),
++        rn.FEATURE_MASK_30341: Result(rv.FeatureMask30341(0), None),
+         rn.METER_STATUS: ReadException(_READ_FAILED_MSG),
+         rn.DAYLIGHT_SAVING_TIME: ReadException(_READ_FAILED_MSG),
+         rn.TIME_ZONE: ReadException(_READ_FAILED_MSG),
+@@ -563,6 +569,7 @@ async def test_invalid_none_feature_masks_resolve_to_false(
+             rn.FEATURE_MASK_30283: Result(None, None),
+             rn.FEATURE_MASK_30306: Result(None, None),
+             rn.FEATURE_MASK_30342: Result(None, None),
++            rn.FEATURE_MASK_30341: Result(rv.FeatureMask30341(0), None),
+         },
+     )
+     assert sun2000_device.supports_charge_from_grid_power is False
+@@ -623,6 +630,7 @@ async def test_populate_additional_fields_meter_queried_only_once(
+             rn.FEATURE_MASK_2,
+             rn.FEATURE_MASK_30283,
+             rn.FEATURE_MASK_30306,
++            rn.FEATURE_MASK_30341,
+             rn.FEATURE_MASK_30342,
+             rn.DAYLIGHT_SAVING_TIME,
+             rn.TIME_ZONE,
+diff --git a/tests/huawei_solar/test_parameter_lock_flags.py b/tests/huawei_solar/test_parameter_lock_flags.py
+new file mode 100644
+index 0000000..80db1a1
+--- /dev/null
++++ b/tests/huawei_solar/test_parameter_lock_flags.py
+@@ -0,0 +1,146 @@
++"""Tests for the inverter settings an energy manager holds (30298 + 30341 bit 12)."""
++
++from typing import Any
++
++import pytest
++from huawei_solar.device.sun2000 import SUN2000Device
++from huawei_solar.exceptions import ReadException
++from huawei_solar.registers import REGISTERS
++
++from huawei_solar import register_names as rn
++from huawei_solar import register_values as rv
++from huawei_solar.register_definitions import Result
++
++
++def test_parameter_lock_registers() -> None:
++    """Both registers are single read-only U16 registers on the inverter."""
++    for name, address in ((rn.PARAMETER_LOCK_FLAGS, 30298), (rn.FEATURE_MASK_30341, 30341)):
++        register = REGISTERS[name]
++        assert (register.register, register.length, register.writeable) == (address, 1, False)
++
++
++def test_reference_plant_values() -> None:
++    """SUN2000-12K-MAP0 behind an EMMA-A02 (2026-11-15): 30298 = 0x00E7, 30341 = 0x3023."""
++    flags = REGISTERS[rn.PARAMETER_LOCK_FLAGS].decode((0x00E7,)).value
++    mask = REGISTERS[rn.FEATURE_MASK_30341].decode((0x3023,)).value
++
++    assert mask & rv.FeatureMask30341.PARAMETER_LOCK
++    assert flags == (
++        rv.ParameterLockFlags.ACTIVE_POWER_PERCENTAGE_DERATING
++        | rv.ParameterLockFlags.ACTIVE_POWER_DERATING_KW
++        | rv.ParameterLockFlags.ACTIVE_POWER_FIXED_VALUE_DERATING
++        | rv.ParameterLockFlags.CHARGE_FROM_GRID
++        | rv.ParameterLockFlags.GRID_CHARGE_MAXIMUM_POWER
++        | rv.ParameterLockFlags.GRID_CHARGE_CUTOFF_SOC
++    )
++    assert not flags & rv.ParameterLockFlags.END_OF_CHARGE_SOC
++
++
++def test_invalid_value_decodes_to_none() -> None:
++    """0xFFFF is the U16 invalid value."""
++    assert REGISTERS[rn.PARAMETER_LOCK_FLAGS].decode((0xFFFF,)).value is None
++
++
++def _mock_get(
++    monkeypatch: pytest.MonkeyPatch,
++    device: SUN2000Device,
++    responses: dict[rn.RegisterName, Result[Any] | Exception],
++) -> list[rn.RegisterName]:
++    requested: list[rn.RegisterName] = []
++
++    async def mock_get(name: rn.RegisterName) -> Result[Any]:
++        requested.append(name)
++        response = responses[name]
++        if isinstance(response, Exception):
++            raise response
++        return response
++
++    monkeypatch.setattr(device.client, "get", mock_get)
++    return requested
++
++
++async def test_held_parameters_read_when_mask_bit_set(
++    sun2000_device: SUN2000Device, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """With bit 12 of 30341 set, 30298 tells which settings the energy manager holds."""
++    _mock_get(
++        monkeypatch,
++        sun2000_device,
++        {
++            rn.FEATURE_MASK_30341: Result(rv.FeatureMask30341(0x3023), None),
++            rn.PARAMETER_LOCK_FLAGS: Result(rv.ParameterLockFlags(0x00E7), None),
++        },
++    )
++
++    await sun2000_device._populate_parameters_held_by_energy_manager()
++
++    assert sun2000_device.parameters_held_by_energy_manager == rv.ParameterLockFlags(0x00E7)
++
++
++async def test_held_parameters_ignored_when_mask_bit_cleared(
++    sun2000_device: SUN2000Device, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """Without bit 12 of 30341, 30298 is not in force and is not read."""
++    requested = _mock_get(
++        monkeypatch,
++        sun2000_device,
++        {rn.FEATURE_MASK_30341: Result(rv.FeatureMask30341(0x2023), None)},
++    )
++
++    await sun2000_device._populate_parameters_held_by_energy_manager()
++
++    assert sun2000_device.parameters_held_by_energy_manager == rv.ParameterLockFlags(0)
++    assert requested == [rn.FEATURE_MASK_30341]
++
++
++async def test_held_parameters_empty_when_mask_not_supported(
++    sun2000_device: SUN2000Device, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """An inverter that rejects 30341 holds nothing for an energy manager."""
++    requested = _mock_get(
++        monkeypatch,
++        sun2000_device,
++        {rn.FEATURE_MASK_30341: ReadException("Illegal data address", modbus_exception_code=0x02)},
++    )
++
++    await sun2000_device._populate_parameters_held_by_energy_manager()
++
++    assert sun2000_device.parameters_held_by_energy_manager == rv.ParameterLockFlags(0)
++    assert requested == [rn.FEATURE_MASK_30341]
++
++
++async def test_held_parameters_empty_when_flags_invalid(
++    sun2000_device: SUN2000Device, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """With bit 12 set but 30298 reading 0xFFFF (decoded to None), nothing is held."""
++    requested = _mock_get(
++        monkeypatch,
++        sun2000_device,
++        {
++            rn.FEATURE_MASK_30341: Result(rv.FeatureMask30341(0x3023), None),
++            rn.PARAMETER_LOCK_FLAGS: Result(None, None),
++        },
++    )
++
++    await sun2000_device._populate_parameters_held_by_energy_manager()
++
++    assert sun2000_device.parameters_held_by_energy_manager == rv.ParameterLockFlags(0)
++    assert requested == [rn.FEATURE_MASK_30341, rn.PARAMETER_LOCK_FLAGS]
++
++
++async def test_held_parameters_empty_when_flags_unreadable(
++    sun2000_device: SUN2000Device, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """With bit 12 set but 30298 rejected, nothing is held and setup continues."""
++    _mock_get(
++        monkeypatch,
++        sun2000_device,
++        {
++            rn.FEATURE_MASK_30341: Result(rv.FeatureMask30341(0x3023), None),
++            rn.PARAMETER_LOCK_FLAGS: ReadException("Illegal data address", modbus_exception_code=0x02),
++        },
++    )
++
++    await sun2000_device._populate_parameters_held_by_energy_manager()
++
++    assert sun2000_device.parameters_held_by_energy_manager == rv.ParameterLockFlags(0)
+diff --git a/tests/huawei_solar/test_register_values_from_app.py b/tests/huawei_solar/test_register_values_from_app.py
+new file mode 100644
+index 0000000..db9f6f5
+--- /dev/null
++++ b/tests/huawei_solar/test_register_values_from_app.py
+@@ -0,0 +1,28 @@
++"""Enum values that the FusionSolar app knows (app 26.2.6, inverter.db)."""
++
++import pytest
++from huawei_solar.exceptions import DecodeError
++from huawei_solar.registers import REGISTERS
++
++from huawei_solar import register_names as rn
++from huawei_solar import register_values as rv
++
++
++def test_storage_working_mode_third_party_dispatch() -> None:
++    """37006 = 12 is "Third-party dispatch" in the app."""
++    assert (
++        REGISTERS[rn.STORAGE_UNIT_1_WORKING_MODE_B].decode((12,)).value == rv.StorageWorkingModesB.THIRD_PARTY_DISPATCH
++    )
++
++
++def test_active_power_control_mode_remote_output_control() -> None:
++    """47415 = 200 is "Remote output control" in the app."""
++    assert (
++        REGISTERS[rn.ACTIVE_POWER_CONTROL_MODE].decode((200,)).value == rv.ActivePowerControlMode.REMOTE_OUTPUT_CONTROL
++    )
++
++
++def test_storage_working_mode_still_rejects_unknown_values() -> None:
++    """Values the app does not list still fail the read."""
++    with pytest.raises(DecodeError):
++        REGISTERS[rn.STORAGE_UNIT_1_WORKING_MODE_B].decode((13,))
