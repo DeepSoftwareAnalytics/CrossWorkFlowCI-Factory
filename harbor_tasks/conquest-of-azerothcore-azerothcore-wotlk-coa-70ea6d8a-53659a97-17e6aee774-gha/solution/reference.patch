@@ -1,0 +1,1547 @@
+diff --git a/apps/coa-gameplay-test/README.md b/apps/coa-gameplay-test/README.md
+index 9ce2fc00..7a4bb8aa 100644
+--- a/apps/coa-gameplay-test/README.md
++++ b/apps/coa-gameplay-test/README.md
+@@ -733,7 +733,8 @@ optional `min_required_level`/`max_required_level` that keep only carried items
+ and `off_stat` keeps items that carry one of those four but whose strongest is not that stat; optional `quality`
+ keeps items of that exact quality; optional `below_armor_class` (2 leather, 3 mail, 4 plate) keeps only cloth,
+ leather or mail body armor of a lower armor class, cloaks excluded; optional `unwearable: true` keeps only armor
+-and weapons whose skill the player lacks), `pool_variant_count`, `pool_retired_item_count`, `pool_row_count`,
++and weapons whose skill the player lacks; optional `tank_stats: true` keeps only items with positive defense,
++dodge, parry, block rating or block value), `pool_variant_count`, `pool_retired_item_count`, `pool_row_count`,
+ `pool_item_present` (needs `item`; `table` `fire_lord` with `cache` 2400040 reads Cache of the Fire Lord's
+ pool across every raid difficulty), `pool_wieldable_item_count` (needs `cache`; counts the pool rows the
+ player could be paid, by the same usable-item check the Prestigious Cache applies, optionally only those of one
+@@ -1033,7 +1034,8 @@ creature passive. Its swings are read with `melee_attacks_taken` on the victim,
+ `open_item` takes `actor` and `item` and submits the native container-open packet, offering it to the
+ packet hooks first as `WorldSession::Update` does. `close_loot` takes `actor`
+ and closes its current loot window. `collect_loot` takes `actor`, collects slot zero, verifies that its full rolled
+-quantity reached inventory and records the item/count. It supports ordinary container loot, not quest-only slots.
++quantity reached inventory and records the item/count. With `all: true` it collects every unlooted slot in order, verifying each, and
++records how many it collected. It supports ordinary container loot, not quest-only slots.
+ `loot_count` and `loot_entry` report the actor's current uncollected item slots and first entry; `loot_received`
+ reports the inventory increase from its last successful `collect_loot`. Closed windows return zero slots/entry.
+ The `loot_*` item metrics accept an optional `item` that keeps only the slots holding that item or a level-scaled
+diff --git a/apps/coa-gameplay-test/run.py b/apps/coa-gameplay-test/run.py
+index c00d6650..fc23d42c 100644
+--- a/apps/coa-gameplay-test/run.py
++++ b/apps/coa-gameplay-test/run.py
+@@ -313,7 +313,7 @@ METRIC_FIELDS = {'actor', 'metric', 'notice', 'spell', 'power', 'field', 'mask',
+                  'type_mask', 'hit_mask', 'spell_type_mask', 'items',
+                  'phase_mask', 'trigger_spell', 'trials', 'incoming', 'heal', 'quality', 'heroic',
+                  'row', 'offset', 'skip_strings', 'from_end', 'x', 'y', 'min_required_level', 'max_required_level',
+-                 'flat_coefficient_modifier', 'dominant_stat', 'off_stat', 'below_armor_class', 'unwearable', 'spells',
++                 'flat_coefficient_modifier', 'dominant_stat', 'off_stat', 'below_armor_class', 'unwearable', 'tank_stats', 'spells',
+                  'inventory_type', 'min_level', 'max_level', 'min_home_distance', 'spawn', 'entries', 'dead', 'radius',
+                  'chat_type', 'chat_text', 'chat_target', 'chat_channel', 'chat_subject', 'chat_emote', 'chat_name',
+                  'chat_target_name', *CHAT_LOG_FLAGS,
+@@ -425,7 +425,7 @@ ACTIONS = {
+     'gossip_select': ({'actor', 'option'}, {'actor', 'option', 'code', 'code_actor'}),
+     'who': ({'actor'}, {'actor', 'target', 'race_mask', 'class_mask'}),
+     'open_item': ({'actor', 'item'}, {'actor', 'item'}),
+-    'collect_loot': ({'actor'}, {'actor'}),
++    'collect_loot': ({'actor'}, {'actor', 'all'}),
+     'close_loot': ({'actor'}, {'actor'}),
+     'set_money': ({'actor', 'value'}, {'actor', 'value'}),
+     'set_honor': ({'actor', 'value'}, {'actor', 'value'}),
+@@ -1816,6 +1816,8 @@ def validate(scenario, clock=REAL_CLOCK):
+                     number(step['below_armor_class'], f'{where}.below_armor_class', 2, 4, True)
+                 if 'unwearable' in step:
+                     require(isinstance(step['unwearable'], bool), f'{where}.unwearable must be a boolean')
++                if 'tank_stats' in step:
++                    require(isinstance(step['tank_stats'], bool), f'{where}.tank_stats must be a boolean')
+             if metric == 'pool_variant_count':
+                 require('cache' in step, f'{where}: metric needs the cache item it checks against')
+             if metric == 'pool_retired_item_count':
+diff --git a/apps/coa-gameplay-test/scenarios/greench-phase2.json b/apps/coa-gameplay-test/scenarios/greench-phase2.json
+index 001ec2c7..3684dabf 100644
+--- a/apps/coa-gameplay-test/scenarios/greench-phase2.json
++++ b/apps/coa-gameplay-test/scenarios/greench-phase2.json
+@@ -175,7 +175,7 @@
+       "actor": "greench",
+       "label": "DISCRIMINATING: everyone Blizzard engages is counted and scales the boss",
+       "metric": "max_health",
+-      "equals": 36542000,
++      "equals": 35213200,
+       "within_ms": 5000
+     },
+     {
+diff --git a/apps/coa-gameplay-test/scenarios/greench-phase3.json b/apps/coa-gameplay-test/scenarios/greench-phase3.json
+index 8376d136..9cc4851c 100644
+--- a/apps/coa-gameplay-test/scenarios/greench-phase3.json
++++ b/apps/coa-gameplay-test/scenarios/greench-phase3.json
+@@ -98,9 +98,9 @@
+     {
+       "action": "assert",
+       "actor": "greench",
+-      "label": "CONTROL: two attackers scale the Greench to 110%",
++      "label": "CONTROL: two attackers scale the Greench to base + 1993200",
+       "metric": "max_health",
+-      "equals": 36542000,
++      "equals": 35213200,
+       "within_ms": 3000
+     },
+     {
+diff --git a/apps/coa-gameplay-test/scenarios/greench-present-spec.json b/apps/coa-gameplay-test/scenarios/greench-present-spec.json
+new file mode 100644
+index 00000000..03ad40cf
+--- /dev/null
++++ b/apps/coa-gameplay-test/scenarios/greench-present-spec.json
+@@ -0,0 +1,440 @@
++{
++  "schema": 1,
++  "name": "Winter Veil Greench: presents give gear for the opener's role and main stat",
++  "contract": "Design (christmas_models/design.md, Pitho 12-12): Greench's Returned Present (9426001) always gives two different Mythic 0 items the opener's class can use (CanUseItem, weapon/armor skill known, armor with wearable stats), with no best-armor-type limit. A spec is a tank when its ChrSpecs primary stats list Stamina; items with defense, dodge, parry, block rating or block value never go to other specs. The spec's main stat (its first listed attribute, never Stamina) has priority, then a shared stat, then anything usable; among those, a tank gets the items with tank stats first. Black Knight (ChrSpecs 97: Agility, Stamina) is a tank whose main stat is Agility, because Agility gives attack power and parry and attack power gives a Witch Hunter more health, so it gets Agility tank gear; a Venom Venomancer (54: Intellect) gets Intellect gear and never tank gear; a character without a specialization still gets two usable items from every present.",
++  "timeout_ms": 180000,
++  "location": {
++    "map": 0,
++    "x": -8914.0,
++    "y": -133.0,
++    "z": 80.6
++  },
++  "players": [
++    {
++      "id": "blackknight",
++      "race": 1,
++      "class": 15,
++      "level": 60
++    },
++    {
++      "id": "venom",
++      "race": 1,
++      "class": 29,
++      "level": 60
++    },
++    {
++      "id": "nospec",
++      "race": 1,
++      "class": 29,
++      "level": 60
++    }
++  ],
++  "steps": [
++    {
++      "action": "wait",
++      "label": "Let level scaling settle",
++      "ms": 3000
++    },
++    {
++      "action": "specialization",
++      "actor": "blackknight",
++      "id": 97,
++      "label": "blackknight picks Black Knight (ChrSpecs 97 WITCHHUNTER WITCHKNIGHT: Agility, Stamina)"
++    },
++    {
++      "action": "specialization",
++      "actor": "venom",
++      "id": 54,
++      "label": "venom picks Venom (ChrSpecs 54 PROPHET VENOM: Intellect)"
++    },
++    {
++      "action": "wait",
++      "ms": 1000
++    },
++    {
++      "action": "add_item",
++      "actor": "blackknight",
++      "item": 9426001,
++      "count": 3
++    },
++    {
++      "action": "open_item",
++      "actor": "blackknight",
++      "item": 9426001
++    },
++    {
++      "action": "assert",
++      "label": "blackknight's present offers at least two items",
++      "actor": "blackknight",
++      "metric": "loot_count",
++      "min": 2,
++      "within_ms": 3000
++    },
++    {
++      "action": "collect_loot",
++      "actor": "blackknight",
++      "all": true
++    },
++    {
++      "action": "close_loot",
++      "actor": "blackknight"
++    },
++    {
++      "action": "assert",
++      "actor": "blackknight",
++      "metric": "item_count",
++      "item": 9426001,
++      "equals": 2,
++      "within_ms": 3000
++    },
++    {
++      "action": "open_item",
++      "actor": "blackknight",
++      "item": 9426001
++    },
++    {
++      "action": "assert",
++      "label": "blackknight's present offers at least two items",
++      "actor": "blackknight",
++      "metric": "loot_count",
++      "min": 2,
++      "within_ms": 3000
++    },
++    {
++      "action": "collect_loot",
++      "actor": "blackknight",
++      "all": true
++    },
++    {
++      "action": "close_loot",
++      "actor": "blackknight"
++    },
++    {
++      "action": "assert",
++      "actor": "blackknight",
++      "metric": "item_count",
++      "item": 9426001,
++      "equals": 1,
++      "within_ms": 3000
++    },
++    {
++      "action": "open_item",
++      "actor": "blackknight",
++      "item": 9426001
++    },
++    {
++      "action": "assert",
++      "label": "blackknight's present offers at least two items",
++      "actor": "blackknight",
++      "metric": "loot_count",
++      "min": 2,
++      "within_ms": 3000
++    },
++    {
++      "action": "collect_loot",
++      "actor": "blackknight",
++      "all": true
++    },
++    {
++      "action": "close_loot",
++      "actor": "blackknight"
++    },
++    {
++      "action": "assert",
++      "actor": "blackknight",
++      "metric": "item_count",
++      "item": 9426001,
++      "equals": 0,
++      "within_ms": 3000
++    },
++    {
++      "action": "assert",
++      "label": "blackknight carries at least six items from the present",
++      "actor": "blackknight",
++      "metric": "carried_pool_item_count",
++      "cache": 9426001,
++      "table": "loot",
++      "min": 6
++    },
++    {
++      "action": "assert",
++      "label": "DISCRIMINATING: blackknight got nothing its class cannot use",
++      "actor": "blackknight",
++      "metric": "carried_pool_item_count",
++      "cache": 9426001,
++      "table": "loot",
++      "unwearable": true,
++      "equals": 0
++    },
++    {
++      "action": "add_item",
++      "actor": "venom",
++      "item": 9426001,
++      "count": 3
++    },
++    {
++      "action": "open_item",
++      "actor": "venom",
++      "item": 9426001
++    },
++    {
++      "action": "assert",
++      "label": "venom's present offers at least two items",
++      "actor": "venom",
++      "metric": "loot_count",
++      "min": 2,
++      "within_ms": 3000
++    },
++    {
++      "action": "collect_loot",
++      "actor": "venom",
++      "all": true
++    },
++    {
++      "action": "close_loot",
++      "actor": "venom"
++    },
++    {
++      "action": "assert",
++      "actor": "venom",
++      "metric": "item_count",
++      "item": 9426001,
++      "equals": 2,
++      "within_ms": 3000
++    },
++    {
++      "action": "open_item",
++      "actor": "venom",
++      "item": 9426001
++    },
++    {
++      "action": "assert",
++      "label": "venom's present offers at least two items",
++      "actor": "venom",
++      "metric": "loot_count",
++      "min": 2,
++      "within_ms": 3000
++    },
++    {
++      "action": "collect_loot",
++      "actor": "venom",
++      "all": true
++    },
++    {
++      "action": "close_loot",
++      "actor": "venom"
++    },
++    {
++      "action": "assert",
++      "actor": "venom",
++      "metric": "item_count",
++      "item": 9426001,
++      "equals": 1,
++      "within_ms": 3000
++    },
++    {
++      "action": "open_item",
++      "actor": "venom",
++      "item": 9426001
++    },
++    {
++      "action": "assert",
++      "label": "venom's present offers at least two items",
++      "actor": "venom",
++      "metric": "loot_count",
++      "min": 2,
++      "within_ms": 3000
++    },
++    {
++      "action": "collect_loot",
++      "actor": "venom",
++      "all": true
++    },
++    {
++      "action": "close_loot",
++      "actor": "venom"
++    },
++    {
++      "action": "assert",
++      "actor": "venom",
++      "metric": "item_count",
++      "item": 9426001,
++      "equals": 0,
++      "within_ms": 3000
++    },
++    {
++      "action": "assert",
++      "label": "venom carries at least six items from the present",
++      "actor": "venom",
++      "metric": "carried_pool_item_count",
++      "cache": 9426001,
++      "table": "loot",
++      "min": 6
++    },
++    {
++      "action": "assert",
++      "label": "DISCRIMINATING: venom got nothing its class cannot use",
++      "actor": "venom",
++      "metric": "carried_pool_item_count",
++      "cache": 9426001,
++      "table": "loot",
++      "unwearable": true,
++      "equals": 0
++    },
++    {
++      "action": "add_item",
++      "actor": "nospec",
++      "item": 9426001,
++      "count": 3
++    },
++    {
++      "action": "open_item",
++      "actor": "nospec",
++      "item": 9426001
++    },
++    {
++      "action": "assert",
++      "label": "nospec's present offers at least two items",
++      "actor": "nospec",
++      "metric": "loot_count",
++      "min": 2,
++      "within_ms": 3000
++    },
++    {
++      "action": "collect_loot",
++      "actor": "nospec",
++      "all": true
++    },
++    {
++      "action": "close_loot",
++      "actor": "nospec"
++    },
++    {
++      "action": "assert",
++      "actor": "nospec",
++      "metric": "item_count",
++      "item": 9426001,
++      "equals": 2,
++      "within_ms": 3000
++    },
++    {
++      "action": "open_item",
++      "actor": "nospec",
++      "item": 9426001
++    },
++    {
++      "action": "assert",
++      "label": "nospec's present offers at least two items",
++      "actor": "nospec",
++      "metric": "loot_count",
++      "min": 2,
++      "within_ms": 3000
++    },
++    {
++      "action": "collect_loot",
++      "actor": "nospec",
++      "all": true
++    },
++    {
++      "action": "close_loot",
++      "actor": "nospec"
++    },
++    {
++      "action": "assert",
++      "actor": "nospec",
++      "metric": "item_count",
++      "item": 9426001,
++      "equals": 1,
++      "within_ms": 3000
++    },
++    {
++      "action": "open_item",
++      "actor": "nospec",
++      "item": 9426001
++    },
++    {
++      "action": "assert",
++      "label": "nospec's present offers at least two items",
++      "actor": "nospec",
++      "metric": "loot_count",
++      "min": 2,
++      "within_ms": 3000
++    },
++    {
++      "action": "collect_loot",
++      "actor": "nospec",
++      "all": true
++    },
++    {
++      "action": "close_loot",
++      "actor": "nospec"
++    },
++    {
++      "action": "assert",
++      "actor": "nospec",
++      "metric": "item_count",
++      "item": 9426001,
++      "equals": 0,
++      "within_ms": 3000
++    },
++    {
++      "action": "assert",
++      "label": "nospec carries at least six items from the present",
++      "actor": "nospec",
++      "metric": "carried_pool_item_count",
++      "cache": 9426001,
++      "table": "loot",
++      "min": 6
++    },
++    {
++      "action": "assert",
++      "label": "DISCRIMINATING: nospec got nothing its class cannot use",
++      "actor": "nospec",
++      "metric": "carried_pool_item_count",
++      "cache": 9426001,
++      "table": "loot",
++      "unwearable": true,
++      "equals": 0
++    },
++    {
++      "action": "assert",
++      "label": "DISCRIMINATING: no Black Knight item has a strongest attribute other than Agility",
++      "actor": "blackknight",
++      "metric": "carried_pool_item_count",
++      "cache": 9426001,
++      "table": "loot",
++      "off_stat": 3,
++      "equals": 0
++    },
++    {
++      "action": "assert",
++      "label": "DISCRIMINATING: the Black Knight tank gets tank gear",
++      "actor": "blackknight",
++      "metric": "carried_pool_item_count",
++      "cache": 9426001,
++      "table": "loot",
++      "tank_stats": true,
++      "min": 4
++    },
++    {
++      "action": "assert",
++      "label": "DISCRIMINATING: no Venom Venomancer item has a strongest attribute other than Intellect",
++      "actor": "venom",
++      "metric": "carried_pool_item_count",
++      "cache": 9426001,
++      "table": "loot",
++      "off_stat": 5,
++      "equals": 0
++    },
++    {
++      "action": "assert",
++      "label": "DISCRIMINATING: the Venom Venomancer gets no tank gear",
++      "actor": "venom",
++      "metric": "carried_pool_item_count",
++      "cache": 9426001,
++      "table": "loot",
++      "tank_stats": true,
++      "equals": 0
++    }
++  ]
++}
+diff --git a/apps/coa-gameplay-test/scenarios/greench-rewards.json b/apps/coa-gameplay-test/scenarios/greench-rewards.json
+index dc557c72..ae87d1c0 100644
+--- a/apps/coa-gameplay-test/scenarios/greench-rewards.json
++++ b/apps/coa-gameplay-test/scenarios/greench-rewards.json
+@@ -1,7 +1,7 @@
+ {
+   "schema": 1,
+-  "name": "Winter Veil Greench: personal gift on surrender, once per 3-day gift period",
+-  "contract": "Design rewards: when the Greench surrenders, every participant who is level 60, has damaged him and whose first hit was at least 10 s before the surrender gets Greench's Returned Present (9426001), 500 Bazaar Tokens (975001, stored directly, not through the hourly cap) and 100 Marks of Triumph (1414502), once per 3-day gift period (CoA.WinterVeilGreench.GiftPeriodDays, tracked in the characters table coa_greench_gift). Full bags send all three by mail (Review Focus 3). A second fight in the same reset gives nothing (Review Focus 4). Melee is tuned to 0% (.greench tune melee) because the fixtures' raised health does not survive the fight; spell damage is unchanged.",
++  "name": "Winter Veil Greench: personal gift on surrender, once per 2-day gift period",
++  "contract": "Design rewards: when the Greench surrenders, every participant who is level 60, has damaged him and whose first hit was at least 10 s before the surrender gets Greench's Returned Present (9426001), 500 Bazaar Tokens (975001, stored directly, not through the hourly cap) and 100 Marks of Triumph (1414502), once per 2-day gift period (CoA.WinterVeilGreench.GiftPeriodDays, tracked in the characters table coa_greench_gift). Full bags send all three by mail (Review Focus 3). A second fight in the same reset gives nothing (Review Focus 4). Melee is tuned to 0% (.greench tune melee) because the fixtures' raised health does not survive the fight; spell damage is unchanged.",
+   "timeout_ms": 180000,
+   "location": {
+     "map": 1,
+@@ -347,7 +347,7 @@
+     {
+       "action": "assert",
+       "actor": "p1",
+-      "label": "DISCRIMINATING: a second Greench in the same 3-day gift period gives no second gift",
++      "label": "DISCRIMINATING: a second Greench in the same 2-day gift period gives no second gift",
+       "metric": "item_count",
+       "item": 9426001,
+       "equals": 1,
+diff --git a/apps/coa-gameplay-test/scenarios/greench-scaling.json b/apps/coa-gameplay-test/scenarios/greench-scaling.json
+index 739cf461..1dadd95d 100644
+--- a/apps/coa-gameplay-test/scenarios/greench-scaling.json
++++ b/apps/coa-gameplay-test/scenarios/greench-scaling.json
+@@ -1,7 +1,7 @@
+ {
+   "schema": 1,
+   "name": "Winter Veil Greench: health scales with the players fighting him above the minimum, never down",
+-  "contract": "Design: built for a minimum number of players (CoA.WinterVeilGreench.MinPlayers, 10 on the realm, set to 4 here with the GM command because a scenario has at most 8 players); health grows 10% per player above the minimum (HealthPerExtraPlayerPct, base BaseHealth 33220000) and never goes down during the fight. Melee is tuned to 0% (.greench tune melee) because the fixtures' raised health does not survive the fight; spell damage is unchanged.",
++  "contract": "Design: built for a minimum number of players (CoA.WinterVeilGreench.MinPlayers, 10 on the realm, set to 4 here with the GM command because a scenario has at most 8 players); health grows by 1993200 per player above the minimum (HealthPerExtraPlayer, base BaseHealth 33220000) and never goes down during the fight. Melee is tuned to 0% (.greench tune melee) because the fixtures' raised health does not survive the fight; spell damage is unchanged.",
+   "timeout_ms": 90000,
+   "location": {
+     "map": 1,
+@@ -210,10 +210,10 @@
+     {
+       "action": "assert",
+       "actor": "p1",
+-      "label": "DISCRIMINATING: two players above the minimum raise his health by 2 x 10%",
++      "label": "DISCRIMINATING: two players above the minimum raise his health by 2 x 1993200",
+       "metric": "nearby_creature_max_health",
+       "entry": 9426000,
+-      "equals": 39864000,
++      "equals": 37206400,
+       "within_ms": 5000
+     },
+     {
+@@ -234,7 +234,7 @@
+       "label": "DISCRIMINATING: two deaths do not scale him back down",
+       "metric": "nearby_creature_max_health",
+       "entry": 9426000,
+-      "equals": 39864000
++      "equals": 37206400
+     },
+     {
+       "action": "attack",
+@@ -244,10 +244,10 @@
+     {
+       "action": "assert",
+       "actor": "p1",
+-      "label": "DISCRIMINATING: a late joiner above the peak raises it again (7 seen -> 3 x 10%)",
++      "label": "DISCRIMINATING: a late joiner above the peak raises it again (7 seen -> 3 x 1993200)",
+       "metric": "nearby_creature_max_health",
+       "entry": 9426000,
+-      "equals": 43186000,
++      "equals": 39199600,
+       "within_ms": 5000
+     }
+   ]
+diff --git a/apps/coa-gameplay-test/test_batch.py b/apps/coa-gameplay-test/test_batch.py
+index cfe6a7c8..2a1000e6 100644
+--- a/apps/coa-gameplay-test/test_batch.py
++++ b/apps/coa-gameplay-test/test_batch.py
+@@ -342,6 +342,8 @@ DEFAULT_DATABASES = {'LoginDatabase.WorkerThreads': '1', 'CharacterDatabase.Work
+                      'WorldDatabase.TransactionIsolation': ''}
+ SHIPPED_EXCLUSIVE = {'personal-bank-gold-refund-mail', 'personal-bank-gold-refund-trial-account',
+                      'bloodforged-high-risk-drop', 'mythic-plus-release-stage-0-and-caps',
++                     'greench-scaling', 'greench-phase1', 'greench-phase2', 'greench-phase3',
++                     'greench-phase2-wipe', 'greench-rewards', 'greench-schedule', 'greench-pet-mount',
+                      'mythic-plus-release-stage-keystone-stays-at-cap',
+                      'mythic-plus-pack-tactics-ends-with-run',
+                      'deadmines-sneed-gives-the-credit-12662',
+diff --git a/data/sql/updates/pending_db_world/rev_20261209_00_winter_veil_greench.sql b/data/sql/updates/pending_db_world/rev_20261209_00_winter_veil_greench.sql
+index 272907f1..16e631b3 100644
+--- a/data/sql/updates/pending_db_world/rev_20261209_00_winter_veil_greench.sql
++++ b/data/sql/updates/pending_db_world/rev_20261209_00_winter_veil_greench.sql
+@@ -1,4 +1,3 @@
+-DELETE FROM `creature_template` WHERE `entry` BETWEEN 9426000 AND 9426099;
+ INSERT INTO `creature_template` (`entry`, `name`, `subname`, `gossip_menu_id`, `minlevel`, `maxlevel`, `exp`, `faction`, `npcflag`,
+   `speed_walk`, `speed_run`, `speed_flight`, `rank`, `DamageModifier`, `BaseAttackTime`, `unit_class`, `unit_flags`, `type`,
+   `HealthModifier`, `RegenHealth`, `type_flags`, `flags_extra`, `ScriptName`, `CreatureImmunitiesId`) VALUES
+@@ -17,7 +16,7 @@ INSERT INTO `creature_template` (`entry`, `name`, `subname`, `gossip_menu_id`, `
+ (9426012, 'Greench Gremlin', '', 0, 61, 61, 0, 14, 0, 1.2, 1.6, 1, 0, 1, 1500, 1, 0, 3, 1, 1, 0, 0, 'npc_greench_wave_mob', 0),
+ (9426013, 'Abominable Brute', '', 0, 62, 62, 0, 14, 0, 1, 1.14286, 1, 1, 1, 2000, 1, 0, 1, 1, 1, 0, 0, 'npc_greench_wave_mob', 0),
+ (9426014, 'Grumpy Snowman', '', 0, 61, 61, 0, 14, 0, 1, 1.14286, 1, 0, 1, 2000, 8, 0, 4, 1, 1, 0, 0, 'npc_greench_wave_mob', 0),
+-(9426015, 'Stolen Sleigh', '', 0, 63, 63, 0, 35, 0, 1, 1.14286, 2.5, 0, 1, 2000, 1, 33554434, 10, 1, 1, 0, 2, 'npc_greench_sleigh_body', 0);
++(9426015, 'Stolen Sleigh', '', 0, 63, 63, 0, 35, 0, 1, 1.14286, 2.5, 0, 1, 2000, 1, 33554434, 10, 1, 1, 0, 2, 'npc_greench_sleigh_body', 0) ON DUPLICATE KEY UPDATE `name` = VALUES(`name`), `subname` = VALUES(`subname`), `gossip_menu_id` = VALUES(`gossip_menu_id`), `minlevel` = VALUES(`minlevel`), `maxlevel` = VALUES(`maxlevel`), `exp` = VALUES(`exp`), `faction` = VALUES(`faction`), `npcflag` = VALUES(`npcflag`), `speed_walk` = VALUES(`speed_walk`), `speed_run` = VALUES(`speed_run`), `speed_flight` = VALUES(`speed_flight`), `rank` = VALUES(`rank`), `DamageModifier` = VALUES(`DamageModifier`), `BaseAttackTime` = VALUES(`BaseAttackTime`), `unit_class` = VALUES(`unit_class`), `unit_flags` = VALUES(`unit_flags`), `type` = VALUES(`type`), `HealthModifier` = VALUES(`HealthModifier`), `RegenHealth` = VALUES(`RegenHealth`), `type_flags` = VALUES(`type_flags`), `flags_extra` = VALUES(`flags_extra`), `ScriptName` = VALUES(`ScriptName`), `CreatureImmunitiesId` = VALUES(`CreatureImmunitiesId`);
+ 
+ DELETE FROM `npc_text` WHERE `ID` = 9426000;
+ INSERT INTO `npc_text` (`ID`, `text0_0`, `Probability0`) VALUES
+@@ -87,23 +86,21 @@ INSERT INTO `creature_text` (`CreatureID`, `GroupID`, `ID`, `Text`, `Type`, `Lan
+ (9426001, 1, 0, 'Thank you, friends. Winter Veil is saved! Take these gifts, you have more than earned them.', 14, 0, 100, 0, 0, 0, 0, 2, 'Winter Veil Greench'),
+ (9426001, 2, 0, 'There he is! Knock him out of the sky, heroes, and free my reindeer!', 14, 0, 100, 0, 0, 0, 0, 2, 'Winter Veil Greench');
+ 
+-DELETE FROM `gameobject_template` WHERE `entry` BETWEEN 9426000 AND 9426099;
+ INSERT INTO `gameobject_template` (`entry`, `type`, `displayId`, `name`, `IconName`, `castBarCaption`, `unk1`, `size`, `AIName`, `ScriptName`, `VerifiedBuild`) VALUES
+ (9426000, 5, 5253, 'Winter Veil Tree', '', '', '', 1, '', 'go_greench_tree', 0),
+ (9426001, 10, 178207, 'Candy Cane Lasso', '', '', '', 1.5, '', 'go_greench_candy_cane_pile', 0),
+-(9426002, 10, 5254, 'Suspicious Present', '', '', '', 1.5, '', 'go_greench_suspicious_present', 0);
++(9426002, 10, 5254, 'Suspicious Present', '', '', '', 1.5, '', 'go_greench_suspicious_present', 0) ON DUPLICATE KEY UPDATE `type` = VALUES(`type`), `displayId` = VALUES(`displayId`), `name` = VALUES(`name`), `IconName` = VALUES(`IconName`), `castBarCaption` = VALUES(`castBarCaption`), `unk1` = VALUES(`unk1`), `size` = VALUES(`size`), `AIName` = VALUES(`AIName`), `ScriptName` = VALUES(`ScriptName`), `VerifiedBuild` = VALUES(`VerifiedBuild`);
+ 
+-DELETE FROM `item_template` WHERE `entry` BETWEEN 9426000 AND 9426099;
+ INSERT INTO `item_template` (`entry`, `class`, `subclass`, `SoundOverrideSubclass`, `name`, `displayid`, `Quality`, `Flags`, `BuyCount`,
+   `InventoryType`, `ItemLevel`, `RequiredLevel`, `maxcount`, `stackable`, `spellid_1`, `spelltrigger_1`, `spellcharges_1`,
+   `spellcooldown_1`, `bonding`, `description`, `Material`, `ScriptName`) VALUES
+ (9426000, 0, 8, -1, 'Candy Cane Lasso', 140904, 1, 64, 1, 0, 60, 60, 1, 1, 9426006, 0, -1, 1500, 1, 'Use on a harnessed reindeer while the sleigh swoops low.', 4, ''),
+-(9426001, 15, 0, -1, 'Greench''s Returned Present', 23742, 4, 4, 1, 0, 60, 60, 0, 1, 0, 0, 0, -1, 1, 'Stolen by the Greench, returned with interest.', 4, '');
++(9426001, 15, 0, -1, 'Greench''s Returned Present', 23742, 4, 4, 1, 0, 60, 60, 0, 1, 0, 0, 0, -1, 1, 'Stolen by the Greench, returned with interest.', 4, '') ON DUPLICATE KEY UPDATE `class` = VALUES(`class`), `subclass` = VALUES(`subclass`), `SoundOverrideSubclass` = VALUES(`SoundOverrideSubclass`), `name` = VALUES(`name`), `displayid` = VALUES(`displayid`), `Quality` = VALUES(`Quality`), `Flags` = VALUES(`Flags`), `BuyCount` = VALUES(`BuyCount`), `InventoryType` = VALUES(`InventoryType`), `ItemLevel` = VALUES(`ItemLevel`), `RequiredLevel` = VALUES(`RequiredLevel`), `maxcount` = VALUES(`maxcount`), `stackable` = VALUES(`stackable`), `spellid_1` = VALUES(`spellid_1`), `spelltrigger_1` = VALUES(`spelltrigger_1`), `spellcharges_1` = VALUES(`spellcharges_1`), `spellcooldown_1` = VALUES(`spellcooldown_1`), `bonding` = VALUES(`bonding`), `description` = VALUES(`description`), `Material` = VALUES(`Material`), `ScriptName` = VALUES(`ScriptName`);
+ 
+ INSERT INTO `item_template` (`entry`, `class`, `subclass`, `SoundOverrideSubclass`, `name`, `displayid`, `Quality`, `Flags`, `BuyCount`,
+   `InventoryType`, `ItemLevel`, `RequiredLevel`, `maxcount`, `stackable`, `spellid_1`, `spelltrigger_1`, `spellid_2`, `spelltrigger_2`,
+   `bonding`, `description`, `Material`, `ScriptName`) VALUES
+-(9426002, 15, 2, -1, 'Little Greench', 27333, 3, 0, 1, 0, 20, 0, 0, 1, 55884, 0, 9426014, 6, 1, 'Grumpy, small and green.', -1, '');
++(9426002, 15, 2, -1, 'Little Greench', 27333, 3, 0, 1, 0, 20, 0, 0, 1, 55884, 0, 9426014, 6, 1, 'Grumpy, small and green.', -1, '') ON DUPLICATE KEY UPDATE `class` = VALUES(`class`), `subclass` = VALUES(`subclass`), `SoundOverrideSubclass` = VALUES(`SoundOverrideSubclass`), `name` = VALUES(`name`), `displayid` = VALUES(`displayid`), `Quality` = VALUES(`Quality`), `Flags` = VALUES(`Flags`), `BuyCount` = VALUES(`BuyCount`), `InventoryType` = VALUES(`InventoryType`), `ItemLevel` = VALUES(`ItemLevel`), `RequiredLevel` = VALUES(`RequiredLevel`), `maxcount` = VALUES(`maxcount`), `stackable` = VALUES(`stackable`), `spellid_1` = VALUES(`spellid_1`), `spelltrigger_1` = VALUES(`spelltrigger_1`), `spellid_2` = VALUES(`spellid_2`), `spelltrigger_2` = VALUES(`spelltrigger_2`), `bonding` = VALUES(`bonding`), `description` = VALUES(`description`), `Material` = VALUES(`Material`), `ScriptName` = VALUES(`ScriptName`);
+ 
+ DELETE FROM `item_dbc` WHERE `ID` BETWEEN 9426000 AND 9426099;
+ INSERT INTO `item_dbc` (`ID`, `ClassID`, `SubclassID`, `Sound_Override_Subclassid`, `Material`, `DisplayInfoID`,
+@@ -120,13 +117,9 @@ INSERT INTO `item_loot_template` (`Entry`, `Item`, `Reference`, `Chance`, `Quest
+ 
+ DELETE FROM `reference_loot_template` WHERE `Entry` = 9426000;
+ INSERT INTO `reference_loot_template` (`Entry`, `Item`, `Reference`, `Chance`, `QuestRequired`, `LootMode`, `GroupId`, `MinCount`, `MaxCount`, `Comment`)
+-SELECT DISTINCT 9426000, v.`mythic_item`, 0, 0, 0, 1, 1, 1, 1, 'Greench Mythic 0 pool'
+-FROM `coa_dungeon_loot_variant` v JOIN `item_template` it ON it.`entry` = v.`mythic_item`
+-WHERE v.`mythic_item` <> 0 AND it.`Quality` >= 4;
+-
+-DELETE FROM `quest_template` WHERE `ID` BETWEEN 9426000 AND 9426099;
+-
+-DELETE FROM `quest_template_addon` WHERE `ID` BETWEEN 9426000 AND 9426099;
++SELECT DISTINCT 9426000, `coa_dungeon_loot_variant`.`mythic_item`, 0, 0, 0, 1, 1, 1, 1, 'Greench Mythic 0 pool'
++FROM `coa_dungeon_loot_variant` JOIN `item_template` ON `item_template`.`entry` = `coa_dungeon_loot_variant`.`mythic_item`
++WHERE `coa_dungeon_loot_variant`.`mythic_item` <> 0 AND `item_template`.`Quality` >= 4;
+ 
+ DELETE FROM `spell_dbc` WHERE `ID` BETWEEN 9426000 AND 9426099;
+ INSERT INTO `spell_dbc` VALUES
+@@ -143,9 +136,7 @@ INSERT INTO `spell_dbc` VALUES
+ (9426011, 0, 0, 0, 0, 0, 536870916, 262144, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 27, 0, 0, 0, 0, 0, 6, 25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 2, 6, 0, 1, 1, 0, 0, 0, 0, 0, -51, 0, 0, 0, 0, 53, 53, 0, 16, 16, 0, 14, 14, 0, 0, 33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6042, 0, 1665, 0, 0, 'Snowball Barrage', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', 16712190, '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', 16712190, 'Hurls a giant snowball that deals Frost damage and slows enemies within 8 yards.', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', 16712190, 'Movement speed reduced by $s2%.', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', 16712190, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 1, 1, 1, 0, 0),
+ (9426012, 0, 0, 0, 0, 0, 536870916, 262144, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 2, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 53, 0, 0, 16, 0, 0, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9490, 0, 285, 0, 0, 'Blizzard', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', 16712190, '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', 16712190, 'Snow pelts everyone below the sleigh.', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', 16712190, '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', 16712190, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 1, 1, 1, 0, 0),
+ (9426013, 0, 0, 0, 0, 0, 536870916, 262144, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 2, 98, 0, 1, 1, 0, 0, 0, 0, 0, 99, 0, 0, 0, 0, 22, 22, 0, 15, 15, 0, 27, 27, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 200, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5719, 0, 50, 0, 0, 'Tantrum', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', 16712190, '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', 16712190, 'Stomps in a rage, dealing Frost damage to enemies within 50 yards and knocking them back.', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', 16712190, '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', 16712190, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 1, 1, 1, 0, 0),
+-(9426014, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 21, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 28, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9426010, 0, 0, 41, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 353, 0, 1582, 0, 0, 'Little Greench', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', 16712190, '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', 16712190, 'Summons a Little Greench. He is not happy about it.', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', 16712190, '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', 16712190, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 0, 0);
+-
+-INSERT INTO `spell_dbc` VALUES
++(9426014, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 21, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 28, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9426010, 0, 0, 41, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 353, 0, 1582, 0, 0, 'Little Greench', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', 16712190, '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', 16712190, 'Summons a Little Greench. He is not happy about it.', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', 16712190, '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', 16712190, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 0, 0),
+ (9426016, 0, 0, 0, 0, 0, 536870916, 262144, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 27, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 27, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 53, 0, 0, 0, 0, 0, 14, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9490, 0, 285, 0, 0, 'Blizzard', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', 16712190, '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', 16712190, 'Snow pelts everyone below the sleigh.', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', 16712190, '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', 16712190, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 1, 1, 1, 0, 0);
+ 
+ DELETE FROM `coa_client_spell_description` WHERE `ID` BETWEEN 9426000 AND 9426099;
+diff --git a/src/server/coa/AscensionAdventurerCache.cpp b/src/server/coa/AscensionAdventurerCache.cpp
+index 27ecde56..cef46e3d 100644
+--- a/src/server/coa/AscensionAdventurerCache.cpp
++++ b/src/server/coa/AscensionAdventurerCache.cpp
+@@ -76,12 +76,6 @@ enum RewardKind : uint8
+ 
+ using RewardPools = std::array<std::vector<LootStoreItem*>, RewardKindCount>;
+ 
+-bool HasWearableStats(ItemTemplate const* item)
+-{
+-    return item->StatsCount > 0 || item->ScalingStatDistribution != 0 ||
+-        item->RandomProperty != 0 || item->RandomSuffix != 0;
+-}
+-
+ bool IsGear(ItemTemplate const* item)
+ {
+     return item->Class == ITEM_CLASS_WEAPON || item->Class == ITEM_CLASS_ARMOR;
+@@ -199,7 +193,7 @@ RewardPools SortRewards(Player const* player, std::list<LootStoreItem*> const& e
+         uint32 ceiling = player->GetLevel() + (kind == Material ? 5 : 0);
+         if (level > ceiling || (kind != Material && player->CanUseItem(item) != EQUIP_ERR_OK) ||
+             (kind == Armor && item->GetSkill() && !player->GetSkillValue(item->GetSkill())) ||
+-            (kind == Armor && !HasWearableStats(item)))
++            (kind == Armor && !AscensionSpecLoot::HasWearableStats(item)))
+             continue;
+         rewards[kind].push_back(entry);
+         bestLevel[kind] = std::max(bestLevel[kind], level);
+@@ -255,7 +249,7 @@ void AddGear(Player const* player, std::list<LootStoreItem*> const& entries, uin
+         ItemTemplate const* item = sObjectMgr->GetItemTemplate(entry->itemid);
+         if (!item || entry->reference || !IsGear(item) || player->CanUseItem(item) != EQUIP_ERR_OK ||
+             (item->GetSkill() && !player->GetSkillValue(item->GetSkill())) ||
+-            (item->Class == ITEM_CLASS_ARMOR && !HasWearableStats(item)))
++            (item->Class == ITEM_CLASS_ARMOR && !AscensionSpecLoot::HasWearableStats(item)))
+             continue;
+         candidates.push_back(entry);
+         gear.push_back({ item->Quality, item->RequiredLevel, BodyArmorClass(item) });
+diff --git a/src/server/coa/AscensionSpecLoot.cpp b/src/server/coa/AscensionSpecLoot.cpp
+index 7f225b3a..c76dbe43 100644
+--- a/src/server/coa/AscensionSpecLoot.cpp
++++ b/src/server/coa/AscensionSpecLoot.cpp
+@@ -108,6 +108,12 @@ StatList TemplateStats(ItemTemplate const* item)
+     return list;
+ }
+ 
++bool HasWearableStats(ItemTemplate const* item)
++{
++    return item->StatsCount > 0 || item->ScalingStatDistribution != 0 ||
++        item->RandomProperty != 0 || item->RandomSuffix != 0;
++}
++
+ Fit ItemFit(PrimaryStats const& stats, ItemTemplate const* item)
+ {
+     return item ? StatsFit(stats, TemplateStats(item)) : Fit::None;
+diff --git a/src/server/coa/AscensionSpecLoot.h b/src/server/coa/AscensionSpecLoot.h
+index e2ac4c08..91151906 100644
+--- a/src/server/coa/AscensionSpecLoot.h
++++ b/src/server/coa/AscensionSpecLoot.h
+@@ -26,6 +26,7 @@ enum class Fit : uint8
+ PrimaryStats ActivePrimaryStats(Player const* player);
+ 
+ StatList TemplateStats(ItemTemplate const* item);
++bool HasWearableStats(ItemTemplate const* item);
+ 
+ Fit ItemFit(PrimaryStats const& stats, ItemTemplate const* item);
+ 
+diff --git a/src/server/coa/CoAGameplayTest.cpp b/src/server/coa/CoAGameplayTest.cpp
+index 05492d51..3ce7762e 100644
+--- a/src/server/coa/CoAGameplayTest.cpp
++++ b/src/server/coa/CoAGameplayTest.cpp
+@@ -19,6 +19,7 @@
+ #include "AscensionPersonalBank.h"
+ #include "AscensionPingConfig.h"
+ #include "AscensionQuestLog.h"
++#include "AscensionSpecLoot.h"
+ #include "AscensionSpecialization.h"
+ #include "AscensionVanityOwnership.h"
+ #include "AscensionVoidPortal.h"
+@@ -39,6 +40,7 @@
+ #include "CoADungeonSpellDamage.h"
+ #include "CoADungeonTuning.h"
+ #include "CoAEconomyLog.h"
++#include "CoAGreenchRules.h"
+ #include "CoAPtrCharacterCopy.h"
+ #include "Config.h"
+ #include "Creature.h"
+@@ -7859,6 +7861,7 @@ private:
+             auto quality = step.get_optional<uint32>("quality");
+             auto belowArmorClass = step.get_optional<uint32>("below_armor_class");
+             bool const unwearable = step.get<bool>("unwearable", false);
++            bool const tankStats = step.get<bool>("tank_stats", false);
+             auto strongestAttributes = [](ItemTemplate const* proto)
+             {
+                 std::array<int32, ITEM_MOD_SPIRIT + 1> attributes{};
+@@ -7877,10 +7880,12 @@ private:
+             };
+             uint32 count = 0;
+             auto countItem = [player, pool, &count, &excluded, minRequiredLevel, maxRequiredLevel, &dominantStat,
+-                &offStat, &quality, &belowArmorClass, unwearable, &strongestAttributes](Item* item)
++                &offStat, &quality, &belowArmorClass, unwearable, tankStats, &strongestAttributes](Item* item)
+             {
+                 if (excluded && item->GetEntry() == *excluded)
+                     return;
++                if (tankStats && !CoAGreench::HasTankStats(AscensionSpecLoot::TemplateStats(item->GetTemplate())))
++                    return;
+                 if (unwearable && (!item->GetSkill() || player->GetSkillValue(item->GetSkill())))
+                     return;
+                 uint32 const requiredLevel = item->GetTemplate()->RequiredLevel;
+@@ -9865,19 +9870,45 @@ private:
+         {
+             Item* container = player->GetItemByGuid(player->GetLootGUID());
+             Require(container && !container->loot.items.empty(), "No open item loot");
+-            LootItem const& loot = container->loot.items.front();
+-            Require(!loot.is_looted && loot.count, "First loot slot is unavailable");
+-            uint32 entry = loot.itemid;
+-            uint32 expected = loot.count;
+-            uint32 before = player->GetItemCount(entry);
+-            WorldPacket request(CMSG_AUTOSTORE_LOOT_ITEM, 1);
+-            request << uint8(0);
+-            player->GetSession()->HandleAutostoreLootItemOpcode(request);
+-            uint32 after = player->GetItemCount(entry);
+-            Require(after == before + expected, "Loot did not reach the player's inventory");
+-            _actors.at(id).lootReceived = after - before;
+-            record.put("item", entry);
+-            record.put("received", after - before);
++            if (step.get<bool>("all", false))
++            {
++                uint32 collected = 0;
++                for (uint8 slot = 0; slot < container->loot.items.size(); ++slot)
++                {
++                    LootItem const& loot = container->loot.items[slot];
++                    if (loot.is_looted || !loot.count)
++                        continue;
++                    uint32 const entry = loot.itemid;
++                    uint32 const expected = loot.count;
++                    uint32 const before = player->GetItemCount(entry);
++                    WorldPacket request(CMSG_AUTOSTORE_LOOT_ITEM, 1);
++                    request << slot;
++                    player->GetSession()->HandleAutostoreLootItemOpcode(request);
++                    Require(player->GetItemCount(entry) == before + expected, "Loot did not reach the player's inventory");
++                    ++collected;
++                    container = player->GetItemByGuid(player->GetLootGUID());
++                    if (!container)
++                        break;
++                }
++                Require(collected > 0, "No loot slot was available");
++                record.put("collected", collected);
++            }
++            else
++            {
++                LootItem const& loot = container->loot.items.front();
++                Require(!loot.is_looted && loot.count, "First loot slot is unavailable");
++                uint32 entry = loot.itemid;
++                uint32 expected = loot.count;
++                uint32 before = player->GetItemCount(entry);
++                WorldPacket request(CMSG_AUTOSTORE_LOOT_ITEM, 1);
++                request << uint8(0);
++                player->GetSession()->HandleAutostoreLootItemOpcode(request);
++                uint32 after = player->GetItemCount(entry);
++                Require(after == before + expected, "Loot did not reach the player's inventory");
++                _actors.at(id).lootReceived = after - before;
++                record.put("item", entry);
++                record.put("received", after - before);
++            }
+         }
+         else if (action == "area_trigger")
+         {
+diff --git a/src/server/coa/CoAGreenchRules.h b/src/server/coa/CoAGreenchRules.h
+index 550f9a42..f0b4a7bd 100644
+--- a/src/server/coa/CoAGreenchRules.h
++++ b/src/server/coa/CoAGreenchRules.h
+@@ -2,24 +2,22 @@
+ #define COA_GREENCH_RULES_H
+ 
+ #include <algorithm>
++#include <array>
+ #include <cstdint>
+ #include <ctime>
++#include <utility>
++#include <vector>
+ 
+ namespace CoAGreench
+ {
+ constexpr std::uint32_t MinParticipants = 10;
+ 
+-inline double HealthMultiplier(std::uint32_t participants, double perExtraPct, std::uint32_t minParticipants = MinParticipants)
+-{
+-    if (participants <= minParticipants)
+-        return 1.0;
+-    return 1.0 + double(participants - minParticipants) * perExtraPct / 100.0;
+-}
+-
+-inline std::uint32_t ScaledHealth(std::uint32_t baseHealth, std::uint32_t participants, double perExtraPct,
++inline std::uint32_t ScaledHealth(std::uint32_t baseHealth, std::uint32_t participants, std::uint32_t perExtraPlayer,
+     std::uint32_t minParticipants = MinParticipants)
+ {
+-    return std::uint32_t(double(baseHealth) * HealthMultiplier(participants, perExtraPct, minParticipants) + 0.5);
++    std::uint64_t const extra = participants > minParticipants ? participants - minParticipants : 0;
++    std::uint64_t const health = std::uint64_t(baseHealth) + extra * perExtraPlayer;
++    return std::uint32_t(std::min<std::uint64_t>(health, UINT32_MAX));
+ }
+ 
+ inline std::uint32_t MechanicCount(std::uint32_t base, std::uint32_t participants, std::uint32_t playersPerExtra,
+@@ -67,8 +65,11 @@ inline std::uint32_t PctOfMaxHealth(std::uint32_t maxHealth, float pct)
+     return std::max<std::uint32_t>(1, std::uint32_t(amount));
+ }
+ 
+-// Which gift period a calendar day falls in: whole blocks of periodDays counted from the anchor day (day 0).
+-// Days before the anchor belong to negative periods.
++inline bool ReachedPct(std::uint32_t health, std::uint32_t maxHealth, float pct)
++{
++    return health <= PctOfMaxHealth(maxHealth, pct);
++}
++
+ inline std::int64_t GiftPeriod(std::int64_t daysSinceAnchor, std::uint32_t periodDays)
+ {
+     std::int64_t const length = periodDays ? std::int64_t(periodDays) : 1;
+@@ -89,6 +90,53 @@ inline float FalloffPct(float dist, float nearPct, float farPct, float nearYd, f
+         return farPct;
+     return nearPct + (farPct - nearPct) * (dist - nearYd) / (farYd - nearYd);
+ }
++
++constexpr std::uint32_t StatStamina = 7;
++
++inline bool IsTankSpec(std::array<std::uint8_t, 3> const& primaryStats)
++{
++    return std::find(primaryStats.begin(), primaryStats.end(), StatStamina) != primaryStats.end();
++}
++
++inline bool HasTankStats(std::vector<std::pair<std::uint32_t, std::int32_t>> const& stats)
++{
++    return std::any_of(stats.begin(), stats.end(), [](auto const& stat)
++    {
++        switch (stat.first)
++        {
++            case 12:
++            case 13:
++            case 14:
++            case 15:
++            case 48:
++                return stat.second > 0;
++            default:
++                return false;
++        }
++    });
++}
++
++template <typename Candidate, typename TankOf>
++std::vector<Candidate> FilterForRole(bool tankSpec, std::vector<Candidate> const& candidates, TankOf hasTankStats)
++{
++    std::vector<Candidate> tank;
++    std::vector<Candidate> other;
++    for (Candidate const& candidate : candidates)
++        (hasTankStats(candidate) ? tank : other).push_back(candidate);
++    if (!tankSpec)
++        return other;
++    return tank.empty() ? other : tank;
++}
++
++template <typename Candidate, typename Same>
++std::vector<Candidate> WithoutTaken(std::vector<Candidate> const& candidates, Same taken)
++{
++    std::vector<Candidate> left;
++    for (Candidate const& candidate : candidates)
++        if (!taken(candidate))
++            left.push_back(candidate);
++    return left;
++}
+ }
+ 
+ #endif
+diff --git a/src/server/coa/CoAWinterVeilGreench.h b/src/server/coa/CoAWinterVeilGreench.h
+index 27e62ade..52fb582a 100644
+--- a/src/server/coa/CoAWinterVeilGreench.h
++++ b/src/server/coa/CoAWinterVeilGreench.h
+@@ -5,6 +5,7 @@
+ #include "Config.h"
+ #include "Define.h"
+ #include "ObjectGuid.h"
++#include <list>
+ #include <sstream>
+ #include <string>
+ #include <unordered_map>
+@@ -15,6 +16,8 @@ class GameObject;
+ class GameObjectAI;
+ class Map;
+ class Player;
++struct Loot;
++struct LootStoreItem;
+ 
+ namespace Greench
+ {
+@@ -121,14 +124,14 @@ struct Settings
+ {
+     bool enabled = false;
+     uint32 baseHealth = 33220000;
+-    float healthPerExtraPlayerPct = 10.0f;
++    uint32 healthPerExtraPlayer = 1993200;
+     uint32 minPlayers = CoAGreench::MinParticipants;
+     uint32 warningMinutes = 20;
+     uint32 intervalHours = 3;
+     uint32 despawnMinutes = 60;
+     float clearRadius = 50.0f;
+     uint32 clearRespawnSeconds = 300;
+-    uint32 giftPeriodDays = 3;
++    uint32 giftPeriodDays = 2;
+     int32 giftAnchorYear = 2026;
+     int32 giftAnchorMonth = 12;
+     int32 giftAnchorDay = 15;
+@@ -172,7 +175,7 @@ inline Settings LoadSettings()
+     Settings s;
+     s.enabled = sConfigMgr->GetOption<bool>("CoA.WinterVeilGreench.Enable", false);
+     s.baseHealth = std::max<uint32>(1, sConfigMgr->GetOption<uint32>("CoA.WinterVeilGreench.BaseHealth", 33220000));
+-    s.healthPerExtraPlayerPct = sConfigMgr->GetOption<float>("CoA.WinterVeilGreench.HealthPerExtraPlayerPct", 10.0f);
++    s.healthPerExtraPlayer = sConfigMgr->GetOption<uint32>("CoA.WinterVeilGreench.HealthPerExtraPlayer", 1993200);
+     s.minPlayers = std::max<uint32>(1, sConfigMgr->GetOption<uint32>("CoA.WinterVeilGreench.MinPlayers", CoAGreench::MinParticipants));
+     if (MinPlayersOverride())
+         s.minPlayers = MinPlayersOverride();
+@@ -183,7 +186,7 @@ inline Settings LoadSettings()
+     s.clearRespawnSeconds = sConfigMgr->GetOption<uint32>("CoA.WinterVeilGreench.ClearRespawnMinutes", 5) * 60;
+     if (ClearRespawnSecondsOverride())
+         s.clearRespawnSeconds = ClearRespawnSecondsOverride();
+-    s.giftPeriodDays = std::max<uint32>(1, sConfigMgr->GetOption<uint32>("CoA.WinterVeilGreench.GiftPeriodDays", 3));
++    s.giftPeriodDays = std::max<uint32>(1, sConfigMgr->GetOption<uint32>("CoA.WinterVeilGreench.GiftPeriodDays", 2));
+     std::istringstream anchor(sConfigMgr->GetOption<std::string>("CoA.WinterVeilGreench.GiftPeriodStart", "2026 12 15"));
+     Settings dated = s;
+     if (anchor >> dated.giftAnchorYear >> dated.giftAnchorMonth >> dated.giftAnchorDay)
+@@ -275,6 +278,7 @@ inline ActiveBoss& Active()
+ Creature* FindActiveBoss();
+ GameObjectAI* NewBossBoundAI(GameObject* go);
+ void GrantRewards(Creature* boss, Participants const& participants);
++LootStoreItem* PickPresentItem(Player const* player, std::list<LootStoreItem*> const& entries, Loot const& loot);
+ }
+ 
+ #endif
+diff --git a/src/server/coa/CoAWinterVeilGreenchBoss.cpp b/src/server/coa/CoAWinterVeilGreenchBoss.cpp
+index 98803792..5d5724d2 100644
+--- a/src/server/coa/CoAWinterVeilGreenchBoss.cpp
++++ b/src/server/coa/CoAWinterVeilGreenchBoss.cpp
+@@ -6,6 +6,7 @@
+ #include "GameObject.h"
+ #include "GameObjectAI.h"
+ #include "GameTime.h"
++#include "Log.h"
+ #include "Map.h"
+ #include "MotionMaster.h"
+ #include "ObjectAccessor.h"
+@@ -53,6 +54,7 @@ constexpr float PULL_FLOOR_PCT = 95.0f;
+ constexpr float REINDEER_HEALTH_PCT = 5.0f;
+ constexpr uint32 AUTO_PULL_MS = 10000;
+ constexpr uint32 AUTO_PULL_RETRY_MS = 5000;
++constexpr uint32 BOARD_RETRY_MS = 10000;
+ constexpr Milliseconds WAVE_DELAY = 5s;
+ constexpr float WAVE_SPREAD = 4.0f;
+ constexpr float SURRENDER_PCT = 1.0f;
+@@ -70,7 +72,7 @@ uint32 NowMs()
+ 
+ uint32 PctOf(uint32 maxHealth, float pct)
+ {
+-    return std::max<uint32>(1, CalculatePct(maxHealth, pct));
++    return CoAGreench::PctOfMaxHealth(maxHealth, pct);
+ }
+ 
+ std::vector<ObjectGuid::LowType> ArenaSpawns(Map const* map, Position const& center, float radius)
+@@ -381,7 +383,12 @@ struct boss_winter_veil_greench : public ScriptedAI
+         if (!me->IsInCombat())
+         {
+             if (_boardPending && !me->HasUnitState(UNIT_STATE_EVADE))
+-                Board();
++            {
++                if (_boardRetryTimer <= diff)
++                    Board();
++                else
++                    _boardRetryTimer -= diff;
++            }
+             if (_autoPullTimer && _phase == PHASE_PATROL)
+             {
+                 if (_autoPullTimer <= diff)
+@@ -515,7 +522,7 @@ private:
+     bool CheckHealthThresholds()
+     {
+         float const pct = me->GetHealthPct();
+-        if (_phase == PHASE_GROUND && pct <= WINTERS_WEIGHT_PCT)
++        if (_phase == PHASE_GROUND && CoAGreench::ReachedPct(me->GetHealth(), me->GetMaxHealth(), WINTERS_WEIGHT_PCT))
+         {
+             StartWintersWeight();
+             return true;
+@@ -524,7 +531,7 @@ private:
+         if (_phase != PHASE_CRASH)
+             return false;
+ 
+-        if (pct <= SURRENDER_PCT + 0.01f)
++        if (CoAGreench::ReachedPct(me->GetHealth(), me->GetMaxHealth(), SURRENDER_PCT))
+         {
+             Surrender();
+             return true;
+@@ -562,7 +569,14 @@ private:
+ 
+         if (Creature* sleigh = me->SummonCreature(NPC_SLEIGH, me->GetPositionX(), me->GetPositionY(), me->GetPositionZ() + 2.0f,
+             me->GetOrientation(), TEMPSUMMON_MANUAL_DESPAWN))
++        {
+             _sleighGuid = sleigh->GetGUID();
++            return;
++        }
++
++        LOG_ERROR("scripts", "The Abominable Greench's sleigh could not be summoned; trying again in {} s.", BOARD_RETRY_MS / 1000);
++        _boardPending = true;
++        _boardRetryTimer = BOARD_RETRY_MS;
+     }
+ 
+     void StartSleighFight()
+@@ -907,7 +921,7 @@ private:
+         for (Player* player : players)
+             _participants.OnThreat(player->GetGUID());
+         uint32 const peak = _participants.UpdatePeak(uint32(_participants.All().size()));
+-        ApplyMaxHealth(CoAGreench::ScaledHealth(_settings.baseHealth, peak, _settings.healthPerExtraPlayerPct, _settings.minPlayers), false);
++        ApplyMaxHealth(CoAGreench::ScaledHealth(_settings.baseHealth, peak, _settings.healthPerExtraPlayer, _settings.minPlayers), false);
+     }
+ 
+     void ApplyMaxHealth(uint32 maxHealth, bool full)
+@@ -991,6 +1005,7 @@ private:
+     bool _pullAllowed = false;
+     uint32 _autoPullTimer = 0;
+     bool _boardPending = false;
++    uint32 _boardRetryTimer = 0;
+     bool _inSleigh = false;
+     bool _flopRooted = false;
+     uint32 _clearTimer = 0;
+diff --git a/src/server/coa/CoAWinterVeilGreenchEvent.cpp b/src/server/coa/CoAWinterVeilGreenchEvent.cpp
+index 7dfd914c..895308d7 100644
+--- a/src/server/coa/CoAWinterVeilGreenchEvent.cpp
++++ b/src/server/coa/CoAWinterVeilGreenchEvent.cpp
+@@ -7,6 +7,7 @@
+ #include "CommandScript.h"
+ #include "Creature.h"
+ #include "CreatureAI.h"
++#include "DBCStores.h"
+ #include "GameEventMgr.h"
+ #include "GameTime.h"
+ #include "Log.h"
+@@ -84,6 +85,12 @@ Creature* Land(Settings const& settings)
+     if (FindActiveBoss())
+         return nullptr;
+ 
++    if (!sMapStore.LookupEntry(settings.arenaMap))
++    {
++        LOG_ERROR("scripts", "The Abominable Greench cannot land: map {} in CoA.WinterVeilGreench.Arena does not exist.", settings.arenaMap);
++        return nullptr;
++    }
++
+     Map* map = sMapMgr->CreateBaseMap(settings.arenaMap);
+     if (!map || map->Instanceable())
+         return nullptr;
+@@ -99,9 +106,15 @@ Creature* Land(Settings const& settings)
+     float y = settings.winterY;
+     float z = settings.winterZ;
+     boss->UpdateGroundPositionZ(x, y, z);
+-    if (Creature* winter = boss->SummonCreature(NPC_GREATFATHER_WINTER, x, y, z, settings.winterO, TEMPSUMMON_MANUAL_DESPAWN))
+-        if (winter->AI())
+-            winter->AI()->Talk(SAY_WINTER_ARRIVAL);
++    Creature* winter = boss->SummonCreature(NPC_GREATFATHER_WINTER, x, y, z, settings.winterO, TEMPSUMMON_MANUAL_DESPAWN);
++    if (!winter)
++    {
++        LOG_ERROR("scripts", "The Abominable Greench did not land: Greatfather Winter could not be summoned.");
++        boss->DespawnOrUnsummon();
++        return nullptr;
++    }
++    if (winter->AI())
++        winter->AI()->Talk(SAY_WINTER_ARRIVAL);
+ 
+     ChatHandler(nullptr).SendWorldText("The Abominable Greench has landed in Winterspring!");
+     BroadcastPin(true);
+diff --git a/src/server/coa/CoAWinterVeilGreenchRewards.cpp b/src/server/coa/CoAWinterVeilGreenchRewards.cpp
+index b258654f..8b5e6946 100644
+--- a/src/server/coa/CoAWinterVeilGreenchRewards.cpp
++++ b/src/server/coa/CoAWinterVeilGreenchRewards.cpp
+@@ -1,16 +1,21 @@
+ /* Copyright (C) 2016+ AzerothCore, GNU AGPL v3. */
+ 
+ #include "CoAWinterVeilGreench.h"
++#include "AscensionSpecLoot.h"
+ #include "CoAEconomyLog.h"
++#include "CoAGreenchRules.h"
+ #include "Creature.h"
+ #include "DatabaseEnv.h"
+ #include "GameTime.h"
+ #include "Item.h"
+ #include "Log.h"
++#include "LootMgr.h"
+ #include "Mail.h"
+ #include "ObjectAccessor.h"
+ #include "ObjectMgr.h"
+ #include "Player.h"
++#include "Random.h"
++#include "ScriptMgr.h"
+ #include "Timer.h"
+ #include <ctime>
+ 
+@@ -44,17 +49,15 @@ std::int64_t CurrentGiftPeriod(Settings const& settings)
+     return CoAGreench::GiftPeriod(today - anchor, settings.giftPeriodDays);
+ }
+ 
+-bool ClaimGift(Player* player, std::int64_t period)
++bool HasClaimed(Player* player, std::int64_t period)
+ {
+     uint32 const guid = player->GetGUID().GetCounter();
+     if (QueryResult result = CharacterDatabase.Query("SELECT `period` FROM `coa_greench_gift` WHERE `guid` = {}", guid))
+-        if ((*result)[0].Get<int64>() == period)
+-            return false;
+-    CharacterDatabase.Execute("REPLACE INTO `coa_greench_gift` (`guid`, `period`) VALUES ({}, {})", guid, period);
+-    return true;
++        return (*result)[0].Get<int64>() == period;
++    return false;
+ }
+ 
+-void GiveOrMail(Player* player, uint32 itemId, uint32 count)
++void GiveOrMail(Player* player, uint32 itemId, uint32 count, CharacterDatabaseTransaction trans)
+ {
+     ItemPosCountVec dest;
+     if (player->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, itemId, count) == EQUIP_ERR_OK)
+@@ -66,12 +69,10 @@ void GiveOrMail(Player* player, uint32 itemId, uint32 count)
+ 
+     if (Item* item = Item::CreateItem(itemId, count, player))
+     {
+-        CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
+         item->SaveToDB(trans);
+         MailDraft("Greench's Returned Present", "Your bags were full, so Greatfather Winter sent your gift by mail.")
+             .AddItem(item)
+             .SendMailTo(trans, MailReceiver(player), MailSender(MAIL_CREATURE, NPC_GREATFATHER_WINTER));
+-        CharacterDatabase.CommitTransaction(trans);
+     }
+ }
+ }
+@@ -92,12 +93,16 @@ void Greench::GrantRewards(Creature* boss, Participants const& participants)
+             continue;
+         if (!CoAGreench::IsEligible(player->GetLevel(), true, msSinceFirstHit))
+             continue;
+-        if (!ClaimGift(player, period))
++        if (HasClaimed(player, period))
+             continue;
+ 
+-        GiveOrMail(player, ITEM_RETURNED_PRESENT, 1);
+-        GiveOrMail(player, ITEM_BAZAAR_TOKEN, GIFT_TOKENS);
+-        GiveOrMail(player, ITEM_MARK_OF_TRIUMPH, GIFT_MARKS);
++        CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
++        trans->Append("REPLACE INTO `coa_greench_gift` (`guid`, `period`) VALUES ({}, {})", player->GetGUID().GetCounter(), period);
++        GiveOrMail(player, ITEM_RETURNED_PRESENT, 1, trans);
++        GiveOrMail(player, ITEM_BAZAAR_TOKEN, GIFT_TOKENS, trans);
++        GiveOrMail(player, ITEM_MARK_OF_TRIUMPH, GIFT_MARKS, trans);
++        player->SaveInventoryAndGoldToDB(trans);
++        CharacterDatabase.CommitTransaction(trans);
+         CoAEconomyLog::AddTokensEarned(player, int32(GIFT_TOKENS), CoATokenSource::Other);
+         ++given;
+     }
+@@ -106,6 +111,69 @@ void Greench::GrantRewards(Creature* boss, Participants const& participants)
+         participants.All().size(), given);
+ }
+ 
++LootStoreItem* Greench::PickPresentItem(Player const* player, std::list<LootStoreItem*> const& entries, Loot const& loot)
++{
++    std::vector<LootStoreItem*> usable;
++    for (LootStoreItem* entry : entries)
++    {
++        ItemTemplate const* item = sObjectMgr->GetItemTemplate(entry->itemid);
++        if (!item || entry->reference || (item->Class != ITEM_CLASS_WEAPON && item->Class != ITEM_CLASS_ARMOR) ||
++            player->CanUseItem(item) != EQUIP_ERR_OK || (item->GetSkill() && !player->GetSkillValue(item->GetSkill())) ||
++            (item->Class == ITEM_CLASS_ARMOR && !AscensionSpecLoot::HasWearableStats(item)))
++            continue;
++        usable.push_back(entry);
++    }
++
++    usable = CoAGreench::WithoutTaken(usable, [&loot](LootStoreItem const* entry)
++    {
++        return std::any_of(loot.items.begin(), loot.items.end(),
++            [entry](LootItem const& taken) { return taken.itemid == entry->itemid; });
++    });
++
++    AscensionSpecLoot::PrimaryStats const stats = AscensionSpecLoot::ActivePrimaryStats(player);
++    bool const tank = CoAGreench::IsTankSpec(stats);
++    auto const hasTankStats = [](LootStoreItem const* entry)
++    {
++        return CoAGreench::HasTankStats(AscensionSpecLoot::TemplateStats(sObjectMgr->GetItemTemplate(entry->itemid)));
++    };
++    if (!tank)
++        usable = CoAGreench::FilterForRole(false, usable, hasTankStats);
++    if (usable.empty())
++        return nullptr;
++
++    usable = AscensionSpecLoot::PreferFit(usable, [&stats](LootStoreItem const* entry)
++    {
++        return AscensionSpecLoot::ItemFit(stats, sObjectMgr->GetItemTemplate(entry->itemid));
++    });
++    if (tank)
++        usable = CoAGreench::FilterForRole(true, usable, hasTankStats);
++    return usable[urand(0, uint32(usable.size() - 1))];
++}
++
++namespace
++{
++class greench_present_loot : public GlobalScript
++{
++public:
++    greench_present_loot() : GlobalScript("greench_present_loot", { GLOBALHOOK_ON_BEFORE_LOOT_EQUAL_CHANCED }) { }
++
++    bool OnBeforeLootEqualChanced(Player const* player, std::list<LootStoreItem*> entries, Loot& loot,
++        LootStore const& store) override
++    {
++        if (!player || &store != &LootTemplates_Item)
++            return true;
++        Item const* container = player->GetItemByGuid(loot.containerGUID);
++        if (!container || container->GetEntry() != ITEM_RETURNED_PRESENT)
++            return true;
++
++        if (LootStoreItem* chosen = PickPresentItem(player, entries, loot))
++            loot.AddItem(*chosen);
++        return false;
++    }
++};
++}
++
+ void AddSC_CoAWinterVeilGreenchRewards()
+ {
++    new greench_present_loot();
+ }
+diff --git a/src/server/coa/CoAWinterVeilGreenchSleigh.cpp b/src/server/coa/CoAWinterVeilGreenchSleigh.cpp
+index ed5212f3..fa6c86b5 100644
+--- a/src/server/coa/CoAWinterVeilGreenchSleigh.cpp
++++ b/src/server/coa/CoAWinterVeilGreenchSleigh.cpp
+@@ -24,6 +24,7 @@ enum SleighEvents : uint32
+     EVENT_SWOOP_START = 1,
+     EVENT_SWOOP_END,
+     EVENT_NEXT_POINT,
++    EVENT_HARNESS,
+ };
+ 
+ enum SleighPoints : uint32
+@@ -96,19 +97,28 @@ struct npc_greench_sleigh : public ScriptedAI
+         me->SetReactState(REACT_PASSIVE);
+         me->SetDisplayId(DISPLAY_INVISIBLE);
+         _speed = me->GetSpeed(MOVE_RUN);
+-        for (FormationSlot const& slot : FORMATION)
+-            me->SummonCreature(slot.entry, me->GetPosition(), TEMPSUMMON_MANUAL_DESPAWN);
+-        if (Creature* body = me->SummonCreature(NPC_SLEIGH_BODY, me->GetPosition(), TEMPSUMMON_MANUAL_DESPAWN))
+-        {
+-            body->SetCanFly(true);
+-            body->SetDisableGravity(true);
+-            body->SetReactState(REACT_PASSIVE);
+-            body->SetDisplayId(DISPLAY_SLEIGH_WITH_GREENCH, SLEIGH_SCALE);
+-            _bodyGuid = body->GetGUID();
+-        }
++        Harness();
+         MoveToNextPoint();
+     }
+ 
++    void Harness()
++    {
++        for (size_t i = 0; i < FORMATION.size(); ++i)
++            if (!_harnessed[i] && me->SummonCreature(FORMATION[i].entry, me->GetPosition(), TEMPSUMMON_MANUAL_DESPAWN))
++                _harnessed[i] = true;
++        if (!_bodyGuid)
++            if (Creature* body = me->SummonCreature(NPC_SLEIGH_BODY, me->GetPosition(), TEMPSUMMON_MANUAL_DESPAWN))
++            {
++                body->SetCanFly(true);
++                body->SetDisableGravity(true);
++                body->SetReactState(REACT_PASSIVE);
++                body->SetDisplayId(DISPLAY_SLEIGH_WITH_GREENCH, SLEIGH_SCALE);
++                _bodyGuid = body->GetGUID();
++            }
++        if (!_bodyGuid || std::find(_harnessed.begin(), _harnessed.end(), false) != _harnessed.end())
++            _events.ScheduleEvent(EVENT_HARNESS, 1s);
++    }
++
+     void JustSummoned(Creature* summon) override
+     {
+         _reindeer.Summon(summon);
+@@ -219,6 +229,9 @@ struct npc_greench_sleigh : public ScriptedAI
+                 case EVENT_NEXT_POINT:
+                     MoveToNextPoint();
+                     break;
++                case EVENT_HARNESS:
++                    Harness();
++                    break;
+                 default:
+                     break;
+             }
+@@ -324,6 +337,7 @@ private:
+     Position _center;
+     uint32 _point = 0;
+     uint32 _freed = 0;
++    std::array<bool, REINDEER_COUNT> _harnessed{};
+     float _speed = 0.0f;
+     uint32 _formationTimer = 0;
+     bool _swooping = false;
+diff --git a/src/server/coa/conf/coa.conf.dist b/src/server/coa/conf/coa.conf.dist
+index bf7b2ae5..007002c7 100644
+--- a/src/server/coa/conf/coa.conf.dist
++++ b/src/server/coa/conf/coa.conf.dist
+@@ -1572,8 +1572,8 @@ CoA.Ping.MaxPointDistance = 300
+ CoA.WinterVeilGreench.Enable = 1
+ # BaseHealth: the Greench's health for up to MinPlayers players.
+ CoA.WinterVeilGreench.BaseHealth = 33220000
+-# HealthPerExtraPlayerPct: extra health, in percent of BaseHealth, for each player above MinPlayers.
+-CoA.WinterVeilGreench.HealthPerExtraPlayerPct = 10
++# HealthPerExtraPlayer: extra health for each player above MinPlayers.
++CoA.WinterVeilGreench.HealthPerExtraPlayer = 1993200
+ # MinPlayers: the fight is tuned for at least this many players and never scales below it.
+ CoA.WinterVeilGreench.MinPlayers = 10
+ # WarningMinutes: minutes before the landing that the server-wide announcement goes out.
+@@ -1587,7 +1587,7 @@ CoA.WinterVeilGreench.Arena = "1 6514.18 -3990.95 658.42 1.38"
+ # GreatfatherWinter: where Greatfather Winter stands on the arena map, as "x y z orientation".
+ CoA.WinterVeilGreench.GreatfatherWinter = "6523.51 -3943.39 658.56 4.47"
+ # GiftPeriodDays: days between gift resets; each character can earn the gift once per period.
+-CoA.WinterVeilGreench.GiftPeriodDays = 3
++CoA.WinterVeilGreench.GiftPeriodDays = 2
+ # GiftPeriodStart: the first day of the first gift period, as "year month day" (server time, from midnight).
+ CoA.WinterVeilGreench.GiftPeriodStart = "2026 12 15"
+ # ClearRadius: yards around the arena in which spawned creatures without an NPC flag (no vendors, quest givers or
+diff --git a/src/test/server/coa/GreenchRulesTest.cpp b/src/test/server/coa/GreenchRulesTest.cpp
+index 12350bb0..d6f8a357 100644
+--- a/src/test/server/coa/GreenchRulesTest.cpp
++++ b/src/test/server/coa/GreenchRulesTest.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "CoAGreenchRules.h"
+ #include <gtest/gtest.h>
++#include <set>
+ 
+ namespace
+ {
+@@ -21,32 +22,39 @@ time_t LocalTime(int day, int hour, int minute, int second)
+ 
+ TEST(GreenchRules, HealthStaysAtBaseUpToTenPlayers)
+ {
+-    EXPECT_FLOAT_EQ(CoAGreench::HealthMultiplier(10, 10.0f), 1.0f);
+-    EXPECT_FLOAT_EQ(CoAGreench::HealthMultiplier(8, 10.0f), 1.0f);
+-    EXPECT_FLOAT_EQ(CoAGreench::HealthMultiplier(0, 10.0f), 1.0f);
++    EXPECT_EQ(CoAGreench::ScaledHealth(33220000, 10, 1100000), 33220000u);
++    EXPECT_EQ(CoAGreench::ScaledHealth(33220000, 8, 1100000), 33220000u);
++    EXPECT_EQ(CoAGreench::ScaledHealth(33220000, 0, 1100000), 33220000u);
+ }
+ 
+-TEST(GreenchRules, HealthGrowsPerPlayerAboveTen)
++TEST(GreenchRules, HealthGrowsByAFixedAmountPerPlayerAboveTen)
+ {
+-    EXPECT_FLOAT_EQ(CoAGreench::HealthMultiplier(20, 10.0f), 2.0f);
+-    EXPECT_FLOAT_EQ(CoAGreench::HealthMultiplier(40, 10.0f), 4.0f);
++    EXPECT_EQ(CoAGreench::ScaledHealth(33220000, 11, 1100000), 34320000u);
++    EXPECT_EQ(CoAGreench::ScaledHealth(33220000, 20, 1100000), 44220000u);
++    EXPECT_EQ(CoAGreench::ScaledHealth(33220000, 60, 1100000), 88220000u);
+ }
+ 
+-TEST(GreenchRules, ScaledHealthIsExactForLargeBases)
++TEST(GreenchRules, ScaledHealthStopsAtTheLargestHealth)
+ {
+-    EXPECT_EQ(CoAGreench::ScaledHealth(45000000, 11, 10.0f), 49500000u);
+-    EXPECT_EQ(CoAGreench::ScaledHealth(45000000, 12, 10.0f), 54000000u);
+-    EXPECT_EQ(CoAGreench::ScaledHealth(34000000, 20, 10.0f), 68000000u);
+-    EXPECT_EQ(CoAGreench::ScaledHealth(34000000, 9, 10.0f), 34000000u);
++    EXPECT_EQ(CoAGreench::ScaledHealth(33220000, 5000, 1100000), 4294967295u);
+ }
+ 
+ TEST(GreenchRules, TheMinimumCanBeLoweredForTests)
+ {
+-    EXPECT_FLOAT_EQ(CoAGreench::HealthMultiplier(6, 10.0f, 4), 1.2f);
+-    EXPECT_FLOAT_EQ(CoAGreench::HealthMultiplier(3, 10.0f, 4), 1.0f);
++    EXPECT_EQ(CoAGreench::ScaledHealth(33220000, 6, 1100000, 4), 35420000u);
++    EXPECT_EQ(CoAGreench::ScaledHealth(33220000, 3, 1100000, 4), 33220000u);
+     EXPECT_EQ(CoAGreench::MechanicCount(1, 9, 5, 4), 2u);
+ }
+ 
++TEST(GreenchRules, AThresholdIsReachedAtTheSameHealthTheDamageFloorHolds)
++{
++    std::uint32_t const maxHealth = 68599304;
++    std::uint32_t const floor = CoAGreench::PctOfMaxHealth(maxHealth, 35.0f);
++    EXPECT_TRUE(CoAGreench::ReachedPct(floor, maxHealth, 35.0f));
++    EXPECT_FALSE(CoAGreench::ReachedPct(floor + 1, maxHealth, 35.0f));
++    EXPECT_TRUE(CoAGreench::ReachedPct(1, 34320000, 35.0f));
++}
++
+ TEST(GreenchRules, MechanicCountGrowsWithPlayers)
+ {
+     EXPECT_EQ(CoAGreench::MechanicCount(3, 25, 5), 6u);
+@@ -88,15 +96,16 @@ TEST(GreenchRules, AreaDamageIsAShareOfMaxHealth)
+     EXPECT_EQ(CoAGreench::PctOfMaxHealth(10, 3.0f), 1u);
+ }
+ 
+-TEST(GreenchRules, GiftPeriodsAreThreeDayBlocksFromTheStart)
++TEST(GreenchRules, GiftPeriodsAreTwoDayBlocksFromTheStart)
+ {
+-    EXPECT_EQ(CoAGreench::GiftPeriod(0, 3), 0);
+-    EXPECT_EQ(CoAGreench::GiftPeriod(2, 3), 0);
+-    EXPECT_EQ(CoAGreench::GiftPeriod(3, 3), 1);
+-    EXPECT_EQ(CoAGreench::GiftPeriod(6, 3), 2);
+-    EXPECT_EQ(CoAGreench::GiftPeriod(-1, 3), -1);
+-    EXPECT_EQ(CoAGreench::GiftPeriod(-3, 3), -1);
+-    EXPECT_EQ(CoAGreench::GiftPeriod(-4, 3), -2);
++    EXPECT_EQ(CoAGreench::GiftPeriod(0, 2), 0);
++    EXPECT_EQ(CoAGreench::GiftPeriod(1, 2), 0);
++    EXPECT_EQ(CoAGreench::GiftPeriod(2, 2), 1);
++    EXPECT_EQ(CoAGreench::GiftPeriod(3, 2), 1);
++    EXPECT_EQ(CoAGreench::GiftPeriod(4, 2), 2);
++    EXPECT_EQ(CoAGreench::GiftPeriod(-1, 2), -1);
++    EXPECT_EQ(CoAGreench::GiftPeriod(-2, 2), -1);
++    EXPECT_EQ(CoAGreench::GiftPeriod(-3, 2), -2);
+ }
+ 
+ TEST(GreenchRules, OneWavePerSwoopForTheFirstThreeReindeerTwoForTheLast)
+@@ -114,3 +123,54 @@ TEST(GreenchRules, BellyFlopFallsOffWithDistance)
+     EXPECT_FLOAT_EQ(CoAGreench::FalloffPct(40.0f, 12.0f, 6.0f, 10.0f, 40.0f), 6.0f);
+     EXPECT_FLOAT_EQ(CoAGreench::FalloffPct(55.0f, 12.0f, 6.0f, 10.0f, 40.0f), 6.0f);
+ }
++
++TEST(GreenchRules, TankSpecListsStamina)
++{
++    EXPECT_TRUE(CoAGreench::IsTankSpec({ 3, 7, 0 }));
++    EXPECT_FALSE(CoAGreench::IsTankSpec({ 5, 0, 0 }));
++    EXPECT_FALSE(CoAGreench::IsTankSpec({ 0, 0, 0 }));
++}
++
++TEST(GreenchRules, TankStatsAreDefenseDodgeParryBlock)
++{
++    EXPECT_TRUE(CoAGreench::HasTankStats({ { 13, 10 } }));
++    EXPECT_TRUE(CoAGreench::HasTankStats({ { 3, 20 }, { 48, 5 } }));
++    EXPECT_FALSE(CoAGreench::HasTankStats({ { 7, 20 }, { 3, 10 } }));
++    EXPECT_FALSE(CoAGreench::HasTankStats({ { 14, 0 } }));
++}
++
++namespace
++{
++std::set<int> const TankItems = { 2, 4 };
++bool IsTankItem(int item) { return TankItems.count(item) > 0; }
++}
++
++TEST(GreenchRules, NonTankNeverGetsTankItems)
++{
++    EXPECT_EQ(CoAGreench::FilterForRole(false, std::vector<int>{ 1, 2, 3, 4 }, IsTankItem), (std::vector<int>{ 1, 3 }));
++    EXPECT_TRUE(CoAGreench::FilterForRole(false, std::vector<int>{ 2, 4 }, IsTankItem).empty());
++}
++
++TEST(GreenchRules, TankPrefersTankItems)
++{
++    EXPECT_EQ(CoAGreench::FilterForRole(true, std::vector<int>{ 1, 2, 3, 4 }, IsTankItem), (std::vector<int>{ 2, 4 }));
++}
++
++TEST(GreenchRules, TankWithoutTankItemsGetsAll)
++{
++    EXPECT_EQ(CoAGreench::FilterForRole(true, std::vector<int>{ 1, 3 }, IsTankItem), (std::vector<int>{ 1, 3 }));
++}
++
++TEST(GreenchRules, EmptyPoolGivesNothing)
++{
++    EXPECT_TRUE(CoAGreench::FilterForRole(true, std::vector<int>{}, IsTankItem).empty());
++    EXPECT_TRUE(CoAGreench::FilterForRole(false, std::vector<int>{}, IsTankItem).empty());
++    EXPECT_TRUE(CoAGreench::WithoutTaken(std::vector<int>{}, [](int) { return false; }).empty());
++}
++
++TEST(GreenchRules, TakenItemsAreSkipped)
++{
++    EXPECT_EQ(CoAGreench::WithoutTaken(std::vector<int>{ 1, 2, 3 }, [](int item) { return item == 2; }),
++        (std::vector<int>{ 1, 3 }));
++    EXPECT_TRUE(CoAGreench::WithoutTaken(std::vector<int>{ 5 }, [](int item) { return item == 5; }).empty());
++}
