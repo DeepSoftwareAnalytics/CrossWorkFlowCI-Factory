@@ -30,9 +30,9 @@ from cwci import auditor, core, miner, packager
 
 STATE_205 = Path("/var/tmp/huangy956-cwci-state")
 FEEDER_STATE_P = STATE_205 / "repo_feeder_cursor.json"
-MIN_ZERO_COV = 2200
-MIN_ZERO_COV_205 = 2600
-MIN_GE80_ZERO_COV = 1200
+MIN_ZERO_COV = 4800
+MIN_ZERO_COV_205 = 5200
+MIN_GE80_ZERO_COV = 3600
 POLL_SEC = 4
 
 STAR_BUCKETS = [
@@ -76,13 +76,13 @@ def is_miner_scannable_fast_repo(full_name: str, md: dict) -> bool:
     if stars < 50 or sz < 100 or sz > 350000:
         return False
     lang_raw = str(md.get("language") or "").strip()
-    if lang_raw == "C" and sz > 250000:
+    if lang_raw == "C" and sz > 280000:
         return False
-    if lang_raw == "C++" and sz > 80000:
+    if lang_raw == "C++" and sz > 260000:
         return False
-    if lang_raw in ("Java", "Kotlin") and sz > 120000:
+    if lang_raw in ("Java", "Kotlin") and sz > 260000:
         return False
-    if lang_raw in ("C#", "F#", "Scala") and sz > 150000:
+    if lang_raw in ("C#", "F#", "Scala") and sz > 280000:
         return False
     if lang_raw == "Rust" and sz > 220000:
         return False
@@ -457,6 +457,27 @@ def _ge50_199_deep_orthogonal_queries(pushed_cutoff: str) -> list[tuple[str, str
         hi = min(199, lo + 1)
         for lg, sz_q in wave_l_specs:
             queries.append((f'language:"{lg}" stars:{lo}..{hi} {sz_q} fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "desc", 1))
+
+    # Wave M (10,000+ TRULY UNSEEN <90d >=50* DEEP C++ / C# / JAVA / KOTLIN ASC & MULTI-PAGE + 80..260MB SLICES, strictly behind fast languages):
+    wave_m_medium = [
+        ("C++", "size:80001..260000"),
+        ("Java", "size:120001..260000"),
+        ("C#", "size:150001..280000"),
+        ("Kotlin", "size:120001..260000"),
+    ]
+    for pg, od in ((1, "desc"), (2, "desc"), (3, "desc"), (1, "asc")):
+        for lg, sz_q in wave_m_medium:
+            for st in ("200..499", "500..1999", "2000..350000", "120..199", "80..119", "62..79", "50..61"):
+                queries.append((f'language:"{lg}" stars:{st} {sz_q} fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", od, pg))
+    for lo in range(50, 200, 2):
+        hi = min(199, lo + 1)
+        for pg, od in ((1, "asc"), (2, "desc"), (2, "asc")):
+            for lg, sz_q in (("C++", "size:100..260000"), ("C#", "size:100..280000"), ("Java", "size:100..260000"), ("Kotlin", "size:100..260000")):
+                queries.append((f'language:"{lg}" stars:{lo}..{hi} {sz_q} fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", od, pg))
+    for pg in (1, 2, 3):
+        for lg, sz_q in (("C++", "size:100..260000"), ("C#", "size:100..280000"), ("Java", "size:100..260000"), ("Kotlin", "size:100..260000")):
+            for st in ("200..299", "300..449", "450..699", "700..1199", "1200..2499", "2500..350000"):
+                queries.append((f'language:"{lg}" stars:{st} {sz_q} fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "asc", pg))
 
     # Wave J2 (BACKFALL RUST 50..199* PAGES 2..3 & UPDATED-ASC <=220MB, strictly behind fast languages):
     for lo in range(50, 200, 2):
