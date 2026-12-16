@@ -1,0 +1,646 @@
+diff --git a/docs/CURRENT_STATE.md b/docs/CURRENT_STATE.md
+index d6993ab..47d80b2 100644
+--- a/docs/CURRENT_STATE.md
++++ b/docs/CURRENT_STATE.md
+@@ -4,9 +4,10 @@ This is the current source of truth, newest entries first. Evidence concerns ULU
+ 
+ ## Movie: a probe for the New 3DS hardware H.264 decoder (#198, 2026-12-12)
+ 
+-- `p3p_mvd_probe.3dsx` (`platform/3ds/mvd_probe.cpp`, built with the 3DS runtime, no game data inside) feeds every NAL unit of `sdmc:/p3p3ds/mvd_probe/video.h264` to `mvd:STD` with YUYV422 output, as `3ds-examples/mvd` does, and writes per picture the decode and render time, MVD's status and the adler32 of both byte lanes, plus four raw pictures. `tools/mvd_probe_check.py` compares that with `luma.framecrc`, which `tools/movie_reference.py` now writes (FFmpeg `framecrc` of the Y plane). Procedure: `docs/NEXT_STEPS.md`.
++- `p3p_mvd_probe.3dsx` (`platform/3ds/mvd_probe.cpp`) reads the opening movie (`profiles/p3p/config/movie.hpp`) from the user's ISO on the SD card through `vfs::IsoFileSystem` and `PsDemuxer`, feeds every NAL unit to `mvd:STD` with YUYV422 output, as `3ds-examples/mvd` does, and shows the verdict on the screen: time per picture against 33.4 ms and the luma match against FFmpeg's `luma.framecrc` (which `tools/movie_reference.py` now writes), built in by a local build that has it. Per-picture details and four raw pictures go to `sdmc:/p3p3ds/mvd_probe/`; `tools/mvd_probe_check.py` reads them on the PC. CI builds it without the checksums. Procedure: `docs/NEXT_STEPS.md`.
++- [VERIFIED] The probe's input path on the PC (ISO -> `IsoFileSystem` -> `PsDemuxer` pack by pack -> `annexb::for_each_nal`, a scratch build of the same code) gives the same 22,992,745 bytes of NAL units as splitting `video.h264`.
+ - [VERIFIED] FFmpeg's `framecrc` is adler32 seeded with 0 (frames 0, 1000 and 1199 of the movie: `zlib.adler32(y, 0)` equals the file, seed 1 does not); the probe computes the same.
+-- [VERIFIED] The probe's Annex B reader (`platform/3ds/annexb.hpp`) on the PC splits the movie's `video.h264` into 2,997 slices (2,946 P, 51 IDR), 2,997 access unit delimiters, 3,099 SEI, 51 SPS and 53 PPS; the largest NAL unit is 54,307 bytes (the probe's input buffer holds 1 MiB). `test_annexb` and `test_mvd_probe_check.py` are new CTests.
++- [VERIFIED] The probe's NAL splitter (`platform/3ds/annexb.hpp`) on the PC splits the movie's `video.h264` into 2,997 slices (2,946 P, 51 IDR), 2,997 access unit delimiters, 3,099 SEI, 51 SPS and 53 PPS; the largest NAL unit is 54,307 bytes (the probe's input buffer holds 1 MiB). `test_annexb` and `test_mvd_probe_check.py` are new CTests.
+ - [VERIFIED] Builds with devkitARM (`-Wall -Wextra` clean). [UNVERIFIED] Everything on hardware: whether a Homebrew Launcher `.3dsx` may open `mvd:STD`, whether MVD decodes this Main/CABAC stream bit-exactly, and how fast. Azahar cannot answer it: its `mvd:std` has no handlers.
+ 
+ ## Movie groundwork: stream facts and a reference decode (#196, 2026-12-12)
+diff --git a/docs/NEXT_STEPS.md b/docs/NEXT_STEPS.md
+index 134d6dd..c3a56ad 100644
+--- a/docs/NEXT_STEPS.md
++++ b/docs/NEXT_STEPS.md
+@@ -79,5 +79,5 @@ Reference for any decoder: `python tools/movie_reference.py <movie.pmsf>` (needs
+ 
+ 1. PC: an H.264 Baseline/Main decoder + ATRAC3plus decoder behind `MpegDecoder`. Candidates must be license-compatible and fetched as references, not vendored; PPSSPP uses FFmpeg — reference only, no code copy. Verify: decoded frame hashes against a reference decode of the same AUs; audio PCM against a reference decoder.
+ 2. 3DS: the New 3DS has an MVD hardware H.264 service (`mvd:STD` in libctru) [UNVERIFIED for this stream profile]; ATRAC3plus needs a software decoder on ARM11 [UNVERIFIED cost]. Measure before choosing; an alternative is converting the user's movie to a 3DS-native format in the Builder.
+-   MVD measurement ([#198](https://github.com/endercodezz/P3P3DS/issues/198)): `p3p_mvd_probe.3dsx` (target of `platform/3ds`, game-independent). Copy `.tmp/movie-reference/P3OPMV_P3P/video.h264` from `tools/movie_reference.py` to `sdmc:/p3p3ds/mvd_probe/video.h264`, start the probe from the Homebrew Launcher, wait for the summary (B stops early), then copy `sdmc:/p3p3ds/mvd_probe/` back and run `python tools/mvd_probe_check.py <that folder> .tmp/movie-reference/P3OPMV_P3P`. It reports the luma match per picture against FFmpeg, the decode times against 33.4 ms per picture, and MVD's status per NAL unit type. Azahar has no MVD (all `mvd:std` handlers are unimplemented), so only hardware answers this.
++   MVD measurement ([#198](https://github.com/endercodezz/P3P3DS/issues/198)): `p3p_mvd_probe.3dsx` (target of `platform/3ds`). It reads the opening movie from the ISO P3P3DS already uses (`sdmc:/p3p3ds/*.iso`), so only the `.3dsx` is copied. Run `python tools/movie_reference.py` on the movie first and reconfigure `platform/3ds`: the build then puts the FFmpeg luma checksums into the probe (`P3P_MVD_REFERENCE`), and the probe shows the verdict on the screen: decode time per picture against 33.4 ms and how many pictures have FFmpeg's luma. Without it (CI) the probe measures time only, or reads `sdmc:/p3p3ds/mvd_probe/luma.framecrc`. Details go to `sdmc:/p3p3ds/mvd_probe/`; `python tools/mvd_probe_check.py <that folder> .tmp/movie-reference/P3OPMV_P3P` reads them on the PC (also MVD's status per NAL unit type, PNGs of four pictures). Azahar has no MVD (all `mvd:std` handlers are unimplemented), so only hardware answers this.
+ 3. The game's own `sceAtrac3plus` use for BGM (not yet reached) shares the ATRAC3plus decoder.
+diff --git a/platform/3ds/CMakeLists.txt b/platform/3ds/CMakeLists.txt
+index e76f187..9c2b89b 100644
+--- a/platform/3ds/CMakeLists.txt
++++ b/platform/3ds/CMakeLists.txt
+@@ -148,11 +148,24 @@ if(P3P_HAVE_GAME)
+     ctr_create_3dsx(p3p3ds SMDH "${CMAKE_BINARY_DIR}/p3p3ds.smdh" ROMFS "${ROMFS_DIR}")
+ endif()
+ 
+-# mvd:STD probe (#198): game-independent, reads the user's video.h264 from the SD card.
++# mvd:STD probe (#198): reads the opening movie from the user's ISO on the SD card.
++# A local build that has the FFmpeg reference of tools/movie_reference.py builds
++# its luma checksums into romfs, so the probe judges the pictures on the console
++# (the checksums come from the game's movie: such a .3dsx is for personal testing).
++set(P3P_MVD_REFERENCE "${P3P_ROOT}/.tmp/movie-reference/P3OPMV_P3P/luma.framecrc" CACHE FILEPATH
++    "luma.framecrc built into p3p_mvd_probe.3dsx when it exists (reconfigure after making it)")
+ add_executable(p3p_mvd_probe mvd_probe.cpp)
+-target_link_libraries(p3p_mvd_probe PRIVATE ctru)
++target_link_libraries(p3p_mvd_probe PRIVATE p3p3ds_core)
+ ctr_generate_smdh(OUTPUT "${CMAKE_BINARY_DIR}/p3p_mvd_probe.smdh"
+     NAME "P3P3DS MVD probe"
+     DESCRIPTION "Hardware H.264 decoder measurement"
+     AUTHOR "enderlit aka endercodezz")
+-ctr_create_3dsx(p3p_mvd_probe SMDH "${CMAKE_BINARY_DIR}/p3p_mvd_probe.smdh")
++if(EXISTS "${P3P_MVD_REFERENCE}")
++    set(_mvd_romfs "${CMAKE_BINARY_DIR}/mvd_probe_romfs")
++    file(MAKE_DIRECTORY "${_mvd_romfs}")
++    configure_file("${P3P_MVD_REFERENCE}" "${_mvd_romfs}/luma.framecrc" COPYONLY)
++    message(STATUS "p3p_mvd_probe: reference built in (${P3P_MVD_REFERENCE})")
++    ctr_create_3dsx(p3p_mvd_probe SMDH "${CMAKE_BINARY_DIR}/p3p_mvd_probe.smdh" ROMFS "${_mvd_romfs}")
++else()
++    ctr_create_3dsx(p3p_mvd_probe SMDH "${CMAKE_BINARY_DIR}/p3p_mvd_probe.smdh")
++endif()
+diff --git a/platform/3ds/annexb.hpp b/platform/3ds/annexb.hpp
+index d55319b..c8f555a 100644
+--- a/platform/3ds/annexb.hpp
++++ b/platform/3ds/annexb.hpp
+@@ -3,56 +3,26 @@
+ // without 3DS dependencies so tests/test_annexb.cpp checks them on the PC.
+ #include <cstddef>
+ #include <cstdint>
+-#include <cstdio>
+-#include <cstring>
+-#include <vector>
+ 
+ namespace p3p3ds::annexb {
+ 
+-// Annex B reader: each NAL unit from its 3-byte start code (00 00 01) up to the
+-// zero bytes before the next one.
+-class NalReader {
+-public:
+-    explicit NalReader(std::FILE *f) : f_(f), buf_(4u << 20) {}
+-
+-    bool next(std::vector<std::uint8_t> &nal) {
+-        for (;;) {
+-            const auto start = find_start(pos_);
+-            if (start == end_) { if (!refill()) return false; continue; }
+-            const auto after = find_start(start + 3);
+-            if (after == end_ && !eof_) { if (!refill()) return false; continue; }
+-            auto stop = after;
+-            while (stop > start + 3 && buf_[stop - 1] == 0) --stop;
+-            nal.assign(buf_.begin() + static_cast<std::ptrdiff_t>(start), buf_.begin() + static_cast<std::ptrdiff_t>(stop));
+-            pos_ = after;
+-            return true;
+-        }
+-    }
+-
+-private:
+-    std::size_t find_start(std::size_t from) const {
+-        for (std::size_t i = from; i + 3 <= end_; ++i)
+-            if (buf_[i] == 0 && buf_[i + 1] == 0 && buf_[i + 2] == 1) return i;
+-        return end_;
++// Calls fn(pointer, size) for each NAL unit in `data`, from its 3-byte start code
++// (00 00 01) up to the zero bytes before the next one, as 3ds-examples/mvd feeds them.
++template <typename Fn>
++void for_each_nal(const std::uint8_t *data, std::size_t size, Fn &&fn) {
++    auto find_start = [&](std::size_t from) {
++        for (std::size_t i = from; i + 3 <= size; ++i)
++            if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) return i;
++        return size;
++    };
++    for (std::size_t start = find_start(0); start < size;) {
++        const std::size_t next = find_start(start + 3);
++        std::size_t stop = next;
++        while (stop > start + 3 && data[stop - 1] == 0) --stop;
++        fn(data + start, stop - start);
++        start = next;
+     }
+-    // Keeps the bytes from pos_ and reads more; false when nothing is left.
+-    bool refill() {
+-        if (eof_) { pos_ = end_; return false; }
+-        std::memmove(buf_.data(), buf_.data() + pos_, end_ - pos_);
+-        end_ -= pos_;
+-        pos_ = 0;
+-        if (end_ == buf_.size()) buf_.resize(buf_.size() * 2); // a NAL unit larger than the buffer
+-        const auto got = std::fread(buf_.data() + end_, 1, buf_.size() - end_, f_);
+-        end_ += got;
+-        if (got == 0) eof_ = true;
+-        return end_ > 0;
+-    }
+-
+-    std::FILE *f_;
+-    std::vector<std::uint8_t> buf_;
+-    std::size_t pos_ = 0, end_ = 0;
+-    bool eof_ = false;
+-};
++}
+ 
+ // adler32 seeded with 0, as FFmpeg's framecrc (libavformat/framecrcenc.c), over every
+ // second byte from `first`.
+diff --git a/platform/3ds/mvd_probe.cpp b/platform/3ds/mvd_probe.cpp
+index 1c93529..e6253db 100644
+--- a/platform/3ds/mvd_probe.cpp
++++ b/platform/3ds/mvd_probe.cpp
+@@ -2,50 +2,63 @@
+ // (mvd:STD, libctru services/mvd.h) on the opening movie, before the movie
+ // decoder path is chosen (docs/NEXT_STEPS.md, #19).
+ //
+-// Input: sdmc:/p3p3ds/mvd_probe/video.h264, the user's own dump
+-// (python tools/movie_reference.py <movie.pmsf> writes it to
+-// .tmp/movie-reference/<movie>/video.h264). Nothing from the game is built in.
+-//
++// One file to copy: the probe reads the movie from the user's ISO, which
++// P3P3DS already keeps at sdmc:/p3p3ds/*.iso (profile::kOpeningMovie), and
++// splits it with the runtime's PSMF demultiplexer (core/src/hle/mpeg.cpp).
+ // Every NAL unit goes to mvdstdProcessVideoFrame as in 3ds-examples/mvd
+ // (3-byte start code included); after each slice that is not answered with
+-// PARAMSET or INCOMPLETEPROCESSING the picture is rendered as YUYV422. Output,
+-// next to the input:
++// PARAMSET or INCOMPLETEPROCESSING the picture is rendered as YUYV422.
++//
++// The result is on the screen: decode times against 33.4 ms per picture and,
++// when the FFmpeg reference is present, how many pictures have the same luma.
++// The reference (luma.framecrc from tools/movie_reference.py) is built into
++// romfs by a local build that has it (P3P_MVD_REFERENCE) or read from
++// sdmc:/p3p3ds/mvd_probe/luma.framecrc. Details go to sdmc:/p3p3ds/mvd_probe/:
+ //   result.csv   frame,nal,nal_type,process_status,render_status,process_us,render_us,
+ //                luma_even,luma_odd: adler32 seeded with 0 (FFmpeg framecrc) of the
+ //                bytes 0,2,4,... and 1,3,5,... of the picture: one of them is Y
+-//   nal_status.csv  nal_type,status,count for every NAL unit
+-//   summary.txt  init result, counts, decode times
+-//   frame_NNNN.yuyv  a few raw pictures (480x272 YUYV422), for a look on the PC
+-// tools/mvd_probe_check.py compares result.csv with luma.framecrc.
++//   nal_status.csv, summary.txt, frame_NNNN.yuyv (480x272 YUYV422)
++// tools/mvd_probe_check.py reads the same files on the PC.
+ #include <3ds.h>
+ 
+ #include "annexb.hpp"
++#include "movie.hpp"
++#include "p3p3ds/hle/mpeg.hpp"
++#include "p3p3ds/vfs.hpp"
+ 
+ #include <algorithm>
+ #include <cstdint>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
++#include <filesystem>
+ #include <map>
++#include <span>
++#include <string>
++#include <sys/stat.h>
+ #include <utility>
+ #include <vector>
+ 
+ namespace {
+ 
++constexpr const char *kBase = "sdmc:/p3p3ds/";
+ constexpr const char *kDir = "sdmc:/p3p3ds/mvd_probe/";
+ constexpr u32 kWidth = 480, kHeight = 272; // [VERIFIED] both movies (#196)
+ constexpr u32 kOutSize = kWidth * kHeight * 2;
+ constexpr std::size_t kMaxNal = 0x100000;
+-constexpr int kSavedFrames[] = {0, 100, 1000, 2000};
++constexpr double kBudgetMs = 1001.0 / 30.0; // 29.97 fps
++constexpr unsigned kSavedFrames[] = {0, 100, 1000, 2000};
+ 
+ u64 ticks_to_us(u64 ticks) { return ticks * 1000000ull / SYSCLOCK_ARM11; }
+ 
+-void wait_for_start() {
+-    std::printf("\nPress START to exit.\n");
+-    while (aptMainLoop()) {
+-        gspWaitForVBlank();
+-        hidScanInput();
+-        if (hidKeysDown() & KEY_START) break;
++std::string find_iso() {
++    std::error_code ec;
++    for (const auto &e : std::filesystem::directory_iterator(kBase, ec)) {
++        auto ext = e.path().extension().string();
++        std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
++        if (e.is_regular_file(ec) && ext == ".iso") return e.path().string();
+     }
++    return {};
+ }
+ 
+ std::FILE *open_out(const char *name, const char *mode = "w") {
+@@ -54,56 +67,40 @@ std::FILE *open_out(const char *name, const char *mode = "w") {
+     return std::fopen(path, mode);
+ }
+ 
+-int run() {
+-    bool is_new = false;
+-    APT_CheckNew3DS(&is_new);
+-    if (!is_new) { std::printf("This probe needs a New 3DS (mvd:STD).\n"); return 1; }
+-    osSetSpeedupEnable(true);
+-
+-    char path[96];
+-    std::snprintf(path, sizeof path, "%svideo.h264", kDir);
+-    std::FILE *in = std::fopen(path, "rb");
+-    if (!in) {
+-        std::printf("No %s.\nCopy video.h264 from\n.tmp/movie-reference/P3OPMV_P3P/\n(tools/movie_reference.py) there.\n", path);
+-        return 1;
+-    }
+-    std::FILE *summary = open_out("summary.txt"), *csv = open_out("result.csv");
+-    if (!summary || !csv) { std::printf("Cannot write to %s\n", kDir); return 1; }
+-    std::fprintf(csv, "frame,nal,nal_type,process_status,render_status,process_us,render_us,luma_even,luma_odd\n");
+-
+-    auto *inbuf = static_cast<u8 *>(linearMemAlign(kMaxNal, 0x40));
+-    auto *outbuf = static_cast<u8 *>(linearMemAlign(kOutSize, 0x40));
+-    if (!inbuf || !outbuf) { std::printf("Out of linear memory.\n"); return 1; }
+-
+-    const Result init = mvdstdInit(MVDMODE_VIDEOPROCESSING, MVD_INPUT_H264, MVD_OUTPUT_YUYV422, MVD_DEFAULT_WORKBUF_SIZE, nullptr);
+-    std::printf("mvdstdInit: 0x%08lX\n", static_cast<unsigned long>(init));
+-    std::fprintf(summary, "mvdstdInit 0x%08lX\n", static_cast<unsigned long>(init));
+-    if (R_FAILED(init)) {
+-        std::printf("mvd:STD is not available to this process.\n");
+-        std::fclose(summary); std::fclose(csv);
+-        return 1;
++// luma.framecrc: the last field of each line is the picture's adler32.
++std::vector<u32> load_reference(const char *path) {
++    std::vector<u32> sums;
++    std::FILE *f = std::fopen(path, "r");
++    if (!f) return sums;
++    char line[160];
++    while (std::fgets(line, sizeof line, f)) {
++        if (line[0] == '#') continue;
++        if (const char *comma = std::strrchr(line, ',')) sums.push_back(static_cast<u32>(std::strtoul(comma + 1, nullptr, 16)));
+     }
+-    MVDSTD_Config config;
+-    mvdstdGenerateDefaultConfig(&config, kWidth, kHeight, kWidth, kHeight, nullptr, reinterpret_cast<u32 *>(outbuf),
+-                                reinterpret_cast<u32 *>(outbuf));
++    std::fclose(f);
++    return sums;
++}
+ 
+-    p3p3ds::annexb::NalReader reader(in);
+-    std::vector<u8> nal;
++struct Decoder {
++    u8 *inbuf{}, *outbuf{};
++    MVDSTD_Config config{};
++    std::FILE *csv{};
+     std::map<std::pair<int, u32>, u32> statuses;
+-    u64 nals = 0, frames = 0, process_total = 0, render_total = 0, worst_frame = 0, worst_at = 0, frame_process = 0;
+-    unsigned skipped_large = 0;
++    std::vector<u32> even, odd;
++    std::vector<double> ms;
++    u64 nals = 0, process_total = 0, render_total = 0, frame_process = 0;
++    unsigned too_large = 0;
+     Result stop = 0;
+-    const u64 started = svcGetSystemTick();
+-    while (aptMainLoop() && reader.next(nal)) {
+-        hidScanInput();
+-        if (hidKeysDown() & KEY_B) { std::printf("Stopped with B.\n"); break; }
+-        const int type = nal.size() > 3 ? nal[3] & 0x1F : -1;
+-        if (nal.size() > kMaxNal) { ++skipped_large; continue; }
+-        std::memcpy(inbuf, nal.data(), nal.size());
+-        GSPGPU_FlushDataCache(inbuf, nal.size());
++
++    // false: stop (MVD error, B or the system asks to close).
++    bool feed(const u8 *nal, std::size_t size) {
++        if (size > kMaxNal) { ++too_large; return true; }
++        const int type = size > 3 ? nal[3] & 0x1F : -1;
++        std::memcpy(inbuf, nal, size);
++        GSPGPU_FlushDataCache(inbuf, size);
+         MVDSTD_ProcessNALUnitOut out{};
+         const u64 t0 = svcGetSystemTick();
+-        const Result r = mvdstdProcessVideoFrame(inbuf, nal.size(), 0, &out);
++        const Result r = mvdstdProcessVideoFrame(inbuf, size, 0, &out);
+         const u64 t1 = svcGetSystemTick();
+         ++nals;
+         ++statuses[{type, static_cast<u32>(r)}];
+@@ -111,59 +108,171 @@ int run() {
+         frame_process += t1 - t0; // parameter sets, SEI and the slices of one picture
+         if (!MVD_CHECKNALUPROC_SUCCESS(r)) {
+             std::printf("NAL %llu (type %d, %u bytes): 0x%08lX\n", static_cast<unsigned long long>(nals - 1), type,
+-                        static_cast<unsigned>(nal.size()), static_cast<unsigned long>(r));
++                        static_cast<unsigned>(size), static_cast<unsigned long>(r));
+             stop = r;
+-            break;
++            return false;
+         }
+         const bool slice = type == 1 || type == 5;
+-        if (!slice || r == MVD_STATUS_PARAMSET || r == MVD_STATUS_INCOMPLETEPROCESSING) continue;
++        if (!slice || r == MVD_STATUS_PARAMSET || r == MVD_STATUS_INCOMPLETEPROCESSING) return true;
+ 
+         const u64 t2 = svcGetSystemTick();
+         const Result rr = mvdstdRenderVideoFrame(&config, true);
+         const u64 t3 = svcGetSystemTick();
+         render_total += t3 - t2;
+         GSPGPU_InvalidateDataCache(outbuf, kOutSize);
+-        const u64 whole = frame_process + (t3 - t2);
+-        if (whole > worst_frame) { worst_frame = whole; worst_at = frames; }
+-        std::fprintf(csv, "%llu,%llu,%d,0x%08lX,0x%08lX,%llu,%llu,0x%08lx,0x%08lx\n", static_cast<unsigned long long>(frames),
+-                     static_cast<unsigned long long>(nals - 1), type, static_cast<unsigned long>(r), static_cast<unsigned long>(rr),
+-                     static_cast<unsigned long long>(ticks_to_us(frame_process)), static_cast<unsigned long long>(ticks_to_us(t3 - t2)),
+-                     static_cast<unsigned long>(p3p3ds::annexb::adler32_every_other(outbuf, kOutSize, 0)),
+-                     static_cast<unsigned long>(p3p3ds::annexb::adler32_every_other(outbuf, kOutSize, 1)));
+-        if (std::find(std::begin(kSavedFrames), std::end(kSavedFrames), static_cast<int>(frames)) != std::end(kSavedFrames)) {
++        const auto frame = static_cast<unsigned>(even.size());
++        even.push_back(p3p3ds::annexb::adler32_every_other(outbuf, kOutSize, 0));
++        odd.push_back(p3p3ds::annexb::adler32_every_other(outbuf, kOutSize, 1));
++        ms.push_back(static_cast<double>(ticks_to_us(frame_process) + ticks_to_us(t3 - t2)) / 1000.0);
++        std::fprintf(csv, "%u,%llu,%d,0x%08lX,0x%08lX,%llu,%llu,0x%08lx,0x%08lx\n", frame, static_cast<unsigned long long>(nals - 1), type,
++                     static_cast<unsigned long>(r), static_cast<unsigned long>(rr), static_cast<unsigned long long>(ticks_to_us(frame_process)),
++                     static_cast<unsigned long long>(ticks_to_us(t3 - t2)), static_cast<unsigned long>(even.back()),
++                     static_cast<unsigned long>(odd.back()));
++        if (std::find(std::begin(kSavedFrames), std::end(kSavedFrames), frame) != std::end(kSavedFrames)) {
+             char name[32];
+-            std::snprintf(name, sizeof name, "frame_%04d.yuyv", static_cast<int>(frames));
++            std::snprintf(name, sizeof name, "frame_%04u.yuyv", frame);
+             if (std::FILE *f = open_out(name, "wb")) { std::fwrite(outbuf, 1, kOutSize, f); std::fclose(f); }
+         }
+         frame_process = 0;
+-        ++frames;
+-        if (frames % 100 == 0) std::printf("\x1b[20;0Hframes %llu\n", static_cast<unsigned long long>(frames));
+-        if (rr != MVD_STATUS_OK) { std::printf("render 0x%08lX at frame %llu\n", static_cast<unsigned long>(rr), static_cast<unsigned long long>(frames - 1)); stop = rr; break; }
++        if (even.size() % 100 == 0) std::printf("\x1b[12;0Hpictures %u\n", static_cast<unsigned>(even.size()));
++        if (rr != MVD_STATUS_OK) {
++            std::printf("render 0x%08lX at picture %u\n", static_cast<unsigned long>(rr), frame);
++            stop = rr;
++            return false;
++        }
++        hidScanInput();
++        if (hidKeysDown() & KEY_B) { std::printf("Stopped with B.\n"); return false; }
++        return aptMainLoop();
+     }
++};
++
++// Pictures equal to the reference, MVD's picture i against reference i - lag.
++unsigned matching(const std::vector<u32> &ours, const std::vector<u32> &ref, unsigned lag) {
++    unsigned n = 0;
++    for (std::size_t i = lag; i < ours.size(); ++i)
++        if (i - lag < ref.size() && ours[i] == ref[i - lag]) ++n;
++    return n;
++}
++
++int run() {
++    bool is_new = false;
++    APT_CheckNew3DS(&is_new);
++    if (!is_new) { std::printf("This probe needs a New 3DS (mvd:STD).\n"); return 1; }
++    osSetSpeedupEnable(true);
++    mkdir("sdmc:/p3p3ds/mvd_probe", 0777);
++
++    const auto iso_path = find_iso();
++    if (iso_path.empty()) { std::printf("No .iso in %s.\nPut your ULUS-10512 image there,\nas for P3P3DS itself.\n", kBase); return 1; }
++    p3p3ds::vfs::IsoFileSystem iso(iso_path);
++    const auto movie = iso.open(p3p3ds::profile::kOpeningMovie);
++    std::vector<u8> header(2048);
++    if (!movie || movie->read(0, header.data(), header.size()) != header.size() || std::memcmp(header.data(), "PSMF", 4) != 0) {
++        std::printf("%s\nhas no opening movie\n(%s).\n", iso_path.c_str(), p3p3ds::profile::kOpeningMovie);
++        return 1;
++    }
++    auto be32 = [&](std::size_t i) { return (u64{header[i]} << 24) | (u64{header[i + 1]} << 16) | (u64{header[i + 2]} << 8) | header[i + 3]; };
++    const u64 stream_at = be32(8), stream_end = std::min<u64>(movie->size(), stream_at + be32(12));
++
++    auto reference = load_reference("romfs:/luma.framecrc");
++    const char *reference_from = "built in";
++    if (reference.empty()) { reference = load_reference("sdmc:/p3p3ds/mvd_probe/luma.framecrc"); reference_from = "from the SD card"; }
++    if (reference.empty()) reference_from = "none: timing only";
++    std::printf("ISO: %s\nReference: %s (%u pictures)\n", iso_path.c_str(), reference_from, static_cast<unsigned>(reference.size()));
++
++    std::FILE *summary = open_out("summary.txt");
++    Decoder d;
++    d.csv = open_out("result.csv");
++    if (!summary || !d.csv) { std::printf("Cannot write to %s\n", kDir); return 1; }
++    std::fprintf(d.csv, "frame,nal,nal_type,process_status,render_status,process_us,render_us,luma_even,luma_odd\n");
++    d.inbuf = static_cast<u8 *>(linearMemAlign(kMaxNal, 0x40));
++    d.outbuf = static_cast<u8 *>(linearMemAlign(kOutSize, 0x40));
++    if (!d.inbuf || !d.outbuf) { std::printf("Out of linear memory.\n"); return 1; }
++
++    const Result init = mvdstdInit(MVDMODE_VIDEOPROCESSING, MVD_INPUT_H264, MVD_OUTPUT_YUYV422, MVD_DEFAULT_WORKBUF_SIZE, nullptr);
++    std::printf("mvdstdInit: 0x%08lX\n", static_cast<unsigned long>(init));
++    std::fprintf(summary, "mvdstdInit 0x%08lX\n", static_cast<unsigned long>(init));
++    if (R_FAILED(init)) {
++        std::printf("mvd:STD is not available to this process.\nTake a photo of this screen.\n");
++        std::fclose(summary);
++        std::fclose(d.csv);
++        return 1;
++    }
++    mvdstdGenerateDefaultConfig(&d.config, kWidth, kHeight, kWidth, kHeight, nullptr, reinterpret_cast<u32 *>(d.outbuf),
++                                reinterpret_cast<u32 *>(d.outbuf));
++
++    // The movie pack by pack through the runtime's demultiplexer; audio is dropped.
++    p3p3ds::hle::PsDemuxer demux;
++    demux.configure(0, 0);
++    std::vector<u8> packet(p3p3ds::hle::mpeg::kPacketSize);
++    bool going = true;
++    auto drain = [&](bool end_of_stream) {
++        while (going) {
++            auto au = demux.next_video_au(end_of_stream);
++            if (!au) break;
++            p3p3ds::annexb::for_each_nal(au->data.data(), au->data.size(), [&](const u8 *nal, std::size_t size) {
++                if (going) going = d.feed(nal, size);
++            });
++        }
++        while (demux.next_audio_au(end_of_stream)) {}
++        demux.release_packets(true, true);
++    };
++    const u64 started = svcGetSystemTick();
++    for (u64 at = stream_at; going && at < stream_end; at += packet.size()) {
++        const auto got = movie->read(at, packet.data(), static_cast<std::size_t>(std::min<u64>(packet.size(), stream_end - at)));
++        if (got == 0) break;
++        demux.push_packet(std::span<const u8>(packet.data(), got));
++        drain(false);
++    }
++    drain(true);
+     const u64 wall = svcGetSystemTick() - started;
+     mvdstdExit();
+-    std::fclose(in);
+-    std::fclose(csv);
+-
+-    const double avg_ms = frames ? (ticks_to_us(process_total + render_total) / 1000.0) / static_cast<double>(frames) : 0;
+-    std::fprintf(summary, "nal_units %llu\nframes %llu\nstopped_on 0x%08lX\nnal_units_over_1MiB %u\n", static_cast<unsigned long long>(nals),
+-                 static_cast<unsigned long long>(frames), static_cast<unsigned long>(stop), skipped_large);
+-    std::fprintf(summary, "process_us_total %llu\nrender_us_total %llu\nwall_us %llu\naverage_ms_per_frame %.3f\nworst_frame %llu %.3f ms\n",
+-                 static_cast<unsigned long long>(ticks_to_us(process_total)), static_cast<unsigned long long>(ticks_to_us(render_total)),
+-                 static_cast<unsigned long long>(ticks_to_us(wall)), avg_ms, static_cast<unsigned long long>(worst_at),
+-                 ticks_to_us(worst_frame) / 1000.0);
++    std::fclose(d.csv);
++
++    // Verdict.
++    const auto pictures = static_cast<unsigned>(d.ms.size());
++    auto sorted = d.ms;
++    std::sort(sorted.begin(), sorted.end());
++    double mean = 0;
++    for (double t : d.ms) mean += t;
++    mean = pictures ? mean / pictures : 0;
++    const double p95 = pictures ? sorted[std::min<std::size_t>(pictures - 1, pictures * 95u / 100u)] : 0;
++    const double worst = pictures ? sorted.back() : 0;
++    const auto over = static_cast<unsigned>(std::count_if(d.ms.begin(), d.ms.end(), [](double t) { return t > kBudgetMs; }));
++    unsigned best = 0, best_lag = 0;
++    const char *best_lane = "-";
++    for (unsigned lag = 0; lag < 4 && !reference.empty(); ++lag) {
++        if (const auto m = matching(d.even, reference, lag); m > best) { best = m; best_lag = lag; best_lane = "even"; }
++        if (const auto m = matching(d.odd, reference, lag); m > best) { best = m; best_lag = lag; best_lane = "odd"; }
++    }
++    const bool exact = !reference.empty() && best == reference.size() && best == pictures && best_lag == 0;
++
++    std::fprintf(summary, "iso %s\nreference %s %u\nnal_units %llu\npictures %u\nstopped_on 0x%08lX\nnal_units_over_1MiB %u\n", iso_path.c_str(),
++                 reference_from, static_cast<unsigned>(reference.size()), static_cast<unsigned long long>(d.nals), pictures,
++                 static_cast<unsigned long>(d.stop), d.too_large);
++    std::fprintf(summary, "process_us_total %llu\nrender_us_total %llu\nwall_us %llu\nms_mean %.3f\nms_p95 %.3f\nms_max %.3f\nover_33.4ms %u\n",
++                 static_cast<unsigned long long>(ticks_to_us(d.process_total)), static_cast<unsigned long long>(ticks_to_us(d.render_total)),
++                 static_cast<unsigned long long>(ticks_to_us(wall)), mean, p95, worst, over);
++    std::fprintf(summary, "luma_matching %u lane %s lag %u bit_exact %d\n", best, best_lane, best_lag, exact ? 1 : 0);
+     std::fclose(summary);
+     if (std::FILE *f = open_out("nal_status.csv")) {
+         std::fprintf(f, "nal_type,status,count\n");
+-        for (const auto &[key, count] : statuses) std::fprintf(f, "%d,0x%08lX,%lu\n", key.first, static_cast<unsigned long>(key.second), static_cast<unsigned long>(count));
++        for (const auto &[key, count] : d.statuses)
++            std::fprintf(f, "%d,0x%08lX,%lu\n", key.first, static_cast<unsigned long>(key.second), static_cast<unsigned long>(count));
+         std::fclose(f);
+     }
+-    linearFree(inbuf);
+-    linearFree(outbuf);
+-    std::printf("\x1b[20;0HNAL units %llu, frames %llu\naverage %.2f ms per frame (decode + render)\nworst %.2f ms (frame %llu)\nResults in %s\n",
+-                static_cast<unsigned long long>(nals), static_cast<unsigned long long>(frames), avg_ms, ticks_to_us(worst_frame) / 1000.0,
+-                static_cast<unsigned long long>(worst_at), kDir);
+-    return stop ? 1 : 0;
++    linearFree(d.inbuf);
++    linearFree(d.outbuf);
++
++    std::printf("\x1b[12;0H\x1b[0J");
++    std::printf("Pictures decoded: %u\n", pictures);
++    std::printf("Time per picture (decode + render):\n  mean %.2f ms, 95%% %.2f ms, max %.2f ms\n  over 33.4 ms: %u\n", mean, p95, worst, over);
++    if (reference.empty())
++        std::printf("Picture check: no reference\n");
++    else
++        std::printf("Same luma as FFmpeg: %u of %u\n  (lane %s, %u late)%s\n", best, static_cast<unsigned>(reference.size()), best_lane,
++                    best_lag, exact ? "\n  => BIT-EXACT" : "");
++    std::printf("\nDetails: %s\nTake a photo of this screen.\n", kDir);
++    return d.stop ? 1 : 0;
+ }
+ 
+ } // namespace
+@@ -171,9 +280,16 @@ int run() {
+ int main() {
+     gfxInitDefault();
+     consoleInit(GFX_TOP, nullptr);
++    romfsInit();
+     std::printf("P3P3DS mvd:STD probe (#198)\nB stops early.\n\n");
+     run();
+-    wait_for_start();
++    std::printf("\nPress START to exit.\n");
++    while (aptMainLoop()) {
++        gspWaitForVBlank();
++        hidScanInput();
++        if (hidKeysDown() & KEY_START) break;
++    }
++    romfsExit();
+     gfxExit();
+     return 0;
+ }
+diff --git a/profiles/p3p/config/movie.hpp b/profiles/p3p/config/movie.hpp
+new file mode 100644
+index 0000000..ae23176
+--- /dev/null
++++ b/profiles/p3p/config/movie.hpp
+@@ -0,0 +1,11 @@
++#pragma once
++// ULUS-10512 movie files, for developer tools that read them from the user's ISO
++// (platform/3ds/mvd_probe.cpp, #198).
++
++namespace p3p3ds::profile {
++
++// [VERIFIED] PC runner: the opening movie the game plays (100 s, 2,997 pictures;
++// docs/CURRENT_STATE.md "Opening movie, title screen and attract loop").
++inline constexpr char kOpeningMovie[] = "PSP_GAME/USRDIR/sound/pmsf/P3OPMV_P3P.pmsf";
++
++} // namespace p3p3ds::profile
+diff --git a/tests/test_annexb.cpp b/tests/test_annexb.cpp
+index 76d7250..cce945d 100644
+--- a/tests/test_annexb.cpp
++++ b/tests/test_annexb.cpp
+@@ -1,18 +1,16 @@
+-// platform/3ds/annexb.hpp (#198), the Annex B reader and luma checksum of the
+-// mvd:STD probe, on the PC: start codes of 3 and 4 bytes, trailing zero bytes,
+-// NAL units across the reader's buffer and larger than it, and adler32 seeded
+-// with 0 as FFmpeg's framecrc (zlib.adler32(b"Wikipedia", 0) == 0x11dd0397).
++// platform/3ds/annexb.hpp (#198), the NAL splitter and luma checksum of the
++// mvd:STD probe, on the PC: start codes of 3 and 4 bytes, zero bytes inside and
++// after NAL units, a buffer without start codes, and adler32 seeded with 0 as
++// FFmpeg's framecrc (zlib.adler32(b"Wikipedia", 0) == 0x11dd0397).
+ #include "annexb.hpp"
+ 
+ #include <cstdio>
+-#include <filesystem>
++#include <initializer_list>
+ #include <random>
+ #include <string>
+ #include <vector>
+ 
+-namespace fs = std::filesystem;
+ using Bytes = std::vector<std::uint8_t>;
+-using p3p3ds::annexb::NalReader;
+ 
+ namespace {
+ int failures = 0;
+@@ -20,18 +18,9 @@ void check(bool ok, const char *what) {
+     if (!ok) { std::printf("FAIL: %s\n", what); ++failures; }
+ }
+ 
+-std::vector<Bytes> read_all(const fs::path &path, const Bytes &content) {
+-    if (std::FILE *f = std::fopen(path.string().c_str(), "wb")) {
+-        std::fwrite(content.data(), 1, content.size(), f);
+-        std::fclose(f);
+-    }
++std::vector<Bytes> split(const Bytes &stream) {
+     std::vector<Bytes> out;
+-    std::FILE *f = std::fopen(path.string().c_str(), "rb");
+-    if (!f) return out;
+-    NalReader reader(f);
+-    Bytes nal;
+-    while (reader.next(nal)) out.push_back(nal);
+-    std::fclose(f);
++    p3p3ds::annexb::for_each_nal(stream.data(), stream.size(), [&](const std::uint8_t *p, std::size_t n) { out.emplace_back(p, p + n); });
+     return out;
+ }
+ 
+@@ -43,32 +32,25 @@ Bytes cat(std::initializer_list<Bytes> parts) {
+ } // namespace
+ 
+ int main() {
+-    const fs::path dir = fs::temp_directory_path() / "p3p3ds_test_annexb";
+-    fs::create_directories(dir);
+-
+-    // 4- and 3-byte start codes, a zero byte inside a NAL unit, trailing zeros.
++    // An access unit as PsDemuxer hands it out: AUD with a 4-byte start code, SPS and a
++    // slice with 3-byte ones, a zero byte inside the slice, trailing zeros.
+     const Bytes aud = {0, 0, 1, 9, 0xF0}, sps = {0, 0, 1, 0x67, 0x4D, 0x00, 0x15}, idr = {0, 0, 1, 0x65, 0x88, 0x00, 0x84, 0x21};
+-    const auto nals = read_all(dir / "small.h264", cat({{0}, aud, {0}, sps, idr, {0, 0}}));
+-    check(nals.size() == 3 && nals[0] == aud && nals[1] == sps && nals[2] == idr, "small stream");
+-    check(read_all(dir / "empty.h264", {}).empty() && read_all(dir / "none.h264", {1, 2, 3, 0, 0}).empty(), "no NAL unit");
++    const auto nals = split(cat({{0}, aud, {0}, sps, idr, {0, 0}}));
++    check(nals.size() == 3 && nals[0] == aud && nals[1] == sps && nals[2] == idr, "access unit");
++    check(split({}).empty() && split({1, 2, 3, 0, 0}).empty(), "no NAL unit");
++    check(split({0, 0, 1}) == std::vector<Bytes>{{0, 0, 1}}, "a start code alone");
+ 
+-    // Many NAL units over several buffer refills, and one of 9 MiB (larger than the buffer).
+     std::mt19937 rng(198);
+     std::vector<Bytes> want;
+     Bytes stream;
+-    for (int i = 0; i < 400; ++i) {
++    for (int i = 0; i < 300; ++i) {
+         Bytes nal = {0, 0, 1, static_cast<std::uint8_t>(i % 2 ? 0x41 : 0x65)};
+-        const std::size_t size = i == 200 ? (9u << 20) : 1 + rng() % 60000;
+-        for (std::size_t k = 0; k < size; ++k) nal.push_back(static_cast<std::uint8_t>(2 + rng() % 250)); // no 00 00 01 inside
+-        stream.insert(stream.end(), i % 3 ? 1 : 0, std::uint8_t{0}); // some 4-byte start codes
++        for (std::size_t k = 0, size = 1 + rng() % 5000; k < size; ++k) nal.push_back(static_cast<std::uint8_t>(2 + rng() % 250));
++        stream.insert(stream.end(), i % 3 ? 1 : 0, std::uint8_t{0});
+         stream.insert(stream.end(), nal.begin(), nal.end());
+         want.push_back(std::move(nal));
+     }
+-    const auto got = read_all(dir / "large.h264", stream);
+-    check(got.size() == want.size(), "large stream: count");
+-    bool same = got.size() == want.size();
+-    for (std::size_t i = 0; same && i < got.size(); ++i) same = got[i] == want[i];
+-    check(same, "large stream: every NAL unit");
++    check(split(stream) == want, "300 NAL units");
+ 
+     const std::string w = "Wikipedia";
+     Bytes even, odd;
+@@ -76,7 +58,6 @@ int main() {
+     check(p3p3ds::annexb::adler32_every_other(even.data(), even.size(), 0) == 0x11dd0397u, "adler32 of bytes 0, 2, 4...");
+     check(p3p3ds::annexb::adler32_every_other(odd.data(), odd.size(), 1) == 0x11dd0397u, "adler32 of bytes 1, 3, 5...");
+ 
+-    fs::remove_all(dir);
+     if (failures == 0) std::printf("test_annexb: all checks passed\n");
+     return failures == 0 ? 0 : 1;
+ }
