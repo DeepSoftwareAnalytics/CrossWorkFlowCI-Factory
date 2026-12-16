@@ -1,0 +1,264 @@
+diff --git a/src/main/java/co/elastic/support/diagnostics/commands/BaseQuery.java b/src/main/java/co/elastic/support/diagnostics/commands/BaseQuery.java
+index e99b3d2..c000bb2 100644
+--- a/src/main/java/co/elastic/support/diagnostics/commands/BaseQuery.java
++++ b/src/main/java/co/elastic/support/diagnostics/commands/BaseQuery.java
+@@ -13,7 +13,7 @@ import co.elastic.support.rest.RestEntry;
+ import co.elastic.support.rest.RestResult;
+ import co.elastic.support.util.JsonYamlUtils;
+ import co.elastic.support.util.SystemProperties;
+-import com.fasterxml.jackson.databind.JsonNode;
++import tools.jackson.databind.JsonNode;
+ import org.apache.commons.lang3.StringUtils;
+ import org.apache.logging.log4j.LogManager;
+ import org.apache.logging.log4j.Logger;
+@@ -84,9 +84,8 @@ public abstract class BaseQuery implements Command {
+                     }
+                 }
+                 String fileName = subdir + SystemProperties.fileSeparator + entry.getName() + entry.getExtension();
+-                restClient.setCurrentRestEntry(entry);
+                 logger.debug("Execute RestClient: {} with extra headers: {}", entry.getName(), entry.getExtraHeaders());
+-                RestResult restResult = restClient.execQuery(entry.getUrl(), fileName);
++                RestResult restResult = restClient.execQuery(entry.getUrl(), fileName, entry.getExtraHeaders());
+                 if (restResult.isValid()) {
+                     logger.info(Constants.CONSOLE, "Results written to: {}", fileName);
+                 }
+@@ -132,16 +131,13 @@ public abstract class BaseQuery implements Command {
+ 
+         int total = 0;
+         try {
+-            client.setCurrentRestEntry(action);
+-            RestResult res = client.execQuery(getFromSizeUrl(action, 0, 1, action.getPageableFieldName()));
++            RestResult res = client.execQuery(getFromSizeUrl(action, 0, 1, action.getPageableFieldName()), action.getExtraHeaders());
+             if (res.isValid()) {
+                 JsonNode root = JsonYamlUtils.createJsonNodeFromString(res.toString());
+                 total = root.path("count").asInt(root.path("total").asInt(0));
+             }
+         } catch (Exception e) {
+             logger.warn("Unable to determine page count for {}, running without pagination.", action.getName(), e);
+-        } finally {
+-            client.setCurrentRestEntry(null);
+         }
+ 
+         if (total <= PAGE_SIZE) {
+@@ -155,9 +151,8 @@ public abstract class BaseQuery implements Command {
+             RestEntry paged = new RestEntry(
+                 name, action.getSubdir(), action.getExtension(), action.isRetry(),
+                 getFromSizeUrl(action, (page - 1) * PAGE_SIZE, PAGE_SIZE, action.getPageableFieldName()),
+-                action.isShowErrors()
++                action.isShowErrors(), null, action.isSpaceAware(), action.getExtraHeaders()
+             );
+-            paged.setExtraHeaders(action.getExtraHeaders());
+             queries.add(paged);
+         }
+     }
+diff --git a/src/main/java/co/elastic/support/diagnostics/commands/RunClusterQueries.java b/src/main/java/co/elastic/support/diagnostics/commands/RunClusterQueries.java
+index 323c6c2..c6e7bb7 100644
+--- a/src/main/java/co/elastic/support/diagnostics/commands/RunClusterQueries.java
++++ b/src/main/java/co/elastic/support/diagnostics/commands/RunClusterQueries.java
+@@ -43,9 +43,6 @@ public class RunClusterQueries extends BaseQuery {
+                 }
+             }
+ 
+-            // Set headers for each RestEntry
+-            entries.forEach(client::setCurrentRestEntry);
+-
+ /*            if(ResourceCache.resourceExists(Constants.restTargetHost)){
+                 client = ResourceCache.getRestClient(Constants.restTargetHost);
+             }
+diff --git a/src/main/java/co/elastic/support/diagnostics/commands/RunKibanaQueries.java b/src/main/java/co/elastic/support/diagnostics/commands/RunKibanaQueries.java
+index 0375f89..9728b27 100644
+--- a/src/main/java/co/elastic/support/diagnostics/commands/RunKibanaQueries.java
++++ b/src/main/java/co/elastic/support/diagnostics/commands/RunKibanaQueries.java
+@@ -119,13 +119,13 @@ public class RunKibanaQueries extends BaseQuery {
+                     }
+ 
+                     if (restEntry.isPageable()) {
+-                        getAllPages(client, queries, context.perPage, restEntry, current.getPageableFieldName(), context);
++                        getAllPages(client, queries, context.perPage, restEntry, current.getPageableFieldName());
+                     } else {
+                         queries.add(restEntry);
+                     }
+                 }
+             } else if (current.isPageable()) {
+-                getAllPages(client, queries, context.perPage, entry.getValue(), current.getPageableFieldName(), context);
++                getAllPages(client, queries, context.perPage, entry.getValue(), current.getPageableFieldName());
+             } else {
+                 queries.add(entry.getValue());
+             }
+@@ -155,7 +155,7 @@ public class RunKibanaQueries extends BaseQuery {
+      * @param action Kibana API name we are running
+      * @param perPageField 
+      */
+-    public void getAllPages(RestClient client, List<RestEntry> queries, int perPage, RestEntry action, String perPageField, DiagnosticContext context) throws DiagnosticException {
++    public void getAllPages(RestClient client, List<RestEntry> queries, int perPage, RestEntry action, String perPageField) throws DiagnosticException {
+         // get the values needed to the pagination (only need the total)
+         String url = getPageUrl(action, 1, 1, perPageField);
+ 
+@@ -177,7 +177,6 @@ public class RunKibanaQueries extends BaseQuery {
+                 queries.add(getNewEntryPage(perPage, currentPage, action, perPageField));
+             }
+         }
+-        client.setCurrentRestEntry(null);
+     }
+ 
+    /**
+@@ -201,8 +200,6 @@ public class RunKibanaQueries extends BaseQuery {
+             false,
+             action.getExtraHeaders()
+         );
+-        newEntry.setExtraHeaders(action.getExtraHeaders());
+-        return newEntry;
+     }
+ 
+ 
+diff --git a/src/main/java/co/elastic/support/diagnostics/commands/RunLogstashQueries.java b/src/main/java/co/elastic/support/diagnostics/commands/RunLogstashQueries.java
+index 48029f8..3bb394c 100644
+--- a/src/main/java/co/elastic/support/diagnostics/commands/RunLogstashQueries.java
++++ b/src/main/java/co/elastic/support/diagnostics/commands/RunLogstashQueries.java
+@@ -41,16 +41,8 @@ public class RunLogstashQueries extends BaseQuery {
+ 
+         try {
+             RestClient client = context.resourceCache.getRestClient(Constants.restInputHost);
+-
+-            RestEntryConfig builder = new RestEntryConfig("1.0.0");
+-            Map restCalls = JsonYamlUtils.readYamlFromClasspath(Constants.LS_REST, true);
+-            Map<String, RestEntry> entries = builder.buildEntryMap(restCalls);
+-
+-            List<RestEntry> queries = new ArrayList<>();
+-            // Set headers for each RestEntry
+-            queries.forEach(client::setCurrentRestEntry);
+-            queries.addAll(entries.values());
+-            runQueries(client, queries, context.tempDir, 0, 0);
++            List<RestEntry> entries = new ArrayList<>(context.elasticRestCalls.values());
++            runQueries(client, entries, context.tempDir, 0, 0);
+ 
+             // Get the information we need to run system calls. It's easier to just get it
+             // off disk after all the REST calls run.
+diff --git a/src/main/java/co/elastic/support/rest/RestClient.java b/src/main/java/co/elastic/support/rest/RestClient.java
+index 5c15e8a..567f734 100644
+--- a/src/main/java/co/elastic/support/rest/RestClient.java
++++ b/src/main/java/co/elastic/support/rest/RestClient.java
+@@ -50,7 +50,6 @@ import java.io.FileInputStream;
+ import java.io.UnsupportedEncodingException;
+ import java.nio.charset.StandardCharsets;
+ import java.security.KeyStore;
+-import java.util.Arrays;
+ import java.util.Map;
+ 
+ public class RestClient implements Closeable {
+@@ -63,9 +62,6 @@ public class RestClient implements Closeable {
+     private final HttpClientContext httpContext;
+     private final Map<String, String> extraHeaders;
+ 
+-    private Map<String, RestEntry> restEntries;
+-    private RestEntry currentRestEntry;
+-
+     public RestClient(CloseableHttpClient client, HttpHost httpHost, HttpClientContext context,
+             Map<String, String> extraHeaders) {
+         this.client = client;
+@@ -125,44 +121,25 @@ public class RestClient implements Closeable {
+         }
+     }
+ 
+-    public HttpResponse execPost(String uri, String payload, RestEntry restEntry) {
++    public HttpResponse execPost(String uri, String payload) {
+         try {
+-            setCurrentRestEntry(restEntry);
+             HttpPost httpPost = new HttpPost(uri);
+             StringEntity entity = new StringEntity(payload);
+             httpPost.setEntity(entity);
+             httpPost.setHeader("Accept", "application/json");
+             httpPost.setHeader("Content-type", "application/json");
+             logger.debug(uri + SystemProperties.fileSeparator + payload);
+-            HttpResponse response = execRequest(httpPost);
+-            setCurrentRestEntry(null);
+-            return response;
++            return execRequest(httpPost);
+         } catch (UnsupportedEncodingException e) {
+             logger.error(Constants.CONSOLE, "Error with JSON body", e);
+             throw new RuntimeException("Could not complete POST request", e);
+         }
+     }
+ 
+-    public HttpResponse execDelete(String uri, RestEntry restEntry) {
+-        setCurrentRestEntry(restEntry);
+-        HttpDelete httpDelete = new HttpDelete(uri);
++    public HttpResponse execDelete(String uri) {
+         logger.debug(uri);
+-        HttpResponse response = execRequest(httpDelete);
+-        setCurrentRestEntry(null);
+-        return response;
+-    }
+ 
+-    // Add these methods to maintain backwards compatibility
+-    public HttpResponse execGet(String query) {
+-        return execGet(query, null);
+-    }
+-
+-    public HttpResponse execPost(String uri, String payload) {
+-        return execPost(uri, payload, null);
+-    }
+-
+-    public HttpResponse execDelete(String uri) {
+-        return execDelete(uri, null);
++        return execRequest(new HttpDelete(uri));
+     }
+ 
+     public void close() {
+diff --git a/src/main/java/co/elastic/support/rest/RestEntry.java b/src/main/java/co/elastic/support/rest/RestEntry.java
+index 7cea0e7..118657c 100644
+--- a/src/main/java/co/elastic/support/rest/RestEntry.java
++++ b/src/main/java/co/elastic/support/rest/RestEntry.java
+@@ -65,14 +65,6 @@ public class RestEntry {
+         this.extraHeaders = extraHeaders == null ? Map.of() : Map.copyOf(extraHeaders);
+     }
+ 
+-    public Map<String, String> getExtraHeaders() {
+-        return extraHeaders;
+-    }
+-
+-    public void setExtraHeaders(Map<String, String> extraHeaders) {
+-        this.extraHeaders = extraHeaders;
+-    }
+-
+     public RestEntry copyWithNewUrl(String url, String subdir) {
+         return new RestEntry(name, subdir, extension, retry, url, showErrors, pageableFieldName, spaceAware, extraHeaders);
+     }
+diff --git a/src/main/java/co/elastic/support/rest/RestEntryConfig.java b/src/main/java/co/elastic/support/rest/RestEntryConfig.java
+index 43b7c38..4ba0f35 100644
+--- a/src/main/java/co/elastic/support/rest/RestEntryConfig.java
++++ b/src/main/java/co/elastic/support/rest/RestEntryConfig.java
+@@ -78,12 +78,15 @@ public class RestEntryConfig {
+                     // We allow it to be String,String or String,Map(url,paginate,spaceaware,extra-headers)
+                 } else if (urlVersion.getValue() instanceof Map) {
+                     Map<String, Object> info = (Map<String, Object>) urlVersion.getValue();
+-                    String url = (String) ObjectUtils.defaultIfNull(info.get("url"), null);
++
++                    String url = (String) ObjectUtils.getIfNull(info.get("url"), null);
++
+                     if (url == null) {
+                         throw new RuntimeException("Undefined URL for REST entry (route)");
+                     }
+-                    String pageableFieldName = (String) ObjectUtils.defaultIfNull(info.get("paginate"), null);
+-                    boolean spaceAware = (boolean) ObjectUtils.defaultIfNull(info.get("spaceaware"), false);
++
++                    String pageableFieldName = (String) ObjectUtils.getIfNull(info.get("paginate"), null);
++                    boolean spaceAware = (boolean) ObjectUtils.getIfNull(info.get("spaceaware"), false);
+ 
+                     Map<String, String> extraHeaders = Map.of();
+ 
+diff --git a/src/test/java/co/elastic/support/diagnostics/commands/PagedQueriesTest.java b/src/test/java/co/elastic/support/diagnostics/commands/PagedQueriesTest.java
+index b4e5313..87bbba8 100644
+--- a/src/test/java/co/elastic/support/diagnostics/commands/PagedQueriesTest.java
++++ b/src/test/java/co/elastic/support/diagnostics/commands/PagedQueriesTest.java
+@@ -173,8 +173,8 @@ class PagedQueriesTest {
+     @Test
+     void extraHeadersCopiedToPages() {
+         wireMockServer.stubFor(any(urlPathEqualTo("/_transform")).willReturn(aResponse().withBody("{\"count\":1000}")));
+-        RestEntry entry = pageable("/_transform");
+-        entry.setExtraHeaders(Map.of("X-Test", "yes"));
++        RestEntry entry = new RestEntry("transform", "commercial", ".json", false, "/_transform", true, "size", false,
++            Map.of("X-Test", "yes"));
+         List<RestEntry> out = new ArrayList<>();
+         try (RestClient client = clientForMock()) {
+             runners[0].addPagedEntries(client, out, entry);
