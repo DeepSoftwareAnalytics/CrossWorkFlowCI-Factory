@@ -25,7 +25,7 @@ from pathlib import Path
 sys.path.insert(0, "/mnt/sdc/home/huangy956/CrossWorkFlowCI-Factory-publish")
 os.environ["HARDCI_SHARD_TOTAL"] = "2"
 os.environ["HARDCI_SHARD_INDEX"] = "0"
-os.environ.setdefault("CWCI_MAX_HEAVY_COMPILE_SLOTS", "0")
+os.environ["CWCI_MAX_HEAVY_COMPILE_SLOTS"] = "6"
 from cwci import auditor, core, miner, packager
 
 STATE_205 = Path("/var/tmp/huangy956-cwci-state")
@@ -61,7 +61,7 @@ ALLOWED_FAST_CI_LANGS = {
     "Julia", "R", "Perl", "Nix", "Erlang", "Crystal", "Groovy",
     "Solidity", "Zig", "MDX", "Dockerfile", "Makefile",
     "Starlark", "Jsonnet", "CUE", "Typst",
-    "", "ReScript", "Elm", "PureScript", "Nim", "V", "Odin",
+    "", "C", "ReScript", "Elm", "PureScript", "Nim", "V", "Odin",
     "GraphQL", "Jinja", "Liquid", "Handlebars", "EJS", "Pug",
     "Cython", "Racket", "Rego", "Dhall", "Haxe",
 }
@@ -75,6 +75,8 @@ def is_miner_scannable_fast_repo(full_name: str, md: dict) -> bool:
     if stars < 50 or sz < 100 or sz > 350000:
         return False
     lang_raw = str(md.get("language") or "").strip()
+    if lang_raw == "C" and sz > 80000:
+        return False
     if lang_raw == "Rust" and sz > 220000:
         return False
     if lang_raw == "" and sz > 220000:
@@ -393,6 +395,26 @@ def _ge50_199_deep_orthogonal_queries(pushed_cutoff: str) -> list[tuple[str, str
     for pg in (1, 2, 3, 4):
         for st in ("200..299", "300..449", "450..699", "700..1199", "1200..2499", "2500..350000"):
             queries.append((f'language:"Rust" stars:{st} size:110001..220000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "desc", pg))
+
+    # Wave J1 (FAST-FIRST: 6,406 100%-UNSEEN <=80MB PURE-C >=50* REPOS + 50..199* 6-DAY PUSHED ASC/STARS-ASC FAST SLICES):
+    for pg in (1, 2, 3, 4):
+        for st in ("200..349", "350..599", "600..1199", "1200..2999", "3000..350000", "140..199", "100..139", "75..99", "60..74", "50..59"):
+            queries.append((f'language:"C" stars:{st} size:100..80000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", "desc", pg))
+    for lo in range(50, 200, 2):
+        hi = min(199, lo + 1)
+        for pg, od in ((1, "desc"), (2, "desc"), (1, "asc")):
+            queries.append((f'language:"C" stars:{lo}..{hi} size:100..80000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", od, pg))
+    for pg, sb, od in ((1, "updated", "asc"), (2, "updated", "asc"), (1, "stars", "asc"), (2, "stars", "asc")):
+        for pw in sub_windows_50_199:
+            for st in ("50..69", "70..109", "110..199"):
+                for lg in ("Python", "TypeScript", "Go", "JavaScript", "PHP", "Ruby"):
+                    queries.append((f'language:"{lg}" stars:{st} size:100..350000 fork:false archived:false is:public {pw}', sb, od, pg))
+
+    # Wave J2 (BACKFALL RUST 50..199* PAGES 2..3 & UPDATED-ASC <=220MB, strictly behind fast languages):
+    for lo in range(50, 200, 2):
+        hi = min(199, lo + 1)
+        for pg, od in ((2, "desc"), (1, "asc")):
+            queries.append((f'language:"Rust" stars:{lo}..{hi} size:100..220000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", od, pg))
 
     # Wave E (BACKFALL LIGHT-RUST <=32MB, strictly ranked behind all fast languages in queue dispatcher so idle slots stay utilized):
     for s in range(50, 200):
