@@ -1,0 +1,381 @@
+diff --git a/src/io/dwg/dwg_reader.rs b/src/io/dwg/dwg_reader.rs
+index 2984ec6..a43a26e 100644
+--- a/src/io/dwg/dwg_reader.rs
++++ b/src/io/dwg/dwg_reader.rs
+@@ -764,7 +764,7 @@ fn read_t16(
+         let bytes = count.min(cur.len());
+         let (s, _) = encoding.decode_without_bom_handling(&cur[..bytes]);
+         *cur = &cur[bytes..];
+-        crate::io::dxf::code_page::decode_legacy_escapes(s.trim_end_matches('\0'))
++        crate::io::dxf::code_page::decode_legacy_escapes_in(s.trim_end_matches('\0'), encoding)
+     }
+ }
+ 
+diff --git a/src/io/dwg/dwg_stream_readers/bit_reader.rs b/src/io/dwg/dwg_stream_readers/bit_reader.rs
+index af6cd20..577a7c4 100644
+--- a/src/io/dwg/dwg_stream_readers/bit_reader.rs
++++ b/src/io/dwg/dwg_stream_readers/bit_reader.rs
+@@ -103,7 +103,7 @@ impl DwgBitReader {
+     /// Decode bytes using the document's legacy text code page.
+     pub fn decode_legacy_text(&self, bytes: &[u8]) -> String {
+         let (decoded, _, _) = self.encoding.decode(bytes);
+-        crate::io::dxf::code_page::decode_legacy_escapes(&decoded)
++        crate::io::dxf::code_page::decode_legacy_escapes_in(&decoded, self.encoding)
+     }
+ 
+     /// Get the DWG version.
+@@ -855,7 +855,7 @@ impl DwgBitReader {
+             // Decode using the reader's encoding; legacy strings may embed
+             // CIF \U+XXXX escapes for characters outside the code page.
+             let (decoded, _, _) = self.encoding.decode(&bytes);
+-            crate::io::dxf::code_page::decode_legacy_escapes(&decoded)
++            crate::io::dxf::code_page::decode_legacy_escapes_in(&decoded, self.encoding)
+         }
+     }
+ 
+@@ -914,7 +914,10 @@ impl DwgBitReader {
+             let (decoded, _, _) = self.encoding.decode(&bytes);
+             // Legacy strings may embed CIF \U+XXXX escapes for characters
+             // outside the code page — decode them into Unicode chars.
+-            crate::io::dxf::code_page::decode_legacy_escapes(&decoded.replace('\0', ""))
++            crate::io::dxf::code_page::decode_legacy_escapes_in(
++                &decoded.replace('\0', ""),
++                self.encoding,
++            )
+         }
+     }
+ 
+@@ -947,8 +950,9 @@ impl DwgBitReader {
+             }
+             let bytes = self.read_bytes(length);
+             let (decoded, _, _) = self.encoding.decode(&bytes);
+-            Some(crate::io::dxf::code_page::decode_legacy_escapes(
++            Some(crate::io::dxf::code_page::decode_legacy_escapes_in(
+                 &decoded.replace('\0', ""),
++                self.encoding,
+             ))
+         }
+     }
+diff --git a/src/io/dwg/dwg_stream_readers/object_reader/objects.rs b/src/io/dwg/dwg_stream_readers/object_reader/objects.rs
+index 843c68f..ca4b11d 100644
+--- a/src/io/dwg/dwg_stream_readers/object_reader/objects.rs
++++ b/src/io/dwg/dwg_stream_readers/object_reader/objects.rs
+@@ -1470,12 +1470,14 @@ fn decode_xrecord_entries(raw: &[u8], unicode: bool) -> (Vec<XRecordEntry>, bool
+                     require!(1usize.saturating_add(length));
+                     let code_page = raw[position] as u16;
+                     position += 1;
+-                    let value = crate::io::dxf::code_page::encoding_from_dwg_code_page(code_page)
++                    let encoding =
++                        crate::io::dxf::code_page::encoding_from_dwg_code_page(code_page);
++                    let value = encoding
+                         .decode(&raw[position..position + length])
+                         .0
+                         .into_owned();
+                     position += length;
+-                    crate::io::dxf::code_page::decode_legacy_escapes(&value)
++                    crate::io::dxf::code_page::decode_legacy_escapes_in(&value, encoding)
+                 };
+                 XRecordValue::String(text)
+             }
+diff --git a/src/io/dwg/dwg_stream_writers/object_writer/objects.rs b/src/io/dwg/dwg_stream_writers/object_writer/objects.rs
+index 6624099..d598d9d 100644
+--- a/src/io/dwg/dwg_stream_writers/object_writer/objects.rs
++++ b/src/io/dwg/dwg_stream_writers/object_writer/objects.rs
+@@ -180,12 +180,11 @@ fn transcode_xrecord_xdata(
+             }
+             let source_code_page = raw[p] as u16;
+             p += 1;
+-            let s = crate::io::dxf::code_page::encoding_from_dwg_code_page(source_code_page)
+-                .decode(&raw[p..p + len])
+-                .0
+-                .into_owned();
++            let source = crate::io::dxf::code_page::encoding_from_dwg_code_page(source_code_page);
++            let s = source.decode(&raw[p..p + len]).0.into_owned();
+             p += len;
+-            crate::io::dxf::code_page::decode_legacy_escapes(&s)
++            // The escapes were written against the source code page, not the target.
++            crate::io::dxf::code_page::decode_legacy_escapes_in(&s, source)
+         };
+         if tgt_unicode {
+             let utf16: Vec<u16> = text.encode_utf16().take(u16::MAX as usize).collect();
+diff --git a/src/io/dwg/eed_codec.rs b/src/io/dwg/eed_codec.rs
+index d983959..945ef7a 100644
+--- a/src/io/dwg/eed_codec.rs
++++ b/src/io/dwg/eed_codec.rs
+@@ -173,11 +173,10 @@ pub fn decode_values(
+                     i += 2;
+                     let slice = bytes.get(i..i + n)?;
+                     i += n;
+-                    let decoded = crate::io::dxf::code_page::encoding_from_dwg_code_page(code_page)
+-                        .decode(slice)
+-                        .0
+-                        .into_owned();
+-                    crate::io::dxf::code_page::decode_legacy_escapes(&decoded)
++                    let encoding =
++                        crate::io::dxf::code_page::encoding_from_dwg_code_page(code_page);
++                    let decoded = encoding.decode(slice).0.into_owned();
++                    crate::io::dxf::code_page::decode_legacy_escapes_in(&decoded, encoding)
+                 };
+                 values.push(XDataValue::String(s));
+             }
+diff --git a/src/io/dwg/r12/entities.rs b/src/io/dwg/r12/entities.rs
+index 4723596..a0fcf20 100644
+--- a/src/io/dwg/r12/entities.rs
++++ b/src/io/dwg/r12/entities.rs
+@@ -3,7 +3,7 @@
+ use crate::error::{DxfError, Result};
+ use crate::io::dwg::crc::crc16;
+ use crate::io::dxf::code_page::{
+-    decode_legacy_escapes, encode_legacy_string, encoding_from_code_page,
++    decode_legacy_escapes_in, encode_legacy_string, encoding_from_code_page,
+ };
+ 
+ #[derive(Clone, Debug, Default, PartialEq)]
+@@ -140,11 +140,12 @@ impl<'a> Reader<'a> {
+     fn string(&mut self) -> Result<String> {
+         let len = self.ushort()? as usize;
+         let bytes = self.take(len)?;
+-        Ok(decode_legacy_escapes(
++        Ok(decode_legacy_escapes_in(
+             self.encoding
+                 .decode_without_bom_handling(bytes)
+                 .0
+                 .trim_end_matches('\0'),
++            self.encoding,
+         ))
+     }
+     fn point(&mut self, record: &mut EntityRecord, code: i32, is3d: bool, z: f64) -> Result<()> {
+@@ -1337,8 +1338,10 @@ fn decode_eed(
+             0 => {
+                 let len = r.byte()? as usize;
+                 let encoding = r.encoding;
+-                let value =
+-                    decode_legacy_escapes(&encoding.decode_without_bom_handling(r.take(len)?).0);
++                let value = decode_legacy_escapes_in(
++                    &encoding.decode_without_bom_handling(r.take(len)?).0,
++                    encoding,
++                );
+                 out.put(1000, value);
+             }
+             1 => out.put(1001, table_name(&tables.appids, r.short()?)?),
+diff --git a/src/io/dwg/r12/header.rs b/src/io/dwg/r12/header.rs
+index 12fe9e1..b4e4bb2 100644
+--- a/src/io/dwg/r12/header.rs
++++ b/src/io/dwg/r12/header.rs
+@@ -564,8 +564,9 @@ impl Codec {
+         if self.read {
+             let bytes = &self.data[self.pos..self.pos + length];
+             let end = bytes.iter().position(|byte| *byte == 0).unwrap_or(length);
+-            *value = crate::io::dxf::code_page::decode_legacy_escapes(
++            *value = crate::io::dxf::code_page::decode_legacy_escapes_in(
+                 &self.encoding.decode(&bytes[..end]).0,
++                self.encoding,
+             );
+         } else {
+             let bytes = crate::io::dxf::code_page::encode_legacy_string(value, self.encoding);
+@@ -600,8 +601,10 @@ impl Codec {
+                         .take_while(|byte| *byte != 0),
+                 );
+             }
+-            *value =
+-                crate::io::dxf::code_page::decode_legacy_escapes(&self.encoding.decode(&bytes).0);
++            *value = crate::io::dxf::code_page::decode_legacy_escapes_in(
++                &self.encoding.decode(&bytes).0,
++                self.encoding,
++            );
+         } else {
+             let bytes = crate::io::dxf::code_page::encode_legacy_string(value, self.encoding);
+             if bytes.contains(&0) || bytes.len() > MENU_PREFIX_LEN + MENU_CONTINUATION_LEN {
+diff --git a/src/io/dwg/r12/tables.rs b/src/io/dwg/r12/tables.rs
+index 921fd74..5102b0e 100644
+--- a/src/io/dwg/r12/tables.rs
++++ b/src/io/dwg/r12/tables.rs
+@@ -5,7 +5,7 @@ use std::collections::HashMap;
+ use crate::error::{DxfError, Result};
+ use crate::io::dwg::crc::crc16;
+ use crate::io::dxf::code_page::{
+-    decode_cif_escapes, encode_legacy_string, encoding_from_code_page,
++    decode_cif_escapes_in, encode_legacy_string, encoding_from_code_page,
+ };
+ 
+ use super::entities::{EntityRecord, EntityTables};
+@@ -768,11 +768,12 @@ impl<'a> Reader<'a> {
+     fn text(&mut self, size: usize) -> Result<String> {
+         let bytes = self.take(size)?;
+         let length = bytes.iter().position(|byte| *byte == 0).unwrap_or(size);
+-        Ok(decode_cif_escapes(
++        Ok(decode_cif_escapes_in(
+             &self
+                 .encoding
+                 .decode_without_bom_handling(&bytes[..length])
+                 .0,
++            self.encoding,
+         ))
+     }
+ }
+diff --git a/src/io/dxf/code_page.rs b/src/io/dxf/code_page.rs
+index b201928..d812c1e 100644
+--- a/src/io/dxf/code_page.rs
++++ b/src/io/dxf/code_page.rs
+@@ -49,6 +49,13 @@ impl LegacyEncoding {
+         }
+     }
+ 
++    /// Whether this encoding holds `ch`, so that [`encode_legacy_string`] writes
++    /// it as bytes instead of a `\U+XXXX` escape.
++    pub fn can_encode(self, ch: char) -> bool {
++        let mut buf = [0u8; 4];
++        !self.encode(ch.encode_utf8(&mut buf)).2
++    }
++
+     pub fn decode<'a>(self, bytes: &'a [u8]) -> (Cow<'a, str>, Self, bool) {
+         match self {
+             Self::Whatwg(encoding) => {
+@@ -359,6 +366,31 @@ pub fn encode_legacy_string(text: &str, encoding: impl Into<LegacyEncoding>) ->
+ /// text, and invalid code points are dropped — matching the MTEXT
+ /// formatter's behavior for the same escapes.
+ pub fn decode_cif_escapes(text: &str) -> String {
++    decode_cif(text, None)
++}
++
++/// Decode ACAD CIF `\U+XXXX` escapes in text read from a drawing whose code
++/// page is `encoding`.
++///
++/// [`encode_legacy_string`] escapes a character only when the code page cannot
++/// hold it, so an escape naming a character the page *can* hold was never
++/// written as transport: it is the text itself, and it is copied through as it
++/// stands (lower-case hex included). Surrogate pairs are judged as the one
++/// scalar they name. A UTF-8 stream has no code page to ask and decodes every
++/// escape, as [`decode_cif_escapes`] does.
++pub fn decode_cif_escapes_in(text: &str, encoding: impl Into<LegacyEncoding>) -> String {
++    decode_cif(text, Some(encoding.into()))
++}
++
++/// [`decode_legacy_escapes`] for text read from a drawing whose code page is
++/// `encoding`: MIF escapes decode as before, CIF escapes by
++/// [`decode_cif_escapes_in`].
++pub fn decode_legacy_escapes_in(text: &str, encoding: impl Into<LegacyEncoding>) -> String {
++    decode_cif_escapes_in(&decode_mif_escapes(text), encoding)
++}
++
++fn decode_cif(text: &str, held_by: Option<LegacyEncoding>) -> String {
++    let held_by = held_by.filter(|e| *e != LegacyEncoding::Whatwg(encoding_rs::UTF_8));
+     if !text.contains("\\U+") {
+         return text.to_string();
+     }
+@@ -376,6 +408,7 @@ pub fn decode_cif_escapes(text: &str) -> String {
+     while i < len {
+         if chars[i] == '\\' && i + 7 <= len && chars[i + 1] == 'U' && chars[i + 2] == '+' {
+             if let Some(unit) = hex_at(i + 3) {
++                let start = i;
+                 i += 7;
+                 let mut units = [unit, 0];
+                 let mut count = 1usize;
+@@ -396,7 +429,11 @@ pub fn decode_cif_escapes(text: &str) -> String {
+                 }
+                 if let Some(Ok(ch)) = std::char::decode_utf16(units[..count].iter().copied()).next()
+                 {
+-                    out.push(ch);
++                    if held_by.is_some_and(|e| e.can_encode(ch)) {
++                        out.extend(&chars[start..i]);
++                    } else {
++                        out.push(ch);
++                    }
+                 }
+                 continue;
+             }
+@@ -563,6 +600,38 @@ mod tests {
+         assert_eq!(decode_mif_escapes("\\M+48861"), "\u{AC00}");
+     }
+ 
++    #[test]
++    fn test_gated_cif_decode_follows_the_code_page() {
++        let w1252 = encoding_rs::WINDOWS_1252;
++        // Held by the page: content, copied as written (hex case included).
++        assert_eq!(decode_cif_escapes_in(r"94\U+00B0", w1252), r"94\U+00B0");
++        assert_eq!(decode_cif_escapes_in(r"94\U+00b0", w1252), r"94\U+00b0");
++        assert_eq!(
++            decode_cif_escapes_in(r"\U+0041\U+0042", w1252),
++            r"\U+0041\U+0042"
++        );
++        // Not held: transport escape, decoded, surrogate pairs as one scalar.
++        assert_eq!(decode_cif_escapes_in(r"\U+2205 x", w1252), "\u{2205} x");
++        assert_eq!(decode_cif_escapes_in(r"\U+D83D\U+DE00", w1252), "\u{1F600}");
++        assert_eq!(
++            decode_cif_escapes_in(r"\U+D83D\U+DE00", encoding_rs::SHIFT_JIS),
++            "\u{1F600}"
++        );
++        // The same character is held by one page and not by another.
++        assert_eq!(decode_cif_escapes_in(r"\U+0411", w1252), "\u{411}");
++        assert_eq!(
++            decode_cif_escapes_in(r"\U+0411", encoding_rs::WINDOWS_1251),
++            r"\U+0411"
++        );
++        // No code page to ask in UTF-8: every escape decodes.
++        assert_eq!(decode_cif_escapes_in(r"\U+0041", encoding_rs::UTF_8), "A");
++        // An OEM page is asked too.
++        assert_eq!(
++            decode_cif_escapes_in(r"\U+00E9", LegacyEncoding::Oem(437)),
++            r"\U+00E9"
++        );
++    }
++
+     #[test]
+     fn test_encode_legacy_string_cif_escapes() {
+         // Mappable chars encode directly.
+diff --git a/src/io/dxf/reader/binary_reader.rs b/src/io/dxf/reader/binary_reader.rs
+index 2e1047f..c4f6558 100644
+--- a/src/io/dxf/reader/binary_reader.rs
++++ b/src/io/dxf/reader/binary_reader.rs
+@@ -125,7 +125,10 @@ impl<R: Read + Seek> DxfBinaryReader<R> {
+             }
+         };
+         self.str_buf.clear(); // keep the allocation for reuse
+-        Ok(crate::io::dxf::code_page::decode_legacy_escapes(&s))
++        Ok(match self.encoding {
++            Some(encoding) => crate::io::dxf::code_page::decode_legacy_escapes_in(&s, encoding),
++            None => crate::io::dxf::code_page::decode_legacy_escapes(&s),
++        })
+     }
+ 
+     /// Read a code/value pair from the binary stream for a given group code.
+diff --git a/src/io/dxf/reader/text_reader.rs b/src/io/dxf/reader/text_reader.rs
+index a2a50fe..4e933e6 100644
+--- a/src/io/dxf/reader/text_reader.rs
++++ b/src/io/dxf/reader/text_reader.rs
+@@ -81,7 +81,12 @@ impl<R: Read + Seek> DxfTextReader<R> {
+         };
+         // Characters outside the code page arrive as MIF escapes.
+         let line = if crate::io::dxf::code_page::has_legacy_escape(&line) {
+-            crate::io::dxf::code_page::decode_legacy_escapes(&line)
++            match self.encoding {
++                Some(encoding) => {
++                    crate::io::dxf::code_page::decode_legacy_escapes_in(&line, encoding)
++                }
++                None => crate::io::dxf::code_page::decode_legacy_escapes(&line),
++            }
+         } else {
+             line
+         };
+diff --git a/tests/issue55.rs b/tests/issue55.rs
+index feee09e..1d22d84 100644
+--- a/tests/issue55.rs
++++ b/tests/issue55.rs
+@@ -139,11 +139,13 @@ fn gbk_codepage_text_roundtrip() {
+ 
+ #[test]
+ fn cif_escapes_in_dwg_strings_are_decoded() {
+-    // A file whose strings contain literal CIF \U+XXXX sequences (ASCII-safe
+-    // for any code page) must decode them into the actual characters.
+-    let doc = text_document("ANSI_936", "\\U+4E2D\\U+6587");
++    // A file whose strings contain CIF \U+XXXX sequences (ASCII-safe for any
++    // code page) for characters the code page cannot hold must decode them
++    // into the actual characters. GBK holds 中文, so those would not have been
++    // escaped by a writer and stay as written (see legacy_cif_escape_content).
++    let doc = text_document("ANSI_936", "\\U+0E01\\U+0E02");
+     let rt = read_dwg(DwgWriter::write_to_vec(&doc).unwrap());
+-    assert_eq!(first_text_value(&rt), "中文");
++    assert_eq!(first_text_value(&rt), "กข");
+ }
+ 
+ #[test]
