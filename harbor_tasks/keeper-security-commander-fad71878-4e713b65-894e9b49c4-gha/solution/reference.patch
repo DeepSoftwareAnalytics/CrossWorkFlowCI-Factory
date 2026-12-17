@@ -1,0 +1,380 @@
+diff --git a/keepercommander/__main__.py b/keepercommander/__main__.py
+index adf2081..1829b5c 100644
+--- a/keepercommander/__main__.py
++++ b/keepercommander/__main__.py
+@@ -118,7 +118,7 @@ def show_brief_help():
+     print('  --config CONFIG          Config file to use')
+     print('  --debug                  Turn on debug mode')
+     print('  --silent                 Turn off all logging statements')
+-    print('  --log-file [FILE]        Also write logs to FILE in ./logs (default: keeper.log)')
++    print('  --log-file[=FILE]        Also write logs to FILE in ./logs (default: keeper.log)')
+     print('  --batch-mode             Run in batch/non-interactive mode')
+     print('  --skip-scan              Skip login-time BreachWatch/security scans and device registration')
+     print('                           Vault and enterprise sync still run')
+@@ -155,13 +155,13 @@ parser.add_argument('--version', dest='version', action='store_true', help='Disp
+ parser.add_argument('--config', dest='config', action='store', help='Config file to use')
+ parser.add_argument('--debug', dest='debug', action='store_true', help='Turn on debug mode')
+ parser.add_argument('--silent', dest='silent', action='store_true', help='Turn off all logging statements')
+-parser.add_argument('--log-file', dest='log_file', nargs='?', const=cli.DEFAULT_LOG_FILE, default=None,
++parser.add_argument('--log-file', dest='log_file', action='store_true',
+                     help='Also write logs to FILE in a logs folder in the current directory (default: %s). '
+                          'A full path is used as given. If FILE already exists, it is left in place '
+                          'and a new file with the date and time in its name is used. '
+                          'When the active log reaches %s MB it is kept, and logging continues in '
+                          '<name>_<date>_<time>.log. '
+-                         'Put this before the command, or use --log-file=FILE.'
++                         'Use --log-file for the default name, or --log-file=FILE for a custom name.'
+                          % (cli.DEFAULT_LOG_FILE, cli.LOG_FILE_MAX_BYTES // (1024 * 1024)))
+ parser.add_argument('--batch-mode', dest='batch_mode', action='store_true', help='Run commander in batch or basic UI mode.')
+ parser.add_argument('--skip-scan', dest='skip_scan', action='store_true',
+@@ -185,105 +185,6 @@ parser.add_argument('options', nargs='*', action='store', help='Options')
+ parser.error = usage
+ 
+ 
+-# Global options that take a value. Their values are not the Commander command.
+-_GLOBAL_VALUE_FLAGS = {
+-    '--server', '-ks',
+-    '--user', '-ku',
+-    '--password', '-kp',
+-    '--config',
+-    '--proxy',
+-    '--data-dir',
+-    '--launched-with-shortcut', '-lwsc',
+-}
+-
+-
+-def _looks_like_log_filename(token):
+-    """A log file name has a path separator or an extension. Other tokens are commands.
+-
+-    A URL contains dots and slashes but is not a log file name.
+-    """
+-    if not token or token.startswith('-') or '://' in token:
+-        return False
+-    return '/' in token or '\\' in token or '.' in token
+-
+-
+-def _positional_command_before(args, index):
+-    """True when a positional command token appears before args[index]."""
+-    skip_value = False
+-    prefix = list(args[:index])
+-    for i, item in enumerate(prefix):
+-        if skip_value:
+-            skip_value = False
+-            continue
+-        if item.startswith('--log-file='):
+-            continue
+-        if item == '--log-file':
+-            nxt = prefix[i + 1] if i + 1 < len(prefix) else None
+-            if nxt and not nxt.startswith('-'):
+-                skip_value = True
+-            continue
+-        flag = item.split('=', 1)[0]
+-        if flag in _GLOBAL_VALUE_FLAGS:
+-            if '=' not in item:
+-                skip_value = True
+-            continue
+-        if item.startswith('-'):
+-            continue
+-        return True
+-    return False
+-
+-
+-def resolve_log_file_option(argv, opts):
+-    """Apply --log-file without treating the following command as the file name.
+-
+-    ``--log-file`` alone, or placed before a command, writes ``keeper.log``.
+-    ``--log-file=name`` accepts any name, including one with no extension.
+-    A separate value is the file name when it contains a dot or a path separator.
+-    """
+-    args = list(argv)
+-    chosen = None
+-    for i, arg in enumerate(args):
+-        if arg == '--log-file' or arg.startswith('--log-file='):
+-            chosen = i
+-    def _assign(path, explicit):
+-        opts.log_file = path
+-        opts.log_file_explicit = explicit
+-
+-    if chosen is None:
+-        _assign(None, False)
+-        return
+-
+-    arg = args[chosen]
+-    if arg.startswith('--log-file='):
+-        value = arg.split('=', 1)[1].strip()
+-        if value:
+-            _assign(value, True)
+-        else:
+-            _assign(cli.DEFAULT_LOG_FILE, False)
+-        return
+-
+-    nxt = args[chosen + 1] if chosen + 1 < len(args) else None
+-    command_before = _positional_command_before(args, chosen)
+-    if nxt and not nxt.startswith('-') and (command_before or _looks_like_log_filename(nxt)):
+-        if command_before and not _looks_like_log_filename(nxt):
+-            # The command is already set. Argparse consumed this token as the
+-            # file name; put it back on the command and keep the default file.
+-            _assign(cli.DEFAULT_LOG_FILE, False)
+-            if nxt not in list(opts.options or []):
+-                opts.options = [nxt] + list(opts.options or [])
+-            return
+-        _assign(nxt, True)
+-        return
+-    if nxt and not nxt.startswith('-') and not command_before:
+-        eaten = nxt
+-        _assign(cli.DEFAULT_LOG_FILE, False)
+-        if opts.command and opts.command != eaten:
+-            opts.options = [opts.command] + list(opts.options or [])
+-        opts.command = eaten
+-        return
+-    _assign(cli.DEFAULT_LOG_FILE, False)
+-
+-
+ def handle_exceptions(exc_type, exc_value, exc_traceback):
+     import traceback
+     traceback.print_exception(exc_type, exc_value, exc_traceback)
+@@ -324,15 +225,18 @@ def main(from_package=False):
+             return
+ 
+     sys.argv[0] = re.sub(r'(-script\.pyw?|\.exe)?$', '', sys.argv[0])
+-    opts, flags = parser.parse_known_args(sys.argv[1:])
+-    resolve_log_file_option(sys.argv[1:], opts)
++    # --log-file is handled here, before argparse, so it never takes the next token as its value.
++    log_file, log_file_explicit, argv = cli.split_log_file_tokens(sys.argv[1:])
++    opts, flags = parser.parse_known_args(argv)
++    opts.log_file = log_file
++    opts.log_file_explicit = log_file_explicit
+ 
+     # Store the original command arguments for proper reconstruction
+     if opts.command:
+         # Find where the command starts in the original args and take everything after it
+         try:
+-            cmd_index = sys.argv[1:].index(opts.command)
+-            original_args_after_command = sys.argv[1:][cmd_index+1:]
++            cmd_index = argv.index(opts.command)
++            original_args_after_command = argv[cmd_index+1:]
+             
+             # Filter out arguments that were consumed by the main parser
+             filtered_args = []
+@@ -342,16 +246,6 @@ def main(from_package=False):
+                     skip_next = False
+                     continue
+ 
+-                # --log-file consumes the next token only when that token is the file name.
+-                if arg == '--log-file' or arg.startswith('--log-file='):
+-                    if arg == '--log-file' and index + 1 < len(original_args_after_command):
+-                        nxt = original_args_after_command[index + 1]
+-                        if nxt and not nxt.startswith('-') and (
+-                            nxt == opts.log_file or _looks_like_log_filename(nxt)
+-                        ):
+-                            skip_next = True
+-                    continue
+-
+                 # Skip arguments that were handled by main parser.
+                 # Value flags: skip the flag AND the following value argument.
+                 # Boolean flags: skip only the flag itself (no value follows).
+diff --git a/keepercommander/cli.py b/keepercommander/cli.py
+index a2e1eb3..54f3c1d 100644
+--- a/keepercommander/cli.py
++++ b/keepercommander/cli.py
+@@ -247,54 +247,52 @@ def is_enterprise_command(name, command, args):   # type: (str, CliCommand, str)
+         return False
+ 
+ 
+-def _token_is_log_filename(token):
+-    """True when a shell token is a log file path rather than a command argument."""
+-    if not token or token.startswith('-') or '://' in token:
+-        return False
+-    return '/' in token or '\\' in token or '.' in token
++def split_log_file_tokens(tokens):
++    """Remove every ``--log-file`` token from a token list.
+ 
++    Only two forms are accepted:
+ 
+-def strip_log_file_option(args):
+-    """Remove a shell ``--log-file`` flag from a command's argument string.
++    * ``--log-file`` uses ``keeper.log``.
++    * ``--log-file=NAME`` uses NAME. An empty NAME falls back to ``keeper.log``.
+ 
+-    ``--log-file`` with no file name uses ``keeper.log``. The following token is
+-    the file name only when it looks like a path. A URL, such as a Thycotic
+-    server address, stays with the command.
++    The token after a bare ``--log-file`` is never read as the file name. It stays
++    with the remaining arguments. When the flag is given more than once, the last
++    one wins.
+ 
+-    Returns ``(log_file, explicit_name, remaining_args)``. ``log_file`` is None
++    Returns ``(log_file, explicit_name, remaining_tokens)``. ``log_file`` is None
+     when the flag is absent.
+     """
++    log_file, explicit = None, False
++    remaining = []
++    for token in tokens:
++        if token == '--log-file':
++            log_file, explicit = DEFAULT_LOG_FILE, False
++        elif token.startswith('--log-file='):
++            value = token.split('=', 1)[1].strip()
++            if value:
++                log_file, explicit = value, True
++            else:
++                log_file, explicit = DEFAULT_LOG_FILE, False
++        else:
++            remaining.append(token)
++    return log_file, explicit, remaining
++
++
++def strip_log_file_option(args):
++    """Remove a shell ``--log-file`` flag from a command's argument string.
++
++    See ``split_log_file_tokens`` for the accepted forms.
++    Returns ``(log_file, explicit_name, remaining_args)``.
++    """
+     if not args or '--log-file' not in args:
+         return None, False, args
+     try:
+         tokens = shlex.split(args)
+     except ValueError:
+         return None, False, args
+-
+-    chosen = None
+-    for index, token in enumerate(tokens):
+-        if token == '--log-file' or token.startswith('--log-file='):
+-            chosen = index
+-    if chosen is None:
++    log_file, explicit, kept = split_log_file_tokens(tokens)
++    if log_file is None:
+         return None, False, args
+-
+-    token = tokens[chosen]
+-    remove = {chosen}
+-    if token.startswith('--log-file='):
+-        value = token.split('=', 1)[1].strip()
+-        if value:
+-            log_file, explicit = value, True
+-        else:
+-            log_file, explicit = DEFAULT_LOG_FILE, False
+-    else:
+-        nxt = tokens[chosen + 1] if chosen + 1 < len(tokens) else None
+-        if nxt and _token_is_log_filename(nxt):
+-            log_file, explicit = nxt, True
+-            remove.add(chosen + 1)
+-        else:
+-            log_file, explicit = DEFAULT_LOG_FILE, False
+-
+-    kept = [item for index, item in enumerate(tokens) if index not in remove]
+     return log_file, explicit, ' '.join(shlex.quote(item) for item in kept)
+ 
+ 
+diff --git a/unit-tests/test_log_file.py b/unit-tests/test_log_file.py
+index bf408df..f3d92f8 100644
+--- a/unit-tests/test_log_file.py
++++ b/unit-tests/test_log_file.py
+@@ -6,13 +6,15 @@ from pathlib import Path
+ from unittest import TestCase, mock
+ 
+ from keepercommander import cli
+-from keepercommander.__main__ import main, parser, resolve_log_file_option
++from keepercommander.__main__ import main, parser
+ from keepercommander.params import KeeperParams
+ 
+ 
+ def _resolved(argv):
+-    opts, _ = parser.parse_known_args(argv)
+-    resolve_log_file_option(argv, opts)
++    log_file, explicit, remaining = cli.split_log_file_tokens(argv)
++    opts, _ = parser.parse_known_args(remaining)
++    opts.log_file = log_file
++    opts.log_file_explicit = explicit
+     return opts
+ 
+ 
+@@ -41,9 +43,17 @@ class TestLogFileOption(TestCase):
+         self.assertEqual(opts.command, 'list')
+         self.assertEqual(opts.options, ['records'])
+ 
+-    def test_explicit_file_name(self):
++    def test_separate_value_is_not_the_file_name(self):
+         opts = _resolved(['--log-file', 'custom.log', 'list'])
++        self.assertEqual(opts.log_file, cli.DEFAULT_LOG_FILE)
++        self.assertFalse(opts.log_file_explicit)
++        self.assertEqual(opts.command, 'custom.log')
++        self.assertEqual(opts.options, ['list'])
++
++    def test_equals_form_with_an_extension(self):
++        opts = _resolved(['--log-file=custom.log', 'list'])
+         self.assertEqual(opts.log_file, 'custom.log')
++        self.assertTrue(opts.log_file_explicit)
+         self.assertEqual(opts.command, 'list')
+ 
+     def test_equals_form_accepts_a_name_without_an_extension(self):
+@@ -52,19 +62,19 @@ class TestLogFileOption(TestCase):
+         self.assertEqual(opts.command, 'list')
+         self.assertEqual(list(opts.options), ['a'])
+ 
++    def test_empty_equals_form_uses_default_name(self):
++        opts = _resolved(['--log-file=', 'list'])
++        self.assertEqual(opts.log_file, cli.DEFAULT_LOG_FILE)
++        self.assertFalse(opts.log_file_explicit)
++        self.assertEqual(opts.command, 'list')
++
+     def test_user_value_is_not_treated_as_the_command(self):
+         opts = _resolved(['--user', 'user@example.com', '--log-file', 'login'])
+         self.assertEqual(opts.log_file, cli.DEFAULT_LOG_FILE)
+         self.assertEqual(opts.command, 'login')
+         self.assertEqual(opts.user, 'user@example.com')
+ 
+-    def test_flag_after_command_with_a_file_name(self):
+-        opts = _resolved(['shell', '--log-file', 'session.log', 'login'])
+-        self.assertEqual(opts.command, 'shell')
+-        self.assertEqual(opts.log_file, 'session.log')
+-        self.assertEqual(opts.options, ['login'])
+-
+-    def test_flag_after_command_without_a_file_name_keeps_the_subcommand(self):
++    def test_flag_after_command_keeps_the_following_tokens(self):
+         opts = _resolved(['shell', '--log-file', 'login', 'user@example.com'])
+         self.assertEqual(opts.command, 'shell')
+         self.assertEqual(opts.log_file, cli.DEFAULT_LOG_FILE)
+@@ -77,6 +87,12 @@ class TestLogFileOption(TestCase):
+         self.assertFalse(opts.log_file_explicit)
+         self.assertEqual(opts.options, ['https://metron.secretservercloud.com'])
+ 
++    def test_last_flag_wins(self):
++        opts = _resolved(['--log-file=a.log', 'list', '--log-file'])
++        self.assertEqual(opts.log_file, cli.DEFAULT_LOG_FILE)
++        self.assertEqual(opts.command, 'list')
++        self.assertEqual(opts.options, [])
++
+ 
+ class TestLogFileHandler(TestCase):
+     def setUp(self):
+@@ -224,6 +240,12 @@ class TestShellLogFileFlag(TestCase):
+         self.assertFalse(explicit)
+         self.assertEqual(remaining, '--format=thycotic https://metron.secretservercloud.com')
+ 
++    def test_separate_value_stays_with_the_command(self):
++        log_file, explicit, remaining = cli.strip_log_file_option('records --log-file custom.log')
++        self.assertEqual(log_file, cli.DEFAULT_LOG_FILE)
++        self.assertFalse(explicit)
++        self.assertEqual(remaining, 'records custom.log')
++
+     def test_explicit_file_name_is_removed_from_the_command(self):
+         log_file, explicit, remaining = cli.strip_log_file_option(
+             '--format=thycotic https://metron.secretservercloud.com --log-file=custom.log'
+@@ -282,7 +304,7 @@ class TestLogFileMain(TestCase):
+ 
+     def test_file_after_the_command_is_not_forwarded(self):
+         with mock.patch.object(cli.debug_manager, 'attach_log_file', return_value='custom.log') as attach:
+-            params = self._run(['keeper', 'login', 'user@example.com', '--log-file', 'custom.log'])
++            params = self._run(['keeper', 'login', 'user@example.com', '--log-file=custom.log'])
+         attach.assert_called_once_with('custom.log', explicit_name=True)
+         self.assertEqual(params.commands, ['login user@example.com', 'q'])
+ 
+@@ -295,7 +317,7 @@ class TestLogFileMain(TestCase):
+     def test_main_writes_the_same_log_line_to_the_file(self):
+         with tempfile.TemporaryDirectory() as tmp:
+             log_path = os.path.join(tmp, 'session.log')
+-            params = self._run(['keeper', '--log-file', log_path, 'login', 'user@example.com'])
++            params = self._run(['keeper', '--log-file=' + log_path, 'login', 'user@example.com'])
+             _close_log_files()
+             self.assertEqual(params.commands, ['login user@example.com', 'q'])
+             with open(log_path, encoding='utf-8') as handle:
