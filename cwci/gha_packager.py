@@ -5285,8 +5285,11 @@ def record_once_freeze_image(
                 "RUSTUP_HOME": "/usr/local/rustup",
                 "GOPROXY": ms.get("goproxy") or "https://goproxy.cn,direct",
                 "NPM_CONFIG_CACHE": "/opt/npm-cache",
-                "npm_config_registry": ms.get("npm_registry") or "https://registry.npmjs.org",
-                "NPM_CONFIG_REGISTRY": ms.get("npm_registry") or "https://registry.npmjs.org",
+                "npm_config_registry": "https://registry.npmmirror.com",
+                "NPM_CONFIG_REGISTRY": "https://registry.npmmirror.com",
+                "YARN_NPM_REGISTRY_SERVER": "https://registry.npmmirror.com",
+                "PIP_INDEX_URL": str(ms.get("pypi_index") or "https://mirrors.aliyun.com/pypi/simple/"),
+                "UV_DEFAULT_INDEX": str(ms.get("pypi_index") or "https://mirrors.aliyun.com/pypi/simple/"),
                 "npm_config_store_dir": "/opt/npm-cache/pnpm-store",
                 "YARN_CACHE_FOLDER": "/opt/npm-cache/yarn",
                 "YARN_GLOBAL_FOLDER": "/opt/npm-cache/yarn",
@@ -5319,11 +5322,16 @@ def record_once_freeze_image(
             "NPM_CONFIG_OFFLINE": "false",
             "npm_config_offline": "false",
             "npm_config_prefer_offline": "true",
+            "npm_config_registry": "https://registry.npmmirror.com",
+            "NPM_CONFIG_REGISTRY": "https://registry.npmmirror.com",
+            "YARN_NPM_REGISTRY_SERVER": "https://registry.npmmirror.com",
             "PNPM_CONFIG_OFFLINE": "false",
             "pnpm_config_offline": "false",
             "YARN_ENABLE_NETWORK": "true",
             "UV_OFFLINE": "0",
             "PIP_NO_INDEX": "0",
+            "PIP_INDEX_URL": str(ms.get("pypi_index") or "https://mirrors.aliyun.com/pypi/simple/"),
+            "UV_DEFAULT_INDEX": str(ms.get("pypi_index") or "https://mirrors.aliyun.com/pypi/simple/"),
             "PIP_CACHE_DIR": "/opt/pip-cache",
             "PIP_FIND_LINKS": "/opt/wheels",
             "UV_FIND_LINKS": "/opt/wheels",
@@ -5343,6 +5351,8 @@ def record_once_freeze_image(
             "COREPACK_ENABLE_STRICT": "0",
             "GIT_DISCOVERY_ACROSS_FILESYSTEM": "1",
         }
+        if proxy_url:
+            overrides["CARGO_HTTP_PROXY"] = proxy_url
         if extra_env:
             overrides.update(extra_env)
         # NOTE (v1021): Do NOT inject http_proxy/https_proxy/JAVA_TOOL_OPTIONS into `wf_doc["env"]`!
@@ -6776,7 +6786,7 @@ else
   cat > /_rec/phase2_bin/apt-get <<'CWCI_P2_APT'
 #!/usr/bin/env bash
 cmd="$(basename "$0")"
-if grep -qE 'mirrors\\.(aliyun|tuna|ustc|cloud\\.tencent|nju)' /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null; then
+if grep -qE 'mirrors\\.(aliyun|tuna|ustc|cloud\\.tencent|nju)|huaweicloud\\.com' /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null; then
   exec "/usr/bin/$cmd" -o Acquire::http::Proxy=false -o Acquire::https::Proxy=false -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=15 "$@"
 fi
 exec "/usr/bin/$cmd" "$@"
@@ -6792,7 +6802,7 @@ mkdir -p "${{HOME:-/root}}/.local/bin" "${{HOME:-/root}}/.cargo/bin"
 [ -x /usr/local/bin/uvx ] && ln -sf /usr/local/bin/uvx "${{HOME:-/root}}/.local/bin/uvx"
 CWCI_UV_B
     exit 0 ;;
-  *127.0.0.1*|*localhost*|*mirrors.aliyun.com*|*npmmirror.com*|*goproxy.cn*|*rsproxy.cn*)
+  *127.0.0.1*|*localhost*|*mirrors.aliyun.com*|*huaweicloud.com*|*npmmirror.com*|*goproxy.cn*|*rsproxy.cn*)
     exec /usr/bin/curl "$@" ;;
 esac
 if [ -n "${{CWCI_REC_PROXY:-}}" ]; then
@@ -6801,6 +6811,16 @@ fi
 exec /usr/bin/curl "$@"
 CWCI_P2_CURL
   chmod 755 /_rec/phase2_bin/curl
+  if [ -x /usr/local/bin/uv ]; then
+    cat > /_rec/phase2_bin/uv <<'CWCI_P2_UV'
+#!/bin/sh
+if [ "${{1:-}}" = "python" ] && [ -n "${{CWCI_REC_PROXY:-}}" ]; then
+  exec env HTTPS_PROXY="$CWCI_REC_PROXY" HTTP_PROXY="$CWCI_REC_PROXY" https_proxy="$CWCI_REC_PROXY" http_proxy="$CWCI_REC_PROXY" /usr/local/bin/uv "$@"
+fi
+exec /usr/local/bin/uv "$@"
+CWCI_P2_UV
+    chmod 755 /_rec/phase2_bin/uv
+  fi
   REC_PATH="/_rec/phase2_bin:$PATH"
   if [ -x /_cwci_stage/shim_bin/docker ]; then
     REC_PATH="/_cwci_stage/shim_bin:/_rec/phase2_bin:$PATH"
