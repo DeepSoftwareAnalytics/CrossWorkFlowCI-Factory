@@ -1,0 +1,2525 @@
+diff --git a/docs/source/components/component-omop-database.rst b/docs/source/components/component-omop-database.rst
+index c7a30d2..a69b289 100644
+--- a/docs/source/components/component-omop-database.rst
++++ b/docs/source/components/component-omop-database.rst
+@@ -369,13 +369,36 @@ in those views.
+ OMOP in a managed PostgreSQL
+ ============================
+ 
+-A Trust can keep its OMOP in its cloud's own PostgreSQL service in place of the database container on the node:
+-Azure Database for PostgreSQL, Amazon RDS, or any PostgreSQL server the node can reach. The setting and the two
+-steps are the same on every kind of node. FLIP does not create the database server: it is the site's, and it
+-outlives the node.
++A Trust connects to the OMOP database it already has when that database is in a PostgreSQL the Trust runs: Azure
++Database for PostgreSQL, Amazon RDS or any server its node can reach. FLIP reads it through a read-only login, and never
++creates, upgrades or backs up the server.
++
++A node in a cloud (:doc:`Azure VM </deploy-flip/deploy-flip-node-azure>`, :doc:`AKS </deploy-flip/deploy-flip-node-azure-aks>`,
++:doc:`EC2 </deploy-flip/deploy-flip-node-aws-ec2>`, :doc:`EKS </deploy-flip/deploy-flip-node-aws-eks>`) always reads its
++OMOP this way, or from the Trust's Snowflake: it runs no OMOP database, and a kit that names none is refused. On an
++on-premises host or a Kubernetes cluster of the Trust's own it is a choice.
++
++Connecting a Trust to its database
++----------------------------------
++
++The Trust's database administrator does this once, on a database that holds the OMOP CDM 5.4 tables in a schema named
++``omop``:
++
++#. Let the node, and nothing else of FLIP's, reach the server on its port.
++#. Create the read-only login. The script below, run as the database's admin from a FLIP checkout, creates
++   ``data_analyst_reader`` with ``SELECT`` on the ``omop`` schema and nothing else:
++
++   .. code-block:: shell
++
++      psql "host=<server> dbname=<database> user=<admin> sslmode=require" -v ON_ERROR_STOP=1 \
++        -v data_analyst_password='<password>' -f trust/omop-db/files/create_readonly_users.sql
++
++#. Set these lines in the Trust's kit file. With a kit from the hub admin, ask them to add the lines before they package
++   the tarball. With one downloaded from the UI, install it first and add them to ``trust/.env.<CODE>.<env>``: installing
++   the same kit again keeps them.
+ 
+ .. list-table::
+-   :widths: 34 20 46
++   :widths: 36 18 46
+    :header-rows: 1
+ 
+    * - Kit line
+@@ -390,24 +413,41 @@ outlives the node.
+    * - ``OMOP_EXTERNAL_SSLMODE``
+      - ``verify-full``
+      - The connection is encrypted, and the server's certificate and name are checked against the public certificate
+-       authorities and Amazon RDS's. Any libpq ``sslmode`` is accepted, for a server of the site's own.
+-
+-``OMOP_POSTGRES_DB`` names the database on that server (``trustomopdb`` unless the kit changes it), and
+-``DATA_ACCESS_POSTGRES_PASSWORD`` is the password the read-only login is given. Leave ``OMOP_BACKEND`` unset: a kit
+-with both ``OMOP_BACKEND=snowflake`` and ``OMOP_EXTERNAL_HOST`` is refused.
++       authorities and Amazon RDS's. Any libpq ``sslmode`` is accepted, for a server of the Trust's own.
++   * - ``OMOP_POSTGRES_DB``
++     - ``trustomopdb``
++     - The database on that server.
++   * - ``DATA_ACCESS_POSTGRES_PASSWORD``
++     - generated
++     - The read-only login's password. It is the only database login the node holds.
++   * - ``TRUST_DATA_SEED``
++     - ``true``
++     - ``false`` for a Trust with its own data, so that FLIP's sample studies are not loaded into its PACS either.
++
++Leave ``OMOP_BACKEND`` unset: a kit with both ``OMOP_BACKEND=snowflake`` and ``OMOP_EXTERNAL_HOST`` is refused.
++
++Then start the Trust as on any node of its kind (``join``, ``deploy`` or ``up-onprem-trust``). The start ends by reading the
++database as a cohort query would: when it is unreachable, its certificate is refused or it holds no ``omop`` schema, the
++start fails and prints the reason. Run the same check at any time with ``make -C trust check-omop KIT=<CODE> HUB=<env>``, or
++with the ``check-omop`` target of ``trust/deploy/helm`` on Kubernetes.
++
++The Trust API keeps asking the Data Access API's ``/health/omop``, which opens a session with the read-only login, so the
++hub shows OMOP down when the database stops answering.
++
++.. _omop-test-database:
++
++Setting up a test database
++--------------------------
+ 
+-**Before the two steps**, the site:
++A test Trust has no OMOP of its own, so one is made for it first, in two steps that are separate from starting the Trust:
+ 
+-#. creates the server and an empty database named as ``OMOP_POSTGRES_DB``. FLIP uses no extension; PostgreSQL 17 is the
+-   version the node's own database runs;
+-#. lets the node, and nothing else of the Trust's, reach it on its port. The page of each kind of node has the commands;
+-#. adds ``OMOP_EXTERNAL_HOST`` to the kit file. With a kit from the hub admin, ask them to add it before they package the
+-   tarball. With one downloaded from the UI, install it first and add the line to ``trust/.env.<CODE>.<env>``: installing
+-   the same kit again keeps it.
++#. Create a small server and an empty database named as ``OMOP_POSTGRES_DB``. FLIP uses no extension; PostgreSQL 17 is the
++   version its own OMOP image runs. The page of each kind of node has the commands, with the smallest size the cloud sells.
++#. Put the server's name in the kit as ``OMOP_EXTERNAL_HOST`` and run ``prepare-omop``. It signs in as the database's admin,
++   creates the ``omop`` schema and the read-only login, then loads the DICOM vocabulary and FLIP's sample patients.
+ 
+-**Step 1, once: prepare the database.** ``prepare-omop`` signs in as the database's admin. It creates the ``omop``
+-schema and the read-only login, then loads the DICOM vocabulary and FLIP's sample patients. The admin's login goes in a
+-file of its own, and never in the kit:
++The Trust then connects to that database as it would to a real one. The admin's login goes in a file of its own, and never
++in the kit:
+ 
+ .. code-block:: shell
+ 
+@@ -420,7 +460,7 @@ file of its own, and never in the kit:
+    :header-rows: 1
+ 
+    * - Node
+-     - Step 1
++     - ``prepare-omop``
+    * - On-premises host
+      - ``make -C trust prepare-omop KIT=<CODE> HUB=<env> OMOP_ADMIN_ENV_FILE=<file>``, on the host
+    * - AWS EC2
+@@ -432,27 +472,14 @@ file of its own, and never in the kit:
+ 
+ It runs on the node, or in the cluster, so the database never has to admit an operator's machine. It can be repeated: a
+ database that already holds the OMOP tables keeps them and their rows, and only the read-only login, its password and
+-its grants are applied again. ``RESEED=true`` loads the sample patients again.
+-
+-.. important::
+-
+-   For a database that holds real patient data, set ``TRUST_DATA_SEED=false`` in the kit before this step. It then loads
+-   no rows: on an OMOP database of the site's own it only creates the read-only login.
+-
+-The licensed vocabulary is not loaded, and cohort queries that name concepts through ``omop.concept`` need it
+-(:ref:`onprem-core-vocabulary`). The x-ray tutorial ships a ``query_novocab.sql`` that does not.
+-
+-**Step 2: start the Trust** as on any node of its kind (``join``, ``deploy`` or ``up-onprem-trust``). It starts no OMOP
+-database, and the only database login it holds is the read-only one. The start ends by reading the database as a cohort
+-query would. If step 1 was skipped, the database is unreachable or its certificate is refused, the start fails and prints
+-the reason. Run the same check at any time with ``make -C trust check-omop KIT=<CODE> HUB=<env>``, or with the
+-``check-omop`` target of ``trust/deploy/helm`` on Kubernetes.
++its grants are applied again. ``RESEED=true`` loads the sample patients again. It is refused for a Trust with
++``TRUST_DATA_SEED=false``, which connects to its own data.
+ 
+-**Health.** The Trust API asks the Data Access API's ``/health/omop``, which opens a session with the read-only login, so
+-the hub shows OMOP down when the database is unreachable or holds no ``omop`` schema.
++The licensed vocabulary is not loaded, and cohort queries that name concepts through ``omop.concept`` need it. The x-ray
++tutorial ships a ``query_novocab.sql`` that does not. To load your own copy (:ref:`onprem-core-vocabulary`), run
++``trust/omop-db/files/load_core_vocab.sh`` with the admin's login on a machine that reaches the database.
+ 
+-**Backups, upgrades and scaling** are the managed service's and the site's own. Removing the node leaves the database, and
+-its bill, in place: a test database is deleted separately.
++Removing the node leaves the database, and its bill, in place: delete a test database when the test is over.
+ 
+ Configuring a Snowflake Trust
+ =============================
+diff --git a/docs/source/deploy-flip/deploy-flip-node-aws-ec2.rst b/docs/source/deploy-flip/deploy-flip-node-aws-ec2.rst
+index 1dcc30f..4a86469 100644
+--- a/docs/source/deploy-flip/deploy-flip-node-aws-ec2.rst
++++ b/docs/source/deploy-flip/deploy-flip-node-aws-ec2.rst
+@@ -16,7 +16,7 @@ Deploy a FLIP node on AWS EC2
+ #############################
+ 
+ A FLIP node on AWS EC2 runs the trust-side stack (trust-api, imaging-api, data-access-api, FL client,
+-XNAT, Orthanc, OMOP) on one EC2 instance, built from code in ``trust/deploy/terraform/aws/ec2`` and
++XNAT, Orthanc) on one EC2 instance, built from code in ``trust/deploy/terraform/aws/ec2`` and
+ configured by ``trust/deploy/ansible/aws-ec2.yml``. It can go in **any AWS account and VPC**, including
+ the site's own: it reads nothing from the hub (no remote state, no hub env file, no hub credentials).
+ Its only links to a hub are its **kit** and its **registration**, as for any trust. The instance has no
+@@ -37,8 +37,9 @@ Architecture
+ ************
+ 
+ The diagrams are generated from the Terraform in ``trust/deploy/terraform/aws/ec2``, so they match what it deploys.
+-Dashed boxes are optional: the own-VPC network mode, the SSM endpoints, the stop/start schedule, the S3 kit read,
+-and an OMOP database in Amazon RDS, which the site creates (:ref:`ec2-omop-rds`).
++Dashed boxes are optional: the own-VPC network mode, the SSM endpoints, the stop/start schedule, and the S3 kit
++read. The OMOP database in Amazon RDS is the site's own: the node connects to it, and no Terraform here creates it
++(:ref:`ec2-omop-rds`).
+ 
+ .. figure:: ../assets/generated/trust-node-aws-ec2-network.png
+    :align: center
+@@ -47,7 +48,7 @@ and an OMOP database in Amazon RDS, which the site creates (:ref:`ec2-omop-rds`)
+          encrypted gp3 root volume, with no public IP and no inbound rule. Optional SSM interface endpoints sit in
+          the subnet; a NAT gateway with an Elastic IP and an internet gateway exist only in the own-VPC mode.
+          Regional services: the node IAM role, SSM Session Manager, CloudWatch Logs and an optional EventBridge
+-         stop/start schedule. An optional Amazon RDS for PostgreSQL in the VPC holds the site's OMOP, reached over
++         stop/start schedule. The site's Amazon RDS for PostgreSQL in the VPC holds its OMOP, reached over
+          TLS on port 5432. An optional kit bucket and KMS key sit in the kit owner's account. Every arrow to
+          the Central Hub, GHCR and Hugging Face leaves the node; the operator reaches it through SSM only.
+ 
+@@ -56,11 +57,11 @@ and an OMOP database in Amazon RDS, which the site creates (:ref:`ec2-omop-rds`)
+ .. figure:: ../assets/generated/trust-node-aws-ec2-host.png
+    :align: center
+    :alt: On the node: the trust stack under Docker Compose (trust-api, the FL client, imaging-api,
+-         data-access-api, the OMOP database and Orthanc), XNAT as its own Compose project (xnat-web and its database), and
++         data-access-api and Orthanc), XNAT as its own Compose project (xnat-web and its database), and
+          the observability stack (Alloy, Loki, Grafana). trust-api polls the hub over HTTPS, the FL client
+          connects to the hub's FL endpoint over TLS, and the host pulls images from GHCR and the
+-         seed data from Hugging Face. Optionally, data-access-api reads OMOP from Amazon RDS for PostgreSQL in
+-         place of the OMOP database on the node.
++         seed data from Hugging Face. data-access-api reads OMOP from the site's Amazon RDS for PostgreSQL:
++         the node runs no OMOP database.
+ 
+    The services on the host, and what each connects out to.
+ 
+@@ -103,9 +104,8 @@ egress, typically a central firewall or inspection VPC that holds the site's pub
+ allowlists the destinations below.
+ 
+ **Egress the site must allow**: everything in :ref:`deploy-trust-node-network`, plus the AWS services
+-below. The node's security group allows only 443, 80, the FL port and the VPC DNS resolver, with the
+-database's port inside the VPC when the site's OMOP is in Amazon RDS (:ref:`ec2-omop-rds`); a site
+-firewall narrows that to these names.
++below. The node's security group allows only 443, 80, the FL port, the VPC DNS resolver and, inside the VPC
++alone, the OMOP database's port; a site firewall narrows that to these names.
+ 
+ .. list-table::
+    :header-rows: 1
+@@ -119,8 +119,8 @@ firewall narrows that to these names.
+      - the AWS CLI, installed once at provisioning
+    * - AWS: SSM (``ssm``, ``ssmmessages``, ``ec2messages``), CloudWatch, and S3 in the node's region
+      - 443
+-     - access, logs and metrics; the CloudWatch agent package at provisioning; the kit and vocabulary
+-       when they come from a bucket
++     - access, logs and metrics; the CloudWatch agent package at provisioning; the kit
++       when it comes from a bucket
+ 
+ On a subnet with no internet route to SSM, set ``SSM_ENDPOINTS=true`` to create interface endpoints
+ (~$24/month per AZ). They cover Session Manager only: CloudWatch, S3 and every other destination above still
+@@ -130,7 +130,7 @@ Both rows were measured behind a firewall in November 2026, on a node in the hub
+ 
+ **What the instance role may do**: open Session Manager sessions (no ``ssm:GetParameter``, so it cannot
+ read parameters in its account), ship logs and metrics to CloudWatch, and, only when ``KIT_BUCKET`` is
+-given, read **its own slot's** FL kit and the OMOP vocabulary. IMDS takes v2 tokens with a hop limit of
++given, read **its own slot's** FL kit. IMDS takes v2 tokens with a hop limit of
+ 1, so a container on the host, the FL client among them, cannot reach the role's credentials. Where
+ the account requires a permissions boundary on new roles, pass it as ``BOUNDARY_ARN``.
+ 
+@@ -157,7 +157,7 @@ four ways:
+ - **No** ``SSM_ENDPOINTS``. The estate's central endpoints already serve SSM and CloudWatch, and the
+   VPC's gateway endpoint serves S3.
+ - **The kit from the hub's bucket.** ``KIT_BUCKET`` and ``KIT_KMS_KEY_ARN`` are the hub's kit bucket and
+-  its key. The node reads its slot's kit and the vocabulary itself, so ``stage-kit`` needs no ``KIT_SRC``.
++  its key. The node reads its slot's kit itself, so ``stage-kit`` needs no ``KIT_SRC``.
+   Both are given once, to the first ``plan``: later plans and the steps that configure the host read them
+   back from the node's Terraform state (the ``kit_bucket_name`` and ``kit_kms_key_arn`` outputs), and take the
+   kit date from the kit file (``FLARE_KIT_DATE`` or ``FLOWER_KIT_DATE``, by its FL backend). ``KIT_BUCKET=``,
+@@ -198,6 +198,8 @@ eu-west-2 on-demand list prices, 730 hours a month, approximate:
+      - ~$9
+    * - NAT gateway and its IP, own-VPC mode only
+      - ~$40 + $0.05/GB
++   * - A test trust's OMOP in Amazon RDS (``db.t4g.micro``, 20 GB)
++     - ~$16
+    * - SSM interface endpoints, only with ``SSM_ENDPOINTS=true``
+      - ~$24 per AZ
+ 
+@@ -232,7 +234,10 @@ Build the node and join
+    make ssh-config KIT=$KIT HUB=$HUB                       # ~/.ssh/config entry, Host flip-<env>-<code>
+    make provision KIT=$KIT HUB=$HUB                        # aws-ec2.yml: packages, Docker, dirs, agent
+    make stage-kit KIT=$KIT HUB=$HUB KIT_SRC=<slot kit dir> # copy the FL kit from the hub admin onto the node
+-   make deploy    KIT=$KIT HUB=$HUB                        # networks, seed with the stack down, start
++   make deploy    KIT=$KIT HUB=$HUB                        # networks, seed Orthanc with the stack down, start
++
++``deploy`` needs the trust's OMOP database, named in the kit as ``OMOP_EXTERNAL_HOST``: the node runs none, and a kit
++without the line is refused. A test trust sets one up first (:ref:`ec2-omop-rds`).
+ 
+ With a kit downloaded from the FLIP UI (:ref:`onboarding-kit-from-ui`) there is no kit file or kit folder to be
+ sent: ``make install-kit FILE=<downloaded file> KIT=$KIT HUB=$HUB`` creates the kit file before ``plan``, with the
+@@ -242,10 +247,7 @@ stores left at the paths this node prepares, and ``make stage-kit FILE=<download
+ 
+ Otherwise the FL kit arrives out of band with the kit file. ``KIT_SRC`` is the slot's own kit, as the Kubernetes
+ chart takes it: ``local/``, ``startup/`` and ``transfer/`` for FLARE, ``certificates/`` and ``keys/`` for
+-Flower. ``stage-kit`` refuses a FLARE kit that names another slot. On a node planned without a
+-``KIT_BUCKET`` the seed loads no OMOP vocabulary, so cohort queries use the vocabulary-free form. The seed
+-runs the OMOP and Orthanc images at the tags the stack will: the kit's ``OMOP_DB_TAG`` and ``ORTHANC_TAG``
+-when it pins them, else ``DOCKER_TAG``.
++Flower. ``stage-kit`` refuses a FLARE kit that names another slot.
+ 
+ To check the node has joined:
+ 
+@@ -260,19 +262,17 @@ Before ``deploy``:
+   ``XNAT_DATA_DIR``); over the ssh docker context they would resolve to your checkout, so ``deploy`` and
+   ``upgrade`` refuse them. Comment them out: each defaults under ``/opt/flip``. ``FL_KIT_DIR`` has no default
+   and must be set, to an absolute path: ``provision`` and ``stage-kit`` put the FL kit there. On a first
+-  install the play, the seed and the vocabulary load prepare and fill fixed directories whatever the kit says,
+-  so ``deploy`` refuses a kit that names another place for one of them (the stack would start on directories
+-  nothing filled): ``BASE_IMAGES_DOWNLOAD_DIR`` (``/opt/flip/data/trust-<slot>``), ``ORTHANC_STORAGE_DIR``
+-  (``/opt/flip/orthanc/orthanc-storage``) unless the kit sets ``TRUST_DATA_SEED=false``, and ``OMOP_DATA_DIR``
+-  (``/opt/flip/omop/db_data``) unless it does and the node has no kit bucket to load the vocabulary from.
++  install the play and the seed prepare and fill fixed directories whatever the kit says, so ``deploy`` refuses a kit that names another place for one of them (the stack would start on directories
++  nothing filled): ``BASE_IMAGES_DOWNLOAD_DIR`` (``/opt/flip/data/trust-<slot>``) and, unless the kit sets
++  ``TRUST_DATA_SEED=false``, ``ORTHANC_STORAGE_DIR`` (``/opt/flip/orthanc/orthanc-storage``).
+   ``XNAT_DATA_DIR`` and ``COHORT_SNAPSHOT_STORAGE_DIR`` take any absolute path. ``upgrade`` fills nothing, so a
+   live node keeps whatever absolute paths its kit names.
+ - **A trust on slot 3 or above** shares a partition of the mock dataset, which has two: the seed takes the slot
+   wrapped round them (slot 3 gets partition 1, slot 4 partition 2). ``SOURCE_TRUST=1`` (or 2) picks one, on the
+-  ``make`` command line or as a line in the kit file, which ``seed`` and ``deploy`` read when the command line
+-  names none. Put it in the kit so every later seed uses the same partition.
++  ``make`` command line or as a line in the kit file, which ``seed``, ``deploy`` and ``prepare-omop`` read when the command
++  line names none. Put it in the kit: OMOP and the PACS are seeded apart, and must get the same partition.
+ - **A trust with its own data** sets ``TRUST_DATA_SEED=false`` in the kit: ``deploy`` and ``seed`` then load
+-  none of the sample data into its OMOP or Orthanc, only the vocabulary (with a ``KIT_BUCKET``). Any other
++  none of the sample data into its Orthanc, and ``prepare-omop`` is refused. Any other
+   value than ``true`` or ``false`` stops them before the stack is touched.
+ - **Credentials from** ``aws login`` are not read by Terraform. A ``credential_process`` profile hands
+   them over and refreshes them itself, as on the :doc:`EKS page <deploy-flip-node-aws-eks>`:
+@@ -287,8 +287,16 @@ Before ``deploy``:
+ OMOP in Amazon RDS
+ ******************
+ 
+-The node can read the site's OMOP from Amazon RDS for PostgreSQL and run no OMOP database itself.
+-:ref:`omop-managed-postgres` explains the kit line and the two steps; on this node they are as follows.
++The node runs no OMOP database. It connects to the one the site already has, in Amazon RDS for PostgreSQL or any
++PostgreSQL the VPC reaches: :ref:`omop-managed-postgres` has the kit lines and the read-only login. The node's security
++group opens the database's port (``OMOP_EXTERNAL_PORT``, 5432 unless the kit says otherwise) inside the VPC only, so the
++database's own security group is what to change: admit the node's address (``terraform output -raw private_ip``).
++
++Setting up a test database
++==========================
++
++A test trust has no OMOP of its own, so create one after ``apply`` and fill it after ``provision``
++(:ref:`omop-test-database`).
+ 
+ RDS wants subnets in two availability zones, and the VPC this root creates has one. In that VPC, first add a second private
+ subnet, which needs no route out. A site's own VPC usually has one already:
+@@ -316,15 +324,14 @@ Then create the database, reachable from the node alone:
+      --db-subnet-group-name <name> --vpc-security-group-ids $DB_SG
+    aws rds describe-db-instances --db-instance-identifier <name> --query 'DBInstances[0].Endpoint.Address' --output text
+ 
+-Put the address the last command prints in the kit file as ``OMOP_EXTERNAL_HOST``, then run ``plan`` and ``apply`` again:
+-the node's security group lists every port it may connect out to, and the kit line opens the database's, inside the VPC
+-only. Between ``provision`` and ``deploy``:
++Put the address the last command prints in the kit file as ``OMOP_EXTERNAL_HOST``. Between ``provision`` and ``deploy``:
+ 
+ .. code-block:: bash
+ 
+    make prepare-omop KIT=$KIT HUB=$HUB OMOP_ADMIN_ENV_FILE=omop-admin.env
+ 
+-The admin's file is read on your machine and not copied to the node. ``deploy`` then seeds the PACS alone.
++The admin's file is read on your machine and not copied to the node. To load your copy of the licensed vocabulary as
++well, reach the database through the node: ``ssh -L 15432:<database address>:5432 flip-<env>-<code>``.
+ 
+ Delete the database, its subnet group, its security group and the second subnet before ``destroy``: they keep the VPC from
+ being deleted.
+@@ -343,9 +350,10 @@ Operate and remove
+   live node. On a node whose XNAT holds data it stops before touching anything; ``RESET_XNAT=1`` is the deliberate
+   wipe.
+ - ``make stage-kit`` re-stages the FL kit after a re-registration; ``make seed RESEED=1`` re-seeds after a
+-  data version bump (the stack must be stopped). Without ``RESEED=1`` the seed fills only an empty store.
++  data version bump (the stack must be stopped), and ``make prepare-omop RESEED=true`` re-seeds a test database. Without ``RESEED=1`` the seed fills only an empty store.
+ - To remove the node, first deregister the trust on the hub, then run ``make destroy KIT=… HUB=…``. It
+-  removes the node with its root volume, and so the trust's data, and in own-VPC mode its network. It names
++  removes the node with its root volume, and so its PACS and XNAT data, and in own-VPC mode its network. The OMOP
++  database stays. It names
+   the target account and asks for a typed yes first.
+ 
+ *****************
+diff --git a/docs/source/deploy-flip/deploy-flip-node-aws-eks.rst b/docs/source/deploy-flip/deploy-flip-node-aws-eks.rst
+index fbbad3b..116f5af 100644
+--- a/docs/source/deploy-flip/deploy-flip-node-aws-eks.rst
++++ b/docs/source/deploy-flip/deploy-flip-node-aws-eks.rst
+@@ -24,7 +24,8 @@ Architecture
+ ************
+ 
+ The diagrams are drawn from the Terraform itself, so they show exactly what it creates. Dashed boxes exist
+-only when the root creates its own network, or when the site keeps its OMOP in Amazon RDS (:ref:`eks-omop-rds`).
++only when the root creates its own network. The OMOP database in Amazon RDS is the site's own: the cluster connects to
++it, and no Terraform here creates it (:ref:`eks-omop-rds`).
+ 
+ .. figure:: ../assets/generated/trust-node-aws-eks-network.png
+    :align: center
+@@ -36,7 +37,7 @@ only when the root creates its own network, or when the site keeps its OMOP in A
+          internet gateway exists only in the created network. Amazon EKS runs the control plane, on standard
+          support only, with a public API endpoint that admits the operator's address only. Regional services:
+          the cluster, node, EBS CSI and EFS CSI roles, and CloudWatch Logs for the control plane's api, audit and
+-         authenticator logs. An optional Amazon RDS for PostgreSQL in the VPC holds the site's OMOP, reached over
++         authenticator logs. The site's Amazon RDS for PostgreSQL in the VPC holds its OMOP, reached over
+          TLS on port 5432. Every arrow to the Central Hub, GHCR and Hugging Face leaves the nodes.
+ 
+    The cluster in its network, the AWS services it uses, and its outbound paths.
+@@ -46,12 +47,12 @@ only when the root creates its own network, or when the site keeps its OMOP in A
+    :alt: On the managed node group: the EKS add-ons in kube-system (the VPC CNI with NetworkPolicy
+          enforcement on, kube-proxy, CoreDNS, the Pod Identity agent, and the EBS and EFS CSI drivers, each with
+          its own role through Pod Identity, provisioning the gp3 volumes and XNAT's archive on EFS), and the flip-trust chart in namespace
+-         flip-trust: trust-api, the FL client, imaging-api, data-access-api, the OMOP database, Orthanc, XNAT
++         flip-trust: trust-api, the FL client, imaging-api, data-access-api, Orthanc, XNAT
+          (xnat-web and its database), the observability stack, the seed job, the FL kit Secret, the
+          ReadWriteOnce volume claims and the NetworkPolicies. trust-api polls the hub over HTTPS, the FL client
+          connects to the hub's FL endpoint over TLS, the nodes pull images from GHCR and the seed
+-         job fetches the seed data from Hugging Face. Optionally, data-access-api reads OMOP from Amazon RDS for
+-         PostgreSQL in place of the OMOP database in the cluster.
++         job fetches the seed data from Hugging Face. data-access-api reads OMOP from the site's Amazon
++         RDS for PostgreSQL: the cluster runs no OMOP database.
+ 
+    The ``flip-trust`` chart on the cluster, and what each part connects out to.
+ 
+@@ -162,9 +163,11 @@ Join the hub
+ 
+ .. important::
+ 
+-   ``join`` deploys straight away, and the chart loads FLIP's synthetic patients into the OMOP database unless the kit
+-   says ``TRUST_DATA_SEED=false``. For a trust that will hold real patient data, ask the hub admin to add that line to
+-   the kit file before packaging the tarball: a kit downloaded from the UI is deployed as it comes.
++   ``join`` deploys straight away, so the kit must already name the trust's OMOP database as ``OMOP_EXTERNAL_HOST``: the
++   cluster runs none, and a kit without the line is refused. A test trust sets one up first (:ref:`eks-omop-rds`). For a
++   trust with its own data, the kit also says ``TRUST_DATA_SEED=false``, or a mock PACS is filled with sample studies. Ask
++   the hub admin to add both lines before packaging the tarball, or install a kit downloaded from the UI and add them
++   before ``join``.
+ 
+ .. code-block:: bash
+ 
+@@ -188,10 +191,6 @@ The first install takes up to half an hour, most of it XNAT's first start.
+ ``MOCK_PACS=1`` seeds the published mock studies into the chart's Orthanc, which a test node needs for an
+ imaging pull and for the self-test.
+ 
+-The chart loads no OMOP core vocabulary: it is licensed, and the hub's copy sits in a bucket the site's
+-account cannot read. Load your own as :ref:`onprem-core-vocabulary` describes; until then, test with a
+-cohort query that does not name concepts through ``omop.concept``.
+-
+ ``selftest`` writes its report under ``build/selftest/`` and needs no hub. The trust has joined when the
+ hub's *Trusts* page shows it online, or when its heartbeat is answered:
+ 
+@@ -215,8 +214,15 @@ the kit file records still apply.
+ OMOP in Amazon RDS
+ ******************
+ 
+-The cluster can read the site's OMOP from Amazon RDS for PostgreSQL and run no OMOP database itself.
+-:ref:`omop-managed-postgres` explains the kit line and the two steps; on this cluster they are as follows.
++The cluster runs no OMOP database. It connects to the one the site already has, in Amazon RDS for PostgreSQL or any
++PostgreSQL the VPC reaches: :ref:`omop-managed-postgres` has the kit lines and the read-only login. The database's own
++security group must admit the cluster's (``clusterSecurityGroupId`` below).
++
++Setting up a test database
++==========================
++
++A test trust has no OMOP of its own, so create one after ``credentials`` and fill it before ``join``
++(:ref:`omop-test-database`).
+ 
+ Create the database in the cluster's two private subnets, reachable from its nodes alone:
+ 
+diff --git a/docs/source/deploy-flip/deploy-flip-node-azure-aks.rst b/docs/source/deploy-flip/deploy-flip-node-azure-aks.rst
+index f820521..fabba8d 100644
+--- a/docs/source/deploy-flip/deploy-flip-node-azure-aks.rst
++++ b/docs/source/deploy-flip/deploy-flip-node-azure-aks.rst
+@@ -39,8 +39,8 @@ Architecture
+          and one system node pool running the flip-trust chart's pods: trust-api, the FL client and the other
+          trust services. A NAT gateway with its own public IP exists only on a standalone cluster. The operator
+          uses kubectl and Helm through Entra ID; every arrow to the Central Hub, GHCR and Hugging Face leaves the
+-         cluster. Optionally, the Data Access API reads the site's OMOP from Azure Database for PostgreSQL over TLS
+-         on port 5432, in place of the OMOP database in the cluster.
++         cluster. The Data Access API reads the site's OMOP from Azure Database for PostgreSQL over TLS
++         on port 5432: the cluster runs no OMOP database.
+ 
+    The one-node AKS cluster running the ``flip-trust`` chart.
+ 
+@@ -109,9 +109,11 @@ The hub admin registers the trust and packages its kit as for the VM (:ref:`depl
+ 
+ .. important::
+ 
+-   ``join`` deploys straight away, and the chart loads FLIP's synthetic patients into the OMOP database unless the kit
+-   says ``TRUST_DATA_SEED=false``. For a trust that will hold real patient data, ask the hub admin to add that line to
+-   the kit file before packaging the tarball: a kit downloaded from the UI is deployed as it comes.
++   ``join`` deploys straight away, so the kit must already name the trust's OMOP database as ``OMOP_EXTERNAL_HOST``: the
++   cluster runs none, and a kit without the line is refused. A test trust sets one up first (:ref:`aks-omop-postgres`).
++   For a trust with its own data, the kit also says ``TRUST_DATA_SEED=false``, or a mock PACS is filled with sample
++   studies. Ask the hub admin to add both lines before packaging the tarball, or install a kit downloaded from the UI and
++   add them before ``join``.
+ 
+ With the tarball in hand:
+ 
+@@ -138,10 +140,6 @@ place of ``TARBALL=``: ``join`` asks for its passphrase, and nothing is unpacked
+    of them from the kit file. ``deploy`` refuses ``MOCK_PACS`` or ``AKS_VALUES`` (change the kit line instead), and
+    refuses a kit file that records no overlays.
+ 
+-The chart loads no OMOP core vocabulary: it is licensed, so each site loads its own copy, as
+-:ref:`onprem-core-vocabulary` describes. Until then, cohort queries that name concepts through
+-``omop.concept`` return nothing, so test with a query that does not.
+-
+ ``selftest`` runs the same checks as the VM self-test against the deployed Helm release and writes its report under
+ ``build/selftest/`` at the repo root. It needs no hub.
+ 
+@@ -157,8 +155,15 @@ The trust has joined the hub once its heartbeat is answered. Look for ``200 OK``
+ OMOP in Azure Database for PostgreSQL
+ *************************************
+ 
+-The cluster can read the site's OMOP from an Azure Database for PostgreSQL flexible server and run no OMOP database
+-itself. :ref:`omop-managed-postgres` explains the kit line and the two steps; on this cluster they are as follows.
++The cluster runs no OMOP database. It connects to the one the site already has, in Azure Database for PostgreSQL or any
++PostgreSQL it reaches: :ref:`omop-managed-postgres` has the kit lines and the read-only login. A production site gives
++the server private access in its own VNet, and passes the cluster a subnet that reaches it (``SUBNET_ID``).
++
++Setting up a test database
++==========================
++
++A test trust has no OMOP of its own, so create one after ``credentials`` and fill it before ``join``
++(:ref:`omop-test-database`).
+ 
+ Create the server and its database in a resource group of their own, with a firewall that admits the cluster's outbound IP
+ alone (``terraform output -raw outbound_ip``):
+@@ -170,9 +175,6 @@ alone (``terraform output -raw outbound_ip``):
+      --admin-user omopadmin --admin-password '<password>' --public-access <outbound IP>
+    az postgres flexible-server db create --subscription "$SUB" -g <resource group> -s <server name> -d trustomopdb
+ 
+-A production site gives the server private access in its own VNet instead, and passes the cluster a subnet that reaches
+-it.
+-
+ With ``OMOP_EXTERNAL_HOST=<server name>.postgres.database.azure.com`` in the kit file, from the repo root:
+ 
+ .. code-block:: bash
+diff --git a/docs/source/deploy-flip/deploy-flip-node-azure.rst b/docs/source/deploy-flip/deploy-flip-node-azure.rst
+index 9d89a2f..c7673ba 100644
+--- a/docs/source/deploy-flip/deploy-flip-node-azure.rst
++++ b/docs/source/deploy-flip/deploy-flip-node-azure.rst
+@@ -26,8 +26,8 @@ Architecture
+ 
+ The diagram is drawn from the node's Terraform code, so it shows what ``make apply`` builds.
+ Dashed boxes exist only in some configurations: the node's own NAT gateway (no ``SUBNET_ID``),
+-the budget alert, the daily shutdown, and a managed OMOP database, which the site creates
+-(:ref:`azure-vm-omop-postgres`).
++the budget alert and the daily shutdown. The OMOP database is the site's own: the node connects to
++it, and no Terraform here creates it (:ref:`azure-vm-omop-postgres`).
+ 
+ .. figure:: ../assets/generated/trust-node-azure-vm.png
+    :align: center
+@@ -38,8 +38,8 @@ the budget alert, the daily shutdown, and a managed OMOP database, which the sit
+          own public IP exists only on a standalone node; an optional daily shutdown schedule stops the VM. The kit
+          drop is a private blob container the VM reads with its managed identity. The operator reaches the VM
+          only through Azure Run Command; every arrow to the Central Hub, GHCR, Hugging Face and GitHub leaves the
+-         node. Optionally, the Data Access API reads the site's OMOP from Azure Database for PostgreSQL over TLS
+-         on port 5432, in place of the OMOP database on the node.
++         node. The Data Access API reads the site's OMOP from Azure Database for PostgreSQL over TLS
++         on port 5432: the node runs no OMOP database.
+ 
+    The VM node, its kit drop and the bootstrap layer.
+ 
+@@ -227,10 +227,11 @@ on-prem trust, from the root of a FLIP checkout:
+ 
+ .. important::
+ 
+-   ``join`` starts the trust, and a trust loads FLIP's synthetic patients into its OMOP database and PACS at first
+-   start unless its kit says ``TRUST_DATA_SEED=false``. For a node that will hold real patient data, the hub admin
+-   adds that line to the kit file before packaging the tarball. The UI download route below packs the kit as it
+-   comes, so use the hub admin's route for such a node.
++   ``join`` needs the trust's OMOP database, named in the kit as ``OMOP_EXTERNAL_HOST``: the node runs none, and a kit
++   without the line is refused. A test trust sets one up first (:ref:`azure-vm-omop-postgres`). For a trust with its own
++   data the kit also says ``TRUST_DATA_SEED=false``, or FLIP's sample studies are loaded into its PACS at first start. The
++   hub admin adds both lines before packaging the tarball. With the UI download route below, install the kit and add them
++   before ``kit-upload-ui``.
+ 
+ The hub admin hands the tarball to the node operator. From ``trust/deploy/terraform/azure/vm``, the
+ operator uploads it to the kit drop and installs it with ``join``:
+@@ -266,8 +267,15 @@ team must have added the node's egress address first (see :ref:`deploy-flip-node
+ OMOP in Azure Database for PostgreSQL
+ **************************************
+ 
+-The node can read the site's OMOP from an Azure Database for PostgreSQL flexible server and run no OMOP database itself.
+-:ref:`omop-managed-postgres` explains the kit line and the two steps; on this node they are as follows.
++The node runs no OMOP database. It connects to the one the site already has, in Azure Database for PostgreSQL or any
++PostgreSQL it reaches: :ref:`omop-managed-postgres` has the kit lines and the read-only login, and ``join`` refuses a kit
++that names no database. A production site gives the server private access in its own VNet, and passes the node a subnet
++that reaches it (``SUBNET_ID``).
++
++Setting up a test database
++==========================
++
++A test trust has no OMOP of its own, so create one after ``apply`` and fill it before ``join`` (:ref:`omop-test-database`).
+ 
+ Create the server and its database, in a resource group of their own, so that ``destroy`` never touches them. On the
+ node's own network, ``apply`` prints its outbound IP, and the server's firewall admits that address alone:
+@@ -279,8 +287,7 @@ node's own network, ``apply`` prints its outbound IP, and the server's firewall
+      --admin-user omopadmin --admin-password '<password>' --public-access <outbound IP>
+    az postgres flexible-server db create --subscription "$SUB" -g <resource group> -s <server name> -d trustomopdb
+ 
+-A production site gives the server private access in its own VNet instead, and passes the node a subnet that reaches it
+-(``SUBNET_ID``). The server's name is ``<server name>.postgres.database.azure.com``: it goes in the kit file as
++The server's name is ``<server name>.postgres.database.azure.com``: it goes in the kit file as
+ ``OMOP_EXTERNAL_HOST``.
+ 
+ The admin's login travels in the kit tarball as ``omop-admin.env``. ``kit-upload-ui`` adds it when given
+@@ -297,7 +304,7 @@ The admin's login travels in the kit tarball as ``omop-admin.env``. ``kit-upload
+    tar -rf flip-trust-kit-<slot>-<date>.tar omop-admin.env && gzip flip-trust-kit-<slot>-<date>.tar
+    make kit-upload AZ_SUBSCRIPTION="$SUB" TARBALL=flip-trust-kit-<slot>-<date>.tar.gz
+ 
+-   # step 1, then step 2
++   # set the database up, then join
+    make prepare-omop AZ_SUBSCRIPTION="$SUB" NAME=<uploaded tarball> KIT=<CODE> HUB=<env>
+    make logs         AZ_SUBSCRIPTION="$SUB" UNIT=flip-prepare-omop-<CODE>
+    make join         AZ_SUBSCRIPTION="$SUB" NAME=<uploaded tarball> KIT=<CODE> HUB=<env>
+diff --git a/docs/source/deploy-flip/deploy-flip-node-kubernetes.rst b/docs/source/deploy-flip/deploy-flip-node-kubernetes.rst
+index cacb721..8375691 100644
+--- a/docs/source/deploy-flip/deploy-flip-node-kubernetes.rst
++++ b/docs/source/deploy-flip/deploy-flip-node-kubernetes.rst
+@@ -435,11 +435,11 @@ with ``flClient.kit.source=secret``:
+      PLATFORM_VALUES=values-aks.yaml KUBE_CONTEXT=<kube-context>
+ 
+ - ``values-aks.yaml`` carries what belongs to a managed cluster rather than to the trust: the kit from the Secret,
+-  Postgres data below the fresh disk's ``lost+found``, and the vocabulary load off. ``PLATFORM_VALUES`` layers it
+-  after the per-trust override. Better, put ``K8S_PLATFORM_VALUES=values-aks.yaml`` in the kit file: every
++  XNAT's Postgres data below the fresh disk's ``lost+found``, and no OMOP database in the cluster.
++  ``PLATFORM_VALUES`` layers it after the per-trust override. Better, put ``K8S_PLATFORM_VALUES=values-aks.yaml`` in the kit file: every
+   ``deploy``, ``deploy-trust-k8s`` and ``upgrade-trust-k8s`` with that ``KIT`` then applies it. A run without it
+-  moves PGDATA back to the volume root (both databases crash-loop) and looks for the kit on the node (the FL client
+-  stays ``Pending``).
++  moves XNAT's PGDATA back to the volume root (its database crash-loops), starts an empty OMOP database
++  and looks for the kit on the node (the FL client stays ``Pending``).
+ - On EKS the overlay is ``values-eks.yaml`` (the same settings, for the EBS CSI default class, plus XNAT's archive
+   on the ``ReadWriteMany`` ``xnat-efs`` class). The
+   :doc:`EKS root <deploy-flip-node-aws-eks>` creates the cluster and runs both steps for you with
+@@ -778,10 +778,11 @@ HUB=<env>``, then re-run Step 4. The chart README's "Trust governance policy" se
+ OMOP in a managed PostgreSQL
+ ============================
+ 
+-A site whose OMOP is in Azure Database for PostgreSQL, Amazon RDS or a PostgreSQL server of its own sets
+-``OMOP_EXTERNAL_HOST`` in the kit file. Before the first deploy, ``make -C trust/deploy/helm prepare-omop`` fills that
+-database from a Job in the cluster; the deploys after it run no OMOP database and open the database's port to the Data
+-Access API alone. Both steps are in :ref:`omop-managed-postgres`.
++A site whose OMOP is already in Azure Database for PostgreSQL, Amazon RDS or a PostgreSQL server of its own sets
++``OMOP_EXTERNAL_HOST`` in the kit file. The release then runs no OMOP database and opens that one's port to the Data
++Access API alone (:ref:`omop-managed-postgres`). It is the only way on AKS and EKS. For a test trust,
++``make -C trust/deploy/helm prepare-omop`` first fills an empty database from a Job in the cluster
++(:ref:`omop-test-database`).
+ 
+ OMOP in your own Snowflake account
+ ==================================
+diff --git a/docs/source/deploy-flip/deploy-flip-node-on-prem.rst b/docs/source/deploy-flip/deploy-flip-node-on-prem.rst
+index 10e9aa6..980132e 100644
+--- a/docs/source/deploy-flip/deploy-flip-node-on-prem.rst
++++ b/docs/source/deploy-flip/deploy-flip-node-on-prem.rst
+@@ -433,8 +433,7 @@ the admin manages them.
+        (:ref:`onprem-forward-proxy`).
+      - Inspecting proxy
+    * - ``OMOP_EXTERNAL_HOST``
+-     - The PostgreSQL server holding your OMOP, where the node should not run one. Fill it with ``prepare-omop``
+-       before the first start (:ref:`omop-managed-postgres`).
++     - The PostgreSQL server that already holds your OMOP: the node then runs none (:ref:`omop-managed-postgres`).
+      - OMOP in another PostgreSQL
+    * - ``OMOP_BACKEND``
+      - ``snowflake`` where your OMOP is in your own Snowflake account: cohort queries then run there and the node
+diff --git a/docs/source/troubleshooting/trust-node-compose.rst b/docs/source/troubleshooting/trust-node-compose.rst
+index 0ad7c30..77e7612 100644
+--- a/docs/source/troubleshooting/trust-node-compose.rst
++++ b/docs/source/troubleshooting/trust-node-compose.rst
+@@ -199,7 +199,7 @@ the EC2. Docker creates that directory empty and Orthanc starts with no studies.
+ 
+ #. Set host paths (``/opt/flip/...``) for ``ORTHANC_STORAGE_DIR`` and the other host-local entries in the kit file.
+    Check the other containers' mounts the same way.
+-#. Redeploy the trust, which stops the stack, seeds OMOP and Orthanc on the host and starts it again. This is a
++#. Redeploy the trust, which stops the stack, seeds Orthanc on the host and starts it again. This is a
+    first-install command: it wipes the XNAT archive (see the warning at the top of this page), and on a node whose
+    XNAT holds data it needs ``RESET_XNAT=1`` to do so.
+ 
+diff --git a/trust/.env.example b/trust/.env.example
+index 5603752..4e0d98d 100644
+--- a/trust/.env.example
++++ b/trust/.env.example
+@@ -169,11 +169,11 @@ DATA_ACCESS_POSTGRES_USER=data_analyst_reader
+ DATA_ACCESS_POSTGRES_PASSWORD=change_me_analyst_secure_password
+ 
+ # ── OMOP in a PostgreSQL database this node does not run (FLIP#2604) ─────
+-# Set the host for an OMOP in Azure Database for PostgreSQL, Amazon RDS or a server of the site's own: the node then
++# Set the host when OMOP is in Azure Database for PostgreSQL, Amazon RDS or a server of the site's own: the node then
+ # runs no omop-db, and cohort queries go there as DATA_ACCESS_POSTGRES_USER, the only login it holds. The database is
+-# OMOP_POSTGRES_DB, and it must exist. Before the first start, `make prepare-omop` creates the OMOP schema and that
+-# login in it, with the database admin's own login, which belongs in no kit:
+-# docs "Where a Trust's OMOP can live". Not with OMOP_BACKEND=snowflake.
++# OMOP_POSTGRES_DB. Required on an Azure or AWS node, which never runs one. For a test trust, `make prepare-omop` sets
++# up an empty database first, with its admin's own login, which belongs in no kit:
++# docs "OMOP in a managed PostgreSQL". Not with OMOP_BACKEND=snowflake.
+ #
+ # The connection is encrypted and the server's certificate checked (verify-full), against the public authorities
+ # and Amazon RDS's. OMOP_EXTERNAL_SSLMODE takes any libpq sslmode: `disable` for a server without TLS.
+diff --git a/trust/AGENTS.md b/trust/AGENTS.md
+index 680c534..d9d7dad 100644
+--- a/trust/AGENTS.md
++++ b/trust/AGENTS.md
+@@ -136,7 +136,7 @@ pins both the defaults and those lines).
+ | `deploy/compose/compose_trust.{env}.monailabel.yml` | Optional MONAI Label server (AI-assisted annotation in the XNAT OHIF viewer) — added by `up-trust` / `build` via `MONAILABEL_OVERRIDE` only when the kit (or CLI) sets `MONAI_LABEL=true`. Requires `NUM_AVAILABLE_GPUS > 0`; `up-trust` refuses otherwise. Dev builds from `trust/monailabel/`; production pulls `ghcr.io/londonaicentre/monailabel:${DOCKER_TAG}` (published by `docker_build_monailabel.yml`) (the OHIF viewer plugin it registers through ships by default in every mode). Bind-mounts the trust's XNAT archive read-only at the path `MONAI_LABEL_XNAT_ARCHIVE_DIR` resolves to — anchored at `xnat/` because the kit's `XNAT_DATA_DIR` is written relative to `trust/xnat/`. Publishes no port of its own: `web-proxy` serves it over HTTPS on `MONAI_LABEL_PORT` (`xnat/docker-compose-stack.monailabel.yml`, FLIP#2549), on `MONAI_LABEL_BIND_HOST` (default `127.0.0.1`) — the API is unauthenticated and holds the XNAT service account, so it is loopback-only until an operator sets that to a firewalled interface. `MONAI_LABEL=true` **also** gates `configure-export-mask.sh` in `xnat/Makefile`'s `xnat-configure` (the DICOM-SEG → NIfTI converter command + its site-wide subscription); enabling MONAI Label on an already-running trust needs an `xnat-configure` re-run: `make -C trust/xnat xnat-configure KIT=<CODE> HUB=<env> XNAT_PROJECT=flip-xnat` on a deployed trust (without `HUB=` its kit is not read, so `MONAI_LABEL` stays false and export_mask is skipped; `upgrade-trust` re-runs it too), `KIT=<CODE> XNAT_PROJECT=xnat<N>` in development (`<N>` the FL kit slot number). `up-trust-ec2` refuses `MONAI_LABEL=true` outright (no GPU on the t3.xlarge). See [README.md](README.md#monai-label-optional) |
+ | `deploy/compose/compose_trust.site-ca.yml` | Site CA overlay: the kit's `SITE_CA_BUNDLE` (the host's CA bundle, for a proxy that re-signs HTTPS) mounted read-only into trust-api, the one container that calls the hub. Added by `SITE_CA_OVERRIDE` inside `DOCKER_COMPOSE_CMD`, so every verb and `check-node`'s drift render carry it. Compose only (FLIP#2316) |
+ | `deploy/compose/compose_trust.snowflake-omop.yml` | Snowflake OMOP overlay (FLIP#2355): for a kit with `OMOP_BACKEND=snowflake` it gives data-access-api the `SNOWFLAKE_*` settings and the kit's `SNOWFLAKE_PRIVATE_KEY_FILE` or `SNOWFLAKE_PAT_FILE` as a read-only mount, tells trust-api to probe `/health/omop`, and puts omop-db behind a profile nothing enables. Added by `OMOP_OVERRIDE` inside `DOCKER_COMPOSE_CMD`; `LOCAL_OMOP` is empty on such a trust, and the targets that work on omop-db (`wait-omop-db`, `omop-db-roles`, `seed-omop`, `unseed-omop`, `remove-stray-studies`) refuse by it |
+-| `deploy/compose/compose_trust.external-omop.yml` | External OMOP overlay (FLIP#2604): for a kit with `OMOP_EXTERNAL_HOST` (Azure Database for PostgreSQL, Amazon RDS, a server of the site's own) it points data-access-api there with `sslmode` `OMOP_EXTERNAL_SSLMODE` (default `verify-full`), tells trust-api to probe `/health/omop`, and puts omop-db behind a profile nothing enables. Added by `OMOP_OVERRIDE`, as the Snowflake one is; a kit that sets both is refused. `make prepare-omop` fills that database first, with an admin login the kit never holds (`OMOP_ADMIN_ENV_FILE`), and the bring-up verbs end with `check-omop` |
++| `deploy/compose/compose_trust.external-omop.yml` | External OMOP overlay (FLIP#2604): for a kit with `OMOP_EXTERNAL_HOST` (Azure Database for PostgreSQL, Amazon RDS, a server of the site's own) it points data-access-api there with `sslmode` `OMOP_EXTERNAL_SSLMODE` (default `verify-full`), tells trust-api to probe `/health/omop`, and puts omop-db behind a profile nothing enables. Added by `OMOP_OVERRIDE`, as the Snowflake one is; a kit that sets both is refused. The bring-up verbs then end with `check-omop`. A test trust's empty database is filled first by `make prepare-omop`, with an admin login the kit never holds (`OMOP_ADMIN_ENV_FILE`); refused with `TRUST_DATA_SEED=false` |
+ | `deploy/compose/compose_trust-1_override.yml` | Dev trust-1 host-port bindings |
+ | `.env.<CODE>.<env>` | Per-trust kit file, e.g. `.env.GSTT.development`, `.env.<CODE>.prod` (TRUST_API_KEY, TRUST_INTERNAL_SERVICE_KEY, FL_KIT_SLOT, FL_KIT_SLOT_NUMBER, EXPECTED_TRUST_ID, host-local ports/dirs, **FL_KIT_DIR** — root of the FL participant kit, default `/opt/flip/fl-kit` matching the Ansible-staged EC2 path; **FLIP_DATA_ROOT** — one absolute directory per trust (`deploy/data_root.mk`, FLIP#2113) under which each store the kit leaves unset defaults: `omop`, `orthanc`, `xnat`, `images`, `cohort-snapshots` on Compose, `omop-vocab` on Helm; in development a kit that names no root gets `trust/data/<CODE>` in the checkout; on Helm `fl-kit` under the root wins even over a set `FL_KIT_DIR` (both read only with `KIT=`); it moves no data, the checklist's *Data root* row fails a store it would leave behind or a root two kits share, and the EC2 root refuses it); gitignored. Templates: per-trust dev examples `.env.GSTT.development.example` / `.env.KCH.development.example`; the generic scaffold base `.env.example`, consumed by `make new-trust`. Same kit-file schema everywhere — `make -C trust up-trust KIT=<CODE> HUB=<env>` is the only dispatch |
+ 
+diff --git a/trust/Makefile b/trust/Makefile
+index dfd1fdb..bdce3bb 100644
+--- a/trust/Makefile
++++ b/trust/Makefile
+@@ -1292,13 +1292,14 @@ omop-db-roles: wait-omop-db
+ 	@echo "🔐 Re-applying the read-only role's grants in omop-db ($(KIT))..."
+ 	@docker exec "$(call trust_container,omop-db)" /docker-entrypoint-initdb.d/50_create_readonly_users.sh
+ 
+-# An OMOP in a PostgreSQL database this node does not run (OMOP_EXTERNAL_HOST, FLIP#2604) takes two steps.
+-# Step 1, prepare-omop: in the empty database the kit names, create the OMOP schema and the read-only login,
+-# then load the sample data (not with TRUST_DATA_SEED=false). It signs in as the database's admin, whose name and
++# A trust whose OMOP is in a PostgreSQL the site runs (OMOP_EXTERNAL_HOST, FLIP#2604) connects to a database that is
++# already there. A test trust has none, so prepare-omop sets one up before the bring-up: in the empty database the
++# kit names, it creates the OMOP schema and the read-only login, then loads the sample data. It is refused with
++# TRUST_DATA_SEED=false, the mark of a trust with its own data. It signs in as the database's admin, whose name and
+ # password are in a file of their own and never in the kit: OMOP_ADMIN_ENV_FILE holds OMOP_POSTGRES_USER=<admin>
+ # and OMOP_POSTGRES_PASSWORD=<password>, unquoted. Run it where the database answers: on the node, or with
+ # DOCKER_CONTEXT set to it, since nothing is mounted from this checkout. Safe to repeat; RESEED=true loads the
+-# sample data again, after a trust/.data_version bump. Step 2 is the normal bring-up.
++# sample data again, after a trust/.data_version bump.
+ #   make -C trust prepare-omop KIT=<CODE> HUB=<env> OMOP_ADMIN_ENV_FILE=/root/omop-admin.env
+ OMOP_SSLMODE = $(or $(strip $(subst ",,$(subst ',,$(OMOP_EXTERNAL_SSLMODE)))),verify-full)
+ OMOP_DB_IMAGE = ghcr.io/londonaicentre/omop-db:$(or $(OMOP_DB_TAG),$(DOCKER_TAG))
+@@ -1313,19 +1314,17 @@ prepare-omop:
+ 	$(require_kit_file)
+ 	$(require_trust_data_seed)
+ 	@[ -n "$(EXTERNAL_OMOP)" ] || { echo "❌ $(KIT_FILE_LABEL) sets no OMOP_EXTERNAL_HOST: this trust runs its own omop-db, which prepares itself."; exit 1; }
++	@[ "$(TRUST_DATA_SEED_EFFECTIVE)" = true ] || { echo "❌ $(KIT_FILE_LABEL) has TRUST_DATA_SEED=false: prepare-omop sets up a test database, and this trust connects to its own."; exit 1; }
+ 	@[ -f "$(OMOP_ADMIN_ENV_FILE)" ] || { echo "❌ OMOP_ADMIN_ENV_FILE=<file with OMOP_POSTGRES_USER= and OMOP_POSTGRES_PASSWORD= of the database's admin> is required."; exit 1; }
+ 	@trap 'docker volume rm -f $(OMOP_PREPARE_VOLUME) >/dev/null' EXIT; set -e; \
+ 	docker run $(OMOP_PREPARE_OPTIONS) -e DATA_ACCESS_POSTGRES_PASSWORD $(OMOP_DB_IMAGE) /flip/omop/prepare_database.sh; \
+-	if [ "$(TRUST_DATA_SEED_EFFECTIVE)" = false ]; then \
+-	  echo "⏭️  Sample data is off for $(KIT) (TRUST_DATA_SEED=false): no rows loaded."; exit 0; \
+-	fi; \
+ 	COPYFILE_DISABLE=1 tar -cf - seed_trust.sh .data_manifest.json omop-db/pyproject.toml omop-db/README.md omop-db/src \
+ 	  | docker run --rm -i -v $(OMOP_PREPARE_VOLUME):/work $(OMOP_DB_IMAGE) tar -xf - --no-same-owner -C /work; \
+ 	docker run $(OMOP_PREPARE_OPTIONS) $(if $(filter verify-%,$(OMOP_SSLMODE)),-e PGSSLROOTCERT=/work/ca-bundle.pem) -e TOOLS_SPEC="omop-db-tools @ /work/omop-db" -e SEEDER=none \
+ 	  -e TRUST_DATA_MANIFEST=/work/.data_manifest.json -e TRUST_DATA_VERSION=$(shell tr -d ' \n\r\t' < .data_version) \
+-	  -e PROJECTS="$(PROJECTS)" -e SOURCE_TRUST=$(SOURCE_TRUST) -e NUM_TRUSTS=$(NUM_TRUSTS) -e RESEED=$(or $(RESEED),false) \
++	  -e PROJECTS="$(PROJECTS)" -e SOURCE_TRUST=$(SOURCE_TRUST) -e NUM_TRUSTS=$(NUM_TRUSTS) -e RESEED=$(or $(RESEED),false) -e FORCE_DICOM_VOCAB=$(FORCE_DICOM_VOCAB) \
+ 	  $(SEED_IMAGE) bash /work/seed_trust.sh
+-	@echo "✅ OMOP for $(KIT) is ready. Next, start the trust; remove $(OMOP_ADMIN_ENV_FILE) if nothing else needs it."
++	@echo "✅ The test OMOP for $(KIT) is ready. Next, start the trust; remove $(OMOP_ADMIN_ENV_FILE) if nothing else needs it."
+ 
+ # Whether data-access-api can read that database, with the driver's own message when it cannot. Run by the bring-up
+ # verbs, so a database nobody prepared stops them with its name rather than answering every cohort query with an error.
+diff --git a/trust/README.md b/trust/README.md
+index e952128..d7049ac 100644
+--- a/trust/README.md
++++ b/trust/README.md
+@@ -326,8 +326,8 @@ Recovering a half-loaded DICOM vocabulary: the loader skips itself when its scaf
+ concept is present, and that concept is committed before the bulk load, so a run killed in
+ between leaves a database that reports itself loaded and is skipped for good.
+ `make -C trust/omop-db load-dicom-vocab FORCE_DICOM_VOCAB=1` reloads over it. The same
+-variable reaches the Kubernetes hook (`trustData.seed.forceDicomVocab`) and the EC2 play
+-(`make -C trust/deploy/terraform/aws/ec2 seed KIT=<CODE> HUB=<hub> FORCE_DICOM_VOCAB=1`).
++variable reaches the Kubernetes hook (`trustData.seed.forceDicomVocab`) and `prepare-omop`, for a trust
++whose OMOP is in a PostgreSQL of the site's own.
+ 
+ ### Which partition a trust is seeded with
+ 
+diff --git a/trust/deploy/AGENTS.md b/trust/deploy/AGENTS.md
+index 9c75e57..7895164 100644
+--- a/trust/deploy/AGENTS.md
++++ b/trust/deploy/AGENTS.md
+@@ -9,9 +9,11 @@ trust-internal auth are in [`trust/AGENTS.md`](../AGENTS.md).
+ - `helm/` — The same stack as Helm chart `flip-trust` for Kubernetes. `make -C trust/deploy/helm help` lists its verbs by group, from the Makefile's `HELP_*` lists; `tests/test_help.py` fails on a `## `-described target in no group (FLIP#2321). Holds no AWS credentials and never fetches the FL participant kit: stage it onto the node first with `make -C trust/deploy/helm stage-kit KIT=<CODE> HUB=<env> KIT_SRC=<kit dir> KUBE_CONTEXT=<ctx>`, which copies it to `fl-kit/` under the kit file's `FLIP_DATA_ROOT` (FLIP#2113), else its `FL_KIT_DIR` — the kit file is the one place the path is set (FLIP#2042): `sync-kit` renders it as `flClient.kitHostPath` (required whenever flClient.enabled with the default `flClient.kit.source=hostPath`), and a deploy that would change the path a release mounts is refused unless `KIT_MOVED=1`. On a managed node pool (AKS) the kit lives in a Secret instead: `make -C trust/deploy/helm kit-secret KIT_SRC=<slot kit dir>` (a Flower kit must hold only `ca.crt` and its own credential) and `flClient.kit.source=secret`, which `values-aks.yaml` sets along with Postgres data below `lost+found` and the vocab load off. The OMOP core vocabulary is likewise staged, never fetched in-cluster (FLIP#923): `make -C trust/deploy/helm download-vocab` (host-side, AI Centre bucket access) or an Athena export, then `stage-vocab KIT=<CODE> HUB=<env> VOCAB_DIR=<folder> KUBE_CONTEXT=<ctx>` (to `omop-vocab/` under the kit's `FLIP_DATA_ROOT`, else `/opt/flip/omop-vocab`) and the kit's `OMOP_VOCAB_DIR` set to the path it printed (→ `omopDb.vocabLoad.hostPath`). Platform overlays go in `PLATFORM_VALUES`, or in the kit file's `K8S_PLATFORM_VALUES` so every deploy and upgrade of that trust keeps them. Automatic upgrades go in `AUTO_UPGRADE=1` or the kit's `K8S_AUTO_UPGRADE=true` (FLIP#1644): the release is recorded with `HELM_DRIVER=configmap`, the trust Secret is applied outside the release by `apply-trust-secret` (the chart refuses `autoUpgrade.enabled` with `secrets.create`), and `preflight` refuses a deploy whose driver cannot see the live release, since `--install` would put a second one on top. The verbs that read the live release (`selftest`, `status`, `list`, `failing-hooks`, `smoke-cstore`, `xnat-init`) and `undeploy` take `HELM_DRIVER` from the cluster when neither `AUTO_UPGRADE` nor `HELM_DRIVER` is given (`release_driver.py --print-driver`, FLIP#2475); `deploy-release` never does, so its `helm upgrade` runs with the driver preflight checked. A trust that runs XNAT upgrades the same way (FLIP#2071): the agent runs the xnat-init hook (`--set xnat.initJob.enabled=true`), and the xnat-db dump a PostgreSQL major change needs is the chart's own pre-upgrade hook (`xnat.db.migrateDump`), which stops xnat-web first and starts it again if the dump fails. On AWS the EC2 equivalent is the EC2 root's `make -C trust/deploy/terraform/aws/ec2 stage-kit KIT=<CODE>`, which stages for the trust's REGISTERED slot after `register-trusts`. Deploys carry one wait budget, `HELM_TIMEOUT` (default `45m`), bounding helm's remaining hooks, the core-workload rollout wait (one budget shared across them) and the `kubectl wait` in `xnat-init`; `deploy` is `deploy-release` (helm + rollout wait) then `xnat-init`, and which target failed says whether the release landed, since make turns every failed recipe into exit 2 (FLIP#1645). Set below a plain `helm install`'s xnat-init hook duration it fails *after* Helm has applied the new spec, so the error names helm rather than the wait that expired (FLIP#1228). `xnat-web` is `strategy: Recreate` for a related reason: a singleton on a ReadWriteOnce volume cannot surge a second pod, so under the default RollingUpdate the rollout stalls and the old pod keeps serving the old plugin jars however long the deploy waits. XNAT runs the plugins built into the `xnat-web` image and downloads none at start, so a plugin bump is one change on every platform: `trust/xnat/artifacts.manifest`, then a new image. Verify the DICOM path with `make -C trust/deploy/helm status` (checks XNAT on every running xnat-web pod lists every plugin and answers its DQR route) and `smoke-cstore` (a real C-STORE through the mocked PACS, then requires the receiver's own evidence that the object landed — a new `received.log` line or prearchive object — and fails on an importer error in `dicom.log` or the xnat-web log; `dicom.log` is XNAT's error log, so its growth never counts as receipt, FLIP#1411) — a C-ECHO never reaches XNAT's importer and passes while every store aborts. `make -C trust/deploy/helm selftest` runs the trust self-test checklist (the VM node self-test's, FLIP#1406) against the deployed release and writes a JSON, markdown and HTML report (FLIP#1390)
+ - `snowflake/` — The same stack as Snowpark Container Services specs (epic #1589, #1582): one SPCS service per container, rendered from the kit by `render_specs.py`; `make -C trust/deploy/snowflake render|mirror-images|sync-kit|up|down|suspend|status|selftest KIT=<CODE> SNOW_CONNECTION=<name>` (`DRY_RUN=true` prints the SQL; `SNOW_CONNECTION` has no default). Object names come from `naming.py`, the same contract the Terraform root uses. Secrets reach Snowflake only through `sync-kit` (SQL on stdin, never argv); a service is CREATEd when absent, else `ALTER … FROM SPECIFICATION` (Snowflake has no `CREATE OR ALTER SERVICE`), never `OR REPLACE`, which would drop the xnat-db / Orthanc block volumes
+ - `terraform/` — Trust infrastructure, one root per target with its own state, reading nothing from the hub (#1438). azure/ (#1390): bootstrap root (state, budget alert; no outbound IP, the node's network owns its egress), modules/network, vm root whose cloud-init installs flip-node (provisions with trust/deploy/ansible/azure.yml, runs the hubless self-test), and aks root (a one-node AKS cluster for the flip-trust chart, instead of the VM); one Makefile per root as on AWS (vm/, aks/; bootstrap, test and lint in azure/'s own, FLIP#1787), the VM over Run Command, AZ_SUBSCRIPTION mandatory. aws/ (#1528, #1439): ec2/ is one EC2 node in any account, an existing subnet by default or its own VPC + NAT gateway, no inbound rule, SSM only, kit read scoped to its slot; its Makefile needs only the kit file; inside an LZA account it needs the estate firewall to allow its pinned `PRIVATE_IP` (no internet egress there otherwise, FLIP#1784); eks/ (#1439) is an EKS cluster for the flip-trust chart (nodes in one zone, API open to the operator's IP only, EBS CSI default class, XNAT's archive on EFS so Container Service pods can mount it on any node); shares aws/modules/network with ec2/; `make join TARBALL=` installs the kit and deploys, `undeploy` must run before `destroy` (the chart's EBS volumes are not in Terraform). The Snowflake/SPCS trust (#1581, epic #1589) is THREE roots with separate state, one role each: terraform/snowflake-identity/ is the FLIP_<CODE>_* roles, their hierarchy and the SERVICE deploy user, applied once as the role that administers users (USERADMIN on an account that hands out no ACCOUNTADMIN); terraform/snowflake-platform/ is the break-glass tier, applied rarely by a PERSON user with MFA holding ACCOUNTADMIN, or with `account_admin = false` the role that owns objects, in which case nothing account-wide is applied (the single account-level grant of exactly CREATE DATABASE + CREATE COMPUTE POOL + EXECUTE TASK, the hub EAI (off by default) with USAGE to the deploy/service roles, account network/password/session policies, the event table + EVENT_TABLE parameter in a small FLIP_PLATFORM database, the resource monitor), and it owns the trust warehouse, which carries that monitor; terraform/snowflake/ is the least-privilege workload tier applied routinely as FLIP_<CODE>_DEPLOY_USER with key-pair auth (trust database + schemas, compute pools (auto-suspend is mandatory: resource monitors do not cover SPCS, and a nightly task suspends what is left), image repository, SSE stages, and grants on those objects). The deploy role owns what it creates and grants on its own objects, which needs no MANAGE GRANTS. No remote-state coupling: all three roots derive every name from trust_code. Terraform holds no secret value: `make sync-kit` (#1582) writes the kit into Snowflake SECRETs, and the workload root only declares the future grants that cover them. Backend is a partial config (local + OpenTofu state encryption on the test account, a site-chosen remote backend in production); CI is static and credential-free
+-- `ansible/` — roles/ — ONE set of trust-host roles (base packages, docker, dirs with the uid rules, FL kit by source s3|local|precreate|none, observability config, S3 vocab) composed by onprem.yml (site-owned host; no data — `make -C trust up-trust` seeds it) and by aws-ec2-host.yml (EC2: AWS CLI, CloudWatch agent, seed, vocabulary, GPU host), which aws-ec2.yml (a node from terraform/aws/ec2, inventory from that root) imports. onprem.yml is still driven by `make -C deploy/aws provision-local-trust KIT=<CODE> HUB=<hub>` (needs the hub env file — the known exception to "the hub's tree holds only the hub")
++- `ansible/` — roles/ — ONE set of trust-host roles (base packages, docker, dirs with the uid rules, FL kit by source s3|local|precreate|none, observability config, EC2's Orthanc seed) composed by onprem.yml (site-owned host; no data — `make -C trust up-trust` seeds it) and by aws-ec2-host.yml (EC2: AWS CLI, CloudWatch agent, Orthanc seed, GPU host), which aws-ec2.yml (a node from terraform/aws/ec2, inventory from that root) imports. onprem.yml is still driven by `make -C deploy/aws provision-local-trust KIT=<CODE> HUB=<hub>` (needs the hub env file — the known exception to "the hub's tree holds only the hub")
+ 
+-**OMOP in a managed PostgreSQL (FLIP#2604)** is one kit line, `OMOP_EXTERNAL_HOST`, and the same two steps on every Compose and Helm target. `prepare-omop` (`trust/`, `helm/`, `terraform/aws/ec2`, `terraform/azure/vm`) runs `prepare_database.sh` from the omop-db image and then `seed_trust.sh`, where the database answers: on the node or in the cluster, with the admin's login from `OMOP_ADMIN_ENV_FILE`. The normal bring-up follows, holds only the read-only login and ends with `check-omop`. FLIP's Terraform never creates the database; the EC2 root opens its port outbound (`omop_db_port`), inside the VPC only. Not on Snowflake's SPCS node.
++**OMOP in a managed PostgreSQL (FLIP#2604)** is one kit line, `OMOP_EXTERNAL_HOST`, naming a database the site already has. The trust holds only its read-only login, and the bring-up ends with `check-omop`. **It is the only PostgreSQL path on the Azure VM, AKS, EC2 and EKS**: those nodes run no omop-db, and `flip-node join`, the EC2 root's `deploy`/`upgrade` and the chart under `values-aks.yaml`/`values-eks.yaml` refuse a kit that names neither it nor Snowflake. Do not add a database container back there. On-prem Compose and plain Kubernetes may use either. FLIP's Terraform never creates the database, so `destroy` cannot delete it; the EC2 root opens its port outbound (`omop_db_port`), inside the VPC only. Not on Snowflake's SPCS node.
++
++A test trust has no database, so one is made first, apart from the deploy: by hand in the cloud (the node pages' "Setting up a test database"), then `prepare-omop` (`trust/`, `helm/`, `terraform/aws/ec2`, `terraform/azure/vm`) runs `prepare_database.sh` from the omop-db image and `seed_trust.sh` where the database answers, on the node or in the cluster, with the admin's login from `OMOP_ADMIN_ENV_FILE`. It is refused with `TRUST_DATA_SEED=false`. The Azure VM's hubless self-test is apart from all this: it runs `selftest_node.sh`'s mock stack, omop-db included, before any trust has joined.
+ 
+ ## Azure trust node (FLIP#1390)
+ 
+@@ -27,7 +29,7 @@ make -C trust/deploy/terraform/azure/vm join AZ_SUBSCRIPTION="<name>" NAME=<blob
+ make -C trust/deploy/terraform/azure/vm destroy AZ_SUBSCRIPTION="<name>"
+ make -C trust/deploy/terraform/azure/aks init plan apply AZ_SUBSCRIPTION="<name>"  # AKS instead of the VM (refused while the VM exists)
+ make -C trust/deploy/terraform/azure/aks start AZ_SUBSCRIPTION="<name>"     # start, then admit your current IP to the API server (allow-ip after an IP change; stop, destroy)
+-make -C trust/deploy/terraform/azure/aks join TARBALL=<kit tarball> KIT=<CODE> HUB=<env> [MOCK_PACS=1]  # kit file + values-secrets + kit Secret, then deploy (the chart with values-aks/-small-node, no vocab load); selftest, clear-jobs
++make -C trust/deploy/terraform/azure/aks join TARBALL=<kit tarball> KIT=<CODE> HUB=<env> [MOCK_PACS=1]  # kit file + values-secrets + kit Secret, then deploy (the chart with values-aks/-small-node, no omop-db); selftest, clear-jobs
+ make -C trust/deploy/terraform/azure test lint                              # credential-free checks: lint = fmt + tflint + checkov (CI: validate_terraform_azure.yml "Azure node checks")
+ make -C trust selftest-node FL_BACKEND=nvflare                        # on the node itself: hubless self-test + report
+ ```
+diff --git a/trust/deploy/ansible/README.md b/trust/deploy/ansible/README.md
+index 846d44c..3b23b10 100644
+--- a/trust/deploy/ansible/README.md
++++ b/trust/deploy/ansible/README.md
+@@ -244,8 +244,7 @@ images tree). Roles are found beside the play, so no `roles_path` configuration
+ 
+ **Data.** The playbook puts no data on the host. The OMOP and Orthanc stores start empty, and
+ `make -C trust up-trust` seeds them from the canonical dataset at bring-up (`ensure-seeded`).
+-The licensed core vocabulary is not seeded. On EC2 it is fetched from the hub's S3 bucket through an
+-instance role. On-prem, load it yourself: `make -C trust/omop-db load-omop-vocab` fetches the AI Centre's copy, which FLIP
++The licensed core vocabulary is not seeded. Load it yourself: `make -C trust/omop-db load-omop-vocab` fetches the AI Centre's copy, which FLIP
+ cannot pass on, so a site outside the AI Centre loads its own Athena export ("Step 7 — Load the OMOP core vocabulary" in
+ `docs/source/deploy-flip/onboarding-a-trust.rst`).
+ 
+diff --git a/trust/deploy/ansible/aws-ec2-host.yml b/trust/deploy/ansible/aws-ec2-host.yml
+index d6ec616..a258f5c 100644
+--- a/trust/deploy/ansible/aws-ec2-host.yml
++++ b/trust/deploy/ansible/aws-ec2-host.yml
+@@ -17,8 +17,7 @@
+ #
+ # Needs: flip_aicentre_bucket, fl_kit_date and trust_data_version (asserted by the importing
+ # play), trust_num (the kit's slot number; 1 before registration), fl_backend.
+-# Tags: flkit (kit staging only), data / seed / omop-vocab (the seed and the vocabulary load,
+-# which need the kit's OMOP credentials).
++# Tags: flkit (kit staging only), seed (the Orthanc seed, which needs the kit's Orthanc login).
+ 
+ ---
+ - name: hold the NVIDIA driver on a GPU trust host
+@@ -120,7 +119,7 @@
+   become: true
+   # `flkit` so this kit-staging play can be run on its own (e.g. re-staging a
+   # kit after re-registration) via `--tags flkit`, without the host reboot /
+-  # OMOP+Orthanc seeding the full playbook performs.
++  # Orthanc seeding the full playbook performs.
+   tags: flkit
+   vars:
+     fl_kit_source: s3
+@@ -139,21 +138,9 @@
+   roles:
+     - flip_cloudwatch_agent
+ 
+-- name: seed the trust's OMOP database and Orthanc from the canonical dataset on Trust EC2
++- name: seed the trust's Orthanc from the canonical dataset on Trust EC2
+   hosts: trust_ec2
+   become: true
+-  tags: [data, seed]
++  tags: [seed]
+   roles:
+     - flip_trust_seed
+-
+-- name: load OMOP core vocabulary on Trust EC2
+-  # The canonical dataset carries no core vocabulary (FLIP#842/#843): it is licensed, so
+-  # it is loaded separately (role flip_omop_vocab), into the cluster the seed play above
+-  # filled, via a throwaway container on a loopback-only port. The loader skips tables
+-  # that already hold the core vocabulary, so re-runs are safe. Bundle comes from the org
+-  # S3 bucket via the instance role.
+-  hosts: trust_ec2
+-  become: true
+-  tags: [data, omop, omop-vocab]
+-  roles:
+-    - flip_omop_vocab
+diff --git a/trust/deploy/ansible/azure.yml b/trust/deploy/ansible/azure.yml
+index 5e3a363..81509d7 100644
+--- a/trust/deploy/ansible/azure.yml
++++ b/trust/deploy/ansible/azure.yml
+@@ -19,8 +19,7 @@
+ #   ansible-playbook -i localhost, -c local trust/deploy/ansible/azure.yml \
+ #     -e flip_owner=azureuser -e fl_backend=nvflare
+ # The node holds no credentials for the hub's cloud, so the bucket-based FL kit download is not
+-# used, and the site loads its own licensed OMOP vocabulary instead of the vocabulary role;
+-# seeding pulls the public trust data.
++# used; seeding pulls the public trust data.
+ 
+ ---
+ - name: Provision an Azure Trust node
+diff --git a/trust/deploy/ansible/roles/README.md b/trust/deploy/ansible/roles/README.md
+index ee08448..95b5d0e 100644
+--- a/trust/deploy/ansible/roles/README.md
++++ b/trust/deploy/ansible/roles/README.md
+@@ -17,7 +17,7 @@ One set of Ansible roles prepares any host for the trust Compose stack. A play p
+ them and states only what differs:
+ 
+ - [`../onprem.yml`](../onprem.yml): a site-owned host.
+-- [`../aws-ec2-host.yml`](../aws-ec2-host.yml): an EC2 node, imported by [`../aws-ec2.yml`](../aws-ec2.yml). It adds AWS-only steps: AWS CLI, CloudWatch, the S3 kit source and the OMOP vocabulary.
++- [`../aws-ec2-host.yml`](../aws-ec2-host.yml): an EC2 node, imported by [`../aws-ec2.yml`](../aws-ec2.yml). It adds AWS-only steps: AWS CLI, CloudWatch and the S3 kit source.
+ - [`../azure.yml`](../azure.yml): the Azure VM.
+ 
+ | Role | Does | Varies by host type through |
+@@ -27,17 +27,16 @@ them and states only what differs:
+ | `flip_trust_dirs` | `/opt/flip`, the images trees and their per-net slices (backend-aware ownership), the XNAT bind mounts (uid 1001), the approved-cohort membership stores (uid 1000, FLIP#857), optional Loki/Grafana host dirs | `flip_app_dirs`, `flip_images_base_dirs` (on-prem: one tree; EC2: one per FL kit slot), `flip_cohort_snapshot_dirs` (slots 1 and 2; EC2 adds its registered slot), `fl_backend`, `flip_observability_volume_dirs` |
+ | `flip_fl_kit` | `fl_kit_dir`, then by `fl_kit_source`: `s3` syncs this host's slot out of the hub's bucket (the FLIP#965 guards — wipe first, assert the result), `precreate` lays down the tree for a hand-extracted tarball, `local` copies the slot's kit from a directory on the controller (`fl_kit_local_src`), `none` does nothing more | `fl_kit_source`, `trust_num`, `flip_aicentre_bucket`, `fl_kit_date`, `fl_kit_local_src` |
+ | `flip_observability_config` | copies `trust/observability/**` into the dir the prod compose mounts (`/opt/flip/config/observability`) | `observability_dest_dir` |
+-| `flip_omop_vocab` | streams the licensed core vocabulary into the seeded cluster; bundle from the hub's S3 bucket via an instance role, so EC2-only | `vocab_s3_bucket`, `omop_postgres_*`, `omop_db_tag` |
+ 
+ Three more roles serve only `aws-ec2-host.yml`: `flip_aws_cli` (AWS CLI v2), `flip_cloudwatch_agent`
+ (the CloudWatch agent) and `flip_gpu_host` (holds the NVIDIA driver through the apt upgrade, then wires
+ the container runtime into Docker on a GPU host).
+ 
+-The `flip_trust_seed` role seeds the OMOP and Orthanc stores. Since FLIP#1187 they start empty and are seeded
+-from the canonical dataset by the one procedure in `trust/seed_trust.sh`: on-prem at `make -C trust up-trust`
+-(`ensure-seeded`), on an EC2 node by `flip_trust_seed` in `aws-ec2-host.yml` (it runs the procedure in
+-throwaway containers against the stopped stack; guards `../tests/test_trust_seed_*.py`
+-assert over the role's tasks). Tags on the EC2 play are `flkit`, `data`, `seed`, `omop`, `omop-vocab`
++The `flip_trust_seed` role seeds an EC2 node's Orthanc. Since FLIP#1187 a trust's stores start empty and are
++seeded from the canonical dataset by the one procedure in `trust/seed_trust.sh`: on-prem at `make -C trust up-trust`
++(`ensure-seeded`), on an EC2 node by this role in `aws-ec2-host.yml`, against a throwaway Orthanc while the stack
++is stopped (guards `../tests/test_trust_seed_*.py` assert over the role's tasks). An EC2 node runs no OMOP
++database: `prepare-omop` seeds the site's own. Tags on the EC2 play are `flkit` and `seed`
+ — play-level tags reach every task a role brings in, and the two image-dir tasks inside
+ `flip_trust_dirs` carry `flkit` themselves so a re-stage lays them down again.
+ 
+diff --git a/trust/deploy/ansible/roles/flip_aws_cli/tasks/main.yml b/trust/deploy/ansible/roles/flip_aws_cli/tasks/main.yml
+index 10f1d32..8b45736 100644
+--- a/trust/deploy/ansible/roles/flip_aws_cli/tasks/main.yml
++++ b/trust/deploy/ansible/roles/flip_aws_cli/tasks/main.yml
+@@ -9,7 +9,7 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ #
+-# AWS CLI v2, for the S3 kit and vocabulary sources. Skipped when one is already installed.
++# AWS CLI v2, for the S3 kit source. Skipped when one is already installed.
+ ---
+ - name: check if aws cli is already installed
+   command: aws --version
+diff --git a/trust/deploy/ansible/roles/flip_base_packages/defaults/main.yml b/trust/deploy/ansible/roles/flip_base_packages/defaults/main.yml
+index b5bdbc7..951ac7d 100644
+--- a/trust/deploy/ansible/roles/flip_base_packages/defaults/main.yml
++++ b/trust/deploy/ansible/roles/flip_base_packages/defaults/main.yml
+@@ -11,7 +11,7 @@
+ #
+ ---
+ # Packages every FLIP trust host needs before the stack is brought up: curl for
+-# downloads, tar/unzip for the data archives and vocabulary bundle, openssl for
++# downloads, tar/unzip for the data archives, openssl for
+ # kit inspection. The union of what the EC2 and on-prem plays installed piecemeal.
+ flip_base_packages:
+   - curl
+diff --git a/trust/deploy/ansible/roles/flip_trust_seed/defaults/main.yml b/trust/deploy/ansible/roles/flip_trust_seed/defaults/main.yml
+index 30e93e3..e66eb4c 100644
+--- a/trust/deploy/ansible/roles/flip_trust_seed/defaults/main.yml
++++ b/trust/deploy/ansible/roles/flip_trust_seed/defaults/main.yml
+@@ -10,14 +10,13 @@
+ # limitations under the License.
+ #
+ ---
+-omop_dir: "/opt/flip/omop"
+ orthanc_base_dir: "/opt/flip/orthanc"
+ orthanc_data_dir: "/opt/flip/orthanc/orthanc-storage"
+ seed_dir: "/opt/flip/seed"
+ seed_trust_num: "{{ trust_num | default('1') }}"
+ # Optional extra-vars get DISTINCT internal names (like hf_trust_data_repo above): a play
+ # var that references itself (`x: "{{ x | default(...) }}"`) is fine only while an
+-# extra-var of the same name shadows it, and these four are passed by the EC2 root's
++# extra-var of the same name shadows it, and these are passed by the EC2 root's
+ # `make seed` only when the operator sets them — unset, the first use would recurse
+ # ("Recursive loop detected in template").
+ seed_num_trusts: "{{ num_trusts | default('2') }}"
+@@ -27,22 +26,13 @@ seed_source_trust: "{{ source_trust | default(([seed_trust_num | int, 1] | max -
+ # The slot, for seed_trust.sh's shared-partition line; empty when the operator named the partition.
+ seed_fl_slot: "{{ '' if source_trust is defined else seed_trust_num }}"
+ seed_project_list: "{{ seed_projects | default('cxr_project', true) }}"
+-seed_orthanc_enabled: "{{ seed_orthanc | default(true) }}"
+-# False when the trust's OMOP is not on this host (an external PostgreSQL, or Snowflake).
+-seed_omop_enabled: "{{ seed_omop | default(true) }}"
+-# Recovery only — see the seed task below.
+-seed_force_dicom_vocab: "{{ force_dicom_vocab | default(false) }}"
+ seed_reseed_enabled: "{{ seed_reseed | default(false) }}"
+ hf_trust_data_repo: "{{ trust_data_hf_repo | default('londonaicentre/trust-data') }}"
+ hf_trust_data_revision: "{{ trust_data_hf_revision | default(trust_data_version) }}"
+-omop_db_image: "ghcr.io/londonaicentre/omop-db:{{ omop_db_tag | default('stag', true) }}"
+-orthanc_image: "ghcr.io/londonaicentre/orthanc:{{ orthanc_tag | default(omop_db_tag, true) | default('stag', true) }}"
++orthanc_image: "ghcr.io/londonaicentre/orthanc:{{ orthanc_tag | default('stag', true) }}"
+ # uv's image, pinned by digest — the same one the Helm chart's trust-seed hook runs in.
+ uv_image: "ghcr.io/londonaicentre/mirror/astral-sh/uv:python3.13-bookworm-slim@sha256:531f855bda2c73cd6ef67d56b733b357cea384185b3022bd09f05e002cd144ca"
+-seed_omop_port: "15499"
+ seed_orthanc_port: "15442"
+-seed_omop_user: "{{ omop_postgres_user | default('postgres', true) }}"
+-seed_omop_db: "{{ omop_postgres_db | default('trustomopdb', true) }}"
+ 
+-# The checkout the loaders are copied from (roles/flip_trust_seed -> repo root).
++# The checkout the loader is copied from (roles/flip_trust_seed -> repo root).
+ flip_repo_root: "{{ role_path }}/../../../../.."
+diff --git a/trust/deploy/ansible/roles/flip_trust_seed/tasks/main.yml b/trust/deploy/ansible/roles/flip_trust_seed/tasks/main.yml
+index 8968fef..8f30ee8 100644
+--- a/trust/deploy/ansible/roles/flip_trust_seed/tasks/main.yml
++++ b/trust/deploy/ansible/roles/flip_trust_seed/tasks/main.yml
+@@ -9,57 +9,45 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ #
+-# FLIP#1187: the stores start empty and are seeded, with the trust stack stopped, exactly the
+-# way a dev host (`make -C trust ensure-seeded`) and the Kubernetes chart (the trust-seed hook)
+-# seed them — the one procedure in trust/seed_trust.sh, run here in uv's image against two
+-# throwaway containers on the host's data directories (the same pattern flip_omop_vocab
+-# uses): omop-db initialises its schema and roles on the empty volume, Orthanc its index,
+-# and the seeder loads this trust's `source_trust` slice of each project through them. The
+-# loaders come from THIS checkout (copied over, like the vocabulary loader), so the host runs
+-# what the operator deploys. No snapshot, no S3: the data is fetched anonymously from Hugging
+-# Face at the pinned tag. Each store is seeded only while it is empty (FLIP#2111), so a re-run on a
+-# seeded host loads nothing; after a .data_version bump, `make seed RESEED=1` replaces the listed
+-# projects' rows and studies.
++# FLIP#1187: Orthanc starts empty and is seeded, with the trust stack stopped, exactly the way a
++# dev host (`make -C trust ensure-seeded`) and the Kubernetes chart (the trust-seed hook) seed it:
++# the one procedure in trust/seed_trust.sh, run here in uv's image against a throwaway Orthanc on
++# the host's storage directory. It loads this trust's `source_trust` slice of each project. The
++# loader comes from THIS checkout (copied over), so the host runs what the operator deploys. No
++# snapshot, no S3: the data is fetched anonymously from Hugging Face at the pinned tag. Orthanc is
++# seeded only while it is empty (FLIP#2111), so a re-run on a seeded host loads nothing; after a
++# .data_version bump, `make seed RESEED=1` replaces the listed projects' studies. OMOP is not on
++# this host: `make prepare-omop` seeds the site's database (FLIP#2604).
+ ---
+-# The throwaway omop-db below starts a postmaster on {{ omop_dir }}/db_data, and Postgres will
+-# not refuse if the running stack's omop-db already has it open: that postmaster's PID in
+-# postmaster.pid is invisible from the new container's PID namespace, so it is taken as stale
+-# and crash recovery runs over a live database (#1190 review). The EC2 root's `make deploy` stops
+-# the stack before reaching this play; this guard covers its standalone `make seed`.
+-# It matches any compose project's omop-db on the host, not just trust<trust_num>'s — the
+-# data directory is host-global, so a stack under another project name holds it just the
+-# same — and the omop-seed container an aborted run may have left behind.
+-- name: check nothing on this host has the OMOP data directory open
++# Two Orthancs on one storage directory corrupt its index. The EC2 root's `make deploy` stops the
++# stack before reaching this play; this guard covers its standalone `make seed`. The directory is
++# host-global, so it matches any compose project's Orthanc, not just trust<trust_num>'s, and the
++# orthanc-seed container an aborted run may have left behind.
++- name: check nothing on this host has the Orthanc storage directory open
+   shell: |
+-    docker ps -q -f label=com.docker.compose.service=omop-db
+-    docker ps -q -f name='^omop-seed$'
+-  register: omop_dir_holders
++    docker ps -q -f label=com.docker.compose.service=orthanc
++    docker ps -q -f name='^orthanc-seed$'
++  register: orthanc_dir_holders
+   changed_when: false
+ 
+-- name: refuse to seed while the trust's own cluster has the data directory open
++- name: refuse to seed while the trust's own Orthanc has the storage directory open
+   assert:
+     that:
+-      - omop_dir_holders.stdout | trim | length == 0
++      - orthanc_dir_holders.stdout | trim | length == 0
+     fail_msg: >-
+-      a container on this host has {{ omop_dir }}/db_data open ({{ omop_dir_holders.stdout | trim }}):
++      a container on this host has {{ orthanc_data_dir }} open ({{ orthanc_dir_holders.stdout | trim }}):
+       stop the trust stack first — DOCKER_CONTEXT=<node> make -C trust down-trust-ec2
+       KIT=<CODE> HUB=<env>, which is what the EC2 root's make deploy runs before seeding — or remove a
+-      leftover throwaway with `docker rm -f omop-seed`; seeding over a live database would
+-      run crash recovery on it from a second postmaster.
++      leftover throwaway with `docker rm -f orthanc-seed`.
+ 
+ - name: assert the kit credentials are set
+   assert:
+     that:
+-      - (not seed_omop_enabled | bool) or (omop_postgres_password is defined and omop_postgres_password | length > 0)
+-      - >-
+-        (not seed_omop_enabled | bool) or
+-        (data_access_postgres_password is defined and data_access_postgres_password | length > 0)
+-      - (not seed_orthanc_enabled | bool) or (orthanc_username is defined and orthanc_username | length > 0)
+-      - (not seed_orthanc_enabled | bool) or (orthanc_password is defined and orthanc_password | length > 0)
++      - orthanc_username is defined and orthanc_username | length > 0
++      - orthanc_password is defined and orthanc_password | length > 0
+     fail_msg: >-
+-      omop_postgres_password, data_access_postgres_password and (with seed_orthanc) orthanc_username /
+-      orthanc_password are required — the kit's OMOP_POSTGRES_PASSWORD, DATA_ACCESS_POSTGRES_PASSWORD,
+-      ORTHANC_USERNAME and ORTHANC_PASSWORD, passed by the EC2 root's make seed
++      orthanc_username and orthanc_password are required — the kit's ORTHANC_USERNAME and
++      ORTHANC_PASSWORD, passed by the EC2 root's make seed
+ 
+ # The FL kit slot is only the DEFAULT partition, wrapped round the dataset's partition count
+ # (defaults/main.yml, FLIP#2234), so only a SOURCE_TRUST the operator named can miss. The loader
+@@ -75,18 +63,7 @@
+       for a node from trust/deploy/terraform/aws/ec2, or leave it out to take the default for
+       this trust's FL slot.
+ 
+-# omop-db's entrypoint takes ownership of its data dir itself (it runs as root with CHOWN);
+ # Orthanc runs as uid 999 with no way to chown, so its directories must be 999-owned first.
+-- name: create the OMOP data directory
+-  file:
+-    path: "{{ item }}"
+-    state: directory
+-    mode: "0755"
+-  loop:
+-    - "{{ omop_dir }}"
+-    - "{{ omop_dir }}/db_data"
+-  when: seed_omop_enabled | bool
+-
+ - name: create the Orthanc storage directory owned by container UID 999
+   file:
+     path: "{{ item }}"
+@@ -105,10 +82,9 @@
+     mode: "0755"
+   loop:
+     - "{{ seed_dir }}"
+-    - "{{ seed_dir }}/omop-db"
+     - "{{ seed_dir }}/work"
+ 
+-- name: copy the seed procedure and the loaders from the repo checkout
++- name: copy the seed procedure and the loader from the repo checkout
+   copy:
+     src: "{{ item.src }}"
+     dest: "{{ seed_dir }}/{{ item.dest }}"
+@@ -120,28 +96,9 @@
+         src: "{{ flip_repo_root }}/trust/orthanc/seed_orthanc.py",
+         dest: "seed_orthanc.py",
+       }
+-    - {
+-        src: "{{ flip_repo_root }}/trust/omop-db/pyproject.toml",
+-        dest: "omop-db/pyproject.toml",
+-      }
+-    - { src: "{{ flip_repo_root }}/trust/omop-db/README.md", dest: "omop-db/README.md" }
+-    - { src: "{{ flip_repo_root }}/trust/omop-db/src/", dest: "omop-db/src/" }
+ 
+-- name: seed, cleaning up the throwaway containers whatever happens
++- name: seed, cleaning up the throwaway container whatever happens
+   block:
+-    - name: start a throwaway omop-db on the data volume (initialises the schema on an empty one)
+-      command: >
+-        docker run -d --name omop-seed
+-        -v {{ omop_dir }}/db_data:/var/lib/postgresql/data
+-        -p 127.0.0.1:{{ seed_omop_port }}:5432
+-        -e POSTGRES_USER={{ seed_omop_user }}
+-        -e POSTGRES_PASSWORD={{ omop_postgres_password }}
+-        -e POSTGRES_DB={{ seed_omop_db }}
+-        -e DATA_ACCESS_POSTGRES_PASSWORD={{ data_access_postgres_password }}
+-        {{ omop_db_image }}
+-      no_log: true
+-      when: seed_omop_enabled | bool
+-
+     - name: start a throwaway Orthanc on the storage directory
+       command: >
+         docker run -d --name orthanc-seed
+@@ -150,19 +107,13 @@
+         -e ORTHANC__REGISTERED_USERS={{ {orthanc_username: orthanc_password} | to_json | quote }}
+         {{ orthanc_image }}
+       no_log: true
+-      when: seed_orthanc_enabled | bool
+ 
+-    # FORCE_DICOM_VOCAB=1 (the EC2 root's make seed FORCE_DICOM_VOCAB=1) reloads the DICOM
+-    # vocabulary over one that reports itself present: its "already loaded" signal is a
+-    # single concept committed before the bulk load, so a run killed in between leaves a
+-    # database that skips the load forever. Without it, recovery here means a hand-run
+-    # psql against the trust's cluster.
+-    - name: run the seed procedure against both (uv image, host network, loaders from this checkout)
++    - name: run the seed procedure against it (uv image, host network, loader from this checkout)
+       command: >
+         docker run --rm --network host
+         -v {{ seed_dir }}:/seed
+         -e WORK_DIR=/seed/work
+-        -e TOOLS_SPEC="omop-db-tools @ /seed/omop-db"
++        -e TOOLS_SPEC=none
+         -e SEEDER=/seed/seed_orthanc.py
+         -e TRUST_DATA_MANIFEST=/seed/data_manifest.json
+         -e TRUST_DATA_VERSION={{ hf_trust_data_revision }}
+@@ -171,18 +122,12 @@
+         -e SOURCE_TRUST={{ seed_source_trust }}
+         -e FL_SLOT={{ seed_fl_slot }}
+         -e NUM_TRUSTS={{ seed_num_trusts }}
+-        -e SEED_OMOP={{ 'true' if seed_omop_enabled | bool else 'false' }}
+-        -e SEED_ORTHANC={{ 'true' if seed_orthanc_enabled | bool else 'false' }}
+-        -e FORCE_DICOM_VOCAB={{ '1' if seed_force_dicom_vocab | bool else '' }}
++        -e SEED_OMOP=false
++        -e SEED_ORTHANC=true
+         -e RESEED={{ 'true' if seed_reseed_enabled | bool else 'false' }}
+-        -e OMOP_DB_HOST=127.0.0.1
+-        -e OMOP_DB_PORT={{ seed_omop_port }}
+-        -e OMOP_POSTGRES_USER={{ seed_omop_user }}
+-        -e OMOP_POSTGRES_PASSWORD={{ omop_postgres_password | default('') }}
+-        -e OMOP_POSTGRES_DB={{ seed_omop_db }}
+         -e ORTHANC_URL=http://127.0.0.1:{{ seed_orthanc_port }}
+-        -e ORTHANC_USERNAME={{ orthanc_username | default('') }}
+-        -e ORTHANC_PASSWORD={{ orthanc_password | default('') }}
++        -e ORTHANC_USERNAME={{ orthanc_username }}
++        -e ORTHANC_PASSWORD={{ orthanc_password }}
+         {{ uv_image }} bash /seed/seed_trust.sh
+       no_log: true
+       register: seed_run
+@@ -202,14 +147,13 @@
+       fail:
+         msg: "seed_trust.sh failed on the Trust EC2 — see the output above (rc {{ seed_run.rc | default('?') }})"
+   always:
+-    - name: stop the throwaway containers
+-      command: docker rm -f {{ item }}
+-      loop: [omop-seed, orthanc-seed]
++    - name: stop the throwaway container
++      command: docker rm -f orthanc-seed
+       register: seed_rm
+       changed_when: false
+       failed_when: seed_rm.rc != 0 and 'No such container' not in (seed_rm.stderr | default(''))
+ 
+-    - name: drop the fetched tables and DICOM sets (the seeded stores keep the data)
++    - name: drop the fetched DICOM sets (Orthanc keeps the data)
+       file:
+         path: "{{ seed_dir }}/work"
+         state: absent
+diff --git a/trust/deploy/ansible/tests/test_aws_ec2_host_roles.py b/trust/deploy/ansible/tests/test_aws_ec2_host_roles.py
+index 86b04ef..9b640d8 100644
+--- a/trust/deploy/ansible/tests/test_aws_ec2_host_roles.py
++++ b/trust/deploy/ansible/tests/test_aws_ec2_host_roles.py
+@@ -84,16 +84,9 @@ def test_galaxy_roles_are_gitignored_in_the_shared_roles_dir() -> None:
+ 
+ 
+ @pytest.mark.parametrize(
+-    ("extra_vars", "orthanc_tag"),
+-    [
+-        ({"omop_db_tag": "sha-abc1234", "orthanc_tag": "v0.15.0"}, "v0.15.0"),
+-        ({"omop_db_tag": "sha-abc1234"}, "sha-abc1234"),
+-        ({"omop_db_tag": "sha-abc1234", "orthanc_tag": ""}, "sha-abc1234"),
+-        ({}, "stag"),
+-    ],
++    ("extra_vars", "orthanc_tag"), [({"orthanc_tag": "v0.15.0"}, "v0.15.0"), ({"orthanc_tag": ""}, "stag")]
+ )
+-def test_the_seed_runs_orthanc_at_its_own_tag(extra_vars: dict, orthanc_tag: str) -> None:
+-    """A kit pins OMOP_DB_TAG and ORTHANC_TAG apart, as Compose reads them; the seed must not merge them."""
++def test_the_seed_runs_orthanc_at_the_tag_it_is_given(extra_vars: dict, orthanc_tag: str) -> None:
+     defaults = yaml.safe_load((ANSIBLE_DIR / "roles/flip_trust_seed/defaults/main.yml").read_text())
+     rendered = Template(defaults["orthanc_image"], undefined=StrictUndefined).render(**extra_vars)
+     assert rendered == f"ghcr.io/londonaicentre/orthanc:{orthanc_tag}"
+diff --git a/trust/deploy/ansible/tests/test_azure_playbook.py b/trust/deploy/ansible/tests/test_azure_playbook.py
+index a1b174d..f9e1166 100644
+--- a/trust/deploy/ansible/tests/test_azure_playbook.py
++++ b/trust/deploy/ansible/tests/test_azure_playbook.py
+@@ -50,7 +50,6 @@ def test_composes_only_aws_free_roles():
+         "flip_fl_kit",
+         "flip_observability_config",
+     ]
+-    assert "flip_omop_vocab" not in roles, "the OMOP vocab role fetches from S3"
+ 
+ 
+ def test_fl_kit_is_not_fetched_from_s3():
+diff --git a/trust/deploy/ansible/tests/test_onprem_playbook.py b/trust/deploy/ansible/tests/test_onprem_playbook.py
+index 0d9e8a9..652c26f 100644
+--- a/trust/deploy/ansible/tests/test_onprem_playbook.py
++++ b/trust/deploy/ansible/tests/test_onprem_playbook.py
+@@ -291,11 +291,10 @@ def test_net_dirs_are_writable_by_the_fl_client(playbook: list[dict]) -> None:
+ def test_onprem_play_loads_no_mock_data(playbook: list[dict]) -> None:
+     """Provisioning never puts data on a trust host: the stores start empty and ``make -C trust
+     up-trust`` seeds them from the canonical dataset at bring-up (FLIP#1187). The snapshot
+-    restore roles are retired, and the vocabulary role needs the hub's S3 bucket via an instance
+-    role an on-prem host does not have."""
++    restore roles are retired."""
+     names = [_role_name(entry) for play in playbook for entry in (play.get("roles", []) or [])]
+     assert names, "no roles found in the on-prem play — this guard has drifted"
+-    for data_role in ("flip_omop_restore", "flip_orthanc_restore", "flip_omop_vocab"):
++    for data_role in ("flip_omop_restore", "flip_orthanc_restore", "flip_trust_seed"):
+         assert data_role not in names, f"the on-prem play composes {data_role}"
+     assert not (ROLES_DIR / "flip_omop_restore").exists()
+     assert not (ROLES_DIR / "flip_orthanc_restore").exists()
+diff --git a/trust/deploy/ansible/tests/test_trust_seed_ordering.py b/trust/deploy/ansible/tests/test_trust_seed_ordering.py
+index 285fa9d..8a024db 100644
+--- a/trust/deploy/ansible/tests/test_trust_seed_ordering.py
++++ b/trust/deploy/ansible/tests/test_trust_seed_ordering.py
+@@ -14,14 +14,12 @@
+ 
+ """Static guards on the EC2 trust seed running against a stopped stack (FLIP#1190 review).
+ 
+-The seed play starts a throwaway omop-db on ``/opt/flip/omop/db_data``. If the trust stack is
+-still up, its omop-db has that directory open — and Postgres does not refuse the second
+-postmaster, because the first one's PID is invisible from the new container's PID namespace
+-and is taken as stale, so crash recovery runs over a live database.
++The seed play starts a throwaway Orthanc on ``/opt/flip/orthanc/orthanc-storage``. If the trust stack
++is still up, its Orthanc has that directory open, and two on one index corrupt it.
+ 
+ Two things hold it. The EC2 root's ``deploy`` seeds with the stack stopped (pinned in
+ trust/deploy/terraform/aws/ec2/tests/test_makefile.py), and the seed role refuses, before its first
+-``docker run``, while any container on the host has the data directory open. The second is asserted
++``docker run``, while any container on the host has the directory open. The second is asserted
+ here over the source, since nothing in CI runs the play against a host.
+ """
+ 
+@@ -30,8 +28,8 @@ from pathlib import Path
+ 
+ SEED_TASKS = Path(__file__).resolve().parent.parent / "roles/flip_trust_seed/tasks/main.yml"
+ 
+-HOLDERS_TASK = "- name: check nothing on this host has the OMOP data directory open\n"
+-REFUSAL_TASK = "- name: refuse to seed while the trust's own cluster has the data directory open\n"
++HOLDERS_TASK = "- name: check nothing on this host has the Orthanc storage directory open\n"
++REFUSAL_TASK = "- name: refuse to seed while the trust's own Orthanc has the storage directory open\n"
+ 
+ 
+ def _seed_play() -> str:
+@@ -46,14 +44,14 @@ def test_seed_play_refuses_before_its_first_docker_run():
+     first_run = play.find("docker run")
+     assert holders != -1, "the holders check is gone from the seed play"
+     assert refusal != -1, "the refusal is gone from the seed play"
+-    assert holders < refusal < first_run, "the guard must run before the throwaway containers start"
++    assert holders < refusal < first_run, "the guard must run before the throwaway container starts"
+ 
+ 
+-def test_the_guard_looks_at_every_omop_db_on_the_host():
+-    """The data directory is host-global: a stack under another compose project holds it too."""
++def test_the_guard_looks_at_every_orthanc_on_the_host():
++    """The storage directory is host-global: a stack under another compose project holds it too."""
+     play = _seed_play()
+     task = play[play.find(HOLDERS_TASK) : play.find(REFUSAL_TASK)]
+-    assert "label=com.docker.compose.service=omop-db" in task
++    assert "label=com.docker.compose.service=orthanc" in task
+     assert "com.docker.compose.project=" not in task, "scoping the filter to one project reopens the hole"
+     assert "changed_when: false" in task
+ 
+@@ -63,5 +61,5 @@ def test_the_refusal_fails_on_any_holder():
+     task = play[play.find(REFUSAL_TASK) :]
+     task = task[: task.find("\n- name: ")]
+     assert "assert:" in task
+-    assert re.search(r"omop_dir_holders\.stdout\s*\|\s*trim\s*\|\s*length\s*==\s*0", task)
++    assert re.search(r"orthanc_dir_holders\.stdout\s*\|\s*trim\s*\|\s*length\s*==\s*0", task)
+     assert "down-trust-ec2" in task, "the fail_msg must tell the operator what to run"
+diff --git a/trust/deploy/ansible/tests/test_trust_seed_reseed.py b/trust/deploy/ansible/tests/test_trust_seed_reseed.py
+index 54d8b5e..913cb6a 100644
+--- a/trust/deploy/ansible/tests/test_trust_seed_reseed.py
++++ b/trust/deploy/ansible/tests/test_trust_seed_reseed.py
+@@ -32,7 +32,7 @@ def test_the_make_target_forwards_the_variable():
+ 
+ 
+ def test_the_play_var_does_not_shadow_its_own_extra_var():
+-    """As with force_dicom_vocab: `x: "{{ x | default(...) }}"` recurses, so the two names differ."""
++    """`x: "{{ x | default(...) }}"` recurses unless an extra-var of that name is always passed, so the names differ."""
+     text = (SEED_ROLE / "defaults/main.yml").read_text()
+     assert 'seed_reseed_enabled: "{{ seed_reseed | default(false) }}"' in text
+ 
+diff --git a/trust/deploy/ansible/tests/test_trust_seed_vocab_recovery.py b/trust/deploy/ansible/tests/test_trust_seed_vocab_recovery.py
+index 0255f35..944dfd4 100644
+--- a/trust/deploy/ansible/tests/test_trust_seed_vocab_recovery.py
++++ b/trust/deploy/ansible/tests/test_trust_seed_vocab_recovery.py
+@@ -12,46 +12,25 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
+-"""The EC2 seed can reload a half-loaded DICOM vocabulary (FLIP#1190 review).
++"""A half-loaded DICOM vocabulary can be reloaded (FLIP#1190 review).
+ 
+ ``load_dicom_vocab`` decides "already loaded" on one scaffolding concept, and that concept is
+ committed before the concepts and relationships it precedes. A run killed in between therefore
+ leaves a database that reports itself loaded while holding an incomplete vocabulary, and every
+-later run skips straight past it. The dev path reaches ``--force`` through
+-``FORCE_DICOM_VOCAB=1`` in ``trust/omop-db/Makefile``; without the same route here, recovery on
+-an EC2 trust is a hand-run psql against the trust's cluster.
+-
+-Asserted over the source because nothing in CI runs the Makefile or the play against a host.
++later run skips straight past it. ``FORCE_DICOM_VOCAB=1`` is the way back on every path that seeds OMOP.
+ """
+ 
+-import re
+ from pathlib import Path
+ 
+-ANSIBLE_DIR = Path(__file__).resolve().parent.parent
+-MAKEFILE = ANSIBLE_DIR.parent / "terraform/aws/ec2/Makefile"
+-SEED_ROLE = ANSIBLE_DIR / "roles/flip_trust_seed"
+-SEED_SCRIPT = ANSIBLE_DIR.parents[2] / "trust" / "seed_trust.sh"
++TRUST = Path(__file__).resolve().parents[3]
+ 
+ 
+ def test_the_seed_procedure_honours_the_variable():
+-    """The one procedure all three surfaces run: without this the chart and the play cannot reach --force."""
+-    script = SEED_SCRIPT.read_text()
++    """The one procedure every path runs: without this none of them can reach --force."""
++    script = (TRUST / "seed_trust.sh").read_text()
+     assert '[ "${FORCE_DICOM_VOCAB:-}" = "1" ] && mode=--force' in script
+     assert 'load_dicom_vocab --vocab-dir "${vocab}" "${mode}"' in script
+ 
+ 
+-def test_the_play_passes_the_variable_into_the_seed_container():
+-    text = (SEED_ROLE / "tasks/main.yml").read_text()
+-    assert re.search(r"-e FORCE_DICOM_VOCAB=\{\{ '1' if seed_force_dicom_vocab \| bool else '' \}\}", text)
+-
+-
+-def test_the_play_var_does_not_shadow_its_own_extra_var():
+-    """`x: "{{ x | default(...) }}"` recurses unless an extra-var of that name is always passed;
+-    this one is passed only when the operator asks for it, so the two names must differ."""
+-    text = (SEED_ROLE / "defaults/main.yml").read_text()
+-    assert 'seed_force_dicom_vocab: "{{ force_dicom_vocab | default(false) }}"' in text
+-
+-
+-def test_the_make_target_forwards_the_variable():
+-    text = MAKEFILE.read_text()
+-    assert "$(if $(filter 1,$(FORCE_DICOM_VOCAB)),-e force_dicom_vocab=true)" in text
++def test_prepare_omop_forwards_the_variable():
++    assert "-e FORCE_DICOM_VOCAB=$(FORCE_DICOM_VOCAB)" in (TRUST / "Makefile").read_text()
+diff --git a/trust/deploy/helm/Makefile b/trust/deploy/helm/Makefile
+index f9374bb..eb08af2 100644
+--- a/trust/deploy/helm/Makefile
++++ b/trust/deploy/helm/Makefile
+@@ -875,14 +875,15 @@ RESEED_OVERRIDES = $(or $(OVERRIDES_FILE),$(CHART_DIR)/k8s-trust-$(KIT).yaml)
+ _reseed-job:
+ 	$(call run_chart_job,trust-seed,trustData.seed.reseed=true,Trust re-seed,Seeding is off for this release (trustData.seed) — nothing to re-seed.)
+ 
+-# An OMOP in a PostgreSQL database outside the cluster (the kit's OMOP_EXTERNAL_HOST, FLIP#2604) takes two steps.
+-# This is step 1, before the first deploy: a Job in the cluster, which the database admits, creates the OMOP schema
+-# and the read-only login and loads the sample rows (templates/omop-prepare-job.yaml). OMOP_ADMIN_ENV_FILE holds the
++# A trust whose OMOP is in a PostgreSQL the site runs (the kit's OMOP_EXTERNAL_HOST, FLIP#2604) connects to a database
++# that is already there. A test trust has none, so this sets one up before the first deploy: a Job in the cluster,
++# which the database admits, creates the OMOP schema and the read-only login in the empty database and loads the
++# sample rows (templates/omop-prepare-job.yaml). Refused with TRUST_DATA_SEED=false. OMOP_ADMIN_ENV_FILE holds the
+ # database admin's login, OMOP_POSTGRES_USER=<admin> and OMOP_POSTGRES_PASSWORD=<password>, unquoted; it is in a
+ # Secret for as long as the Job runs and in no kit, values file or release. Safe to repeat; RESEED=true loads the
+-# sample rows again. Step 2 is the normal deploy.
++# sample rows again.
+ OMOP_PREPARE_SECRET = $(RELEASE_NAME)-flip-trust-omop-prepare
+-prepare-omop: sync-kit-override ## Prepare the external OMOP database the kit names, before the first deploy (OMOP_ADMIN_ENV_FILE=<its admin login>)
++prepare-omop: sync-kit-override ## Test trusts: set up the empty database the kit names, before the first deploy (OMOP_ADMIN_ENV_FILE=<its admin login>)
+ 	@[ -n "$(KIT_OMOP_EXTERNAL)" ] || { echo "❌ $(KIT_FILE) sets no OMOP_EXTERNAL_HOST: this trust runs its own omop-db, which prepares itself."; exit 1; }
+ 	@[ -f "$(OMOP_ADMIN_ENV_FILE)" ] || { echo "❌ OMOP_ADMIN_ENV_FILE=<file with OMOP_POSTGRES_USER= and OMOP_POSTGRES_PASSWORD= of the database's admin> is required."; exit 1; }
+ 	$(ENSURE_NAMESPACE)
+@@ -896,7 +897,7 @@ _prepare-omop-job:
+ 	$(call run_chart_job,omop-prepare,omopDb.external.prepare=true$(if $(filter true,$(RESEED)), --set trustData.seed.reseed=true),OMOP preparation,nothing rendered.)
+ 
+ # Whether data-access-api can read that database, with the driver's own message when it cannot. deploy-release ends
+-# with it, so a database nobody prepared fails the deploy rather than every cohort query.
++# with it, so a database it cannot read fails the deploy rather than every cohort query.
+ check-omop: ## Check that data-access-api can read this trust's OMOP
+ 	@$(KUBECTL) -n $(NAMESPACE) exec deploy/$(RELEASE_NAME)-flip-trust-data-access-api -- python -m data_access_api.scripts.check_omop
+ 
+diff --git a/trust/deploy/helm/README.md b/trust/deploy/helm/README.md
+index 8ccbbaf..f8de05e 100644
+--- a/trust/deploy/helm/README.md
++++ b/trust/deploy/helm/README.md
+@@ -547,7 +547,8 @@ omopDb:
+ ```
+ 
+ data-access-api connects to that host by its own name, so its certificate can be checked, and a NetworkPolicy opens the
+-port to data-access-api alone. Fill the database before the first deploy, from a Job in the cluster:
++port to data-access-api alone. `values-aks.yaml` and `values-eks.yaml` turn omop-db off, so a kit for either must name a
++host. A test trust's empty database is filled before the first deploy, from a Job in the cluster:
+ 
+ ```bash
+ make prepare-omop KIT=<CODE> HUB=<env> KUBE_CONTEXT=<ctx> OMOP_ADMIN_ENV_FILE=<file>   # RESEED=true loads the rows again
+diff --git a/trust/deploy/helm/templates/data-access-api-configmap.yaml b/trust/deploy/helm/templates/data-access-api-configmap.yaml
+index 5229b74..47333ca 100644
+--- a/trust/deploy/helm/templates/data-access-api-configmap.yaml
++++ b/trust/deploy/helm/templates/data-access-api-configmap.yaml
+@@ -26,7 +26,7 @@ data:
+   {{- else }}
+   # An external OMOP is dialled directly, so its own port: the omop-db ExternalName Service is a
+   # DNS alias and maps no port.
+-  POSTGRES_HOST: {{ .Values.omopDb.external.host | quote }}
++  POSTGRES_HOST: {{ required "omopDb.enabled=false needs the OMOP database's host: set OMOP_EXTERNAL_HOST in the kit file (omopDb.external.host)" .Values.omopDb.external.host | quote }}
+   POSTGRES_PORT: {{ .Values.omopDb.external.port | quote }}
+   POSTGRES_SSLMODE: {{ .Values.omopDb.external.sslmode | quote }}
+   {{- with .Values.omopDb.external.schema }}
+diff --git a/trust/deploy/helm/templates/omop-prepare-job.yaml b/trust/deploy/helm/templates/omop-prepare-job.yaml
+index 1b3f043..d008155 100644
+--- a/trust/deploy/helm/templates/omop-prepare-job.yaml
++++ b/trust/deploy/helm/templates/omop-prepare-job.yaml
+@@ -10,10 +10,10 @@
+ # limitations under the License.
+ 
+ {{- /*
+-Step 1 of a trust whose OMOP is a PostgreSQL database outside the release (omopDb.external, FLIP#2604): create
+-the OMOP schema and the read-only login in the empty database, then load the sample rows (not with
+-trustData.seed.enabled or .omop off). Never part of a release: `make prepare-omop` renders this Job alone, before
+-the first deploy, and puts the database admin's login in the Secret named below for as long as it runs.
++A test trust's OMOP database (omopDb.external, FLIP#2604): create the OMOP schema and the read-only login in an empty
++PostgreSQL database outside the release, then load the sample rows. Never part of a release: `make prepare-omop`
++renders this Job alone, before the first deploy, and puts the database admin's login in the Secret named below for
++as long as it runs.
+ */}}
+ {{- define "flip-trust.externalOmopEnv" -}}
+ - name: OMOP_DB_HOST
+@@ -29,7 +29,9 @@ the first deploy, and puts the database admin's login in the Secret named below
+ {{- if not (include "flip-trust.omopExternal" .) }}
+ {{- fail "omopDb.external.prepare needs omopDb.enabled=false and omopDb.external.host" }}
+ {{- end }}
+-{{- $seed := and .Values.trustData.seed.enabled .Values.trustData.seed.omop }}
++{{- if not (and .Values.trustData.seed.enabled .Values.trustData.seed.omop) }}
++{{- fail "omopDb.external.prepare sets up a test database: a trust with trustData.seed off (TRUST_DATA_SEED=false in its kit) connects to its own" }}
++{{- end }}
+ ---
+ apiVersion: batch/v1
+ kind: Job
+@@ -53,7 +55,7 @@ spec:
+       imagePullSecrets:
+ {{ include "flip-trust.imagePullSecrets" . | nindent 8 }}
+       {{- end }}
+-      {{ ternary "initContainers" "containers" $seed }}:
++      initContainers:
+         - name: prepare
+           image: "{{ .Values.omopDb.image.repository }}:{{ include "flip-trust.imageTag" (dict "pin" .Values.omopDb.image.pin "global" .Values.global.image.tag "own" .Values.omopDb.image.tag) }}"
+           imagePullPolicy: {{ .Values.omopDb.image.pullPolicy }}
+@@ -68,7 +70,6 @@ spec:
+           volumeMounts:
+             - name: work
+               mountPath: /work
+-      {{- if $seed }}
+       containers:
+         - name: seed
+           image: {{ include "flip-trust.seedImage" . | quote }}
+@@ -95,7 +96,6 @@ spec:
+           volumeMounts:
+             - name: work
+               mountPath: /work
+-      {{- end }}
+       volumes:
+         - name: work
+           emptyDir:
+diff --git a/trust/deploy/helm/tests/templates/test_aks_values.py b/trust/deploy/helm/tests/templates/test_aks_values.py
+index 11dc134..2f01e40 100644
+--- a/trust/deploy/helm/tests/templates/test_aks_values.py
++++ b/trust/deploy/helm/tests/templates/test_aks_values.py
+@@ -11,8 +11,9 @@
+ 
+ """values-aks.yaml, the overlay for a managed AKS cluster (FLIP#1390), rendered with the chart.
+ 
+-Asserted on `helm template` output: the kit comes from a Secret, Postgres keeps its data below the
+-fresh disk's lost+found, and nothing reaches the cloud metadata endpoint. Skipped without helm.
++Asserted on `helm template` output: the kit comes from a Secret, XNAT's Postgres keeps its data below
++the fresh disk's lost+found, and the cluster runs no OMOP database (values-eks.yaml holds to the same).
++Skipped without helm.
+ """
+ 
+ import functools
+@@ -22,17 +23,20 @@ from pathlib import Path
+ 
+ import pytest
+ import yaml
+-from test_metadata_egress import _egress_rules, _reaches_imds_on_port_80
+ 
+ CHART_DIR = Path(__file__).resolve().parents[2]
+ 
+ pytestmark = pytest.mark.skipif(shutil.which("helm") is None, reason="helm is not installed")
+ 
+ 
++# The site's database, as the kit's OMOP_EXTERNAL_HOST sets it.
++OMOP_HOST = ["--set", "omopDb.external.host=omop.site.internal"]
++
++
+ @functools.cache
+-def _docs() -> tuple[dict, ...]:
+-    """The chart rendered with the AKS overlay, once per run; treat it as read-only."""
+-    args = ["helm", "template", "trust-release", str(CHART_DIR), "-f", str(CHART_DIR / "values-aks.yaml")]
++def _docs(overlay: str = "values-aks.yaml") -> tuple[dict, ...]:
++    """The chart rendered with a cluster overlay, once per run; treat it as read-only."""
++    args = ["helm", "template", "trust-release", str(CHART_DIR), "-f", str(CHART_DIR / overlay), *OMOP_HOST]
+     rendered = subprocess.run(args, capture_output=True, text=True, check=True, timeout=120).stdout
+     return tuple(d for d in yaml.safe_load_all(rendered) if d)
+ 
+@@ -45,31 +49,22 @@ def test_aks_overlay_renders_without_a_node_path():
+     assert not any("hostPath" in v for n, v in volumes.items() if n.startswith("fl-client-kit"))
+ 
+ 
+-def test_aks_overlay_puts_postgres_data_below_lost_and_found():
+-    """omop-db by PGDATA; xnat-db by mounting the subdirectory, below which its image keeps pg<major>/."""
+-    for doc in _docs():
+-        if doc["kind"] == "StatefulSet" and doc["metadata"]["name"].endswith(("omop-db", "xnat-db")):
+-            container = doc["spec"]["template"]["spec"]["containers"][0]
+-            env = {e["name"]: e.get("value") for e in container["env"]}
+-            mount = next(m for m in container["volumeMounts"] if m["mountPath"] == "/var/lib/postgresql/data")
+-            if doc["metadata"]["name"].endswith("xnat-db"):
+-                assert ("PGDATA" not in env, mount.get("subPath")) == (True, "pgdata")
+-            else:
+-                assert env.get("PGDATA") == "/var/lib/postgresql/data/pgdata", doc["metadata"]["name"]
+-
+-
+-def test_aks_overlay_keeps_the_vocab_load_out_even_when_the_kit_names_a_staged_vocabulary(tmp_path):
+-    """sync-kit writes the kit's OMOP_VOCAB_DIR into the per-trust override; the overlay, applied after
+-    it, must still keep the vocab load out (a managed node pool keeps nothing staged on a node), and
+-    the metadata endpoint stays closed."""
+-    override = tmp_path / "k8s-trust-X.yaml"
+-    override.write_text("omopDb:\n  vocabLoad:\n    hostPath: /opt/flip/omop-vocab\n")
+-    args = ["helm", "template", "trust-release", str(CHART_DIR), "-f", str(override)]
+-    args += ["-f", str(CHART_DIR / "values-aks.yaml")]
+-    rendered = subprocess.run(args, capture_output=True, text=True, check=True, timeout=120).stdout
+-    assert not _reaches_imds_on_port_80(_egress_rules(rendered))
+-    jobs = [d["metadata"]["name"] for d in yaml.safe_load_all(rendered) if d and d["kind"] == "Job"]
+-    assert not any(name.endswith("omop-vocab-load") for name in jobs), jobs
++def test_aks_overlay_puts_xnats_postgres_data_below_lost_and_found():
++    """By mounting the subdirectory, below which the image keeps pg<major>/."""
++    (xnat_db,) = [d for d in _docs() if d["kind"] == "StatefulSet" and d["metadata"]["name"].endswith("xnat-db")]
++    container = xnat_db["spec"]["template"]["spec"]["containers"][0]
++    mount = next(m for m in container["volumeMounts"] if m["mountPath"] == "/var/lib/postgresql/data")
++    assert mount.get("subPath") == "pgdata"
++
++
++@pytest.mark.parametrize("overlay", ["values-aks.yaml", "values-eks.yaml"])
++def test_a_managed_cluster_runs_no_omop_database(overlay):
++    """FLIP#2604: the overlay reads the site's own, and a kit that names none stops the deploy."""
++    assert not [d for d in _docs(overlay) if d["kind"] == "StatefulSet" and d["metadata"]["name"].endswith("omop-db")]
++    args = ["helm", "template", "trust-release", str(CHART_DIR), "-f", str(CHART_DIR / overlay)]
++    unnamed = subprocess.run(args, capture_output=True, text=True, timeout=120)
++    assert unnamed.returncode != 0
++    assert "set OMOP_EXTERNAL_HOST in the kit file" in unnamed.stderr
+ 
+ 
+ def test_make_deploy_layers_the_platform_values_last_and_in_order():
+@@ -108,6 +103,7 @@ def test_small_node_overlay_fits_the_trust_on_one_four_vcpu_node():
+     args = ["helm", "template", "trust-release", str(CHART_DIR)]
+     for f in ("values-aks.yaml", "values-small-node.yaml"):
+         args += ["-f", str(CHART_DIR / f)]
++    args += OMOP_HOST
+     rendered = subprocess.run(args, capture_output=True, text=True, check=True, timeout=120).stdout
+     cpu = mem = 0
+     for doc in yaml.safe_load_all(rendered):
+diff --git a/trust/deploy/helm/tests/templates/test_container_jobs_quota.py b/trust/deploy/helm/tests/templates/test_container_jobs_quota.py
+index e398277..5c8880b 100644
+--- a/trust/deploy/helm/tests/templates/test_container_jobs_quota.py
++++ b/trust/deploy/helm/tests/templates/test_container_jobs_quota.py
+@@ -63,7 +63,10 @@ def test_no_quota_without_a_cap_or_without_xnat(unset):
+ RENDERS = {
+     "default": _sets(KIT_PATH),
+     "flower": _sets(KIT_PATH, "flBackend=flower"),
+-    "aks small node": ["-f", str(CHART_DIR / "values-aks.yaml"), "-f", str(CHART_DIR / "values-small-node.yaml")],
++    "aks small node": [
++        *("-f", str(CHART_DIR / "values-aks.yaml"), "-f", str(CHART_DIR / "values-small-node.yaml")),
++        *_sets("omopDb.external.host=omop.site.internal"),
++    ],
+     "vocab load and gpu": _sets(
+         KIT_PATH,
+         "omopDb.vocabLoad.enabled=true",
+diff --git a/trust/deploy/helm/tests/templates/test_omop_backend_render.py b/trust/deploy/helm/tests/templates/test_omop_backend_render.py
+index 8536517..249e490 100644
+--- a/trust/deploy/helm/tests/templates/test_omop_backend_render.py
++++ b/trust/deploy/helm/tests/templates/test_omop_backend_render.py
+@@ -308,11 +308,11 @@ def test_the_prepare_job_is_rendered_only_when_asked_for():
+         assert "OMOP_POSTGRES_PASSWORD" not in {entry["name"] for entry in container["env"]}
+ 
+ 
+-def test_a_trust_with_its_own_data_gets_the_schema_and_no_sample_rows():
+-    (job,) = _component(_docs(*PREPARE, "trustData.seed.enabled=false"), "omop-prepare")
+-    pod = job["spec"]["template"]["spec"]
+-    assert "initContainers" not in pod
+-    assert [container["name"] for container in pod["containers"]] == ["prepare"]
++def test_preparing_a_trust_with_its_own_data_is_refused():
++    """TRUST_DATA_SEED=false: it connects to a database that is already there."""
++    result = _helm(*PREPARE, "trustData.seed.enabled=false")
++    assert result.returncode != 0
++    assert "omopDb.external.prepare sets up a test database" in result.stderr
+ 
+ 
+ def test_preparing_a_trust_that_runs_its_own_omop_db_is_refused():
+diff --git a/trust/deploy/helm/tests/templates/test_vocab_load_render.py b/trust/deploy/helm/tests/templates/test_vocab_load_render.py
+index bdc1c69..172d58f 100644
+--- a/trust/deploy/helm/tests/templates/test_vocab_load_render.py
++++ b/trust/deploy/helm/tests/templates/test_vocab_load_render.py
+@@ -45,7 +45,14 @@ def _job(*sets: str) -> dict | None:
+     return None
+ 
+ 
+-@pytest.mark.parametrize("sets", [(), ("omopDb.vocabLoad.enabled=false", STAGED), ("omopDb.enabled=false", STAGED)])
++@pytest.mark.parametrize(
++    "sets",
++    [
++        (),
++        ("omopDb.vocabLoad.enabled=false", STAGED),
++        ("omopDb.enabled=false", "omopDb.external.host=omop.site.internal", STAGED),
++    ],
++)
+ def test_no_job_without_a_staged_bundle_or_with_the_load_off(sets):
+     assert _job(*sets) is None
+ 
+diff --git a/trust/deploy/helm/values-aks.yaml b/trust/deploy/helm/values-aks.yaml
+index 272f338..c641c71 100644
+--- a/trust/deploy/helm/values-aks.yaml
++++ b/trust/deploy/helm/values-aks.yaml
+@@ -22,16 +22,12 @@ flClient:
+     source: secret
+ 
+ omopDb:
+-  persistence:
+-    # A fresh Azure Disk has lost+found at its root, which initdb refuses.
+-    pgdataSubdir: pgdata
+-  vocabLoad:
+-    # The load reads a bundle staged onto the node, and a managed node pool replaces nodes at
+-    # will. Off here whatever the kit names, so no failing post-install hook sinks the release;
+-    # load the vocabulary by hand (chart README, "OMOP core vocabulary").
+-    enabled: false
++  # The cluster runs no OMOP database: the kit's OMOP_EXTERNAL_HOST names the site's own, in Azure
++  # Database for PostgreSQL or any PostgreSQL the cluster reaches.
++  enabled: false
+ 
+ xnat:
+   db:
+     persistence:
++      # A fresh Azure Disk has lost+found at its root, which initdb refuses.
+       pgdataSubdir: pgdata
+diff --git a/trust/deploy/helm/values-eks.yaml b/trust/deploy/helm/values-eks.yaml
+index 0714529..1b261fb 100644
+--- a/trust/deploy/helm/values-eks.yaml
++++ b/trust/deploy/helm/values-eks.yaml
+@@ -16,17 +16,14 @@ flClient:
+     source: secret
+ 
+ omopDb:
+-  persistence:
+-    # A fresh EBS volume has lost+found at its root, which initdb refuses.
+-    pgdataSubdir: pgdata
+-  vocabLoad:
+-    # The load reads a bundle staged onto the node, and a managed node group replaces nodes at
+-    # will. Off here; the site loads its own licensed copy by hand (chart README).
+-    enabled: false
++  # The cluster runs no OMOP database: the kit's OMOP_EXTERNAL_HOST names the site's own, in Amazon
++  # RDS for PostgreSQL or any PostgreSQL the cluster reaches.
++  enabled: false
+ 
+ xnat:
+   db:
+     persistence:
++      # A fresh EBS volume has lost+found at its root, which initdb refuses.
+       pgdataSubdir: pgdata
+   web:
+     persistence:
+diff --git a/trust/deploy/terraform/aws/ec2/Makefile b/trust/deploy/terraform/aws/ec2/Makefile
+index 3383b96..bdf440a 100644
+--- a/trust/deploy/terraform/aws/ec2/Makefile
++++ b/trust/deploy/terraform/aws/ec2/Makefile
+@@ -71,7 +71,7 @@ TF_VARS = -var 'name=$(NAME)' -var 'region=$(REGION)' -var 'subnet_id=$(SUBNET_I
+ 	-var 'instance_type=$(INSTANCE_TYPE)' -var 'permissions_boundary_arn=$(BOUNDARY_ARN)' \
+ 	-var 'kit_bucket_name=$(TF_KIT_BUCKET)' $(if $(TF_KIT_BUCKET),-var 'kit_slot=$(KIT_SLOT)') \
+ 	-var 'kit_kms_key_arn=$(TF_KIT_KMS_KEY_ARN)' -var 'fl_server_ports=[$(FL_PORT)]' \
+-	$(if $(call kit_get,OMOP_EXTERNAL_HOST),-var 'omop_db_port=$(or $(call kit_get,OMOP_EXTERNAL_PORT),5432)') \
++	-var 'omop_db_port=$(or $(call kit_get,OMOP_EXTERNAL_PORT),5432)' \
+ 	-var 'ssm_endpoints=$(SSM_ENDPOINTS)' -var 'schedule_enabled=$(SCHEDULE)'
+ DESTROY_PUBLIC_KEY := ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINNJS9sQraFNfnq0au6+vksilL+ct4B2O0yRqzcYY+oe destroy-only
+ 
+@@ -84,8 +84,7 @@ endef
+ 
+ # What this root's state says of its node, as "<name> <kit bucket> <kit KMS key>", `-` for an empty
+ # one: both are given to plan once and read back here, so no later verb is given them again (a
+-# forgotten bucket made the seed skip the vocabulary and provision lay down an empty kit tree; a
+-# forgotten key dropped the node's kms:Decrypt). The name is checked against this KIT's, since
++# forgotten bucket made provision lay down an empty kit tree; a forgotten key dropped the node's kms:Decrypt). The name is checked against this KIT's, since
+ # .terraform/ points at whichever node `make init` last named. KIT_BUCKET= on the command line, empty
+ # for none, wins and reads no state; the key then comes from KIT_KMS_KEY_ARN alone. The read replaces
+ # itself with its result: it runs once, and only in a recipe that names it, so help, test and lint
+@@ -114,7 +113,7 @@ endef
+ # deploy and upgrade evaluate compose here and drive the node over the ssh docker context, so a
+ # relative host path in the kit resolves to this checkout and the node's daemon creates it
+ # root-owned: Orthanc then cannot open its database, and XNAT and the image dirs land in /Users/….
+-NODE_DIR_KEYS := ORTHANC_STORAGE_DIR BASE_IMAGES_DOWNLOAD_DIR XNAT_DATA_DIR OMOP_DATA_DIR COHORT_SNAPSHOT_STORAGE_DIR FL_KIT_DIR
++NODE_DIR_KEYS := ORTHANC_STORAGE_DIR BASE_IMAGES_DOWNLOAD_DIR XNAT_DATA_DIR COHORT_SNAPSHOT_STORAGE_DIR FL_KIT_DIR
+ define require_node_dirs
+ 	@bad="$(strip $(foreach k,$(NODE_DIR_KEYS),$(if $(filter-out /%,$(call kit_get,$(k))),$(k))))"; [ -z "$$bad" ] || { \
+ 		echo "❌ $(notdir $(KIT_FILE)) sets relative host paths for a remote node: $$bad."; \
+@@ -133,18 +132,16 @@ define require_absolute_fl_kit_dir
+ 	@case "$(FL_KIT)" in ""|/*) ;; *) echo "❌ FL_KIT_DIR=$(FL_KIT) in $(notdir $(KIT_FILE)) is relative: name the path on the node."; exit 1 ;; esac
+ endef
+ 
+-# A first install only (deploy). The play, the seed and the vocabulary load read no kit path but
+-# FL_KIT_DIR: they prepare and fill the trees below (the roles' defaults and aws-ec2-host.yml's), so
+-# compose pointed anywhere else starts on directories that are empty, or that the node's daemon
+-# created root-owned. Each path counts only where this install writes it: Orthanc's with the sample
+-# data on, OMOP's with that or a kit bucket's vocabulary. upgrade writes none of them, and a live node
+-# keeps the paths its kit names. XNAT_DATA_DIR and COHORT_SNAPSHOT_STORAGE_DIR are prepared at
++# A first install only (deploy). The play and the seed read no kit path but FL_KIT_DIR: they prepare
++# and fill the trees below (the roles' defaults and aws-ec2-host.yml's), so compose pointed anywhere
++# else starts on directories that are empty, or that the node's daemon created root-owned. Orthanc's
++# counts only with the sample data on. upgrade writes none of them, and a live node keeps the paths
++# its kit names. XNAT_DATA_DIR and COHORT_SNAPSHOT_STORAGE_DIR are prepared at
+ # bring-up from the kit's own value.
+ # $(call node_dir_moved,<KEY>,<path>): KEY=<path> when the kit sets KEY to anything else.
+ node_dir_moved = $(if $(filter-out $(2) $(2)/,$(call kit_get,$(1))),$(1)=$(2))
+ NODE_DIRS_MOVED = $(call node_dir_moved,BASE_IMAGES_DOWNLOAD_DIR,/opt/flip/data/trust-$(KIT_SLOT)) \
+-	$(if $(SAMPLE_DATA_OFF),,$(call node_dir_moved,ORTHANC_STORAGE_DIR,/opt/flip/orthanc/orthanc-storage)) \
+-	$(if $(and $(SAMPLE_DATA_OFF),$(if $(NODE_KIT_BUCKET),,off)),,$(call node_dir_moved,OMOP_DATA_DIR,/opt/flip/omop/db_data))
++	$(if $(SAMPLE_DATA_OFF),,$(call node_dir_moved,ORTHANC_STORAGE_DIR,/opt/flip/orthanc/orthanc-storage))
+ define require_provisioned_dirs
+ 	@bad="$(strip $(NODE_DIRS_MOVED))"; [ -z "$$bad" ] || { \
+ 		echo "❌ $(notdir $(KIT_FILE)) names host paths other than the ones this first install prepares, stages and fills:"; \
+@@ -207,7 +204,7 @@ apply: ## Show the saved plan and the target account, then apply it only after a
+ 
+ destroy: ## Destroy the node, its data and, if created, its network (names the account, then asks)
+ 	$(require_kit)
+-	@echo "The root volume goes with the node: its OMOP data, XNAT archive and DICOM store cannot be recovered."
++	@echo "The root volume goes with the node: its XNAT archive and DICOM store cannot be recovered. The OMOP database is the site's and stays."
+ 	$(call confirm_target,Destroy this node)
+ 	$(TF) destroy $(TF_VARS) -var 'public_key=$(DESTROY_PUBLIC_KEY)'
+ 
+@@ -218,12 +215,12 @@ ssh-config: ## Write the ~/.ssh/config entry that reaches the node over SSM (Hos
+ 	python3 scripts/ssh_config.py --alias $(NAME) --instance-id "$$($(TF) output -raw instance_id)" \
+ 		--region $(REGION) --key $(SSH_KEY) $(if $(AWS_PROFILE),--profile $(AWS_PROFILE))
+ 
+-provision: ## Configure the host (aws-ec2.yml), all but the data plays
++provision: ## Configure the host (aws-ec2.yml), all but the Orthanc seed
+ 	$(require_kit)
+ 	$(require_absolute_fl_kit_dir)
+ 	$(require_node_state)
+ 	@[ -n "$(TRUST_DATA_VERSION)" ] || { echo "❌ trust/.data_version not found."; exit 1; }
+-	$(call play,--skip-tags omop-vocab$(,)seed)
++	$(call play,--skip-tags seed)
+ 	@# The play puts ubuntu in the docker group; a multiplexed ssh connection opened before it keeps
+ 	@# the old groups, and deploy's docker context would then be refused by the socket.
+ 	@ssh -O exit $(NAME) 2>/dev/null || true
+@@ -261,45 +258,40 @@ stage-kit: ## Stage the FL kit for the trust's registered slot (from the node's
+ 	$(call play,--tags flkit)
+ endif
+ 
+-# A trust with its own data sets TRUST_DATA_SEED=false in its kit (FLIP#1687): seed then loads no sample data,
+-# only the vocabulary, so deploy leaves its OMOP and Orthanc as they are. Any other value is refused before deploy
+-# stops the stack: read as true, it would seed a real trust's OMOP.
++# The node runs no OMOP database: it reads the site's own, Amazon RDS for PostgreSQL or any other the VPC reaches
++# (the kit's OMOP_EXTERNAL_HOST), or the site's Snowflake. Without one the stack would start a database container.
++define require_site_omop
++	@[ -n "$(call kit_get,OMOP_EXTERNAL_HOST)$(filter snowflake,$(call kit_get,OMOP_BACKEND))" ] || { \
++		echo "❌ $(notdir $(KIT_FILE)) sets no OMOP_EXTERNAL_HOST: an EC2 node reads its OMOP from a PostgreSQL the site runs, such as Amazon RDS."; exit 1; }
++endef
++
++# A trust with its own data sets TRUST_DATA_SEED=false in its kit (FLIP#1687): deploy then leaves its Orthanc as it
++# is. Any other value is refused before deploy stops the stack: read as true, it would seed a real trust's PACS.
+ TRUST_DATA_SEED_EFFECTIVE = $(call kit_trust_data_seed,$(KIT_FILE))
+ define require_trust_data_seed
+ 	@case "$(TRUST_DATA_SEED_EFFECTIVE)" in true|false) ;; *) \
+ 		echo "❌ TRUST_DATA_SEED must be true or false in $(notdir $(KIT_FILE)), not '$(TRUST_DATA_SEED_EFFECTIVE)'."; exit 1;; esac
+ endef
+ SAMPLE_DATA_OFF = $(filter false,$(TRUST_DATA_SEED_EFFECTIVE))
+-# Set when the kit says OMOP is not on the node (OMOP_EXTERNAL_HOST, or Snowflake): the play then fills Orthanc alone.
+-OMOP_ELSEWHERE = $(call kit_get,OMOP_EXTERNAL_HOST)$(filter snowflake,$(call kit_get,OMOP_BACKEND))
+-LOAD_VOCAB = $(if $(OMOP_ELSEWHERE),,$(NODE_KIT_BUCKET))
+-SEED_SKIP_TAGS = $(if $(LOAD_VOCAB),$(if $(SAMPLE_DATA_OFF),--skip-tags seed),--skip-tags omop-vocab)
+-# The seed's images at the tags compose runs them at: the kit's OMOP_DB_TAG / ORTHANC_TAG pin, else DOCKER_TAG.
+-seed_tag = $(or $(call kit_get,$(1)),$(call kit_get,DOCKER_TAG))
+ # The partition the seed loads: the command line, else the kit file, as `make -C trust` reads it.
+ SEED_SOURCE_TRUST = $(or $(SOURCE_TRUST),$(call kit_get,SOURCE_TRUST))
+ 
+-# The vocabulary comes from the kit bucket; without one the seed loads the dataset only, as on the
+-# Azure node, and cohort queries need the vocabulary-free form. Each store is seeded only while it is
+-# empty (FLIP#2111); RESEED=1 seeds a seeded one again (Orthanc cleared first), the step after a
+-# .data_version bump.
+-seed: ## Seed OMOP + Orthanc from the canonical dataset (not with TRUST_DATA_SEED=false), then (on a node with a kit bucket) load the vocabulary (stack stopped)
++# Orthanc alone: prepare-omop seeds OMOP. It is seeded only while it is empty (FLIP#2111); RESEED=1 clears it and
++# seeds it again, the step after a .data_version bump. Orthanc's image at the tag compose runs it at.
++seed: ## Seed Orthanc from the canonical dataset, with the stack stopped (not with TRUST_DATA_SEED=false)
+ 	$(require_kit)
+ 	$(require_trust_data_seed)
+ 	$(require_node_state)
+-	$(if $(and $(SAMPLE_DATA_OFF),$(if $(LOAD_VOCAB),,off)),@echo "⏭️  Sample data is off for $(KIT) (TRUST_DATA_SEED=false) and there is no vocabulary to load (no KIT_BUCKET, or OMOP is not on the node): nothing to load.",$(call play,--tags data $(SEED_SKIP_TAGS) \
+-		-e omop_postgres_user=$(call kit_get,OMOP_POSTGRES_USER) -e omop_postgres_password=$(call kit_get,OMOP_POSTGRES_PASSWORD) \
+-		-e omop_postgres_db=$(call kit_get,OMOP_POSTGRES_DB) -e data_access_postgres_password=$(call kit_get,DATA_ACCESS_POSTGRES_PASSWORD) \
++	$(if $(SAMPLE_DATA_OFF),@echo "⏭️  Sample data is off for $(KIT) (TRUST_DATA_SEED=false): nothing to load.",$(call play,--tags seed \
+ 		-e orthanc_username=$(call kit_get,ORTHANC_USERNAME) -e orthanc_password=$(call kit_get,ORTHANC_PASSWORD) \
+-		$(if $(OMOP_ELSEWHERE),-e seed_omop=false) -e vocab_s3_bucket=$(LOAD_VOCAB) -e omop_db_tag=$(call seed_tag,OMOP_DB_TAG) -e orthanc_tag=$(call seed_tag,ORTHANC_TAG) \
+-		$(if $(SEED_PROJECTS),-e seed_projects="$(SEED_PROJECTS)") $(if $(SEED_ORTHANC),-e seed_orthanc=$(SEED_ORTHANC)) \
+-		$(if $(SEED_SOURCE_TRUST),-e source_trust=$(SEED_SOURCE_TRUST)) $(if $(filter 1,$(FORCE_DICOM_VOCAB)),-e force_dicom_vocab=true) \
++		-e orthanc_tag=$(or $(call kit_get,ORTHANC_TAG),$(call kit_get,DOCKER_TAG)) \
++		$(if $(SEED_PROJECTS),-e seed_projects="$(SEED_PROJECTS)") $(if $(SEED_SOURCE_TRUST),-e source_trust=$(SEED_SOURCE_TRUST)) \
+ 		$(if $(filter 1,$(RESEED)),-e seed_reseed=true)))
+ 
+-# An OMOP in a PostgreSQL database the node does not run, such as Amazon RDS (the kit's OMOP_EXTERNAL_HOST): run once
+-# before deploy. It runs on the node, the only machine the database admits, through its docker context; the admin
+-# file is read here and never copied there.
+-prepare-omop: ## Prepare the external OMOP database the kit names, from the node: OMOP_ADMIN_ENV_FILE=<its admin login>
++# A test trust has no OMOP database of its own, so this sets one up before deploy, in the empty database the kit
++# names. It runs on the node, the only machine the database admits, through its docker context; the admin file is
++# read here and never copied there.
++prepare-omop: ## Test trusts: set up the empty database the kit names, from the node: OMOP_ADMIN_ENV_FILE=<its admin login>
+ 	$(require_kit)
+ 	@docker context inspect $(NAME) >/dev/null 2>&1 || docker context create $(NAME) --docker "host=ssh://$(NAME)"
+ 	DOCKER_CONTEXT=$(NAME) $(MAKE) -C $(REPO_ROOT)/trust prepare-omop KIT=$(KIT) HUB=$(HUB) \
+@@ -311,6 +303,7 @@ prepare-omop: ## Prepare the external OMOP database the kit names, from the node
+ # socket, so it listens on the node's loopback only (FLIP#2506).
+ deploy: ## First install: networks, seed with the stack down, then start the trust stack and XNAT
+ 	$(require_kit)
++	$(require_site_omop)
+ 	$(require_trust_data_seed)
+ 	$(require_node_dirs)
+ 	$(require_node_state)
+@@ -329,6 +322,7 @@ deploy: ## First install: networks, seed with the stack down, then start the tru
+ 
+ upgrade: ## Move the node to a release tag, data in place (TAG=, FL_TAG=, FORCE=1, YES=1)
+ 	$(require_kit)
++	$(require_site_omop)
+ 	$(require_node_dirs)
+ 	@docker context inspect $(NAME) >/dev/null 2>&1 || docker context create $(NAME) --docker "host=ssh://$(NAME)"
+ 	DOCKER_CONTEXT=$(NAME) $(MAKE) -C $(REPO_ROOT)/trust upgrade-trust KIT=$(KIT) HUB=$(HUB) TAG=$(TAG) FL_TAG=$(FL_TAG) \
+diff --git a/trust/deploy/terraform/aws/ec2/architecture/trust_ec2.py b/trust/deploy/terraform/aws/ec2/architecture/trust_ec2.py
+index ab59f54..8c65564 100644
+--- a/trust/deploy/terraform/aws/ec2/architecture/trust_ec2.py
++++ b/trust/deploy/terraform/aws/ec2/architecture/trust_ec2.py
+@@ -24,8 +24,8 @@ Sphinx build (``docs/source/conf.py``) renders the pictures for the AWS EC2 node
+ The node reads nothing from a hub: it is one EC2 instance in the site's own account, with no public IP and no
+ inbound security-group rule. Every arrow to the hub, GHCR and Hugging Face starts on the node. Dashed nodes and
+ edges are optional: the network module's own VPC (only without ``subnet_id``), the SSM interface endpoints
+-(``ssm_endpoints``), the stop/start schedule (``schedule_enabled``), the S3 kit read (``kit_bucket_name``) and an OMOP
+-in the site's own RDS database (the kit's ``OMOP_EXTERNAL_HOST``), which no Terraform here creates.
++(``ssm_endpoints``), the stop/start schedule (``schedule_enabled``), and the S3 kit read (``kit_bucket_name``).
++The OMOP database is the site's own RDS (the kit's ``OMOP_EXTERNAL_HOST``), which no Terraform here creates.
+ 
+ Graphviz is not installed on the dev hosts; without ``dot`` this module refuses to render. Run it in docker::
+ 
+@@ -95,7 +95,6 @@ TERRAFORM_ADDRESSES: dict[str, tuple[str, ...]] = {
+     "imaging-api": (),
+     "data-access-api": (),
+     "fl-client-net-1": (),
+-    "omop-db": (),
+     "Managed PostgreSQL": (),
+     "orthanc": (),
+     "xnat-web": (),
+@@ -218,11 +217,9 @@ def _externals(drawn: _Drawn) -> tuple[Node, Node, Node]:
+ 
+ 
+ def _managed_postgres(drawn: _Drawn) -> Node:
+-    """An OMOP in the site's own RDS database, which replaces omop-db when the kit sets OMOP_EXTERNAL_HOST."""
+-    with _cluster("The site's OMOP database, in place of omop-db\n(optional: OMOP_EXTERNAL_HOST)", optional=True):
+-        return drawn.node(
+-            "Managed PostgreSQL", RDSPostgresqlInstance, caption="Amazon RDS\nfor PostgreSQL", style="dashed"
+-        )
++    """The site's own OMOP database, which the kit names as OMOP_EXTERNAL_HOST and no Terraform here creates."""
++    with _cluster("The site's OMOP database\n(its own: OMOP_EXTERNAL_HOST)"):
++        return drawn.node("Managed PostgreSQL", RDSPostgresqlInstance, caption="Amazon RDS\nfor PostgreSQL")
+ 
+ 
+ def _draw_network(drawn: _Drawn) -> None:
+@@ -266,7 +263,7 @@ def _draw_network(drawn: _Drawn) -> None:
+             )
+ 
+     with _cluster("Kit owner's account\n(optional: kit_bucket_name)", optional=True):
+-        kit_bucket = drawn.node("Kit bucket", S3, caption="Kit bucket\nthis slot's FL kit · vocab/", style="dashed")
++        kit_bucket = drawn.node("Kit bucket", S3, caption="Kit bucket\nthis slot's FL kit", style="dashed")
+         kms = drawn.node("KMS", KMS, caption="KMS key\n(optional: kit_kms_key_arn)", style="dashed")
+ 
+     hub, ghcr, hf = _externals(drawn)
+@@ -288,8 +285,8 @@ def _draw_network(drawn: _Drawn) -> None:
+     host >> Edge(label="SSM agent :443\n(outbound)") >> ssm
+     host >> Edge(style="dashed") >> endpoints >> Edge(style="dashed") >> ssm
+     host >> Edge(label="syslog,\ndocker logs") >> logs
+-    host >> Edge(style="dashed", label="cohort SQL :5432\n(TLS, inside the VPC)") >> database
+-    host >> Edge(style="dashed", label="kit staging,\nvocab load") >> kit_bucket
++    host >> Edge(label="cohort SQL :5432\n(TLS, inside the VPC)") >> database
++    host >> Edge(style="dashed", label="kit staging") >> kit_bucket
+     kms - Edge(style="dotted", label="decrypt via S3") - kit_bucket
+     scheduler >> Edge(style="dashed", label="Start/StopInstances", constraint="false") >> host
+ 
+@@ -303,7 +300,6 @@ def _draw_host(drawn: _Drawn) -> None:
+             fl_client = drawn.node("fl-client-net-1", Server, caption="fl-client-net-1\n(NVFLARE or Flower)")
+             imaging_api = drawn.node("imaging-api", Server)
+             data_access = drawn.node("data-access-api", Server)
+-            omop = drawn.node("omop-db", PostgreSQL, caption="omop-db\n(OMOP CDM)")
+             orthanc = drawn.node("orthanc", Server, caption="orthanc\n(mock PACS)")
+         with _cluster("XNAT (Docker Compose)"):
+             xnat_web = drawn.node("xnat-web", Server, caption="xnat-web\n(+ nginx)")
+@@ -320,8 +316,7 @@ def _draw_host(drawn: _Drawn) -> None:
+     trust_api >> Edge(label="cohort tasks") >> data_access
+     fl_client >> Edge(label="cohort data") >> data_access
+     fl_client >> Edge(label="images") >> imaging_api
+-    data_access >> Edge(label="SQL") >> omop
+-    data_access >> Edge(style="dashed", label="or SQL :5432 (TLS)") >> database
++    data_access >> Edge(label="SQL :5432 (TLS)") >> database
+     imaging_api >> Edge(label="REST") >> xnat_web
+     xnat_web >> Edge(label="DQR: C-MOVE / C-STORE", dir="both") >> orthanc
+     xnat_web >> xnat_db
+@@ -330,7 +325,7 @@ def _draw_host(drawn: _Drawn) -> None:
+     trust_api >> Edge(label="HTTPS :443 poll tasks, heartbeat\nTRUST_API_KEY") >> hub
+     fl_client >> Edge(label="FL TLS\n:443 or :8002 prod / :8003 stag") >> hub
+     host >> Edge(label="image pulls :443") >> ghcr
+-    host >> Edge(label="seed omop-db + orthanc :443") >> hf
++    host >> Edge(label="seed data :443") >> hf
+ 
+ 
+ _PAINTERS: dict[str, Callable[[_Drawn], None]] = {"ec2-network": _draw_network, "ec2-host": _draw_host}
+diff --git a/trust/deploy/terraform/aws/ec2/main.tf b/trust/deploy/terraform/aws/ec2/main.tf
+index 2cf9d04..f793c83 100644
+--- a/trust/deploy/terraform/aws/ec2/main.tf
++++ b/trust/deploy/terraform/aws/ec2/main.tf
+@@ -39,7 +39,7 @@ locals {
+       { key = "dns-tcp", port = 53, protocol = "tcp", cidr = "${cidrhost(module.network.vpc_cidr, 2)}/32", description = "VPC DNS resolver (TCP fallback)" },
+     ],
+     [for p in var.fl_server_ports : { key = "fl-${p}", port = p, protocol = "tcp", cidr = "0.0.0.0/0", description = "Hub FL endpoint (internet-facing)" }],
+-    var.omop_db_port == null ? [] : [{ key = "omop-db", port = var.omop_db_port, protocol = "tcp", cidr = module.network.vpc_cidr, description = "The site's OMOP PostgreSQL, inside the VPC" }],
++    [{ key = "omop-db", port = var.omop_db_port, protocol = "tcp", cidr = module.network.vpc_cidr, description = "The site's OMOP PostgreSQL, inside the VPC" }],
+   )
+ }
+ 
+@@ -116,7 +116,7 @@ resource "aws_iam_role_policy" "ssm_session" {
+ }
+ 
+ # Read-only, and only this node's own kit: its FLARE slot directory, or Flower's CA certificate and
+-# its own SuperNode credential, at any kit date and net, plus the vocabulary. This host runs
++# its own SuperNode credential, at any kit date and net. This host runs
+ # researcher-submitted FL code, and one role per node is what makes slot scoping expressible
+ # (FLIP#1164). Listing stays prefix-wide: it reveals object names only.
+ data "aws_iam_policy_document" "kit_read" {
+@@ -131,7 +131,6 @@ data "aws_iam_policy_document" "kit_read" {
+       values = [
+         "fl-flare-participant-kits/*", "fl-flare-participant-kits",
+         "fl-flower-participant-kits/*", "fl-flower-participant-kits",
+-        "vocab/*", "vocab",
+       ]
+     }
+   }
+@@ -142,7 +141,6 @@ data "aws_iam_policy_document" "kit_read" {
+       "arn:aws:s3:::${var.kit_bucket_name}/fl-flare-participant-kits/*/net-*/services/Trust_${var.kit_slot}/*",
+       "arn:aws:s3:::${var.kit_bucket_name}/fl-flower-participant-kits/*/net-*/certificates/ca.crt",
+       "arn:aws:s3:::${var.kit_bucket_name}/fl-flower-participant-kits/*/net-*/keys/supernode_credentials_${var.kit_slot}",
+-      "arn:aws:s3:::${var.kit_bucket_name}/vocab/*",
+     ]
+   }
+ 
+@@ -202,7 +200,7 @@ resource "aws_instance" "node" {
+ 
+   # IMDSv2 only, hop limit 1: a container on a bridge network is one hop further and cannot reach
+   # the role's credentials. The FL client runs researcher code, and nothing in a container needs
+-  # them: the kit and vocabulary are fetched by the host's AWS CLI, and the CloudWatch and SSM
++  # them: the kit is fetched by the host's AWS CLI, and the CloudWatch and SSM
+   # agents run on the host.
+   metadata_options {
+     http_endpoint               = "enabled"
+diff --git a/trust/deploy/terraform/aws/ec2/tests/aws_ec2.tftest.hcl b/trust/deploy/terraform/aws/ec2/tests/aws_ec2.tftest.hcl
+index 813a116..606b6f1 100644
+--- a/trust/deploy/terraform/aws/ec2/tests/aws_ec2.tftest.hcl
++++ b/trust/deploy/terraform/aws/ec2/tests/aws_ec2.tftest.hcl
+@@ -169,12 +169,12 @@ run "egress_allows_the_fl_endpoint_ports_given" {
+     error_message = "Each FL endpoint port gets its own egress rule."
+   }
+   assert {
+-    condition     = length(aws_vpc_security_group_egress_rule.node) == 6
++    condition     = length(aws_vpc_security_group_egress_rule.node) == 7
+     error_message = "Egress is HTTPS, HTTP, DNS (udp+tcp) and the FL ports, nothing else."
+   }
+ }
+ 
+-run "egress_reaches_an_external_omop_inside_the_vpc_only" {
++run "egress_reaches_the_omop_database_inside_the_vpc_only" {
+   command = plan
+ 
+   variables {
+@@ -251,9 +251,8 @@ run "kit_bucket_grants_read_on_this_slots_kit_only" {
+       "arn:aws:s3:::hub-kits/fl-flare-participant-kits/*/net-*/services/Trust_2/*",
+       "arn:aws:s3:::hub-kits/fl-flower-participant-kits/*/net-*/certificates/ca.crt",
+       "arn:aws:s3:::hub-kits/fl-flower-participant-kits/*/net-*/keys/supernode_credentials_2",
+-      "arn:aws:s3:::hub-kits/vocab/*",
+     ])
+-    error_message = "GetObject covers this slot's kit and the vocabulary, never another trust's kit or the server's."
++    error_message = "GetObject covers this slot's kit, never another trust's kit or the server's."
+   }
+ }
+ 
+diff --git a/trust/deploy/terraform/aws/ec2/tests/test_makefile.py b/trust/deploy/terraform/aws/ec2/tests/test_makefile.py
+index e6adbbb..47e3139 100644
+--- a/trust/deploy/terraform/aws/ec2/tests/test_makefile.py
++++ b/trust/deploy/terraform/aws/ec2/tests/test_makefile.py
+@@ -24,7 +24,7 @@ import pytest
+ ROOT = Path(__file__).resolve().parents[1]
+ KIT = (
+     "FL_BACKEND=nvflare\nFL_KIT_SLOT_NUMBER=3\nFL_EDGE_PORT=8003\nDOCKER_TAG=sha-abc1234\n"  # pragma: allowlist secret
+-    "OMOP_POSTGRES_PASSWORD=kit-pw\n"  # pragma: allowlist secret
++    "OMOP_EXTERNAL_HOST=flip.abc.eu-west-2.rds.amazonaws.com\n"
+ )
+ 
+ 
+@@ -120,7 +120,7 @@ def test_provision_without_a_kit_bucket_expects_an_out_of_band_kit(kit):
+     out = make("provision", kit).stdout
+     assert "aws-ec2.yml" in out
+     assert "-e fl_kit_source=precreate" in out
+-    assert "--skip-tags omop-vocab,seed" in out
++    assert "--skip-tags seed" in out
+     assert "-e node_alias=flip-stag-test" in out
+     assert "-e trust_num=3" in out
+     assert "-e fl_kit_precreate_slot=Trust_3" in out, "the tree is laid down for the kit's own slot"
+@@ -159,24 +159,35 @@ def test_stage_kit_needs_a_bucket_or_a_local_dir(kit):
+     assert "KIT_SRC=" in result.stdout + result.stderr
+ 
+ 
+-def test_seed_without_a_kit_bucket_skips_the_vocabulary(kit):
+-    assert "--tags data --skip-tags omop-vocab" in make("seed", kit).stdout, "a node applied with no bucket"
+-    with_bucket = make("seed", kit, "KIT_BUCKET=hub-kits").stdout
+-    assert "--skip-tags omop-vocab" not in with_bucket
+-    assert "-e vocab_s3_bucket=hub-kits" in with_bucket
++def test_seed_fills_orthanc_and_never_omop(kit):
++    """The node runs no OMOP database: prepare-omop fills the site's (FLIP#2604)."""
++    out = make("seed", kit).stdout
++    assert "--tags seed" in out
++    assert "-e omop" not in out
+ 
+ 
+-def test_a_trust_with_its_own_data_gets_the_vocabulary_and_no_sample_data(tmp_path):
+-    """TRUST_DATA_SEED=false (FLIP#1687): neither seed nor deploy loads the sample data into the trust's stores."""
++def test_a_trust_with_its_own_data_gets_no_sample_data(tmp_path):
++    """TRUST_DATA_SEED=false (FLIP#1687): neither seed nor deploy loads the sample data into the trust's PACS."""
+     own = tmp_path / ".env.TEST.stag"
+     own.write_text(KIT + "TRUST_DATA_SEED=false  # our own OMOP and PACS\n")
+-    with_bucket = make("seed", own, "KIT_BUCKET=hub-kits").stdout
+-    assert "--tags data --skip-tags seed" in with_bucket, with_bucket
+-    assert "-e vocab_s3_bucket=hub-kits" in with_bucket
+-    for out in (make("seed", own).stdout, make("deploy", own).stdout):
++    for target in ("seed", "deploy"):
++        out = make(target, own, "KIT_BUCKET=hub-kits").stdout
+         assert "ansible-playbook" not in out, out
+         assert "nothing to load" in out, out
+-    assert "--skip-tags seed" in make("deploy", own, "KIT_BUCKET=hub-kits").stdout
++
++
++@pytest.mark.parametrize("target", ["deploy", "upgrade"])
++def test_a_node_is_not_started_without_the_sites_omop(tmp_path, target):
++    """Without one the stack would start a database container (FLIP#2604). Snowflake is the site's too."""
++    env, calls = stub_tools(tmp_path)
++    kit = kit_with(tmp_path, "OMOP_EXTERNAL_HOST=\n")
++    result = make(target, kit, dry=False, env=env)
++    assert result.returncode != 0
++    assert "sets no OMOP_EXTERNAL_HOST" in result.stdout, result.stdout
++    assert not calls.exists(), f"{target} reached {calls.read_text()}"
++    snowflake = kit_with(tmp_path, "OMOP_EXTERNAL_HOST=\nOMOP_BACKEND=snowflake\nFL_KIT_DIR=/opt/flip/fl-kit\n")
++    make(target, snowflake, dry=False, env=env)
++    assert calls.exists(), "the guard passed and the target went on"
+ 
+ 
+ def test_a_mistyped_sample_data_setting_stops_seed_and_deploy_before_they_start(tmp_path):
+@@ -202,7 +213,6 @@ def test_deploy_refuses_relative_host_paths(tmp_path):
+ 
+ 
+ NODE_DIRS = (
+-    "OMOP_DATA_DIR=/opt/flip/omop/db_data\n"
+     "ORTHANC_STORAGE_DIR=/opt/flip/orthanc/orthanc-storage\n"  # pragma: allowlist secret
+     "BASE_IMAGES_DOWNLOAD_DIR=/opt/flip/data/trust-3\n"  # pragma: allowlist secret
+     "FL_KIT_DIR=/opt/flip/fl-kit\n"
+@@ -212,7 +222,6 @@ NODE_DIRS = (
+ @pytest.mark.parametrize(
+     "line",
+     [
+-        "OMOP_DATA_DIR=/data/flip/omop/db_data",
+         "ORTHANC_STORAGE_DIR=/data/flip/orthanc",  # pragma: allowlist secret
+         "BASE_IMAGES_DOWNLOAD_DIR=/opt/flip/data/trust-1",  # pragma: allowlist secret
+     ],
+@@ -230,14 +239,14 @@ def test_deploy_refuses_a_path_the_node_is_not_provisioned_with(tmp_path, line):
+ 
+ 
+ OWN_DATA = (
+-    "TRUST_DATA_SEED=false\nOMOP_DATA_DIR=/data/flip/omop/db_data\n"  # pragma: allowlist secret
++    "TRUST_DATA_SEED=false\n"
+     "ORTHANC_STORAGE_DIR=/data/flip/orthanc\n"  # pragma: allowlist secret
+     "BASE_IMAGES_DOWNLOAD_DIR=/data/flip/images\nFL_KIT_DIR=/data/flip/fl-kit\n"  # pragma: allowlist secret
+ )
+ 
+ 
+ def test_upgrade_leaves_a_live_nodes_own_paths_alone(tmp_path):
+-    """upgrade prepares, stages and seeds nothing: pointing a live kit at /opt/flip would start omop-db empty."""
++    """upgrade prepares, stages and seeds nothing: pointing a live kit at /opt/flip would start Orthanc empty."""
+     env, calls = stub_tools(tmp_path)
+     result = make("upgrade", kit_with(tmp_path, OWN_DATA), dry=False, env=env)
+     assert "host paths" not in result.stdout + result.stderr, result.stdout
+@@ -245,20 +254,13 @@ def test_upgrade_leaves_a_live_nodes_own_paths_alone(tmp_path):
+     assert not (tmp_path / "terraform.calls").exists(), "upgrade reads no state"
+ 
+ 
+-def test_deploy_holds_a_data_path_only_where_it_fills_it(tmp_path):
+-    """With TRUST_DATA_SEED=false nothing seeds Orthanc, and OMOP gets only a kit bucket's vocabulary."""
+-    data = "TRUST_DATA_SEED=false\nFL_KIT_DIR=/opt/flip/fl-kit\nOMOP_DATA_DIR=/data/omop\n"  # pragma: allowlist secret
+-    own = kit_with(tmp_path, data + "ORTHANC_STORAGE_DIR=/data/orthanc\n")  # pragma: allowlist secret
++def test_deploy_holds_orthancs_path_only_when_it_fills_it(tmp_path):
++    """With TRUST_DATA_SEED=false nothing seeds Orthanc, so the kit may point it anywhere."""
++    own = kit_with(tmp_path, "TRUST_DATA_SEED=false\nFL_KIT_DIR=/opt/flip/fl-kit\nORTHANC_STORAGE_DIR=/data/orthanc\n")
+     env, calls = stub_tools(tmp_path)
+-    no_bucket = make("deploy", own, dry=False, env=env)
+-    assert "names host paths" not in no_bucket.stdout, no_bucket.stdout
++    result = make("deploy", own, dry=False, env=env)
++    assert "names host paths" not in result.stdout, result.stdout
+     assert calls.exists()
+-    calls.unlink()
+-    with_bucket = make("deploy", own, dry=False, env=env, state_bucket="hub-kits")
+-    assert with_bucket.returncode != 0
+-    assert "     OMOP_DATA_DIR=/opt/flip/omop/db_data\n" in with_bucket.stdout, "the vocabulary load writes there"
+-    assert "ORTHANC_STORAGE_DIR=" not in with_bucket.stdout
+-    assert not calls.exists()
+ 
+ 
+ def test_deploy_refuses_a_kit_without_an_fl_kit_dir(kit, tmp_path):
+@@ -291,21 +293,14 @@ def test_the_refused_paths_are_the_ones_the_roles_and_compose_use():
+     seed = (trust / "deploy/ansible/roles/flip_trust_seed/defaults/main.yml").read_text()
+     compose = (trust / "deploy/compose/compose_trust.prod.yml").read_text()
+     plays = (trust / "deploy/ansible/aws-ec2-host.yml").read_text()
+-    assert 'omop_dir: "/opt/flip/omop"' in seed
+-    assert (
+-        "{{ omop_dir }}/db_data:/var/lib/postgresql/data"
+-        in (trust / "deploy/ansible/roles/flip_trust_seed/tasks/main.yml").read_text()
+-    )
+     assert 'orthanc_data_dir: "/opt/flip/orthanc/orthanc-storage"' in seed
+     assert "'/opt/flip/data/trust-' ~ trust_num" in plays
+     for default in (
+-        "${OMOP_DATA_DIR:-/opt/flip/omop/db_data}",
+         "${ORTHANC_STORAGE_DIR:-/opt/flip/orthanc/orthanc-storage}",
+         "${BASE_IMAGES_DOWNLOAD_DIR:-/opt/flip/data/trust-${FL_KIT_SLOT_NUMBER}}",
+     ):
+         assert default in compose
+     for fixed in (
+-        "OMOP_DATA_DIR,/opt/flip/omop/db_data",
+         "ORTHANC_STORAGE_DIR,/opt/flip/orthanc/orthanc-storage",  # pragma: allowlist secret
+         "BASE_IMAGES_DOWNLOAD_DIR,/opt/flip/data/trust-$(KIT_SLOT)",
+     ):
+@@ -326,18 +321,15 @@ def test_the_fl_kit_is_staged_where_the_kit_file_says(tmp_path, target):
+ 
+ 
+ def test_the_host_verbs_take_the_kit_bucket_the_node_was_applied_with(tmp_path):
+-    """Given to Terraform at plan, it used to be retyped on every host verb: a forgotten one skipped the
+-    vocabulary and switched provision to an empty pre-created kit tree, both with exit 0."""
++    """Given to Terraform at plan, it used to be retyped on every host verb: a forgotten one switched
++    provision to an empty pre-created kit tree, with exit 0."""
+     dated = kit_with(tmp_path, "FLARE_KIT_DATE=2026-11-01\nFLOWER_KIT_DATE=2026-10-01\n")
+     for target in ("provision", "stage-kit"):
+         out = make(target, dated, state_bucket="hub-kits").stdout
+         assert "-e flip_aicentre_bucket=hub-kits -e fl_kit_date=2026-11-01" in out, target
+         assert "fl_kit_source=precreate" not in out, target
+-    seed = make("seed", dated, state_bucket="hub-kits").stdout
+-    assert "--skip-tags omop-vocab" not in seed
+-    assert "-e vocab_s3_bucket=hub-kits" in seed
+     once = ["output -raw node_name", "output -raw kit_bucket_name", "output -raw kit_kms_key_arn"]
+-    assert (tmp_path / "terraform.calls").read_text().splitlines() == once * 3, "one read a run"
++    assert (tmp_path / "terraform.calls").read_text().splitlines() == once * 2, "one read a run"
+ 
+ 
+ def test_a_kit_bucket_on_the_command_line_wins_over_the_state(kit):
+@@ -418,11 +410,10 @@ def test_only_plan_and_the_host_verbs_read_the_state(kit, target):
+     assert not (kit.parent / "terraform.calls").exists()
+ 
+ 
+-def test_the_seed_runs_the_images_at_the_kits_pins(kit, tmp_path):
+-    """Compose runs omop-db and orthanc at OMOP_DB_TAG / ORTHANC_TAG when the kit pins them, else DOCKER_TAG."""
+-    assert "-e omop_db_tag=sha-abc1234 -e orthanc_tag=sha-abc1234" in make("seed", kit).stdout
+-    pinned = make("seed", kit_with(tmp_path, "OMOP_DB_TAG=v0.15.0\nORTHANC_TAG=v0.14.0\n")).stdout
+-    assert "-e omop_db_tag=v0.15.0 -e orthanc_tag=v0.14.0" in pinned
++def test_the_seed_runs_orthanc_at_the_kits_pin(kit, tmp_path):
++    """Compose runs orthanc at ORTHANC_TAG when the kit pins it, else DOCKER_TAG."""
++    assert "-e orthanc_tag=sha-abc1234" in make("seed", kit).stdout
++    assert "-e orthanc_tag=v0.14.0" in make("seed", kit_with(tmp_path, "ORTHANC_TAG=v0.14.0\n")).stdout
+ 
+ 
+ def test_deploy_refuses_a_data_root(tmp_path):
+@@ -534,30 +525,12 @@ def test_no_target_reads_a_hub_env_file():
+ 
+ 
+ @pytest.mark.parametrize(("port_line", "port"), [("", "5432"), ("OMOP_EXTERNAL_PORT=5433\n", "5433")])
+-def test_plan_opens_the_external_omop_port(tmp_path, port_line, port):
+-    kit = kit_with(tmp_path, f"OMOP_EXTERNAL_HOST=flip.abc.eu-west-2.rds.amazonaws.com\n{port_line}")
+-    assert f"-var 'omop_db_port={port}'" in make("plan", kit).stdout
+-
+-
+-def test_plan_opens_no_database_port_for_a_node_with_its_own_omop(kit):
+-    assert "omop_db_port" not in make("plan", kit).stdout
+-
+-
+-@pytest.mark.parametrize("line", ["OMOP_EXTERNAL_HOST=flip.abc.eu-west-2.rds.amazonaws.com", "OMOP_BACKEND=snowflake"])
+-def test_a_trust_whose_omop_is_elsewhere_gets_its_pacs_filled_and_no_vocabulary(tmp_path, line):
+-    """The play's throwaway omop-db would fill a database the node never runs (FLIP#2604)."""
+-    out = make("seed", kit_with(tmp_path, f"{line}\n"), "KIT_BUCKET=hub-kits").stdout
+-    assert "-e seed_omop=false" in out
+-    assert "--skip-tags omop-vocab" in out
+-
+-
+-def test_a_trust_with_its_own_omop_db_is_seeded_as_before(kit):
+-    assert "seed_omop" not in make("seed", kit).stdout
++def test_plan_opens_the_omop_databases_port(tmp_path, port_line, port):
++    assert f"-var 'omop_db_port={port}'" in make("plan", kit_with(tmp_path, port_line)).stdout
+ 
+ 
+-def test_prepare_omop_runs_on_the_node_through_its_docker_context(tmp_path):
++def test_prepare_omop_runs_on_the_node_through_its_docker_context(kit):
+     """The database admits the node alone; the admin's file stays on this machine."""
+-    kit = kit_with(tmp_path, "OMOP_EXTERNAL_HOST=flip.abc.eu-west-2.rds.amazonaws.com\n")
+     out = make("prepare-omop", kit, "OMOP_ADMIN_ENV_FILE=/root/omop-admin.env").stdout
+     assert "DOCKER_CONTEXT=flip-stag-test" in out
+     assert "prepare-omop KIT=TEST" in out
+diff --git a/trust/deploy/terraform/aws/ec2/variables.tf b/trust/deploy/terraform/aws/ec2/variables.tf
+index f4d0b61..f8f4f28 100644
+--- a/trust/deploy/terraform/aws/ec2/variables.tf
++++ b/trust/deploy/terraform/aws/ec2/variables.tf
+@@ -80,7 +80,7 @@ variable "permissions_boundary_arn" {
+ }
+ 
+ variable "kit_bucket_name" {
+-  description = "S3 bucket the node may read its FL kit and the OMOP vocabulary from (read-only, the kit and vocab prefixes only). Empty grants no S3 access: the kit is then delivered out of band."
++  description = "S3 bucket the node may read its FL kit from (read-only, the kit prefixes only). Empty grants no S3 access: the kit is then delivered out of band."
+   type        = string
+   default     = ""
+ }
+@@ -109,13 +109,13 @@ variable "fl_server_ports" {
+ }
+ 
+ variable "omop_db_port" {
+-  description = "Port of the PostgreSQL holding the site's OMOP when the node runs no omop-db (the kit's OMOP_EXTERNAL_HOST): opened outbound to the VPC's own range only. Null for a node that runs its own."
++  description = "Port of the PostgreSQL holding the site's OMOP (the kit's OMOP_EXTERNAL_HOST), opened outbound to the VPC's own range only."
+   type        = number
+-  default     = null
++  default     = 5432
+ }
+ 
+ variable "ssm_endpoints" {
+-  description = "Create interface endpoints for SSM (ssm, ssmmessages, ec2messages, ~$24/month per AZ) in the node's VPC. Needed only on a subnet with no internet route to SSM. Covers Session Manager only: CloudWatch, the S3 kit and vocabulary, and the rest of the node's egress still need the site's own route."
++  description = "Create interface endpoints for SSM (ssm, ssmmessages, ec2messages, ~$24/month per AZ) in the node's VPC. Needed only on a subnet with no internet route to SSM. Covers Session Manager only: CloudWatch, the S3 kit, and the rest of the node's egress still need the site's own route."
+   type        = bool
+   default     = false
+ }
+diff --git a/trust/deploy/terraform/aws/eks/architecture/trust_eks.py b/trust/deploy/terraform/aws/eks/architecture/trust_eks.py
+index 8154408..1d78018 100644
+--- a/trust/deploy/terraform/aws/eks/architecture/trust_eks.py
++++ b/trust/deploy/terraform/aws/eks/architecture/trust_eks.py
+@@ -24,7 +24,7 @@ for the Amazon EKS node page.
+ 
+ The cluster reads nothing from a hub and admits nothing inbound: every arrow to the hub, GHCR and Hugging Face
+ starts on a node. Dashed nodes and clusters exist only in some configurations: the public subnet, the NAT gateway and
+-the internet gateway in the created-network mode (no ``subnet_ids``), and an OMOP in the site's own RDS database (the
++the internet gateway in the created-network mode (no ``subnet_ids``). The OMOP database is the site's own RDS (the
+ kit's ``OMOP_EXTERNAL_HOST``), which no Terraform here creates.
+ 
+ Graphviz is not installed on the dev hosts; without ``dot`` this module refuses to render. Run it in docker::
+@@ -133,7 +133,6 @@ TERRAFORM_ADDRESSES: dict[str, tuple[str, ...]] = {
+     "imaging-api": (),
+     "data-access-api": (),
+     "fl-client-net-1": (),
+-    "omop-db": (),
+     "Managed PostgreSQL": (),
+     "orthanc": (),
+     "xnat-web": (),
+@@ -244,11 +243,9 @@ def _externals(drawn: _Drawn) -> tuple[Node, Node, Node]:
+ 
+ 
+ def _managed_postgres(drawn: _Drawn) -> Node:
+-    """An OMOP in the site's own RDS database, which replaces omop-db when the kit sets OMOP_EXTERNAL_HOST."""
+-    with _cluster("The site's OMOP database, in place of omop-db\n(optional: OMOP_EXTERNAL_HOST)", optional=True):
+-        return drawn.node(
+-            "Managed PostgreSQL", RDSPostgresqlInstance, caption="Amazon RDS\nfor PostgreSQL", style="dashed"
+-        )
++    """The site's own OMOP database, which the kit names as OMOP_EXTERNAL_HOST and no Terraform here creates."""
++    with _cluster("The site's OMOP database\n(its own: OMOP_EXTERNAL_HOST)"):
++        return drawn.node("Managed PostgreSQL", RDSPostgresqlInstance, caption="Amazon RDS\nfor PostgreSQL")
+ 
+ 
+ def _draw_network(drawn: _Drawn) -> None:
+@@ -315,7 +312,7 @@ def _draw_network(drawn: _Drawn) -> None:
+     nodes - Edge(style="dotted", label="NFS mount") - efs
+     efs_role >> Edge(style="dotted", label="access points") >> efs
+     control_plane >> Edge(label="control-plane logs") >> logs
+-    nodes >> Edge(style="dashed", label="cohort SQL :5432\n(TLS, inside the VPC)") >> database
++    nodes >> Edge(label="cohort SQL :5432\n(TLS, inside the VPC)") >> database
+ 
+     # Outbound only: the nodes dial everything; nothing dials them.
+     nodes >> Edge(label="trust-api HTTPS :443\nFL TLS :443, :8002 / :8003\nimages, seed data :443") >> nat
+@@ -342,14 +339,13 @@ def _draw_workload(drawn: _Drawn) -> None:
+             fl_client = drawn.node("fl-client-net-1", Pod, caption="fl-client-net-1\n(NVFLARE or Flower)")
+             imaging_api = drawn.node("imaging-api", Pod)
+             data_access = drawn.node("data-access-api", Pod)
+-            omop = drawn.node("omop-db", PostgreSQL, caption="omop-db\n(OMOP CDM)")
+             orthanc = drawn.node("orthanc", Pod, caption="orthanc\n(mock PACS)")
+             xnat_web = drawn.node("xnat-web", Pod, caption="xnat-web\n(+ nginx)")
+             xnat_db = drawn.node("xnat-db", PostgreSQL)
+             drawn.node("Observability", Pod, caption="observability\nalloy · loki\ngrafana")
+             seed = drawn.node("Seed job", Job, caption="trust-seed Job\n(install, upgrade hook)")
+             kit = drawn.node("FL kit Secret", Secret, caption="FL kit Secret\n(this slot's\nkit only)")
+-            pvcs = drawn.node("PVCs", PVC, caption="PVCs (RWO)\nomop-db · orthanc\nDBs · images")
++            pvcs = drawn.node("PVCs", PVC, caption="PVCs (RWO)\northanc · xnat-db\nimages")
+             policies = drawn.node("NetworkPolicies", NetworkPolicy, caption="NetworkPolicies\n(default deny\n+ allows)")
+ 
+     volumes = drawn.node("EBS volumes", EBS, caption="EBS gp3 volumes\n(AZ a)")
+@@ -369,8 +365,7 @@ def _draw_workload(drawn: _Drawn) -> None:
+     trust_api >> Edge(label="cohort tasks") >> data_access
+     fl_client >> Edge(label="cohort data") >> data_access
+     fl_client >> Edge(label="images") >> imaging_api
+-    data_access >> Edge(label="SQL") >> omop
+-    data_access >> Edge(style="dashed", label="or SQL :5432 (TLS)") >> database
++    data_access >> Edge(label="SQL :5432 (TLS)") >> database
+     imaging_api >> Edge(label="REST") >> xnat_web
+     xnat_web >> Edge(label="DQR: C-MOVE / C-STORE", dir="both") >> orthanc
+     xnat_web >> xnat_db
+@@ -381,7 +376,6 @@ def _draw_workload(drawn: _Drawn) -> None:
+     efs_role >> Edge(style="dotted", label="Pod Identity") >> efs_csi
+     efs_csi >> Edge(label="access point") >> efs
+     xnat_web - Edge(style="dotted", label="archive, build") - efs
+-    seed >> Edge(label="load") >> omop
+     seed >> Edge(label="load") >> orthanc
+ 
+     trust_api >> Edge(label="HTTPS :443 poll tasks, heartbeat\nTRUST_API_KEY") >> hub
+diff --git a/trust/deploy/terraform/azure/README.md b/trust/deploy/terraform/azure/README.md
+index 26d3dd1..44ff8c0 100644
+--- a/trust/deploy/terraform/azure/README.md
++++ b/trust/deploy/terraform/azure/README.md
+@@ -130,7 +130,7 @@ make clear-jobs                            # delete dcm2niix Jobs created before
+ ```
+ 
+ These drive [`trust/deploy/helm`](../../helm/README.md) on the cluster's kube context,
+-with `values-aks.yaml`, `values-small-node.yaml` and no vocabulary load.
++with `values-aks.yaml`, `values-small-node.yaml` and no OMOP database: the kit names the site's.
+ 
+ ## Joining a hub
+ 
+diff --git a/trust/deploy/terraform/azure/aks/Makefile b/trust/deploy/terraform/azure/aks/Makefile
+index 0cbd7d0..a284ec4 100644
+--- a/trust/deploy/terraform/azure/aks/Makefile
++++ b/trust/deploy/terraform/azure/aks/Makefile
+@@ -45,8 +45,8 @@ endef
+ 
+ # The trust on the cluster: trust/deploy/helm's targets, on the kube context credentials wrote
+ # (named after the cluster). values-aks.yaml takes the FL kit from a Secret, values-small-node.yaml
+-# fits the trust on the one 4-vCPU node, and the vocabulary load is off: the site loads its own
+-# licensed copy (see the runbook). MOCK_PACS=1 seeds the mock studies into Orthanc, for a test node.
++# fits the trust on the one 4-vCPU node, and no OMOP database runs there: the kit names the site's
++# own (see the runbook). MOCK_PACS=1 seeds the mock studies into Orthanc, for a test node.
+ REPO_ROOT := $(abspath $(AZURE_DIR)/../../../..)
+ HELM_DIR := $(REPO_ROOT)/trust/deploy/helm
+ K8S_NAMESPACE ?= flip-trust
+diff --git a/trust/deploy/terraform/azure/architecture/trust_azure.py b/trust/deploy/terraform/azure/architecture/trust_azure.py
+index 9648e24..b946e1c 100644
+--- a/trust/deploy/terraform/azure/architecture/trust_azure.py
++++ b/trust/deploy/terraform/azure/architecture/trust_azure.py
+@@ -23,8 +23,8 @@ for the Azure node page. Two pictures, never deployed together: the VM node and
+ ``flip-trust`` Helm chart. Both read nothing from a hub and admit nothing inbound; every arrow to the hub, GHCR and
+ Hugging Face starts on the node. Dashed nodes and clusters exist only in some configurations: the network module's
+ own VNet + NAT gateway (only without ``existing_subnet_id``), the budget (``create_budget``), the daily shutdown
+-(``auto_shutdown_enabled``), the kit drop (``kit_drop_enabled``, on by default) and an OMOP in the site's own Azure
+-Database for PostgreSQL (the kit's ``OMOP_EXTERNAL_HOST``), which no Terraform here creates.
++(``auto_shutdown_enabled``), the kit drop (``kit_drop_enabled``, on by default). The OMOP database is the site's own
++Azure Database for PostgreSQL (the kit's ``OMOP_EXTERNAL_HOST``), which no Terraform here creates.
+ 
+ Graphviz is not installed on the dev hosts; without ``dot`` this module refuses to render. Run it in docker::
+ 
+@@ -242,15 +242,12 @@ def _externals(drawn: _Drawn) -> tuple[Node, Node, Node]:
+ 
+ 
+ def _managed_postgres(drawn: _Drawn, services: Node) -> None:
+-    """An OMOP in the site's own Azure database, which replaces omop-db when the kit sets OMOP_EXTERNAL_HOST."""
+-    with _cluster("The site's OMOP database, in place of omop-db\n(optional: OMOP_EXTERNAL_HOST)", optional=True):
++    """The site's own OMOP database, which the kit names as OMOP_EXTERNAL_HOST and no Terraform here creates."""
++    with _cluster("The site's OMOP database\n(its own: OMOP_EXTERNAL_HOST)"):
+         database = drawn.node(
+-            "Managed PostgreSQL",
+-            DatabaseForPostgresqlServers,
+-            caption="Azure Database\nfor PostgreSQL",
+-            style="dashed",
++            "Managed PostgreSQL", DatabaseForPostgresqlServers, caption="Azure Database\nfor PostgreSQL"
+         )
+-    services >> Edge(style="dashed", label="cohort SQL :5432\n(TLS, data-access-api)") >> database
++    services >> Edge(label="cohort SQL :5432\n(TLS, data-access-api)") >> database
+ 
+ 
+ def _draw_vm(drawn: _Drawn) -> None:
+@@ -278,7 +275,7 @@ def _draw_vm(drawn: _Drawn) -> None:
+                     services = drawn.node(
+                         "Other trust services",
+                         Server,
+-                        caption="imaging-api\ndata-access-api\nomop-db · orthanc\nXNAT (swarm)\nloki · alloy · grafana",
++                        caption="imaging-api\ndata-access-api\northanc · XNAT\nloki · alloy · grafana",
+                     )
+             nat, pip = _network(drawn)
+             shutdown = drawn.node(
+@@ -341,7 +338,7 @@ def _draw_aks(drawn: _Drawn) -> None:
+                         services = drawn.node(
+                             "Other trust services",
+                             Pod,
+-                            caption="imaging-api\ndata-access-api\nomop-db · orthanc\nXNAT\nloki · alloy · grafana",
++                            caption="imaging-api\ndata-access-api\northanc · XNAT\nloki · alloy · grafana",
+                         )
+                     identity = drawn.node(
+                         "Cluster identity",
+diff --git a/trust/deploy/terraform/azure/tests/test_flip_node.py b/trust/deploy/terraform/azure/tests/test_flip_node.py
+index 57da890..36c8022 100644
+--- a/trust/deploy/terraform/azure/tests/test_flip_node.py
++++ b/trust/deploy/terraform/azure/tests/test_flip_node.py
+@@ -384,7 +384,8 @@ def test_run_selftest_stops_when_no_kit_was_delivered(tmp_path):
+ 
+ 
+ def _join_kit(tmp_path: Path, backend: str, extra: dict[str, str] | None = None) -> Path:
+-    members = {".env.AZ1.stag": f"TRUST_CODE=AZ1\nFL_BACKEND={backend}\nFL_KIT_SLOT=Trust_3\nFL_KIT_SLOT_NUMBER=3\n"}
++    kit = f"TRUST_CODE=AZ1\nFL_BACKEND={backend}\nFL_KIT_SLOT=Trust_3\nFL_KIT_SLOT_NUMBER=3\n"
++    members = {".env.AZ1.stag": kit + "OMOP_EXTERNAL_HOST=flip.postgres.database.azure.com\n"}
+     if backend == "nvflare":
+         members["fl-kit/net-1/services/Trust_3/startup/fed_client.json"] = "{}"
+     else:
+@@ -467,6 +468,22 @@ def test_join_refuses_a_kit_without_its_kit_file(tmp_path):
+     assert not log.exists() or "up-onprem-trust" not in log.read_text()
+ 
+ 
++def test_join_refuses_a_kit_that_names_no_omop_database(tmp_path):
++    """The stack would otherwise start a database container (FLIP#2604). Snowflake is the site's too."""
++    kit = "TRUST_CODE=AZ1\nFL_BACKEND=nvflare\nFL_KIT_SLOT=Trust_3\nFL_KIT_SLOT_NUMBER=3\n"
++    env, log, result = _join(tmp_path, "nvflare", extra={".env.AZ1.stag": kit})
++    assert result.returncode != 0
++    assert "sets no OMOP_EXTERNAL_HOST" in result.stderr
++    assert "up-onprem-trust" not in (log.read_text() if log.exists() else "")
++    assert not (Path(env["FLIP_DIR"]) / ".joined").exists(), "the self-test may still run"
++
++
++def test_join_takes_a_kit_whose_omop_is_in_snowflake(tmp_path):
++    kit = "FL_BACKEND=nvflare\nFL_KIT_SLOT=Trust_3\nFL_KIT_SLOT_NUMBER=3\nOMOP_BACKEND=snowflake\n"
++    _, _, result = _join(tmp_path, "nvflare", extra={".env.AZ1.stag": kit})
++    assert result.returncode == 0, result.stderr
++
++
+ def test_join_rejects_unsafe_arguments(tmp_path):
+     env, _ = _setup(tmp_path, disk_present=True, has_fs=True)
+     assert _run(env, "join", "kit.tar.gz", "AZ1;rm", "stag").returncode == 2
+@@ -479,7 +496,7 @@ def test_join_starts_a_detached_unit(tmp_path):
+     assert "systemd-run --unit=flip-join-AZ1" in log.read_text()
+ 
+ 
+-# ── prepare-omop: fill the external OMOP database before the join (FLIP#2604) ────────────────
++# ── prepare-omop: set up a test trust's OMOP database before the join (FLIP#2604) ────────────────
+ 
+ 
+ def test_prepare_omop_uses_the_admins_login_once_and_deletes_it(tmp_path):
+diff --git a/trust/deploy/terraform/azure/vm/Makefile b/trust/deploy/terraform/azure/vm/Makefile
+index 5cebfa0..5a1fe6e 100644
+--- a/trust/deploy/terraform/azure/vm/Makefile
++++ b/trust/deploy/terraform/azure/vm/Makefile
+@@ -130,7 +130,7 @@ selftest-kit: ## Pack a self-test FL kit here and put it in the kit drop (FL_BAC
+ 	$(MAKE) kit-upload TARBALL=build/selftest-$(FL_BACKEND).tar.gz NAME=selftest-$(FL_BACKEND).tar.gz
+ 	@rm -f build/selftest-$(FL_BACKEND).tar.gz
+ 
+-prepare-omop: ## Prepare the external OMOP database the kit names, before join (NAME=<blob> KIT=<code> HUB=stag)
++prepare-omop: ## Test trusts: set up the empty database the kit names, before join (NAME=<blob> KIT=<code> HUB=stag)
+ 	$(require_subscription)
+ 	@$(call check_arg,NAME,$(NAME),$(BLOB_PATTERN))
+ 	@$(call check_arg,KIT,$(KIT),$(KIT_PATTERN))
+diff --git a/trust/deploy/terraform/azure/vm/templates/flip-node.sh b/trust/deploy/terraform/azure/vm/templates/flip-node.sh
+index 7374c6b..bb540e3 100755
+--- a/trust/deploy/terraform/azure/vm/templates/flip-node.sh
++++ b/trust/deploy/terraform/azure/vm/templates/flip-node.sh
+@@ -271,7 +271,7 @@ install_trust_kit() {
+     install -m 0600 "${src}/.env.${kit}.${hub}" "${kit_file}"
+ }
+ 
+-# Prepare the external OMOP database the kit names (OMOP_EXTERNAL_HOST), before the join. The tarball
++# Test trusts: set up the empty OMOP database the kit names (OMOP_EXTERNAL_HOST), before the join. The tarball
+ # carries the database admin's login beside the kit file, in omop-admin.env; it is deleted here.
+ run_prepare_omop() {
+     local kit="$2" hub="$3" src backend kit_file
+@@ -285,6 +285,12 @@ run_join() {
+     local kit="$2" hub="$3" src backend kit_file
+     install_trust_kit "$@"
+     rm -f "${src}/omop-admin.env" # for prepare-omop alone
++    # The node runs no OMOP database: without one of these the stack would start a database container.
++    if ! grep -qE '^OMOP_(EXTERNAL_HOST=.|BACKEND=snowflake)' "${kit_file}"; then
++        echo "ERROR: .env.${kit}.${hub} sets no OMOP_EXTERNAL_HOST: this node reads its OMOP from a PostgreSQL" >&2
++        echo "       the site runs, such as Azure Database for PostgreSQL." >&2
++        exit 1
++    fi
+     echo "${kit}" > "${JOINED_MARKER}"
+     # The node's own settings go last so they win over the template's (the kit file is make syntax).
+     cat >> "${kit_file}" <<NODE
+@@ -293,7 +299,6 @@ run_join() {
+ NUM_AVAILABLE_GPUS=0
+ MEMORY_PER_GPU_IN_GIB=0
+ FL_KIT_DIR=${FL_KIT_DIR}
+-OMOP_DATA_DIR=${FLIP_DIR}/data/${kit}/omop/db_data
+ ORTHANC_STORAGE_DIR=${FLIP_DIR}/data/${kit}/orthanc-storage
+ BASE_IMAGES_DOWNLOAD_DIR=${FLIP_DIR}/data/images
+ XNAT_DATA_DIR=${FLIP_DIR}/xnat
+diff --git a/trust/omop-db/Makefile b/trust/omop-db/Makefile
+index 3af0d50..2b28c9e 100644
+--- a/trust/omop-db/Makefile
++++ b/trust/omop-db/Makefile
+@@ -261,10 +261,9 @@ VOCAB_S3_BUCKET ?= flip-lza-stag-aicentre
+ # Fetched inputs (all gitignored under data/). The core vocab bundle contains
+ # licensed OMOP vocabularies (SNOMED CT, LOINC, Read, ...) and must never be
+ # committed; the DICOM bundle and the canonical CSV dataset are public.
+-# NOTE when bumping VOCAB_CORE_BUNDLE, update the same bundle name pinned in
+-# the Ansible vocab-load role (trust/deploy/ansible/roles/flip_omop_vocab) and the Helm
+-# chart Makefile's VOCAB_BUNDLE (download-vocab) — the Dockerfile needs no change (the
+-# image is vocab-free).
++# NOTE when bumping VOCAB_CORE_BUNDLE, update the same bundle name in the Helm chart
++# Makefile's VOCAB_BUNDLE (download-vocab) — the Dockerfile needs no change (the image is
++# vocab-free).
+ VOCAB_CORE_BUNDLE = vocab_aicentre_core_20240916
+ VOCAB_DICOM_BUNDLE = vocab_dicom_paulnagy_20260109
+ # The trust dataset is ONE copy at unversioned paths on londonaicentre/trust-data; a data version
+diff --git a/trust/tests/test_external_omop_compose.py b/trust/tests/test_external_omop_compose.py
+index e481486..65d8436 100644
+--- a/trust/tests/test_external_omop_compose.py
++++ b/trust/tests/test_external_omop_compose.py
+@@ -118,6 +118,14 @@ def test_preparing_needs_an_external_database_and_the_admins_login(tmp_path):
+     assert "OMOP_ADMIN_ENV_FILE=" in result.stdout
+ 
+ 
++@needs_make
++def test_preparing_a_trust_with_its_own_data_is_refused():
++    """prepare-omop sets up a test database: a real trust's is never signed in to as its admin."""
++    result = run_target("prepare-omop", kit=EXTERNAL_KIT + "TRUST_DATA_SEED=false\n")
++    assert result.returncode != 0
++    assert "this trust connects to its own" in result.stdout
++
++
+ @needs_make
+ def test_preparing_puts_no_password_on_a_command_line():
+     recipe = dry_run("prepare-omop", "OMOP_ADMIN_ENV_FILE=/root/omop-admin.env", kit=EXTERNAL_KIT)
