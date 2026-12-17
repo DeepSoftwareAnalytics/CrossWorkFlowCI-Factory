@@ -1,0 +1,387 @@
+diff --git a/frontend/src/app/components/shared/PageSheet.test.tsx b/frontend/src/app/components/shared/PageSheet.test.tsx
+index 5cef582..8ec603f 100644
+--- a/frontend/src/app/components/shared/PageSheet.test.tsx
++++ b/frontend/src/app/components/shared/PageSheet.test.tsx
+@@ -109,12 +109,12 @@ describe("PageSheet", () => {
+             /@media \(width >= 48rem\) \{\s*\[data-slot="page-sheet"\] \.table-surface \{\s*--table-cell-background: var\(--liquid-glass-background-float\);/,
+         );
+         // On the sheet, a grid table has no side or foot lines, and playbook
+-        // panes have no cards.
++        // panes and a workflow's prompt editor have no cards.
+         expect(css).toMatch(
+             /\[data-slot="page-sheet"\] \.table-surface\.tabular-review-table-surface \{\s*border-right-width: 0;\s*border-bottom-width: 0;\s*border-left-width: 0;\s*border-radius: 0;/,
+         );
+         expect(css).toMatch(
+-            /\[data-slot="page-sheet"\] \.playbook-pane \{\s*border-color: transparent;\s*border-radius: 0;\s*background-color: transparent;\s*box-shadow: none;/,
++            /\[data-slot="page-sheet"\] \.playbook-pane,\s*\[data-slot="page-sheet"\] \.workflow-prompt-pane \{\s*border-color: transparent;\s*border-radius: 0;\s*background-color: transparent;\s*box-shadow: none;/,
+         );
+     });
+ 
+diff --git a/frontend/src/app/components/shared/views/DocxRenderer.types.ts b/frontend/src/app/components/shared/views/DocxRenderer.types.ts
+index 004d8bf..549585c 100644
+--- a/frontend/src/app/components/shared/views/DocxRenderer.types.ts
++++ b/frontend/src/app/components/shared/views/DocxRenderer.types.ts
+@@ -38,6 +38,8 @@ export interface DocxRendererProps {
+     onSave?: (bytes?: ArrayBuffer) => void;
+     onReady: (surface: DocxSurface) => void;
+     onError: () => void;
++    /** The editor refused to open the file, so it holds no edits. May follow `onReady`. */
++    onRefused: () => void;
+ }
+ 
+ export interface DocxCloseGuard {
+diff --git a/frontend/src/app/components/shared/views/DocxView.loading.test.tsx b/frontend/src/app/components/shared/views/DocxView.loading.test.tsx
+index f02fa38..c1fbc38 100644
+--- a/frontend/src/app/components/shared/views/DocxView.loading.test.tsx
++++ b/frontend/src/app/components/shared/views/DocxView.loading.test.tsx
+@@ -1,5 +1,5 @@
+ import { StrictMode, useEffect, useRef, useState } from "react";
+-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
++import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+ import { afterEach, beforeEach, expect, it, vi } from "vitest";
+ import { authenticatedFetch } from "@/app/lib/authEvents";
+ import type { DocxRendererProps } from "./DocxRenderer.types";
+@@ -25,14 +25,16 @@ vi.mock("./EigenpalDocxRenderer", () => ({
+     default: (props: DocxRendererProps) => <MockRenderer {...props} />,
+ }));
+ 
+-function MockRenderer({ bytes, mode, toolbarVisible = true, onChange, onReady, onError, onSave }: DocxRendererProps) {
++function MockRenderer({ bytes, mode, toolbarVisible = true, onChange, onReady, onError, onRefused, onSave }: DocxRendererProps) {
+     const scroll = useRef<HTMLDivElement>(null);
+     const content = useRef<HTMLDivElement>(null);
+     const revision = new Uint8Array(bytes)[0];
+     useEffect(() => {
+         if (revision === 99) onError();
+         else if (scroll.current && content.current) onReady({ scroll: scroll.current, content: content.current, exportDocx, selectText, clearTextSelection, activateRevision, clearRevisionHighlight });
+-    }, [bytes, onReady, onError, revision]);
++        // A refusal can follow the ready notification.
++        if (revision === 98) onRefused();
++    }, [bytes, onReady, onError, onRefused, revision]);
+     return (
+         <div ref={scroll} data-testid="renderer-scroll" data-mode={mode}>
+             {mode === "edit" && <div role="toolbar" aria-label="Document formatting" hidden={!toolbarVisible}><button onClick={onChange}>Change document</button></div>}
+@@ -271,6 +273,33 @@ it("reports rendering failure and recovers with new bytes", async () => {
+     expect(screen.queryByRole("alert")).toBeNull();
+ });
+ 
++it("warns that a refused document can't be opened and downloads its original bytes", async () => {
++    vi.mocked(authenticatedFetch).mockResolvedValue(new Response(new Uint8Array([98])));
++    const { rerender } = render(<DocxView documentId="refused" filename="Lease.docx" cacheBytes={false} />);
++    const warning = await screen.findByRole("alert");
++    expect(warning).toHaveTextContent("Couldn't open this document");
++    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
++        expect(this.download).toBe("Lease.docx");
++    });
++    const createUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:refused");
++    try {
++        fireEvent.click(within(warning).getByRole("button", { name: "Download" }));
++        expect(click).toHaveBeenCalledOnce();
++        expect((createUrl.mock.calls[0][0] as Blob).size).toBe(1);
++        expect(exportDocx).not.toHaveBeenCalled();
++    } finally {
++        click.mockRestore();
++        createUrl.mockRestore();
++    }
++    fireEvent.click(within(warning).getByRole("button", { name: "Dismiss warning" }));
++    expect(screen.queryByText("Couldn't open this document")).toBeNull();
++    // The panel still says why it is empty.
++    expect(screen.getByText(/This document could not be displayed/)).toBeVisible();
++    vi.mocked(authenticatedFetch).mockResolvedValue(new Response(new Uint8Array([2])));
++    rerender(<DocxView documentId="refused" filename="Lease.docx" cacheBytes={false} refetchKey={1} />);
++    expect(await screen.findByText("Document revision 2")).toBeVisible();
++});
++
+ it("keeps the live editor through metadata refreshes after local editing begins", async () => {
+     const view = (refetchKey: number) => <DocxView documentId="live-edit" versionId="v1" cacheBytes={false} defaultMode="edit" refetchKey={refetchKey} />;
+     const { rerender } = render(view(0));
+diff --git a/frontend/src/app/components/shared/views/DocxView.tsx b/frontend/src/app/components/shared/views/DocxView.tsx
+index f74cc0b..0e4a0e5 100644
+--- a/frontend/src/app/components/shared/views/DocxView.tsx
++++ b/frontend/src/app/components/shared/views/DocxView.tsx
+@@ -14,6 +14,13 @@ import { viewRoundingClass, type ViewRounding } from "./viewRounding";
+ 
+ const DocxRenderer = lazy(() => import("./EigenpalDocxRenderer"));
+ const RENDER_ERROR = "This document could not be displayed. Please download it to view it.";
++const OPEN_ERROR = "This document can't be displayed here. Download it to open it in Word.";
++const DOCX_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
++
++function downloadDocx(bytes: ArrayBuffer, filename?: string) {
++    const name = filename || "document.docx";
++    downloadBlob(new Blob([bytes], { type: DOCX_TYPE }), /\.docx$/i.test(name) ? name : `${name}.docx`);
++}
+ const bufferIds = new WeakMap<ArrayBuffer, number>();
+ let nextBufferId = 0;
+ 
+@@ -104,6 +111,8 @@ function DocxViewContent(props: Props) {
+     const renderKey = bytes ? String(bufferId(bytes)) : null;
+     const [readyKey, setReadyKey] = useState<string | null>(null);
+     const [failedKey, setFailedKey] = useState<string | null>(null);
++    const [refusedKey, setRefusedKey] = useState<string | null>(null);
++    const [dismissedKey, setDismissedKey] = useState<string | null>(null);
+     const surfaceRef = useRef<DocxSurface | null>(null);
+     const autosave = useDocxAutosave({
+         documentId, versionId, filename: props.filename, bytes,
+@@ -164,6 +173,10 @@ function DocxViewContent(props: Props) {
+         propsRef.current.onReady?.();
+     }, [renderKey, focusSurface]);
+     const onError = useCallback(() => setFailedKey(renderKey), [renderKey]);
++    const onRefused = useCallback(() => {
++        setFailedKey(renderKey);
++        setRefusedKey(renderKey);
++    }, [renderKey]);
+     const onChange = useCallback(() => {
+         if (props.canEdit === false || !surfaceRef.current?.content.isConnected) return;
+         setEditedBytes(bytes);
+@@ -176,10 +189,7 @@ function DocxViewContent(props: Props) {
+         setDownloadError(null);
+         try {
+             const buffer = providedBytes ?? await surface.exportDocx();
+-            const name = propsRef.current.filename || "document.docx";
+-            downloadBlob(new Blob([buffer], {
+-                type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+-            }), /\.docx$/i.test(name) ? name : `${name}.docx`);
++            downloadDocx(buffer, propsRef.current.filename);
+         } catch {
+             setDownloadError("This document could not be downloaded. Your edits are still open; please try again.");
+         } finally {
+@@ -200,10 +210,23 @@ function DocxViewContent(props: Props) {
+ 
+     const renderError = bytes && failedKey === renderKey ? RENDER_ERROR : null;
+     const message = error || renderError;
++    // A refused document never opened, so its bytes are all of it. One that
++    // failed later may hold edits they lack, so they are not offered.
++    const refusedBytes = !error && renderError && refusedKey === renderKey ? bytes : null;
+     const pending = !message && (loading && !bytes || bytes && readyKey !== renderKey);
+     return (
+         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+             <WarningPopup open={!!downloadError} title="Download failed" message={downloadError} onClose={() => setDownloadError(null)} />
++            <WarningPopup
++                open={!!refusedBytes && dismissedKey !== renderKey}
++                title="Couldn't open this document"
++                message={OPEN_ERROR}
++                primaryAction={{
++                    label: "Download",
++                    onClick: () => { if (refusedBytes) downloadDocx(refusedBytes, props.filename); },
++                }}
++                onClose={() => setDismissedKey(renderKey)}
++            />
+             <div
+                 className={`document-canvas relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden ${viewRoundingClass(rounded)}`}
+                 data-document-id={documentId}
+@@ -230,13 +253,14 @@ function DocxViewContent(props: Props) {
+                         <Loader2 aria-hidden="true" className="h-7 w-7 animate-spin text-muted-foreground" />
+                     </div>
+                 )}
+-                {message && <div role="alert" className="flex h-full items-center justify-center p-5 text-sm text-destructive">{message}</div>}
++                {/* The popup announces a refused document; this text stays after it is dismissed. */}
++                {message && <div role={refusedBytes ? undefined : "alert"} className="flex h-full items-center justify-center p-5 text-sm text-destructive">{message}</div>}
+                 {!onSaveStateChange && <DocxSaveErrorPopup error={saveError} />}
+                 <div className="docx-view-container min-h-0 flex-1" hidden={!!message}>
+                     {bytes && (
+                         <DocxRenderBoundary key={renderKey} onError={onError}>
+                             <Suspense fallback={null}>
+-                                <DocxRenderer bytes={bytes} mode={initialMode} toolbarVisible={props.canEdit === false ? false : props.toolbarVisible} filename={props.filename} author={props.author} onChange={onChange} onSave={displayUrl ? download : autosave.save} onReady={onReady} onError={onError} />
++                                <DocxRenderer bytes={bytes} mode={initialMode} toolbarVisible={props.canEdit === false ? false : props.toolbarVisible} filename={props.filename} author={props.author} onChange={onChange} onSave={displayUrl ? download : autosave.save} onReady={onReady} onError={onError} onRefused={onRefused} />
+                             </Suspense>
+                         </DocxRenderBoundary>
+                     )}
+diff --git a/frontend/src/app/components/shared/views/EigenpalDocxRenderer.test.tsx b/frontend/src/app/components/shared/views/EigenpalDocxRenderer.test.tsx
+index eeea646..e238fd0 100644
+--- a/frontend/src/app/components/shared/views/EigenpalDocxRenderer.test.tsx
++++ b/frontend/src/app/components/shared/views/EigenpalDocxRenderer.test.tsx
+@@ -1,4 +1,5 @@
+ import { act, fireEvent, render, screen, within } from "@testing-library/react";
++import type { ReactNode } from "react";
+ import userEvent from "@testing-library/user-event";
+ import { expect, it, vi } from "vitest";
+ import { docxModules } from "@/app/lib/docxReviewModule";
+@@ -8,15 +9,16 @@ const state = vi.hoisted(() => ({
+     props: {} as Record<string, unknown>,
+     user: { id: "user-1", email: "reviewer@example.test" } as { id: string; email: string } | null,
+     name: "Signed-in reviewer" as string | null,
++    failure: null as { code: string; reason: string } | null,
+ }));
+-vi.mock("@docx-editor.dev/react", () => ({ DocxEditor: (props: Record<string, unknown>) => { state.props = props; return <div><div className="docx-toolbar" role="toolbar" /><div className="docx-paginated-surface" /><div className="docx-editor__scroll-container" /></div>; } }));
++vi.mock("@docx-editor.dev/react", () => ({ useOpenFailure: () => ({ failure: state.failure }), DocxEditor: (props: Record<string, unknown>) => { state.props = props; return <div>{props.children as ReactNode}<div className="docx-toolbar" role="toolbar" /><div className="docx-paginated-surface" /><div className="docx-editor__scroll-container" /></div>; } }));
+ vi.mock("@docx-editor.dev/fonts", () => ({ packagedFonts: () => ({}) }));
+ vi.mock("./DocxReviewPanel", () => ({ DocxReviewPanel: () => null }));
+ vi.mock("@/app/contexts/AuthContext", () => ({ useOptionalAuth: () => ({ user: state.user }) }));
+ vi.mock("@/app/contexts/UserProfileContext", () => ({ useOptionalUserProfile: () => ({ profile: { displayName: state.name } }) }));
+ 
+ it("registers the open-source review module and updates author without replacing document bytes", () => {
+-    const props = { bytes: new ArrayBuffer(1), mode: "edit" as const, onReady: vi.fn(), onError: vi.fn(), onChange: vi.fn() };
++    const props = { bytes: new ArrayBuffer(1), mode: "edit" as const, onReady: vi.fn(), onError: vi.fn(), onRefused: vi.fn(), onChange: vi.fn() };
+     const { rerender } = render(<DocxRenderer {...props} />);
+     const document = state.props.document;
+     expect(state.props.modules).toBe(docxModules);
+@@ -36,7 +38,7 @@ it("registers the open-source review module and updates author without replacing
+ 
+ 
+ it("locks the native editor when Edit is off without replacing its document", () => {
+-    const props = { bytes: new ArrayBuffer(1), mode: "edit" as const, onReady: vi.fn(), onError: vi.fn() };
++    const props = { bytes: new ArrayBuffer(1), mode: "edit" as const, onReady: vi.fn(), onError: vi.fn(), onRefused: vi.fn() };
+     const { rerender } = render(<DocxRenderer {...props} toolbarVisible={false} />);
+     const document = state.props.document;
+     expect(state.props.mode).toBe("view");
+@@ -52,7 +54,7 @@ it("locks the native editor when Edit is off without replacing its document", ()
+ 
+ it("toggles navigation from More and follows the panel close action", async () => {
+     const user = userEvent.setup();
+-    const props = { bytes: new ArrayBuffer(1), mode: "edit" as const, onReady: vi.fn(), onError: vi.fn() };
++    const props = { bytes: new ArrayBuffer(1), mode: "edit" as const, onReady: vi.fn(), onError: vi.fn(), onRefused: vi.fn() };
+     const { unmount } = render(<DocxRenderer {...props} />);
+     const editor = {
+         snapshot: () => ({ reviewPaneOpen: false }),
+@@ -85,7 +87,7 @@ it("toggles navigation from More and follows the panel close action", async () =
+ 
+ it("activates the exact native body revision, including paired replacements, and clears only its own highlight", () => {
+     const onReady = vi.fn();
+-    render(<DocxRenderer bytes={new ArrayBuffer(1)} mode="edit" onReady={onReady} onError={vi.fn()} />);
++    render(<DocxRenderer bytes={new ArrayBuffer(1)} mode="edit" onReady={onReady} onError={vi.fn()} onRefused={vi.fn()} />);
+     const revision = (key: string, ids: string[], partName: string, paragraphId: string) => ({
+         kind: "revision", key, isActive: false,
+         item: { addresses: ids.map((id) => ({ id })), ranges: [{ partName, start: { paragraphId } }] },
+@@ -132,7 +134,7 @@ it.each([
+     { ids: { del: "7" }, anchor: 4, head: 12 },
+ ])("selects only the $ids half of a native replacement that pairs it with another edit", ({ ids, anchor, head }) => {
+     const onReady = vi.fn();
+-    render(<DocxRenderer bytes={new ArrayBuffer(1)} mode="edit" onReady={onReady} onError={vi.fn()} />);
++    render(<DocxRenderer bytes={new ArrayBuffer(1)} mode="edit" onReady={onReady} onError={vi.fn()} onRefused={vi.fn()} />);
+     const position = (offset: number) => ({ paragraphId: "p", offset });
+     const range = (start: number, end: number) => ({ partName: "/word/document.xml", start: position(start), end: position(end) });
+     const editor = {
+@@ -160,7 +162,7 @@ it.each([
+ 
+ it.each([false, true])("selects both separated revision ranges across paragraphs=%s and preserves subsequent user selection", (crossParagraphs) => {
+     const onReady = vi.fn();
+-    render(<DocxRenderer bytes={new ArrayBuffer(1)} mode="edit" onReady={onReady} onError={vi.fn()} />);
++    render(<DocxRenderer bytes={new ArrayBuffer(1)} mode="edit" onReady={onReady} onError={vi.fn()} onRefused={vi.fn()} />);
+     const anchor = { paragraphId: "first", offset: 7 };
+     const head = { paragraphId: crossParagraphs ? "last" : "first", offset: 80 };
+     const revision = (key: string, id: string, start: typeof anchor, end: typeof anchor) => ({
+@@ -202,7 +204,7 @@ it.each([false, true])("selects both separated revision ranges across paragraphs
+ 
+ it("paints a citation across table cells without touching the selection, centres it, and clears it on deselect", () => {
+     const onReady = vi.fn();
+-    render(<DocxRenderer bytes={new ArrayBuffer(1)} mode="edit" onReady={onReady} onError={vi.fn()} />);
++    render(<DocxRenderer bytes={new ArrayBuffer(1)} mode="edit" onReady={onReady} onError={vi.fn()} onRefused={vi.fn()} />);
+     const first = { blockId: "first-cell", paragraphIndex: 0, start: 0, length: 2, text: "P1" };
+     const last = { blockId: "last-cell", paragraphIndex: 1, start: 2, length: 5, text: "hours" };
+     const lastCell = { blockId: "last-cell", paragraphIndex: 1, start: 0, length: 1, text: "4" };
+@@ -241,7 +243,7 @@ it("paints a citation across table cells without touching the selection, centres
+ });
+ 
+ it("keeps font failures non-fatal and permits dismissing their warning", () => {
+-    const props = { bytes: new ArrayBuffer(1), mode: "edit" as const, onReady: vi.fn(), onError: vi.fn() };
++    const props = { bytes: new ArrayBuffer(1), mode: "edit" as const, onReady: vi.fn(), onError: vi.fn(), onRefused: vi.fn() };
+     render(<DocxRenderer {...props} />);
+     const document = state.props.document;
+     act(() => (state.props.onFontError as (error: Error) => void)(new Error("private font URL")));
+@@ -259,3 +261,17 @@ it("keeps font failures non-fatal and permits dismissing their warning", () => {
+     expect(props.onError).toHaveBeenCalledOnce();
+     expect(props.onReady).not.toHaveBeenCalled();
+ });
++
++it("turns off the packaged open-failure dialog and reports a refusal, even after the editor is ready", () => {
++    const props = { bytes: new ArrayBuffer(1), mode: "view" as const, onReady: vi.fn(), onError: vi.fn(), onRefused: vi.fn() };
++    const { rerender } = render(<DocxRenderer {...props} />);
++    expect(state.props.openFailure).toBe(false);
++    expect(props.onRefused).not.toHaveBeenCalled();
++    state.failure = { code: "open.zip-invalid-entry-name", reason: "damaged" };
++    try {
++        rerender(<DocxRenderer {...props} />);
++        expect(props.onRefused).toHaveBeenCalledOnce();
++    } finally {
++        state.failure = null;
++    }
++});
+diff --git a/frontend/src/app/components/shared/views/EigenpalDocxRenderer.tsx b/frontend/src/app/components/shared/views/EigenpalDocxRenderer.tsx
+index 415e424..2a4caa4 100644
+--- a/frontend/src/app/components/shared/views/EigenpalDocxRenderer.tsx
++++ b/frontend/src/app/components/shared/views/EigenpalDocxRenderer.tsx
+@@ -2,7 +2,7 @@
+ 
+ import { useEffect, useMemo, useRef, useState } from "react";
+ import { TextButtonUI } from "@mike/ui";
+-import { DocxEditor } from "@docx-editor.dev/react";
++import { DocxEditor, useOpenFailure } from "@docx-editor.dev/react";
+ import type { Editor, ReviewPosition, ReviewRevisionPlacement } from "@docx-editor.dev/core/contracts/editor";
+ import { packagedFonts } from "@docx-editor.dev/fonts";
+ import { useOptionalAuth } from "@/app/contexts/AuthContext";
+@@ -36,7 +36,17 @@ function editRanges(revision: ReviewRevisionPlacement, ins?: string | null, del?
+     return owns(del) ? item.ranges.slice(0, split) : item.ranges.slice(split);
+ }
+ 
+-export default function DocxRenderer({ bytes, mode, toolbarVisible = true, filename, author, onChange, onSave, onReady, onError }: DocxRendererProps) {
++/**
++ * Reports a file the editor refused to open, whenever it decides: the refusal
++ * of a large file can come after `onReady`.
++ */
++function OpenFailureReporter({ onRefused }: { onRefused: () => void }) {
++    const { failure } = useOpenFailure();
++    useEffect(() => { if (failure) onRefused(); }, [failure, onRefused]);
++    return null;
++}
++
++export default function DocxRenderer({ bytes, mode, toolbarVisible = true, filename, author, onChange, onSave, onReady, onError, onRefused }: DocxRendererProps) {
+     const auth = useOptionalAuth();
+     const profile = useOptionalUserProfile();
+     const reviewAuthor = author?.trim() || profile?.profile?.displayName?.trim()
+@@ -83,6 +93,8 @@ export default function DocxRenderer({ bytes, mode, toolbarVisible = true, filen
+                 menu={false}
+                 navigation={{ toggle: false, open: navigationOpen, onOpenChange: setNavigationOpen }}
+                 rulers={false}
++                // Mike shows its own warning (see DocxView), not the packaged dialog.
++                openFailure={false}
+                 contextMenu
+                 className="min-h-0 flex-1 overflow-auto"
+                 zoomMode={{ type: "fit", fit: "pageWidth", minZoom: 0.1, maxZoom: 1 }}
+@@ -186,6 +198,7 @@ export default function DocxRenderer({ bytes, mode, toolbarVisible = true, filen
+                     else onError();
+                 }}
+             >
++                <OpenFailureReporter onRefused={onRefused} />
+                 <DocxReviewPanel editor={reviewEditor} author={reviewAuthor} toolbar={toolbar} surface={reviewSurface} rail={reviewRail} />
+             </DocxEditor>
+             {toolbar && <DocxNavigationMenu toolbar={toolbar} open={navigationOpen}
+diff --git a/frontend/src/app/components/tabular/TabularReviewView.tsx b/frontend/src/app/components/tabular/TabularReviewView.tsx
+index b666977..879df1c 100644
+--- a/frontend/src/app/components/tabular/TabularReviewView.tsx
++++ b/frontend/src/app/components/tabular/TabularReviewView.tsx
+@@ -109,7 +109,6 @@ import {
+ import { PageHeader } from "../shared/PageHeader";
+ import { TableToolbar } from "../shared/TableToolbar";
+ import { TabPillButtonUI } from "@mike/ui";
+-import { LIQUID_GLASS_SUBTLE_CLASS } from "@/app/components/ui/liquid-surface";
+ import { ModelToggle } from "../assistant/ModelToggle";
+ import {
+     type NoModelsReason,
+@@ -1923,18 +1922,11 @@ export function TRView({ reviewId, projectId }: Props) {
+                                     <fieldset
+                                         disabled={loading}
+                                         aria-label="Review generation"
+-                                        // The group owns the glass surface; its buttons only add hover states.
+-                                        className={[
+-                                            `flex h-7 min-w-0 max-w-full items-center rounded-full p-0 ${LIQUID_GLASS_SUBTLE_CLASS}`,
+-                                            "[&_[data-slot=tab-pill-button]]:[--liquid-glass-shadow-subtle:none]",
+-                                            "[&_[data-slot=tab-pill-button]]:[--liquid-glass-background-subtle:transparent]",
+-                                            "[&_[data-slot=tab-pill-button]]:[--liquid-glass-border-subtle:transparent]",
+-                                        ].join(" ")}
++                                        className="flex h-7 min-w-0 max-w-full items-center gap-1.5"
+                                     >
+                                         <ModelToggle
+                                             toolbar
+                                             tone="default"
+-                                            triggerClassName="rounded-r-none"
+                                             value={tabularModel}
+                                             onChange={(model) =>
+                                                 void handleReviewModelChange(
+@@ -1966,7 +1958,7 @@ export function TRView({ reviewId, projectId }: Props) {
+                                                       ? "Stop generation"
+                                                       : "Run review"
+                                             }
+-                                            className="shrink-0 whitespace-nowrap rounded-l-none"
++                                            className="shrink-0 whitespace-nowrap"
+                                         >
+                                             {stoppingGeneration ? (
+                                                 <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" />
