@@ -522,6 +522,17 @@ def _ge50_199_deep_orthogonal_queries(pushed_cutoff: str) -> list[tuple[str, str
             for st in ("200..350000", "50..199"):
                 queries.append((f'language:"{lg}" stars:{st} size:800001..2500000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", od, pg))
 
+    # Wave P (17,000+ >=50* CORE FAST REPOS Go/Python/TS/JS/PHP/Ruby/C PUSHED IN LAST 28H — 1-WINDOW fast15-0 LIVE DELTA REFRESH FOR 2026-12-16..17 PR REPAIRS!):
+    recent_28h = (datetime.now(timezone.utc).date() - timedelta(days=1)).isoformat()
+    wave_p_stars = [
+        "200..349", "350..699", "700..1999", "2000..350000",
+        "140..199", "105..139", "82..104", "66..81", "57..65", "50..56",
+    ]
+    for pg in (1, 2, 3, 4, 5):
+        for lg in ("Go", "Python", "TypeScript", "JavaScript", "PHP", "Ruby", "C"):
+            for st in wave_p_stars:
+                queries.append((f'language:"{lg}" stars:{st} size:100..6000000 fork:false archived:false is:public pushed:>={recent_28h}', "updated", "desc", pg))
+
     # Wave J2 (BACKFALL RUST 50..199* PAGES 2..3 & UPDATED-ASC <=220MB, strictly behind fast languages):
     for lo in range(50, 200, 2):
         hi = min(199, lo + 1)
@@ -661,17 +672,23 @@ def count_cached_ge1000_zero_cov() -> tuple[int, int, int, int, set[str]]:
     c205_dir = STATE_205 / "harvest" / "coverage"
     up205_dir = STATE_205 / "upstream"
     if w205_dir.is_dir():
+        now_ts = time.time()
         with os.scandir(w205_dir) as it:
+            has_f0: set[str] = set()
+            has_f5: set[str] = set()
             for ent in it:
                 fn = ent.name
-                if fn.endswith("-fast15-5.json"):
-                    stem = fn[:-len("-fast15-5.json")].replace("__", "/").casefold()
-                    cov_seen.add(stem)
-                    done_205_90d.add(stem)
+                if fn.endswith("-fast15-0.json"):
+                    has_f0.add(fn[:-len("-fast15-0.json")].replace("__", "/").casefold())
+                elif fn.endswith("-fast15-5.json"):
+                    has_f5.add(fn[:-len("-fast15-5.json")].replace("__", "/").casefold())
                 elif fn.endswith("-fast90.json"):
                     stem = fn[:-len("-fast90.json")].replace("__", "/").casefold()
-                    cov_seen.add(stem)
-                    done_205_90d.add(stem)
+                    has_f0.add(stem)
+                    has_f5.add(stem)
+            done_both = has_f5 & has_f0
+            cov_seen.update(done_both)
+            done_205_90d.update(done_both)
     rem205_ge80 = 0
     d205 = json.loads((STATE_205 / "harvest" / "repositories.json").read_text(encoding="utf-8"))
     rem205 = 0
@@ -710,17 +727,22 @@ b = st + "/harvest"
 up = st + "/upstream"
 all_seen = set()
 done90 = set()
+has_f0 = set()
+has_f5 = set()
 with os.scandir(b + "/windows") as it:
     for e in it:
         fn = e.name
-        if fn.endswith("-fast15-5.json"):
-            s = fn[:-14].replace("__", "/").casefold()
-            all_seen.add(s)
-            done90.add(s)
+        if fn.endswith("-fast15-0.json"):
+            has_f0.add(fn[:-14].replace("__", "/").casefold())
+        elif fn.endswith("-fast15-5.json"):
+            has_f5.add(fn[:-14].replace("__", "/").casefold())
         elif fn.endswith("-fast90.json"):
             s = fn[:-12].replace("__", "/").casefold()
-            all_seen.add(s)
-            done90.add(s)
+            has_f0.add(s)
+            has_f5.add(s)
+done_both = has_f5 & has_f0
+all_seen.update(done_both)
+done90.update(done_both)
 raw_rs = [r.strip() for r in json.load(open(b + "/repositories.json")).get("repos", []) if isinstance(r, str) and r.strip()]
 for r in raw_rs:
     all_seen.add(r.casefold())
@@ -761,10 +783,10 @@ print(json.dumps({"rem": rem, "ge80": ge80, "cov": list(all_seen)}))
     return rem205, rem236, rem205_ge80, rem236_ge80, cov_seen
 
 
-def write_upstream_md(up_dir: Path, full_name: str, item: dict) -> None:
+def write_upstream_md(up_dir: Path, full_name: str, item: dict, *, force_update: bool = False) -> None:
     up_dir.mkdir(parents=True, exist_ok=True)
     mp = up_dir / (hashlib.sha256(full_name.encode()).hexdigest() + ".json")
-    need_write = not mp.is_file()
+    need_write = force_update or (not mp.is_file())
     if not need_write:
         try:
             need_write = "stargazers_count" not in json.loads(mp.read_text(encoding="utf-8"))
@@ -843,9 +865,12 @@ def run_cycle(*, force: bool = False) -> None:
     s0_items: list[tuple[str, dict]] = []
     s1_items: list[tuple[str, dict]] = []
     seen = set(cov_seen)
+    batch_seen: set[str] = set()
+    recent_28h = (datetime.now(timezone.utc).date() - timedelta(days=1)).isoformat()
     ok_cnt = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
         for q_tuple, (ok, items) in zip(batch, ex.map(fetch_one, enumerate(batch))):
+            is_live_delta_q = f"pushed:>={recent_28h}" in q_tuple[0]
             if ok:
                 ok_cnt += 1
                 if len(items) < 95:
@@ -857,8 +882,9 @@ def run_cycle(*, force: bool = False) -> None:
                 fn = str(it.get("full_name") or "").strip()
                 k = fn.casefold()
                 stars = int(it.get("stargazers_count") or 0)
-                if not fn or k in seen or not is_miner_scannable_fast_repo(fn, it):
+                if not fn or k in batch_seen or (not is_live_delta_q and k in seen) or not is_miner_scannable_fast_repo(fn, it):
                     continue
+                batch_seen.add(k)
                 seen.add(k)
                 slim_md = {
                     "full_name": fn,
@@ -872,6 +898,7 @@ def run_cycle(*, force: bool = False) -> None:
                     "fork": False,
                     "disabled": False,
                     "default_branch": it.get("default_branch") or "main",
+                    "_live_delta": is_live_delta_q,
                 }
                 if core.repo_in_shard(fn):
                     cp205 = STATE_205 / "harvest" / "coverage" / (fn.replace("/", "__") + ".json")
@@ -887,8 +914,14 @@ def run_cycle(*, force: bool = False) -> None:
 
     if s0_items:
         up205 = STATE_205 / "upstream"
+        now_205 = time.time()
         for fn, md in s0_items:
-            write_upstream_md(up205, fn, md)
+            is_ld = bool(md.pop("_live_delta", False))
+            write_upstream_md(up205, fn, md, force_update=is_ld)
+            if is_ld:
+                f0_p = STATE_205 / "harvest" / "windows" / (fn.strip().replace("/", "__") + "-fast15-0.json")
+                if f0_p.is_file() and (now_205 - f0_p.stat().st_mtime >= 6 * 3600):
+                    f0_p.unlink(missing_ok=True)
         p205 = STATE_205 / "harvest" / "repositories.json"
         d205 = json.loads(p205.read_text(encoding="utf-8"))
         old = d205.get("repos") or []
@@ -896,7 +929,7 @@ def run_cycle(*, force: bool = False) -> None:
         add_set = {fn.casefold() for fn in add_names}
         def _done90_local(rname: str) -> bool:
             sl = rname.strip().replace("/", "__")
-            if (STATE_205 / "harvest" / "windows" / f"{sl}-fast15-5.json").is_file() or (STATE_205 / "harvest" / "windows" / f"{sl}-fast90.json").is_file():
+            if ((STATE_205 / "harvest" / "windows" / f"{sl}-fast15-5.json").is_file() and (STATE_205 / "harvest" / "windows" / f"{sl}-fast15-0.json").is_file()) or (STATE_205 / "harvest" / "windows" / f"{sl}-fast90.json").is_file():
                 return True
             cp = STATE_205 / "harvest" / "coverage" / f"{sl}.json"
             if cp.is_file():
@@ -931,27 +964,33 @@ def run_cycle(*, force: bool = False) -> None:
         subprocess.run(["scp", "-q", str(tmp_f), "jiangty9@172.16.108.236:/tmp/_feeder_s1_items.json"], timeout=20, check=False)
         tmp_f.unlink(missing_ok=True)
         remote_py = r'''
-import hashlib, json, os, sys
+import hashlib, json, os, sys, time
 from pathlib import Path
 items = json.load(open("/tmp/_feeder_s1_items.json"))
 os.remove("/tmp/_feeder_s1_items.json")
 st = Path("/var/tmp/jiangty9-cwci-state")
 up = st / "upstream"
 up.mkdir(parents=True, exist_ok=True)
+wdir = st / "harvest" / "windows"
+cdir = st / "harvest" / "coverage"
+now_236 = time.time()
 add_names = []
 for fn, md in items:
+    is_ld = bool(md.pop("_live_delta", False))
     add_names.append(fn)
     mp = up / (hashlib.sha256(fn.encode()).hexdigest() + ".json")
     t = mp.with_suffix(".json.tmp")
     t.write_text(json.dumps(md))
     os.replace(t, mp)
+    if is_ld:
+        f0_p = wdir / (fn.strip().replace("/", "__") + "-fast15-0.json")
+        if f0_p.is_file() and (now_236 - f0_p.stat().st_mtime >= 6 * 3600):
+            f0_p.unlink(missing_ok=True)
 p = st / "harvest" / "repositories.json"
 d = json.loads(p.read_text())
-wdir = st / "harvest" / "windows"
-cdir = st / "harvest" / "coverage"
 def d90(rn):
     sl = rn.strip().replace("/", "__")
-    if (wdir / f"{sl}-fast15-5.json").is_file() or (wdir / f"{sl}-fast90.json").is_file():
+    if ((wdir / f"{sl}-fast15-5.json").is_file() and (wdir / f"{sl}-fast15-0.json").is_file()) or (wdir / f"{sl}-fast90.json").is_file():
         return True
     cp = cdir / f"{sl}.json"
     if cp.is_file():
