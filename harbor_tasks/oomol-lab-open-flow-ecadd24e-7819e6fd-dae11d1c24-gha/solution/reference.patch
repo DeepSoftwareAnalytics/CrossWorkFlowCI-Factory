@@ -1,0 +1,372 @@
+diff --git a/apps/server/node/storage/flow-store.ts b/apps/server/node/storage/flow-store.ts
+index 45bf0e6..754303c 100644
+--- a/apps/server/node/storage/flow-store.ts
++++ b/apps/server/node/storage/flow-store.ts
+@@ -198,8 +198,8 @@ export class FlowStore {
+     }
+     const membership: string[] = []
+     if (filter.tagIds.length) {
+-      membership.push(`EXISTS (SELECT 1 FROM flow_tags ft WHERE ft.flow_id = flows.flow_id AND ft.tag_id IN (${filter.tagIds.map(() => '?').join(',')}))`)
+-      values.push(...filter.tagIds)
++      membership.push('EXISTS (SELECT 1 FROM flow_tags ft WHERE ft.flow_id = flows.flow_id AND ft.tag_id IN (SELECT value FROM json_each(?)))')
++      values.push(JSON.stringify(filter.tagIds))
+     }
+     if (filter.untagged) membership.push('NOT EXISTS (SELECT 1 FROM flow_tags ft WHERE ft.flow_id = flows.flow_id)')
+     if (membership.length) conditions.push(`(${membership.join(' OR ')})`)
+diff --git a/apps/server/node/storage/tag-store.ts b/apps/server/node/storage/tag-store.ts
+index 466e6ed..ce55e1e 100644
+--- a/apps/server/node/storage/tag-store.ts
++++ b/apps/server/node/storage/tag-store.ts
+@@ -55,8 +55,8 @@ export class TagStore {
+     const ids = [...new Set(tagIds)]
+     if (ids.length > 0) {
+       const { count } = this.database
+-        .prepare(`SELECT COUNT(*) AS count FROM tags WHERE owner_id = ? AND tag_id IN (${ids.map(() => '?').join(',')})`)
+-        .get(ownerId, ...ids) as { count: number }
++        .prepare('SELECT COUNT(*) AS count FROM tags WHERE owner_id = ? AND tag_id IN (SELECT value FROM json_each(?))')
++        .get(ownerId, JSON.stringify(ids)) as { count: number }
+       if (count != ids.length) throw new TagAssignmentError('A selected tag is unavailable.')
+     }
+     this.database.prepare('DELETE FROM flow_tags WHERE flow_id = ?').run(flowId)
+diff --git a/apps/server/test/tags.test.ts b/apps/server/test/tags.test.ts
+index 7d81be6..3045998 100644
+--- a/apps/server/test/tags.test.ts
++++ b/apps/server/test/tags.test.ts
+@@ -147,3 +147,13 @@ it('updates the Flow title and memberships atomically without changing its defin
+   expect(after.live).toEqual(before.live)
+   expect(after.presentation).toEqual(before.presentation)
+ })
++
++it('validates large tag selections without exceeding SQLite bind limits', async () => {
++  const { control } = await openService(':memory:')
++  const tag = control.tags.saveTag('owner', 'Existing')
++  const { flow } = await control.flows.createFlow('owner', 'Tagged', 'large-selection', undefined, [tag.tagId])
++  const ids = Array.from({ length: 250_001 }, (_, index) => index.toString(36))
++  expect(() => control.flows.setFlowTags('owner', flow.flowId, ids)).toThrow(expect.objectContaining({ code: 'tag.not-found' }))
++  expect(control.flows.getFlow('owner', flow.flowId).tagIds).toEqual([tag.tagId])
++  expect(control.flows.listFlows('owner', 50, undefined, true, { tagIds: ids }).page).toMatchObject({ flows: [], total: 0 })
++})
+diff --git a/packages/command/src/cli/node/cli.test.ts b/packages/command/src/cli/node/cli.test.ts
+index 90918a9..00253ff 100644
+--- a/packages/command/src/cli/node/cli.test.ts
++++ b/packages/command/src/cli/node/cli.test.ts
+@@ -17,6 +17,7 @@ function helpMessage(language: UiLanguage, key: 'options' | 'title'): string {
+ }
+ 
+ const flow = {
++  tagIds: [],
+   createdAt: '2026-08-14T00:00:00.000Z',
+   draftRevisionId: 'revision-1',
+   resourceReferences: {
+diff --git a/packages/open-flow/dev/designer/flowBrowser.tsx b/packages/open-flow/dev/designer/flowBrowser.tsx
+index 5871d93..823f053 100644
+--- a/packages/open-flow/dev/designer/flowBrowser.tsx
++++ b/packages/open-flow/dev/designer/flowBrowser.tsx
+@@ -29,13 +29,14 @@ const sampleText = JSON.stringify({ ...sampleWorkflow, name: 'GitHub sample' })
+ 
+ function FlowBrowserStory({ dark, language, log }: { dark: boolean; language: UiLanguage; log: LogAction }) {
+   const importRef = useRef<OpenFlowWorkbenchHandle>(null)
+-  const [referenceFailure, setReferenceFailure] = useState<'none' | 'initial' | 'next'>('none')
+-  const referenceFailureRef = useRef(referenceFailure)
+-  referenceFailureRef.current = referenceFailure
++  const [referenceFailure, setReferenceFailureState] = useState<'none' | 'initial' | 'next'>('none')
++  const referenceFailureRef = useRef<typeof referenceFailure>('none')
++  function setReferenceFailure(next: typeof referenceFailure): void {
++    referenceFailureRef.current = next
++    setReferenceFailureState(next)
++  }
+   const [teamState, setTeamState] = useState<'ready' | 'loading' | 'disabled'>('ready')
+-  const [tagFailure, setTagFailure] = useState<'none' | 'read' | 'save'>('none')
+-  const tagFailureRef = useRef(tagFailure)
+-  tagFailureRef.current = tagFailure
++  const tagFailureRef = useRef<'none' | 'read' | 'save'>('none')
+   const [failImport, setFailImport] = useState(false)
+   const [single, setSingle] = useState(false)
+   const [embedded, setEmbedded] = useState(false)
+@@ -48,11 +49,15 @@ function FlowBrowserStory({ dark, language, log }: { dark: boolean; language: Ui
+       label: 'Fail next tag read',
+       onClick: () => {
+         tagFailureRef.current = 'read'
+-        setTagFailure('read')
+         void session?.store.tags.reload()
+       },
+     },
+-    { label: 'Fail next tag save', onClick: () => setTagFailure('save') },
++    {
++      label: 'Fail next tag save',
++      onClick: () => {
++        tagFailureRef.current = 'save'
++      },
++    },
+     { label: referenceFailure == 'initial' ? 'Initial failure armed' : 'Fail initial reference request', onClick: () => setReferenceFailure('initial') },
+     { label: referenceFailure == 'next' ? 'Next-page failure armed' : 'Fail next reference page', onClick: () => setReferenceFailure('next') },
+     {
+@@ -135,7 +140,6 @@ function FlowBrowserStory({ dark, language, log }: { dark: boolean; language: Ui
+           (mutation && (url.startsWith('/v1/tags') || url.endsWith('/tags')) && tagFailureRef.current == 'save')
+         ) {
+           tagFailureRef.current = 'none'
+-          setTagFailure('none')
+           return Response.json({ message: 'Tag request failed' }, { status: 500 })
+         }
+         if (url == '/v1/tags' && !mutation)
+@@ -191,7 +195,6 @@ function FlowBrowserStory({ dark, language, log }: { dark: boolean; language: Ui
+           init?.signal?.throwIfAborted()
+           const offset = Number(new URL(String(path), 'https://lab.local').searchParams.get('offset') ?? 0)
+           if (referenceFailureRef.current == 'initial' || (referenceFailureRef.current == 'next' && offset > 0)) {
+-            referenceFailureRef.current = 'none'
+             setReferenceFailure('none')
+             return Response.json({ message: 'Reference request failed' }, { status: 500 })
+           }
+@@ -311,7 +314,7 @@ export const flowBrowserStory: FrontendStory = {
+   id: 'flow-browser',
+   title: 'Flow list',
+   description:
+-    'Tags appear below names on one line. Long labels truncate and the overflow count stays on that line; its menu exposes the remaining tags without changing row height. Click a tag or use the tag filter to combine labels, untagged flows and name search. Selected conditions sit below a divider with a leading filter icon; check their wrapping and clear/remove actions at compact widths. Open Flow settings from a row menu to edit the title and tags together. Unsaved title or tag changes require confirmation when cancelling, closing, pressing Escape, clicking the backdrop or following a tag usage link. Continue editing retains both fields; discard closes without saving. Restoring the original values allows closing immediately. The list uses an icon to open tag filters. Settings, create and import forms place an Add tags chip beside selected tags. Search stays inside the shared panel; verify keyboard search, multiple selections, creating a tag, management and focus restoration. Manage tags uses the Flow list toolbar and table, with a count, search, New tag button and row action menus. The close button shares the header controls’ center line; at narrow widths, search and New tag move below the title and close button. Check name truncation, reference links, anchored create/rename forms that keep the table stationary, and focus after saving or cancelling deletion. Duplicate tag names use input-attached danger feedback. Fail next tag read and Fail next tag save each fail once to exercise retry. Check centered usage counts across used and unused tags. Open the AI tag usage to compare draft, changed, disabled and long-name flows: the workflow icon and name sit on the left with compact publication/runtime chips on the right, following Variables reference rows. Workflow names stay on one line with ellipses and full-text tooltips. Panel titles may wrap across lines. Status chips wrap at narrow widths, and drafts show only one state. Flow reference counts also load a second page. Fail initial reference request and Fail next reference page each fail once, allowing retry without losing loaded rows. Reference links log their target flow and view. Delete the first row to inspect compact impact summaries; expand each summary for calling workflows or error listeners. The other rows have no references. Reference lookup failures block deletion until retry succeeds. Deleting removes only the sample workflow. Show single workflow reproduces a short name and a full-length ID in an embedded list. Compare column spacing at wide and compact widths; search and dialog inputs keep the same text size at both widths. Hover or focus a flow name to see its full text. Hover, focus, or click a Flow ID to inspect its full value and copy action; Escape closes the tooltip. Embedded layout leaves page width and spacing to the host. Show empty list to inspect the empty state. New Flow and Import workflow include a team field for checking modal controls. Import external file and Import invalid file exercise the production ref entry. The source link sits beneath the dialog title and uses the muted theme color. Fail import submission keeps the dialog open for retry; submitted keys are logged. Team cycles ready, loading and disabled submission states. Import accepts .openflow.json files and logs the submitted content; malformed files show a notification without moving the table. Row menus export a deterministic sample file that can be imported again. The list loads before notifications connect. Connect notifications to refresh the Draft row without clearing the list. Show startup to inspect the skeleton. Use the row menu to rename a flow, start/stop its publication, or open publication and run history (logged with the target flow and view). With a name filter active, rename a matching flow so it no longer matches: it leaves the list immediately. Starting/stopping also refreshes the filtered row without connecting notifications. Check that renaming stays centered on the flow name with compact controls; invalid names show feedback below the controls, and Enter, Escape, and Cancel retain their usual behavior. Search for Published flow to verify the menu extends beyond a single-row table. The name column receives more flexible space; the action column fits its reference count and menu. Compare publication and runtime columns with equal flexible space at each width. At compact widths, flow names and status columns stay aligned across rows. Switch language and theme to inspect labels and menus.',
++    'Tags appear below names on one line. Long labels truncate and the overflow count stays on that line; its menu exposes the remaining tags without changing row height. Click a tag or use the tag filter to combine labels, untagged flows and name search. Selected conditions sit below a divider with a leading filter icon; check their wrapping and clear/remove actions at compact widths. Open Flow settings from a row menu to edit the title and tags together. Unsaved title or tag changes require confirmation when cancelling, closing, pressing Escape, clicking the backdrop or following a tag usage link. Continue editing retains both fields; discard closes without saving. Restoring the original values allows closing immediately. The list uses an icon to open tag filters. Settings, create and import forms place an Add tags chip beside selected tags. Search stays inside the shared panel; verify keyboard search, multiple selections, creating a tag, management and focus restoration. The filter hint remains visible. Tag, untagged and create options use distinct icons; the row, icon, label and usage count share a pointer cursor. Manage tags uses the Flow list toolbar and table, with a count, search, New tag button and row action menus. The close button shares the header controls’ center line; at narrow widths, search and New tag move below the title and close button. Check name truncation, reference links, anchored create/rename forms that keep the table stationary, and focus after saving or cancelling deletion. Duplicate tag names use input-attached danger feedback. Fail next tag read and Fail next tag save each fail once to exercise retry. Check centered usage counts across used and unused tags. Open the AI tag usage to compare draft, changed, disabled and long-name flows: the workflow icon and name sit on the left with compact publication/runtime chips on the right, following Variables reference rows. Workflow names stay on one line with ellipses and full-text tooltips. Panel titles may wrap across lines. Status chips wrap at narrow widths, and drafts show only one state. Flow reference counts also load a second page. Fail initial reference request and Fail next reference page each fail once, allowing retry without losing loaded rows. Reference links log their target flow and view. Delete the first row to inspect compact impact summaries; expand each summary for calling workflows or error listeners. The other rows have no references. Reference lookup failures block deletion until retry succeeds. Deleting removes only the sample workflow. Show single workflow reproduces a short name and a full-length ID in an embedded list. Compare column spacing at wide and compact widths; search and dialog inputs keep the same text size at both widths. Hover or focus a flow name to see its full text. Hover, focus, or click a Flow ID to inspect its full value and copy action; Escape closes the tooltip. Embedded layout leaves page width and spacing to the host. Show empty list to inspect the empty state. New Flow and Import workflow include a team field for checking modal controls. Import external file and Import invalid file exercise the production ref entry. The source link sits beneath the dialog title and uses the muted theme color. Fail import submission keeps the dialog open for retry; submitted keys are logged. Team cycles ready, loading and disabled submission states. Import accepts .openflow.json files and logs the submitted content; malformed files show a notification without moving the table. Row menus export a deterministic sample file that can be imported again. The list loads before notifications connect. Connect notifications to refresh the Draft row without clearing the list. Show startup to inspect the skeleton. Use the row menu to rename a flow, start/stop its publication, or open publication and run history (logged with the target flow and view). With a name filter active, rename a matching flow so it no longer matches: it leaves the list immediately. Starting/stopping also refreshes the filtered row without connecting notifications. Check that renaming stays centered on the flow name with compact controls; invalid names show feedback below the controls, and Enter, Escape, and Cancel retain their usual behavior. Search for Published flow to verify the menu extends beyond a single-row table. The name column receives more flexible space; the action column fits its reference count and menu. Compare publication and runtime columns with equal flexible space at each width. At compact widths, flow names and status columns stay aligned across rows. Switch language and theme to inspect labels and menus.',
+   standalone: true,
+   render: (log, dark, language) => <FlowBrowserStory dark={dark} language={language} log={log} />,
+ }
+diff --git a/packages/open-flow/src/workbench/browser/runtime/locales/fr.json b/packages/open-flow/src/workbench/browser/runtime/locales/fr.json
+index 9493734..3653131 100644
+--- a/packages/open-flow/src/workbench/browser/runtime/locales/fr.json
++++ b/packages/open-flow/src/workbench/browser/runtime/locales/fr.json
+@@ -1744,8 +1744,8 @@
+     "notFound": "Cette étiquette n’est plus disponible.",
+     "conflict": "Une étiquette portant ce nom existe déjà.",
+     "untagged": "Sans étiquette",
+-    "add": "Ajouter des tags",
+-    "filter": "Filtrer par tags"
++    "add": "Ajouter des étiquettes",
++    "filter": "Filtrer par étiquettes"
+   },
+   "flowSettings": {
+     "title": "Paramètres du workflow",
+diff --git a/packages/open-flow/src/workbench/browser/runtime/shell/flowQuery.ts b/packages/open-flow/src/workbench/browser/runtime/shell/flowQuery.ts
+index 389c871..1e9ef2e 100644
+--- a/packages/open-flow/src/workbench/browser/runtime/shell/flowQuery.ts
++++ b/packages/open-flow/src/workbench/browser/runtime/shell/flowQuery.ts
+@@ -10,7 +10,9 @@ export function useFlowQuery(store: WorkbenchStore, query: FlowQuery) {
+   const [catalog, setCatalog] = useState<FlowCatalog>()
+   const identity = JSON.stringify(query)
+   const latestQuery = useRef(query)
+-  latestQuery.current = query
++  useEffect(() => {
++    latestQuery.current = query
++  })
+   useEffect(() => {
+     const next = store.createFlowCatalog()
+     void next.setQuery(latestQuery.current)
+diff --git a/packages/open-flow/src/workbench/browser/runtime/shell/flowTags.tsx b/packages/open-flow/src/workbench/browser/runtime/shell/flowTags.tsx
+index 91d6321..e969da8 100644
+--- a/packages/open-flow/src/workbench/browser/runtime/shell/flowTags.tsx
++++ b/packages/open-flow/src/workbench/browser/runtime/shell/flowTags.tsx
+@@ -16,6 +16,7 @@ import { InputGroup, InputGroupAddon, InputGroupInput } from '../../../../ui/bro
+ import { Input } from '../../../../ui/browser/input.tsx'
+ import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from '../../../../ui/browser/popover.tsx'
+ import { Tooltip, TooltipContent, TooltipTrigger } from '../../../../ui/browser/tooltip.tsx'
++import { cn } from '../../../../ui/browser/utils.ts'
+ import { followWorkbenchLink } from '../navigationLink.ts'
+ import { useFlowQuery } from './flowQuery.ts'
+ 
+@@ -205,8 +206,15 @@ export function TagPicker({
+                       <Combobox.Item
+                         key={option.kind == 'tag' ? option.tagId : option.kind}
+                         value={option}
+-                        className={`flex w-full items-center gap-2 px-2 text-left hover:bg-accent data-highlighted:bg-accent ${selectionMenuItemClass}`}
++                        className={`flex w-full cursor-pointer items-center gap-2 px-2 text-left select-none hover:bg-accent data-highlighted:bg-accent ${selectionMenuItemClass}`}
+                       >
++                        <i
++                          aria-hidden="true"
++                          className={cn(
++                            'size-3.5 shrink-0 text-muted-foreground',
++                            option.kind == 'tag' ? 'i-lucide-light:tag' : option.kind == 'untagged' ? 'i-lucide-light:tag-x' : 'i-lucide-light:plus',
++                          )}
++                        />
+                         <span className="min-w-0 flex-1 break-words">{option.name}</span>
+                         {filter && option.kind == 'tag' && (
+                           <span className="text-muted-foreground">{state.tags.find((tag) => tag.tagId == option.tagId)?.referenceCount}</span>
+@@ -224,7 +232,7 @@ export function TagPicker({
+               <Button
+                 type="button"
+                 variant="ghost"
+-                className="w-full justify-start"
++                className="w-full cursor-pointer justify-start"
+                 disabled={pending}
+                 onClick={() => {
+                   setOpen(false)
+diff --git a/packages/open-flow/src/workbench/browser/runtime/shell/resourceBrowser.tsx b/packages/open-flow/src/workbench/browser/runtime/shell/resourceBrowser.tsx
+index 18738c7..55eeb73 100644
+--- a/packages/open-flow/src/workbench/browser/runtime/shell/resourceBrowser.tsx
++++ b/packages/open-flow/src/workbench/browser/runtime/shell/resourceBrowser.tsx
+@@ -110,14 +110,14 @@ function FlowItem({ busy, flow, href, hrefForFlow, onSelect, store, onTagFilter,
+   async function rename(event: FormEvent): Promise<void> {
+     event.preventDefault()
+     const nextName = name.trim()
+-    if (resourceNameIssue(nextName) == null && (await store.workspace.renameFlow(flow.flowId, nextName))) {
++    if (resourceNameIssue(nextName) == null && (await store.workspace.renameFlow(flow, nextName))) {
+       setMode('idle')
+       onChanged()
+     }
+   }
+ 
+   async function remove(): Promise<void> {
+-    if (await store.workspace.deleteFlow(flow.flowId)) {
++    if (await store.workspace.deleteFlow(flow)) {
+       setMode('idle')
+       onChanged()
+     }
+diff --git a/packages/open-flow/src/workbench/browser/runtime/stores/flowCatalog.test.ts b/packages/open-flow/src/workbench/browser/runtime/stores/flowCatalog.test.ts
+index 72afd61..b9e7e10 100644
+--- a/packages/open-flow/src/workbench/browser/runtime/stores/flowCatalog.test.ts
++++ b/packages/open-flow/src/workbench/browser/runtime/stores/flowCatalog.test.ts
+@@ -31,6 +31,35 @@ const operation = {
+ 
+ afterEach(() => vi.useRealTimers())
+ 
++it.each(['rename', 'delete'] as const)('can %s a selected Flow outside the workspace page', async (action) => {
++  const client = new WorkbenchClient(vi.fn())
++  const i18n = createI18n()
++  const catalog = new FlowCatalog(client, vi.fn(), i18n)
++  const firstPage = { ...flow, referenceCount: 0 }
++  const selected = { ...flow, flowId: 'later-page', name: 'Later page' }
++  vi.spyOn(client, 'listFlows').mockResolvedValue({ flows: [firstPage], total: 2, nextCursor: 'next', version: 1 })
++  const rename = vi.spyOn(client, 'renameFlow').mockResolvedValue({ ...selected, name: 'Renamed' })
++  const remove = vi.spyOn(client, 'deleteFlow').mockResolvedValue({ ...selected, status: 'retiring' })
++  try {
++    await catalog.reload()
++    expect(catalog.flow(selected.flowId)).toBeUndefined()
++    if (action == 'rename') {
++      expect(await catalog.rename(selected, 'Renamed')).toBe(true)
++      expect(rename).toHaveBeenCalledWith(selected.flowId, 'Renamed')
++      expect(catalog.flow(selected.flowId)?.name).toBe('Renamed')
++      expect(catalog.$.total.value).toBe(2)
++    } else {
++      expect(await catalog.delete(selected)).toBe(true)
++      expect(remove).toHaveBeenCalledWith(selected.flowId)
++      expect(catalog.$.total.value).toBe(1)
++    }
++    expect(catalog.flow(flow.flowId)).toEqual(firstPage)
++  } finally {
++    catalog.dispose()
++    i18n.dispose()
++  }
++})
++
+ it.each(['local', 'host'] as const)('imports a Flow through the %s and updates the catalog once', async (source) => {
+   const client = new WorkbenchClient(vi.fn())
+   const catalog = new FlowCatalog(client, vi.fn(), createI18n())
+@@ -72,13 +101,13 @@ it('keeps a failed rename intact and applies the trimmed authoritative result af
+     .mockResolvedValue({ ...flow, name: 'Renamed' })
+   catalog.include(flow)
+   try {
+-    expect(await catalog.rename(flow.flowId, '   ')).toBe(false)
+-    expect(await catalog.rename(flow.flowId, ` ${flow.name} `)).toBe(true)
++    expect(await catalog.rename(flow, '   ')).toBe(false)
++    expect(await catalog.rename(flow, ` ${flow.name} `)).toBe(true)
+     expect(rename).not.toHaveBeenCalled()
+-    expect(await catalog.rename(flow.flowId, ' Renamed ')).toBe(false)
++    expect(await catalog.rename(flow, ' Renamed ')).toBe(false)
+     expect(catalog.flow(flow.flowId)).toEqual(flow)
+     expect(notice).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'error' }))
+-    expect(await catalog.rename(flow.flowId, ' Renamed ')).toBe(true)
++    expect(await catalog.rename(flow, ' Renamed ')).toBe(true)
+     expect(rename).toHaveBeenLastCalledWith(flow.flowId, 'Renamed')
+     expect(catalog.flow(flow.flowId)?.name).toBe('Renamed')
+     expect(notice).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'success' }))
+@@ -98,14 +127,14 @@ it('retains a Flow after failed deletion and removes it only after acceptance',
+   vi.spyOn(client, 'listFlows').mockResolvedValue({ version: 1, flows: [{ ...flow, status: 'retiring', referenceCount: 0 }], total: 1 })
+   try {
+     await catalog.reload()
+-    expect(await catalog.delete(flow.flowId)).toBe(false)
++    expect(await catalog.delete(catalog.flow(flow.flowId)!)).toBe(false)
+     expect(remove).not.toHaveBeenCalled()
+     catalog.include(flow)
+-    expect(await catalog.delete(flow.flowId)).toBe(false)
++    expect(await catalog.delete(flow)).toBe(false)
+     expect(catalog.flow(flow.flowId)).toEqual({ ...flow, referenceCount: 0 })
+     expect(catalog.$.total.value).toBe(1)
+     expect(notice).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'error' }))
+-    expect(await catalog.delete(flow.flowId)).toBe(true)
++    expect(await catalog.delete(flow)).toBe(true)
+     expect(remove).toHaveBeenLastCalledWith(flow.flowId)
+     expect(catalog.$.flows.value).toEqual([])
+     expect(catalog.$.total.value).toBe(0)
+@@ -133,7 +162,7 @@ it.each(['create', 'rename', 'delete'] as const)('ignores a pending %s result af
+     return { ...flow, status: 'retiring' }
+   })
+   catalog.include(flow)
+-  const saving = action == 'create' ? catalog.create(flow.name) : action == 'rename' ? catalog.rename(flow.flowId, 'Renamed') : catalog.delete(flow.flowId)
++  const saving = action == 'create' ? catalog.create(flow.name) : action == 'rename' ? catalog.rename(flow, 'Renamed') : catalog.delete(flow)
+   catalog.dispose()
+   pending.resolve()
+   expect(await saving).toBe(action == 'create' ? undefined : false)
+diff --git a/packages/open-flow/src/workbench/browser/runtime/stores/flowCatalog.ts b/packages/open-flow/src/workbench/browser/runtime/stores/flowCatalog.ts
+index a37e75f..e37f377 100644
+--- a/packages/open-flow/src/workbench/browser/runtime/stores/flowCatalog.ts
++++ b/packages/open-flow/src/workbench/browser/runtime/stores/flowCatalog.ts
+@@ -260,13 +260,12 @@ export class FlowCatalog {
+     }
+   }
+ 
+-  public async delete(flowId: string): Promise<boolean> {
+-    const flow = this.flow(flowId)
+-    if (flow == null || flow.status == 'retiring') return false
++  public async delete(flow: Flow): Promise<boolean> {
++    if (flow.status == 'retiring') return false
+     try {
+-      await this.#client.deleteFlow(flowId)
++      await this.#client.deleteFlow(flow.flowId)
+       if (this.#disposed) return false
+-      this.#remove(flowId)
++      this.#remove(flow.flowId)
+       this.#setNotice({ kind: 'success', message: this.#i18n.t('notice.flowDeleteAccepted', { name: flow.name }) })
+       return true
+     } catch (error) {
+@@ -287,13 +286,12 @@ export class FlowCatalog {
+     }
+   }
+ 
+-  public async rename(flowId: string, name: string): Promise<boolean> {
+-    const flow = this.flow(flowId)
++  public async rename(flow: Flow, name: string): Promise<boolean> {
+     const nextName = name.trim()
+-    if (flow == null || nextName.length == 0) return false
++    if (nextName.length == 0) return false
+     if (flow.name == nextName) return true
+     try {
+-      const changed = await this.#client.renameFlow(flowId, nextName)
++      const changed = await this.#client.renameFlow(flow.flowId, nextName)
+       if (this.#disposed) return false
+       this.include(changed)
+       this.#setNotice({ kind: 'success', message: this.#i18n.t('notice.flowRenamed', { name: nextName }) })
+diff --git a/packages/open-flow/src/workbench/browser/runtime/stores/workspaceStore.ts b/packages/open-flow/src/workbench/browser/runtime/stores/workspaceStore.ts
+index 9b7c4af..297c2ff 100644
+--- a/packages/open-flow/src/workbench/browser/runtime/stores/workspaceStore.ts
++++ b/packages/open-flow/src/workbench/browser/runtime/stores/workspaceStore.ts
+@@ -377,11 +377,11 @@ export class WorkspaceStore {
+     return this.#client.getErrorListeners(flowId, signal)
+   }
+ 
+-  public async deleteFlow(flowId: string): Promise<boolean> {
++  public async deleteFlow(flow: Flow): Promise<boolean> {
+     if (!(await this.saveModuleEditor())) return false
+     this.#edits.set({ busy: 'flow' })
+     try {
+-      return await this.#flows.delete(flowId)
++      return await this.#flows.delete(flow)
+     } finally {
+       this.#edits.set({ busy: undefined })
+     }
+@@ -391,10 +391,10 @@ export class WorkspaceStore {
+     return this.#flows.updateSettings(flowId, changes)
+   }
+ 
+-  public async renameFlow(flowId: string, name: string): Promise<boolean> {
++  public async renameFlow(flow: Flow, name: string): Promise<boolean> {
+     this.#edits.set({ busy: 'flow' })
+     try {
+-      return await this.#flows.rename(flowId, name)
++      return await this.#flows.rename(flow, name)
+     } finally {
+       this.#edits.set({ busy: undefined })
+     }
