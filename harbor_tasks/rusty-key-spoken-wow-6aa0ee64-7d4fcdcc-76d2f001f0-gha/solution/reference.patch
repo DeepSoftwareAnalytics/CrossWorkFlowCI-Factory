@@ -1,0 +1,269 @@
+diff --git a/apps/web/src/components/backstage/backstage.css b/apps/web/src/components/backstage/backstage.css
+index fad120e..cf462b6 100644
+--- a/apps/web/src/components/backstage/backstage.css
++++ b/apps/web/src/components/backstage/backstage.css
+@@ -1780,7 +1780,8 @@ body:has(.ui-cjk-sc, .ui-cjk-tc, .ui-cjk-jp) :is(.sn-area, .sn-item, .bn-btn) {
+   font-variant-numeric: tabular-nums;
+ }
+ @media (min-width: 1280px) {
+-  .vd-layout {
++  /* Only beside an index: with one race or none shown there is no index, and the slots take the width. */
++  .vd-layout:has(> .vd-index) {
+     grid-template-columns: 176px minmax(0, 1fr);
+     gap: 28px;
+     align-items: start;
+diff --git a/apps/web/src/components/voice-design/RaceIndex.tsx b/apps/web/src/components/voice-design/RaceIndex.tsx
+index c9649ce..b9ecd81 100644
+--- a/apps/web/src/components/voice-design/RaceIndex.tsx
++++ b/apps/web/src/components/voice-design/RaceIndex.tsx
+@@ -5,6 +5,8 @@ import { useEffect, useRef, useState } from "react";
+ import { useUiText } from "@/components/UiTextProvider";
+ import type { Doneness } from "@/lib/voice-design/groups";
+ 
++import { donenessLabels } from "./StatusBadge";
++
+ /** Most urgent first: a race's dot shows the state of its slot that most needs a designer. */
+ const URGENCY: readonly Doneness[] = ["needs-work", "pending", "none", "good"];
+ 
+@@ -17,12 +19,7 @@ export default function RaceIndex({ races }: { races: RaceEntry[] }) {
+   const t = useUiText().voiceDesign;
+   const [current, setCurrent] = useState<string | null>(null);
+   const nav = useRef<HTMLElement>(null);
+-  const label: Record<Doneness, string> = {
+-    none: t.statusNone,
+-    pending: t.statusPending,
+-    "needs-work": t.statusNeedsWork,
+-    good: t.statusGood,
+-  };
++  const label = donenessLabels(t);
+ 
+   const order = races.map((entry) => entry.race).join("\n");
+   useEffect(() => {
+diff --git a/apps/web/src/components/voice-design/StatusBadge.tsx b/apps/web/src/components/voice-design/StatusBadge.tsx
+index 53afc43..3ce33b5 100644
+--- a/apps/web/src/components/voice-design/StatusBadge.tsx
++++ b/apps/web/src/components/voice-design/StatusBadge.tsx
+@@ -3,14 +3,18 @@
+ import { useUiText } from "@/components/UiTextProvider";
+ import type { Doneness } from "@/lib/voice-design/groups";
+ 
++type Words = { statusNone: string; statusPending: string; statusNeedsWork: string; statusGood: string };
++
++/** How far a slot has got, in words: the badge, the filter chips and the race index all say it alike. */
++export const donenessLabels = (t: Words): Record<Doneness, string> => ({
++  none: t.statusNone,
++  pending: t.statusPending,
++  "needs-work": t.statusNeedsWork,
++  good: t.statusGood,
++});
++
+ export default function StatusBadge({ doneness }: { doneness: Doneness }) {
+-  const t = useUiText().voiceDesign;
+-  const label: Record<Doneness, string> = {
+-    none: t.statusNone,
+-    pending: t.statusPending,
+-    "needs-work": t.statusNeedsWork,
+-    good: t.statusGood,
+-  };
++  const label = donenessLabels(useUiText().voiceDesign);
+   return (
+     <span className="vd-badge" data-status={doneness}>
+       {label[doneness]}
+diff --git a/apps/web/src/components/voice-design/Workbench.test.tsx b/apps/web/src/components/voice-design/Workbench.test.tsx
+index 89cc4cd..7c29ac4 100644
+--- a/apps/web/src/components/voice-design/Workbench.test.tsx
++++ b/apps/web/src/components/voice-design/Workbench.test.tsx
+@@ -1,7 +1,7 @@
+ // @vitest-environment jsdom
+ import { cleanup, render, screen, within } from "@testing-library/react";
+ import userEvent from "@testing-library/user-event";
+-import { afterEach, expect, test, vi } from "vitest";
++import { afterEach, beforeEach, expect, test, vi } from "vitest";
+ 
+ import { LangProvider } from "@/components/LangProvider";
+ import type { Design } from "@/lib/voice-design/types";
+@@ -16,6 +16,19 @@ vi.mock("next/navigation", () => ({
+ 
+ afterEach(cleanup);
+ 
++// Folds are kept in the browser, so each test starts with an empty storage of its own. jsdom's
++// storage carries one test's folds into the next, and under newer Node a global one does nothing.
++beforeEach(() => {
++  const kept = new Map<string, string>();
++  const storage = {
++    getItem: (key: string) => kept.get(key) ?? null,
++    setItem: (key: string, value: string) => void kept.set(key, String(value)),
++    removeItem: (key: string) => void kept.delete(key),
++    clear: () => kept.clear(),
++  };
++  Object.defineProperty(window, "localStorage", { value: storage, configurable: true });
++});
++
+ function design(slot: string, version: number, review: Design["reviews"][number]["status"] | null, note = ""): Design {
+   return {
+     id: `${slot}-${version}`,
+@@ -485,3 +498,11 @@ test("lists the races to jump to, and gives a lone slot of a type no group heade
+   expect(nathrezim.querySelector(".vd-group-head")).toBeNull();
+   expect(within(screen.getByRole("region", { name: "Elemental" })).getByRole("button", { name: "Compare blind" })).toBeTruthy();
+ });
++
++test("keeps a slot folded across a reload of the page", async () => {
++  workbench();
++  await userEvent.click(within(screen.getByRole("article", { name: "orc-male-shady" })).getByRole("button", { name: "orc-male-shady" }));
++  cleanup();
++  workbench();
++  expect(within(screen.getByRole("article", { name: "orc-male-shady" })).queryByText("Prompt of orc-male-shady v2")).toBeNull();
++});
+diff --git a/apps/web/src/components/voice-design/Workbench.tsx b/apps/web/src/components/voice-design/Workbench.tsx
+index a5bf501..361319f 100644
+--- a/apps/web/src/components/voice-design/Workbench.tsx
++++ b/apps/web/src/components/voice-design/Workbench.tsx
+@@ -17,6 +17,8 @@ import DeleteOlder, { olderVoices } from "./DeleteOlder";
+ import ImportForm from "./ImportForm";
+ import RaceIndex, { raceAnchor } from "./RaceIndex";
+ import SlotRow from "./SlotRow";
++import { donenessLabels } from "./StatusBadge";
++import { keepStored, local, readStored } from "./stored";
+ import type { PricedSettings } from "@/lib/voice-design/sample-settings";
+ 
+ import { designFrom, requestRevision, WorkbenchContext, type Draft, type Playing, type Workbench as WorkbenchState } from "./context";
+@@ -193,42 +195,27 @@ export default function Workbench({
+   // Folds the reader chose, by slot: true is folded. A slot not in it takes the default below.
+   const [folds, setFolds] = useState<Record<string, boolean>>({});
+   useEffect(() => {
+-    try {
+-      const stored: unknown = JSON.parse(window.localStorage?.getItem(foldsKey(lang)) ?? "null");
+-      if (stored && typeof stored === "object") {
+-        setFolds(Object.fromEntries(Object.entries(stored).filter(([, folded]) => typeof folded === "boolean")));
+-      }
+-    } catch {
+-      // Storage blocked or unreadable: every slot takes the default.
++    const stored = readStored(local, foldsKey(lang));
++    if (stored && typeof stored === "object") {
++      setFolds(Object.fromEntries(Object.entries(stored).filter(([, folded]) => typeof folded === "boolean")));
+     }
+   }, [lang]);
+   const keepFolds = (next: Record<string, boolean>) => {
+     setFolds(next);
+-    try {
+-      window.localStorage?.setItem(foldsKey(lang), JSON.stringify(next));
+-    } catch {
+-      // Storage blocked: the folds last for this visit.
+-    }
++    keepStored(local, foldsKey(lang), next);
+   };
+   const [playing, setPlaying] = useState<Playing | null>(null);
+   const [remixSettings, setRemixSettings] = useState<RemixSettings>(REMIX_DEFAULTS);
+   // Kept per browser, so a setting that worked carries to the next session; read after mount so
+   // the server's render matches the first client one.
+   useEffect(() => {
+-    try {
+-      const kept = parseRemixSettings(JSON.parse(window.localStorage?.getItem(REMIX_KEY) ?? "null"));
+-      if (typeof kept !== "string") setRemixSettings({ ...REMIX_DEFAULTS, ...Object.fromEntries(Object.entries(kept).filter(([, v]) => v !== null)) });
+-    } catch {
+-      // Storage blocked or a value this release cannot read: the defaults stand.
+-    }
++    // A value this release cannot read leaves the defaults standing.
++    const kept = parseRemixSettings(readStored(local, REMIX_KEY));
++    if (typeof kept !== "string") setRemixSettings({ ...REMIX_DEFAULTS, ...Object.fromEntries(Object.entries(kept).filter(([, v]) => v !== null)) });
+   }, []);
+   const keepRemixSettings = (settings: RemixSettings) => {
+     setRemixSettings(settings);
+-    try {
+-      window.localStorage?.setItem(REMIX_KEY, JSON.stringify(settings));
+-    } catch {
+-      // Storage blocked: the settings last for this visit.
+-    }
++    keepStored(local, REMIX_KEY, settings);
+   };
+   const [generatingAll, setGeneratingAll] = useState<{ done: number; total: number } | null>(null);
+   const [confirmAll, setConfirmAll] = useState(false);
+@@ -258,7 +245,8 @@ export default function Workbench({
+   const shown = groups
+     .map((group) => ({ group, slots: group.slots.filter((slot) => kept.has(slot.name)) }))
+     .filter(({ slots }) => slots.length > 0);
+-  const races = [...new Set(shown.map(({ group }) => group.race))];
++  const byRace = new Map<string, typeof shown>();
++  for (const entry of shown) byRace.set(entry.group.race, [...(byRace.get(entry.group.race) ?? []), entry]);
+   const narrowed = filter !== "all" || players !== "all" || needle !== "";
+ 
+   // A good slot is finished, so it folds to its header unless the reader narrowed to find it.
+@@ -267,10 +255,10 @@ export default function Workbench({
+   const shownSlots = shown.flatMap(({ slots }) => slots);
+   const anyOpen = shownSlots.some((slot) => !isFolded(slot));
+   const foldShown = () => keepFolds({ ...folds, ...Object.fromEntries(shownSlots.map((slot) => [slot.name, anyOpen])) });
+-  const raceEntries = races.map((race) => ({
++  const raceEntries = [...byRace].map(([race, entries]) => ({
+     race,
+     label: capital(race),
+-    states: shown.filter(({ group }) => group.race === race).flatMap(({ slots }) => slots.map(doneness)),
++    states: entries.flatMap(({ slots }) => slots.map(doneness)),
+   }));
+   const allSlots = groups.flatMap((group) => group.slots);
+   const deletable = viewer.designs && keys.elevenlabs && olderVoices(allSlots, viewer.id).length > 0;
+@@ -373,13 +361,7 @@ export default function Workbench({
+     "no-votes": t.playersNoVotes,
+   };
+ 
+-  const label: Record<Filter, string> = {
+-    all: t.filterAll,
+-    none: t.statusNone,
+-    pending: t.statusPending,
+-    "needs-work": t.statusNeedsWork,
+-    good: t.statusGood,
+-  };
++  const label: Record<Filter, string> = { all: t.filterAll, ...donenessLabels(t) };
+ 
+   return (
+     <WorkbenchContext.Provider value={context}>
+@@ -479,16 +461,14 @@ export default function Workbench({
+ 
+           {shown.length === 0 ? <p className="vd-empty">{t.nothingMatches}</p> : null}
+ 
+-          {races.map((race) => (
++          {[...byRace].map(([race, entries]) => (
+             <section key={race} className="vd-race" aria-labelledby={raceAnchor(race)}>
+               <h2 id={raceAnchor(race)} className="vd-race-title">
+                 {capital(race)}
+               </h2>
+-              {shown
+-                .filter(({ group }) => group.race === race)
+-                .map(({ group, slots }) => (
+-                  <GroupBlock key={group.group} group={group} slots={slots} doneness={doneness} isFolded={isFolded} toggleSlot={toggleSlot} />
+-                ))}
++              {entries.map(({ group, slots }) => (
++                <GroupBlock key={group.group} group={group} slots={slots} doneness={doneness} isFolded={isFolded} toggleSlot={toggleSlot} />
++              ))}
+             </section>
+           ))}
+ 
+diff --git a/apps/web/src/components/voice-design/stored.ts b/apps/web/src/components/voice-design/stored.ts
+new file mode 100644
+index 0000000..3dcfb3d
+--- /dev/null
++++ b/apps/web/src/components/voice-design/stored.ts
+@@ -0,0 +1,24 @@
++/**
++ * Browser storage for what the workbench keeps between visits. Storage can be blocked, and can hold
++ * a value an older release wrote, so a read that fails is null and a write that fails is skipped.
++ */
++export function readStored(storage: () => Storage | undefined, key: string): unknown {
++  try {
++    return JSON.parse(storage()?.getItem(key) ?? "null");
++  } catch {
++    return null;
++  }
++}
++
++/** `null` removes the key. */
++export function keepStored(storage: () => Storage | undefined, key: string, value: unknown): void {
++  try {
++    if (value === null) storage()?.removeItem(key);
++    else storage()?.setItem(key, JSON.stringify(value));
++  } catch {
++    // Blocked: the value lasts for this visit.
++  }
++}
++
++export const local = () => window.localStorage;
++export const session = () => window.sessionStorage;
