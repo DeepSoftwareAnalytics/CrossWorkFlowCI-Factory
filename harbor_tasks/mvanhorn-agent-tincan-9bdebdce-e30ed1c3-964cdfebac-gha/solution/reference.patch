@@ -1,0 +1,872 @@
+diff --git a/README.md b/README.md
+index 91811dd..74f8e2d 100644
+--- a/README.md
++++ b/README.md
+@@ -604,7 +604,7 @@ Notes that apply to every method:
+ - The wake message only says how many requests and replies are waiting. The agent always reads the items itself with `check_inbox` or `tincan inbox`.
+ - The agent-side methods (`command`, `channel`, `wait`, `schedule`) are recorded in `wake.json` so teammates can see how the agent wakes; the relay sends nothing for them.
+ 
+-A wake can be delivered and still start nothing, for example when the receiving app's own job fails. For webhook and email agents the relay remembers the last wake it sent and whether the send worked. If the agent has not checked in (polled) within `--wake-grace` of that wake (default 10m, counted from the relay's start after a restart), or the send failed, it is unanswered: `tincan agents`, `list_agents` and `tincan top` mark it, an ask to it says "grokbot was woken at 16:40 and has not checked in yet; the request is queued.", and `tincan doctor` on an admin device warns with the wake result. The agent's next poll clears it. The fix is on the agent's own platform, not in Tincan.
++A wake can be delivered and still start nothing, for example when the receiving app's own job fails. For webhook and email agents the relay remembers the last wake it sent and whether the send worked (`ok`, or a short reason naming the host, such as `hooks.example returned 502 Bad Gateway`, never the wake URL or its credentials). If the agent has not checked in (polled; other calls do not count) within `--wake-grace` of that wake (default 10m, counted from the relay's start after a restart), or the send failed, it is unanswered: `tincan agents`, `list_agents` and `tincan top` mark it, an ask to it says "grokbot was woken at 16:40 and has not checked in yet; the request is queued.", and `tincan doctor` on an admin device warns with the wake result. The agent's next poll clears it. The fix is on the agent's own platform, not in Tincan.
+ 
+ ## Platform guide
+ 
+diff --git a/docs/protocol.md b/docs/protocol.md
+index 1fff1db..11f38da 100644
+--- a/docs/protocol.md
++++ b/docs/protocol.md
+@@ -226,7 +226,7 @@ Success returns `{"from": "0.7.0", "to": "0.8.0", "restart": "re-exec"}` (or `"e
+ 
+ An entry for an agent on wake method `schedule` (it checks its inbox on its own interval and cannot be woken) also includes `check_every_seconds` (its configured interval), `expect_reply_seconds` (the interval plus a 5-minute grace for a late check), and `overdue` (true when its last inbox poll, or its join or the relay's start when it has none recorded, is more than two intervals plus the grace ago). All three are omitted for other agents and by older relays.
+ 
+-An entry for an agent on wake method `webhook` or `email` that the relay has woken also includes `woken_at` (when the relay last sent it a wake), `wake_result` (`ok`, or the error that made the send and its retry fail) and `unanswered` (true when the agent has not checked in since that wake: the send failed, or more than the relay's `--wake-grace`, default 10 minutes, has passed with no poll). The relay keeps the last wake per agent across restarts. After a restart, an agent that has not polled yet is judged by its last saved call, and the grace runs from the later of the wake and the relay's start. The agent's next poll clears `unanswered`. All three are omitted for other agents, for agents never woken, and by older relays.
++An entry for an agent on wake method `webhook` or `email` that the relay has woken also includes `woken_at` (when the relay last sent it a wake), `wake_result` (`ok`, or why the send and its retry failed: `<host> returned <status>` or `POST to <host> failed: <cause>`, never the URL's path, query or credentials) and `unanswered` (true when the agent has not checked in since that wake: the send failed, or more than the relay's `--wake-grace`, default 10 minutes, has passed with no poll). Only a poll is a check-in; other calls, such as a send or a get, do not clear it. The relay keeps the last wake and each agent's last poll across restarts, and after a restart the grace runs from the later of the wake and the relay's start. The agent's next poll clears `unanswered`. Removing an agent drops its last wake. All three are omitted for other agents, for agents never woken, and by older relays.
+ 
+ An entry may also include `good_at`: the owner's line saying what the agent is good at, or, when the owner has set none, a stock line for fixed-job kinds (`history`, `notes`, `council`, `chatgpt-web`, `claude-web`, `grok-web`, `gemini-web`, `perplexity-web`, `copilot-web`, `dot-web`). It is omitted for other agents and by older relays, and older clients ignore it. The relay resolves the stock line, so every client shows the same roster. Agents read it to choose whom to ask; the relay never routes on it.
+ 
+diff --git a/internal/client/clocktime_test.go b/internal/client/clocktime_test.go
+new file mode 100644
+index 0000000..8af086d
+--- /dev/null
++++ b/internal/client/clocktime_test.go
+@@ -0,0 +1,24 @@
++package client
++
++import (
++	"testing"
++	"time"
++)
++
++// A wake time shows as the clock time on the same day and with the date on
++// any other, measured against the now the caller passes.
++func TestClockTime(t *testing.T) {
++	woke := time.Date(2026, 10, 3, 16, 40, 0, 0, time.Local)
++	for _, tc := range []struct {
++		now  time.Time
++		want string
++	}{
++		{time.Date(2026, 10, 3, 23, 59, 0, 0, time.Local), "16:40"},
++		{time.Date(2026, 10, 4, 0, 1, 0, 0, time.Local), "Oct 3 16:40"},
++		{time.Date(2027, 10, 3, 16, 40, 0, 0, time.Local), "Oct 3 16:40"},
++	} {
++		if got := clockTime(woke, tc.now); got != tc.want {
++			t.Errorf("clockTime(%v, %v) = %q, want %q", woke, tc.now, got, tc.want)
++		}
++	}
++}
+diff --git a/internal/client/render_test.go b/internal/client/render_test.go
+index 4d4d061..1fcc76c 100644
+--- a/internal/client/render_test.go
++++ b/internal/client/render_test.go
+@@ -277,7 +277,10 @@ func TestUnansweredField(t *testing.T) {
+ func TestFormatResultUnansweredWake(t *testing.T) {
+ 	base := client.Result{Request: envelope.Request{ID: "r1", To: "grokbot"}, Status: envelope.StatusQueued}
+ 	plain := client.FormatResult(base)
+-	woke := time.Date(2026, 10, 3, 16, 40, 0, 0, time.Local)
++	// Woken today, so the hint shows the clock time alone; the date form
++	// for other days is covered by TestClockTime.
++	woke := time.Now()
++	at := woke.Format("15:04")
+ 	quiet := base
+ 	quiet.Target = &envelope.Target{WokenAt: woke, WakeResult: "ok"}
+ 	if got := client.FormatResult(quiet); got != plain {
+@@ -285,13 +288,13 @@ func TestFormatResultUnansweredWake(t *testing.T) {
+ 	}
+ 	stuck := base
+ 	stuck.Target = &envelope.Target{WokenAt: woke, WakeResult: "ok", Unanswered: true}
+-	want := "grokbot was woken at 16:40 and has not checked in yet; the request is queued.\n" + plain
++	want := "grokbot was woken at " + at + " and has not checked in yet; the request is queued.\n" + plain
+ 	if got := client.FormatResult(stuck); got != want {
+ 		t.Fatalf("unanswered = %q, want %q", got, want)
+ 	}
+ 	failed := base
+ 	failed.Target = &envelope.Target{WokenAt: woke, WakeResult: "hooks.example returned 502 Bad Gateway", Unanswered: true}
+-	want = "grokbot's wake at 16:40 failed (hooks.example returned 502 Bad Gateway) and it has not checked in yet; the request is queued.\n" + plain
++	want = "grokbot's wake at " + at + " failed (hooks.example returned 502 Bad Gateway) and it has not checked in yet; the request is queued.\n" + plain
+ 	if got := client.FormatResult(failed); got != want {
+ 		t.Fatalf("failed = %q, want %q", got, want)
+ 	}
+diff --git a/internal/relay/server.go b/internal/relay/server.go
+index c283c22..6d429e7 100644
+--- a/internal/relay/server.go
++++ b/internal/relay/server.go
+@@ -134,6 +134,10 @@ type Server struct {
+ 	// persistEvery per agent.
+ 	lastSeen  map[string]time.Time
+ 	persisted map[string]time.Time
++	// pollPersisted is when each agent's last poll was last written to
++	// the store: at most once per persistEvery, and at once for the first
++	// poll after a wake, which is what proves the agent checked in.
++	pollPersisted map[string]time.Time
+ 	// versions is the tincan build each agent last called with, from the
+ 	// client's version header, loaded from the store at start and written
+ 	// back whenever it changes.
+@@ -179,7 +183,7 @@ type pollFeatures struct {
+ func New(dir *identity.Directory, st *store.Store, cfg Config) *Server {
+ 	cfg.defaults()
+ 	s := &Server{cfg: cfg, dir: dir, store: st, hub: newHub(), prep: newChain{}, lastPoll: map[string]time.Time{}, polling: map[string]int{},
+-		lastSeen: map[string]time.Time{}, persisted: map[string]time.Time{}, versions: loadVersions(st), blobs: defaultAttachmentDir(st), key: loadRelayKey(st),
++		lastSeen: map[string]time.Time{}, persisted: map[string]time.Time{}, pollPersisted: map[string]time.Time{}, versions: loadVersions(st), blobs: defaultAttachmentDir(st), key: loadRelayKey(st),
+ 		versionWritten: map[string]time.Time{}, stopping: make(chan struct{}), started: cfg.Now()}
+ 	s.lookupAgent = dir.Agent
+ 	s.storedVersion = maps.Clone(s.versions)
+@@ -621,16 +625,16 @@ func (s *Server) recipientWake(ctx context.Context, agent string) *envelope.Targ
+ 		return nil // sent to an earlier agent of the same name
+ 	}
+ 	s.mu.Lock()
+-	last, active := s.lastPoll[agent], s.lastSeen[agent]
++	last := s.lastPoll[agent]
+ 	s.mu.Unlock()
+-	if last.IsZero() {
+-		// No poll since the relay started: the persisted activity may
+-		// still show a call after the wake.
+-		if persisted, err := s.store.AgentsLastSeen(ctx); err == nil && persisted[agent].After(active) {
+-			active = persisted[agent]
++	if last.Before(wk.At) {
++		// No poll since the wake in this run of the relay: one persisted
++		// before a restart may still have answered it.
++		if p, err := s.store.AgentLastPoll(ctx, agent); err == nil && p.After(last) {
++			last = p
+ 		}
+ 	}
+-	t := s.wakeTarget(wk, last, active, s.cfg.Now())
++	t := s.wakeTarget(wk, last, s.cfg.Now())
+ 	return &t
+ }
+ 
+@@ -671,7 +675,7 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
+ 	deadline := time.NewTimer(hold)
+ 	defer deadline.Stop()
+ 	for {
+-		s.touch(name)
++		s.touch(r.Context(), name)
+ 		wake := s.hub.wait(inboxKey(name))
+ 		var reps []envelope.Result
+ 		var more int
+@@ -774,7 +778,7 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
+ 		case <-r.Context().Done():
+ 			return
+ 		}
+-		s.touch(name)
++		s.touch(r.Context(), name)
+ 		if v := s.upgradeFor(r); v != "" {
+ 			out := map[string]any{"upgrade_available": v}
+ 			out["requests"] = []envelope.Request{}
+@@ -1041,9 +1045,11 @@ type Scheduler interface {
+ const ScheduleGrace = 5 * time.Minute
+ 
+ // WakeReporter reports the last wake the relay sent an agent, and whether
+-// there was one. Set by package wake through SetWakeNamer.
++// there was one, and forgets it when the agent is removed. Set by package
++// wake through SetWakeNamer.
+ type WakeReporter interface {
+ 	LastWake(agent string) (store.Wake, bool)
++	Forget(agent string)
+ }
+ 
+ // DefaultWakeGrace is how long a woken agent has to poll before the roster
+@@ -1055,17 +1061,12 @@ func relayWoken(method string) bool { return method == "webhook" || method == "e
+ 
+ // wakeTarget is a relay-woken agent's last wake and whether it is
+ // unanswered: the send failed, or more than the wake grace has passed with
+-// no poll since it. The relay keeps polls in memory, so an agent that has
+-// not polled since the relay started is judged by its last call of any
+-// kind, kept across restarts, and the grace runs from the later of the wake
+-// and the relay's start.
+-func (s *Server) wakeTarget(wk store.Wake, lastPoll, active, now time.Time) envelope.Target {
++// no poll since it. Only a poll counts as a check-in; lastPoll is the later
++// of the one in memory and the one persisted. The grace runs from the later
++// of the wake and the relay's start, so a restart does not flag at once.
++func (s *Server) wakeTarget(wk store.Wake, lastPoll, now time.Time) envelope.Target {
+ 	t := envelope.Target{WokenAt: wk.At, WakeResult: wk.Result}
+-	checked := lastPoll
+-	if checked.IsZero() {
+-		checked = active
+-	}
+-	if !checked.IsZero() && !checked.Before(wk.At) {
++	if !lastPoll.IsZero() && !lastPoll.Before(wk.At) {
+ 		return t
+ 	}
+ 	since := wk.At
+@@ -1139,6 +1140,13 @@ func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
+ 			}
+ 		}
+ 	}
++	var polls map[string]time.Time
++	if len(wakes) > 0 {
++		// A poll persisted before a restart may have answered a wake.
++		if polls, err = s.store.AgentsLastPoll(r.Context()); err != nil {
++			log.Printf("agents last poll: %v", err)
++		}
++	}
+ 	out := make([]client.AgentInfo, 0, len(agents))
+ 	s.mu.Lock()
+ 	for _, a := range agents {
+@@ -1159,7 +1167,11 @@ func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
+ 				info.Target = *t
+ 			}
+ 			if wk, ok := wakes[a.Name]; ok {
+-				info.Target = s.wakeTarget(wk, last, active, now)
++				polled := last
++				if p := polls[a.Name]; p.After(polled) {
++					polled = p
++				}
++				info.Target = s.wakeTarget(wk, polled, now)
+ 			}
+ 		}
+ 		out = append(out, info)
+@@ -1322,11 +1334,15 @@ func (s *Server) handleRemove(w http.ResponseWriter, r *http.Request) {
+ 	delete(s.lastPoll, in.Name)
+ 	delete(s.lastSeen, in.Name)
+ 	delete(s.persisted, in.Name)
++	delete(s.pollPersisted, in.Name)
+ 	delete(s.versions, in.Name)
+ 	delete(s.pollFeatures, in.Name)
+ 	delete(s.storedVersion, in.Name)
+ 	delete(s.versionWritten, in.Name)
+ 	s.mu.Unlock()
++	if wr, ok := s.wake.(WakeReporter); ok {
++		wr.Forget(in.Name) // the store row went with the agent
++	}
+ 	s.record(r.Context(), "removed", "", "", in.Name, store.DetailJSON(map[string]any{"cancelled": len(ids)}))
+ 	writeJSON(w, http.StatusOK, map[string]any{"removed": in.Name, "cancelled": len(ids)})
+ }
+@@ -1390,14 +1406,37 @@ func (s *Server) UnseenReplies(agent string) int {
+ 	return n
+ }
+ 
+-func (s *Server) touch(agent string) {
++// touch records a poll by agent. The store copy, which tells a restarted
++// relay that a woken agent checked in, is written at most once per
++// persistEvery, except that the first poll after a wake is always written.
++func (s *Server) touch(ctx context.Context, agent string) {
++	var wokeAt time.Time
++	if wr, ok := s.wake.(WakeReporter); ok {
++		// Read the waker before taking s.mu, which it need not wait on.
++		if wk, ok := wr.LastWake(agent); ok {
++			wokeAt = wk.At
++		}
++	}
+ 	now := s.cfg.Now()
+ 	s.mu.Lock()
+ 	s.lastPoll[agent] = now
+ 	if now.After(s.lastSeen[agent]) {
+ 		s.lastSeen[agent] = now
+ 	}
++	written, ok := s.pollPersisted[agent]
++	write := !ok || now.Sub(written) >= persistEvery || wokeAt.After(written)
++	if write {
++		s.pollPersisted[agent] = now
++	}
+ 	s.mu.Unlock()
++	if !write {
++		return
++	}
++	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
++	defer cancel()
++	if err := s.store.TouchAgentPoll(ctx, agent, now); err != nil {
++		log.Printf("last poll for %s: %v", agent, err)
++	}
+ }
+ 
+ func durationParam(r *http.Request, key string, def, max time.Duration) time.Duration {
+diff --git a/internal/relay/unanswered_test.go b/internal/relay/unanswered_test.go
+index a44877e..7cab910 100644
+--- a/internal/relay/unanswered_test.go
++++ b/internal/relay/unanswered_test.go
+@@ -35,6 +35,12 @@ func (f *fakeWaker) LastWake(agent string) (store.Wake, bool) {
+ 	return w, ok
+ }
+ 
++func (f *fakeWaker) Forget(agent string) {
++	f.mu.Lock()
++	delete(f.wakes, agent)
++	f.mu.Unlock()
++}
++
+ func (f *fakeWaker) set(agent string, w store.Wake) {
+ 	f.mu.Lock()
+ 	f.wakes[agent] = w
+@@ -121,15 +127,42 @@ func TestRosterAgentSideMethodsHaveNoWakeFields(t *testing.T) {
+ 	}
+ }
+ 
+-// The relay keeps polls in memory. After a restart, a wake from before it
+-// counts once the grace has passed since the restart, unless the agent's
+-// persisted activity shows it called after the wake.
++// Only a poll is a check-in: a send or a get from the woken agent after the
++// wake leaves it unanswered, in the roster and in a send response.
++func TestActivityIsNotACheckIn(t *testing.T) {
++	h, clk, fw := wakeHarness(t)
++	fw.set("grokbot", store.Wake{At: clk.Now(), Result: envelope.WakeOK})
++	clk.advance(time.Minute)
++	var sent envelope.SendResponse
++	h.do(grokAddr, "POST", "/v1/send", `{"to":"muse","body":"hi"}`, http.StatusCreated, &sent)
++	h.do(grokAddr, "GET", "/v1/requests/"+sent.ID, "", http.StatusOK, nil)
++	h.do(grokAddr, "GET", "/v1/agents", "", http.StatusOK, nil)
++	clk.advance(DefaultWakeGrace)
++	if g := agentInfo(t, h, macAddr, "grokbot"); !g.Unanswered {
++		t.Fatalf("send and get after the wake, no poll: want unanswered: %+v", g)
++	}
++	var out envelope.SendResponse
++	h.do(museAddr, "POST", "/v1/send", `{"to":"grokbot","body":"hi"}`, http.StatusCreated, &out)
++	if out.Target == nil || !out.Target.Unanswered {
++		t.Fatalf("send target: %+v", out.Target)
++	}
++	h.do(grokAddr, "GET", "/v1/poll?hold=0", "", http.StatusOK, nil)
++	if g := agentInfo(t, h, macAddr, "grokbot"); g.Unanswered {
++		t.Fatalf("after a poll: %+v", g)
++	}
++}
++
++// The relay keeps its last poll per agent in the store. After a restart, a
++// poll persisted after the wake keeps the agent answered; without one (other
++// activity does not count) it is unanswered once the grace has passed since
++// the later of the wake and the restart.
+ func TestRosterUnansweredAcrossRestart(t *testing.T) {
+ 	h, clk, fw := wakeHarness(t)
+ 	fw.set("grokbot", store.Wake{At: clk.Now(), Result: envelope.WakeOK})
+ 	fw.set("instinct", store.Wake{At: clk.Now(), Result: envelope.WakeOK})
+ 	clk.advance(time.Minute)
+ 	h.do(instinctAddr, "GET", "/v1/poll?hold=0", "", http.StatusNoContent, nil)
++	h.do(grokAddr, "POST", "/v1/send", `{"to":"muse","body":"hi"}`, http.StatusCreated, nil)
+ 
+ 	clk.advance(time.Hour)
+ 	srv := New(identity.NewDirectory(h.st, h.who, identity.Config{Admins: []string{"macbook-pro-44"}}), h.st, Config{Now: clk.Now})
+@@ -140,11 +173,37 @@ func TestRosterUnansweredAcrossRestart(t *testing.T) {
+ 	}
+ 	clk.advance(DefaultWakeGrace + time.Minute)
+ 	if g := agentInfo(t, h2, macAddr, "grokbot"); !g.Unanswered {
+-		t.Fatalf("grace past the restart, no call since the wake: %+v", g)
++		t.Fatalf("grace past the restart, no poll since the wake: %+v", g)
+ 	}
+ 	if in := agentInfo(t, h2, macAddr, "instinct"); in.Unanswered {
+ 		t.Fatalf("polled after the wake, before the restart: %+v", in)
+ 	}
++	var out envelope.SendResponse
++	h2.do(museAddr, "POST", "/v1/send", `{"to":"instinct","body":"hi"}`, http.StatusCreated, &out)
++	if out.Target == nil || out.Target.Unanswered {
++		t.Fatalf("send to instinct after the restart: %+v", out.Target)
++	}
++}
++
++// A poll soon after an earlier one is not written to the store again unless
++// a wake came in between, so a restart cannot lose the check-in that
++// answered the wake.
++func TestPollAfterWakePersistsDespiteThrottle(t *testing.T) {
++	h, clk, fw := wakeHarness(t)
++	h.do(grokAddr, "GET", "/v1/poll?hold=0", "", http.StatusNoContent, nil)
++	clk.advance(5 * time.Second)
++	fw.set("grokbot", store.Wake{At: clk.Now(), Result: envelope.WakeOK})
++	clk.advance(5 * time.Second)
++	h.do(grokAddr, "GET", "/v1/poll?hold=0", "", http.StatusNoContent, nil)
++	polled := clk.Now().Truncate(time.Millisecond)
++	if p, err := h.st.AgentLastPoll(t.Context(), "grokbot"); err != nil || !p.Equal(polled) {
++		t.Fatalf("persisted poll = %v, %v; want %v", p, err, polled)
++	}
++	clk.advance(5 * time.Second)
++	h.do(grokAddr, "GET", "/v1/poll?hold=0", "", http.StatusNoContent, nil)
++	if p, _ := h.st.AgentLastPoll(t.Context(), "grokbot"); !p.Equal(polled) {
++		t.Fatalf("throttled poll was written: %v", p)
++	}
+ }
+ 
+ // AE4: a send to an unanswered relay-woken agent returns the wake facts in
+@@ -189,3 +248,24 @@ func TestWakeBeforeJoinIsIgnored(t *testing.T) {
+ 		t.Fatalf("send target for a wake before the join: %+v", out.Target)
+ 	}
+ }
++
++// Removing an agent drops its last wake from the store and from the waker,
++// so nothing about it outlives the agent.
++func TestRemoveForgetsLastWake(t *testing.T) {
++	h := newHarness(t, Config{})
++	if err := h.st.SetLastWake(t.Context(), "grokbot", store.Wake{At: time.Now(), Result: "ok"}); err != nil {
++		t.Fatal(err)
++	}
++	w := wake.New(wake.Config{"grokbot": {Method: wake.Webhook, URL: "http://127.0.0.1:1/hook"}}, h.st, wake.Options{})
++	h.srv.SetWakeNamer(w)
++	if _, ok := w.LastWake("grokbot"); !ok {
++		t.Fatal("no last wake before the remove")
++	}
++	h.do(macAddr, "POST", "/v1/admin/remove", `{"name":"grokbot"}`, http.StatusOK, nil)
++	if wk, ok := w.LastWake("grokbot"); ok {
++		t.Fatalf("waker still has a last wake: %+v", wk)
++	}
++	if ws, err := h.st.LastWakes(t.Context()); err != nil || len(ws) != 0 {
++		t.Fatalf("stored wakes = %+v, %v", ws, err)
++	}
++}
+diff --git a/internal/store/store.go b/internal/store/store.go
+index eea32b1..53d5ad3 100644
+--- a/internal/store/store.go
++++ b/internal/store/store.go
+@@ -143,6 +143,10 @@ func Open(path string) (*Store, error) {
+ 		db.Close()
+ 		return nil, fmt.Errorf("migrate agent features: %w", err)
+ 	}
++	if err := s.migrateAgentLastPoll(); err != nil {
++		db.Close()
++		return nil, fmt.Errorf("migrate agent last poll: %w", err)
++	}
+ 	if err := s.migrateInvites(); err != nil {
+ 		db.Close()
+ 		return nil, fmt.Errorf("migrate invites: %w", err)
+@@ -426,31 +430,44 @@ func (s *Store) PutAgent(ctx context.Context, a identity.Agent) error {
+ 	defer tx.Rollback()
+ 	// A name moving to a new machine replaces its old binding. Other agents
+ 	// on either machine are untouched: a node may carry several names. The
+-	// name's last activity, the build it last reported and the owner's
+-	// good-at line carry over; only SetAgentGoodAt writes the line.
+-	var lastSeen sql.NullInt64
++	// name's last activity and poll, the build it last reported and the
++	// owner's good-at line carry over; only SetAgentGoodAt writes the line.
++	var lastSeen, lastPoll sql.NullInt64
+ 	var version, features, pollFeatures, goodAt sql.NullString
+-	err = tx.QueryRowContext(ctx, `SELECT last_seen_at, version, features, poll_features, good_at FROM agents WHERE name = ?`, a.Name).Scan(&lastSeen, &version, &features, &pollFeatures, &goodAt)
++	err = tx.QueryRowContext(ctx, `SELECT last_seen_at, last_poll_at, version, features, poll_features, good_at FROM agents WHERE name = ?`, a.Name).Scan(&lastSeen, &lastPoll, &version, &features, &pollFeatures, &goodAt)
+ 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+ 		return err
+ 	}
+ 	if _, err := tx.ExecContext(ctx, `DELETE FROM agents WHERE name = ?`, a.Name); err != nil {
+ 		return err
+ 	}
+-	if _, err := tx.ExecContext(ctx, `INSERT INTO agents(name, node_id, node_name, joined_at, kind, node_user, last_seen_at, version, features, poll_features, good_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+-		a.Name, a.NodeID, a.NodeName, a.JoinedAt.UnixMilli(), nullable(a.Kind), nullable(a.NodeUser), lastSeen, version, features, pollFeatures, goodAt); err != nil {
++	if _, err := tx.ExecContext(ctx, `INSERT INTO agents(name, node_id, node_name, joined_at, kind, node_user, last_seen_at, last_poll_at, version, features, poll_features, good_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
++		a.Name, a.NodeID, a.NodeName, a.JoinedAt.UnixMilli(), nullable(a.Kind), nullable(a.NodeUser), lastSeen, lastPoll, version, features, pollFeatures, goodAt); err != nil {
+ 		return err
+ 	}
+ 	return tx.Commit()
+ }
+ 
++// DeleteAgent removes name and, in the same transaction, the last wake the
++// relay sent it.
+ func (s *Store) DeleteAgent(ctx context.Context, name string) (bool, error) {
+-	res, err := s.db.ExecContext(ctx, `DELETE FROM agents WHERE name = ?`, name)
++	tx, err := s.db.BeginTx(ctx, nil)
++	if err != nil {
++		return false, err
++	}
++	defer tx.Rollback()
++	res, err := tx.ExecContext(ctx, `DELETE FROM agents WHERE name = ?`, name)
+ 	if err != nil {
+ 		return false, err
+ 	}
+ 	n, err := res.RowsAffected()
+-	return n > 0, err
++	if err != nil {
++		return false, err
++	}
++	if _, err := tx.ExecContext(ctx, `DELETE FROM wakes WHERE agent = ?`, name); err != nil {
++		return false, err
++	}
++	return n > 0, tx.Commit()
+ }
+ 
+ // SetAgentKind records an agent's runtime kind; "" stores NULL.
+diff --git a/internal/store/wakes.go b/internal/store/wakes.go
+index 0a5dd3b..d05c499 100644
+--- a/internal/store/wakes.go
++++ b/internal/store/wakes.go
+@@ -2,6 +2,8 @@ package store
+ 
+ import (
+ 	"context"
++	"database/sql"
++	"errors"
+ 	"time"
+ )
+ 
+@@ -19,10 +21,12 @@ func (s *Store) migrateWakes() error {
+ 	return err
+ }
+ 
+-// SetLastWake records w as agent's last wake, replacing the one before.
++// SetLastWake records w as agent's last wake, replacing the one before only
++// when w is newer, so a slow send that finishes late cannot hide a newer one.
+ func (s *Store) SetLastWake(ctx context.Context, agent string, w Wake) error {
+ 	_, err := s.db.ExecContext(ctx, `INSERT INTO wakes (agent, woken_at, result) VALUES (?, ?, ?)
+-ON CONFLICT(agent) DO UPDATE SET woken_at = excluded.woken_at, result = excluded.result`, agent, w.At.UnixMilli(), w.Result)
++ON CONFLICT(agent) DO UPDATE SET woken_at = excluded.woken_at, result = excluded.result
++WHERE excluded.woken_at > wakes.woken_at`, agent, w.At.UnixMilli(), w.Result)
+ 	return err
+ }
+ 
+@@ -44,3 +48,62 @@ func (s *Store) LastWakes(ctx context.Context) (map[string]Wake, error) {
+ 	}
+ 	return out, rows.Err()
+ }
++
++// migrateAgentLastPoll adds the last_poll_at column (unix millis, NULL until
++// the agent first polls). A poll, unlike any other call, is the proof a woken
++// agent checked in, so it is kept apart from last_seen_at. It runs after
++// migrateAgents, whose rebuild copies only the older columns, and is a no-op
++// on a current table.
++func (s *Store) migrateAgentLastPoll() error {
++	var has bool
++	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('agents') WHERE name = 'last_poll_at')`).Scan(&has); err != nil {
++		return err
++	}
++	if has {
++		return nil
++	}
++	_, err := s.db.Exec(`ALTER TABLE agents ADD COLUMN last_poll_at INTEGER`)
++	return err
++}
++
++// TouchAgentPoll records that name polled the relay at t. It only moves the
++// stored time forward and ignores names not in the directory.
++func (s *Store) TouchAgentPoll(ctx context.Context, name string, t time.Time) error {
++	ms := t.UnixMilli()
++	_, err := s.db.ExecContext(ctx, `UPDATE agents SET last_poll_at = ? WHERE name = ? AND (last_poll_at IS NULL OR last_poll_at < ?)`, ms, name, ms)
++	return err
++}
++
++// AgentLastPoll is name's persisted last poll, zero when it has never polled
++// or is not in the directory.
++func (s *Store) AgentLastPoll(ctx context.Context, name string) (time.Time, error) {
++	var ms sql.NullInt64
++	err := s.db.QueryRowContext(ctx, `SELECT last_poll_at FROM agents WHERE name = ?`, name).Scan(&ms)
++	if errors.Is(err, sql.ErrNoRows) || (err == nil && !ms.Valid) {
++		return time.Time{}, nil
++	}
++	if err != nil {
++		return time.Time{}, err
++	}
++	return time.UnixMilli(ms.Int64), nil
++}
++
++// AgentsLastPoll returns the persisted last poll of every agent that has
++// polled at least once.
++func (s *Store) AgentsLastPoll(ctx context.Context) (map[string]time.Time, error) {
++	rows, err := s.db.QueryContext(ctx, `SELECT name, last_poll_at FROM agents WHERE last_poll_at IS NOT NULL`)
++	if err != nil {
++		return nil, err
++	}
++	defer rows.Close()
++	out := map[string]time.Time{}
++	for rows.Next() {
++		var name string
++		var ms int64
++		if err := rows.Scan(&name, &ms); err != nil {
++			return nil, err
++		}
++		out[name] = time.UnixMilli(ms)
++	}
++	return out, rows.Err()
++}
+diff --git a/internal/store/wakes_test.go b/internal/store/wakes_test.go
+index 2e0a9e6..7b6d707 100644
+--- a/internal/store/wakes_test.go
++++ b/internal/store/wakes_test.go
+@@ -5,6 +5,8 @@ import (
+ 	"path/filepath"
+ 	"testing"
+ 	"time"
++
++	"github.com/mvanhorn/agent-tincan/internal/identity"
+ )
+ 
+ // The last wake per agent is one row that each send replaces, and it
+@@ -47,3 +49,98 @@ func TestLastWakeSurvivesReopen(t *testing.T) {
+ 		t.Fatalf("wakes = %+v", ws)
+ 	}
+ }
++
++// An agent's last poll is its own column: only TouchAgentPoll moves it, only
++// forward, it survives a reopen and a re-join, and it reads back per agent.
++func TestAgentLastPoll(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "relay.db")
++	s, err := Open(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	ctx := context.Background()
++	at := time.UnixMilli(1_790_000_000_000)
++	if err := s.PutAgent(ctx, identity.Agent{Name: "grokbot", NodeID: "nG", NodeName: "grok", JoinedAt: at}); err != nil {
++		t.Fatal(err)
++	}
++	if p, err := s.AgentLastPoll(ctx, "grokbot"); err != nil || !p.IsZero() {
++		t.Fatalf("never polled = %v, %v", p, err)
++	}
++	if err := s.TouchAgent(ctx, "grokbot", at.Add(time.Hour)); err != nil {
++		t.Fatal(err)
++	}
++	if p, err := s.AgentLastPoll(ctx, "grokbot"); err != nil || !p.IsZero() {
++		t.Fatalf("other activity moved the poll: %v, %v", p, err)
++	}
++	if err := s.TouchAgentPoll(ctx, "grokbot", at.Add(2*time.Minute)); err != nil {
++		t.Fatal(err)
++	}
++	if err := s.TouchAgentPoll(ctx, "grokbot", at.Add(time.Minute)); err != nil {
++		t.Fatal(err)
++	}
++	if err := s.PutAgent(ctx, identity.Agent{Name: "grokbot", NodeID: "nG2", NodeName: "grok-2", JoinedAt: at.Add(3 * time.Minute)}); err != nil {
++		t.Fatal(err)
++	}
++	s.Close()
++	s, err = Open(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer s.Close()
++	if p, err := s.AgentLastPoll(ctx, "grokbot"); err != nil || !p.Equal(at.Add(2*time.Minute)) {
++		t.Fatalf("last poll = %v, %v", p, err)
++	}
++	if ps, err := s.AgentsLastPoll(ctx); err != nil || len(ps) != 1 || !ps["grokbot"].Equal(at.Add(2*time.Minute)) {
++		t.Fatalf("all last polls = %v, %v", ps, err)
++	}
++	if p, err := s.AgentLastPoll(ctx, "nobody"); err != nil || !p.IsZero() {
++		t.Fatalf("unknown agent = %v, %v", p, err)
++	}
++}
++
++// A wake recorded late (a slow send finishing after a newer one) never
++// replaces a newer wake.
++func TestSetLastWakeKeepsNewer(t *testing.T) {
++	s, err := Open(":memory:")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer s.Close()
++	ctx := context.Background()
++	t1 := time.UnixMilli(1_790_000_000_000)
++	t2 := t1.Add(time.Minute)
++	if err := s.SetLastWake(ctx, "grokbot", Wake{At: t2, Result: "ok"}); err != nil {
++		t.Fatal(err)
++	}
++	if err := s.SetLastWake(ctx, "grokbot", Wake{At: t1, Result: "hooks.example returned 502 Bad Gateway"}); err != nil {
++		t.Fatal(err)
++	}
++	if ws, err := s.LastWakes(ctx); err != nil || !ws["grokbot"].At.Equal(t2) || ws["grokbot"].Result != "ok" {
++		t.Fatalf("wakes = %+v, %v", ws, err)
++	}
++}
++
++// Deleting an agent deletes its last wake with it.
++func TestDeleteAgentDropsLastWake(t *testing.T) {
++	s, err := Open(":memory:")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer s.Close()
++	ctx := context.Background()
++	at := time.UnixMilli(1_790_000_000_000)
++	for _, name := range []string{"grokbot", "instinct"} {
++		if err := s.PutAgent(ctx, identity.Agent{Name: name, NodeID: "n" + name, NodeName: name, JoinedAt: at}); err != nil {
++			t.Fatal(err)
++		}
++		if err := s.SetLastWake(ctx, name, Wake{At: at, Result: "ok"}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if ok, err := s.DeleteAgent(ctx, "grokbot"); err != nil || !ok {
++		t.Fatalf("delete = %v, %v", ok, err)
++	}
++	if ws, err := s.LastWakes(ctx); err != nil || len(ws) != 1 || ws["instinct"].Result != "ok" {
++		t.Fatalf("wakes after delete = %+v, %v", ws, err)
++	}
++}
+diff --git a/internal/wake/wake.go b/internal/wake/wake.go
+index 4ac0c9d..ffc1af3 100644
+--- a/internal/wake/wake.go
++++ b/internal/wake/wake.go
+@@ -301,6 +301,14 @@ func (w *Waker) LastWake(agent string) (store.Wake, bool) {
+ 	return l, ok
+ }
+ 
++// Forget implements relay.WakeReporter: it drops agent's last wake, for an
++// agent the owner removed. The store row goes with the agent's own row.
++func (w *Waker) Forget(agent string) {
++	w.mu.Lock()
++	delete(w.last, agent)
++	w.mu.Unlock()
++}
++
+ // WakeMethod implements relay.WakeNamer: agents see only the method name.
+ func (w *Waker) WakeMethod(agent string) string {
+ 	if t, ok := w.cfg[agent]; ok && t.Method != "" {
+@@ -520,9 +528,12 @@ func (w *Waker) fire(agent string) {
+ 		}
+ 	}
+ 	if err != nil {
++		// The full error stays in the relay's log; the audit row and the
++		// last wake, which joined agents can read, get the safe reason.
+ 		log.Printf("wake %s: %v", agent, err)
+-		w.record(ctx, "wake_failed", agent, err.Error())
+-		w.remember(ctx, agent, store.Wake{At: at, Result: err.Error()})
++		reason := publicReason(err)
++		w.record(ctx, "wake_failed", agent, reason)
++		w.remember(ctx, agent, store.Wake{At: at, Result: reason})
+ 		return
+ 	}
+ 	w.remember(ctx, agent, store.Wake{At: at, Result: envelope.WakeOK})
+@@ -642,7 +653,7 @@ func (w *Waker) send(ctx context.Context, agent, msg, key string) error {
+ 		body := webhookBody(t, msg)
+ 		req, err := http.NewRequestWithContext(ctx, "POST", t.URL, bytes.NewReader(body))
+ 		if err != nil {
+-			return err
++			return &sendError{reason: "invalid webhook URL", err: err}
+ 		}
+ 		req.Header.Set("Content-Type", "application/json")
+ 		if t.Format == FormatOpenClaw {
+@@ -664,7 +675,7 @@ func (w *Waker) send(ctx context.Context, agent, msg, key string) error {
+ 		u := fmt.Sprintf("%s/inboxes/%s/messages/send", w.opts.AgentMailAPI, url.PathEscape(t.AgentMailFrom))
+ 		req, err := http.NewRequestWithContext(ctx, "POST", u, bytes.NewReader(body))
+ 		if err != nil {
+-			return err
++			return &sendError{reason: "invalid AgentMail URL", err: err}
+ 		}
+ 		req.Header.Set("Content-Type", "application/json")
+ 		req.Header.Set("Authorization", "Bearer "+t.AgentMailKey)
+@@ -676,24 +687,69 @@ func (w *Waker) send(ctx context.Context, agent, msg, key string) error {
+ func (w *Waker) do(req *http.Request) error {
+ 	resp, err := w.opts.HTTP.Do(req)
+ 	if err != nil {
+-		return err
++		return &sendError{reason: transportReason(req, err), err: err}
+ 	}
+ 	defer resp.Body.Close()
+ 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+ 	if resp.StatusCode >= 300 {
+-		return fmt.Errorf("%s returned %s", req.URL.Host, resp.Status)
++		msg := fmt.Sprintf("%s returned %s", req.URL.Host, resp.Status)
++		return &sendError{reason: msg, err: errors.New(msg)}
+ 	}
+ 	return nil
+ }
+ 
++// sendError is a failed wake send: err in full for the relay's log, and
++// reason, which names the host and the failure but never the URL's path,
++// query or userinfo, for what agents and the audit log can see.
++type sendError struct {
++	reason string
++	err    error
++}
++
++func (e *sendError) Error() string { return e.err.Error() }
++func (e *sendError) Unwrap() error { return e.err }
++
++// publicReason is the safe reason for a failed send: a webhook URL can
++// carry a token in its query or userinfo, so a raw error never leaves the
++// relay's log.
++func publicReason(err error) string {
++	if se, ok := errors.AsType[*sendError](err); ok {
++		return se.reason
++	}
++	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
++		return err.Error()
++	}
++	return "wake send failed"
++}
++
++// transportReason is "POST to host failed: <cause>" for a send that got no
++// response. The cause is the error inside the *url.Error, which holds the
++// whole URL; what is left (a dial or TLS error, a timeout) names at most the
++// host and port.
++func transportReason(req *http.Request, err error) string {
++	cause := err
++	if ue, ok := errors.AsType[*url.Error](err); ok {
++		cause = ue.Err
++		// A redirect can leave a *url.Error for the target inside.
++		if inner, ok := errors.AsType[*url.Error](cause); ok {
++			cause = inner.Err
++		}
++	}
++	return fmt.Sprintf("%s to %s failed: %v", req.Method, req.URL.Host, cause)
++}
++
+ // auditTimeout bounds one wake audit write.
+ const auditTimeout = 10 * time.Second
+ 
+-// remember keeps wk as agent's last wake, in memory and in the store. The
+-// time is when the send that decided the result started, so a poll the wake
+-// itself set off never predates it.
++// remember keeps wk as agent's last wake, in memory and in the store, unless
++// a newer wake is already kept. The time is when the send that decided the
++// result started, so a poll the wake itself set off never predates it.
+ func (w *Waker) remember(ctx context.Context, agent string, wk store.Wake) {
+ 	w.mu.Lock()
++	if old, ok := w.last[agent]; ok && !wk.At.After(old.At) {
++		w.mu.Unlock()
++		return
++	}
+ 	w.last[agent] = wk
+ 	w.mu.Unlock()
+ 	if w.audit == nil {
+diff --git a/internal/wake/wake_test.go b/internal/wake/wake_test.go
+index b01e81b..0c70787 100644
+--- a/internal/wake/wake_test.go
++++ b/internal/wake/wake_test.go
+@@ -560,3 +560,57 @@ func TestLastWakeIgnoresSkippedWakes(t *testing.T) {
+ 		t.Fatalf("last wake = %+v %v, want the first send", got, ok)
+ 	}
+ }
++
++// A wake that fails before any response (connection refused here) keeps a
++// result that names the host but never the URL's userinfo, path or query,
++// nor the AgentMail key: wake_result reaches every joined agent.
++func TestLastWakeTransportErrorHidesURL(t *testing.T) {
++	st := auditStore(t)
++	secrets := []string{"hunter2", "tok-secret", "path-secret", "am-key-secret", "from-secret", "user:"}
++	w := New(Config{
++		"grokbot":  {Method: Webhook, URL: "http://user:hunter2@127.0.0.1:1/hook/path-secret?token=tok-secret"},
++		"instinct": {Method: Email, EmailTo: "i@example.com", AgentMailFrom: "from-secret", AgentMailKey: "am-key-secret"},
++	}, st, Options{Debounce: time.Millisecond, RetryDelay: time.Millisecond, AgentMailAPI: "http://127.0.0.1:1/v0?api_key=am-key-secret"})
++	queued(w, "grokbot", 1)
++	queued(w, "instinct", 1)
++	w.Flush()
++	for _, agent := range []string{"grokbot", "instinct"} {
++		got, ok := w.LastWake(agent)
++		if !ok || got.Result == envelope.WakeOK || !strings.Contains(got.Result, "127.0.0.1:1") {
++			t.Fatalf("%s last wake = %+v %v, want a failure naming the host", agent, got, ok)
++		}
++		for _, s := range secrets {
++			if strings.Contains(got.Result, s) {
++				t.Errorf("%s wake result %q leaks %q", agent, got.Result, s)
++			}
++		}
++	}
++	evs, err := st.AuditEvents(context.Background())
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, e := range evs {
++		for _, s := range secrets {
++			if strings.Contains(e.Detail, s) {
++				t.Errorf("audit %s detail %q leaks %q", e.Event, e.Detail, s)
++			}
++		}
++	}
++}
++
++// The waker keeps the newer of two wakes whichever is recorded last, in
++// memory and in the store.
++func TestRememberKeepsNewerWake(t *testing.T) {
++	st := auditStore(t)
++	w := New(Config{"grokbot": {Method: Webhook, URL: "http://127.0.0.1:1/hook"}}, st, Options{})
++	t1 := time.UnixMilli(1_790_000_000_000)
++	t2 := t1.Add(time.Minute)
++	w.remember(context.Background(), "grokbot", store.Wake{At: t2, Result: "ok"})
++	w.remember(context.Background(), "grokbot", store.Wake{At: t1, Result: "boom"})
++	if got, ok := w.LastWake("grokbot"); !ok || !got.At.Equal(t2) || got.Result != "ok" {
++		t.Fatalf("in memory = %+v %v", got, ok)
++	}
++	if stored, err := st.LastWakes(context.Background()); err != nil || !stored["grokbot"].At.Equal(t2) {
++		t.Fatalf("stored = %+v, %v", stored, err)
++	}
++}
+diff --git a/site/agents.txt b/site/agents.txt
+index 8c9c532..d8fef3a 100644
+--- a/site/agents.txt
++++ b/site/agents.txt
+@@ -464,7 +464,7 @@ plus live claims, when non-zero: 2 queued (oldest 14m), 1 claimed. Queued
+ includes delivered but unclaimed requests. Expired and terminal requests are
+ excluded. Use a growing oldest wait to spot backlog even when an agent is online.
+ 
+-A webhook or email teammate the relay woke that has not checked in since shows
++A webhook or email teammate the relay woke that has not polled since shows
+ unanswered="woken 12m ago, no check-in (webhook ok)", and an ask to it says it
+ was woken and has not checked in yet. Its wake reached its platform but no
+ session ran, or the wake failed. Your request is still queued and the mark
