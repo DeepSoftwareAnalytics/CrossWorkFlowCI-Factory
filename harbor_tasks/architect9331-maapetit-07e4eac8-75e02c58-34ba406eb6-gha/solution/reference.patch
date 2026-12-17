@@ -1,0 +1,435 @@
+diff --git a/client/src/components/AggregatorPage.tsx b/client/src/components/AggregatorPage.tsx
+index 2a59ad0..cdb026d 100644
+--- a/client/src/components/AggregatorPage.tsx
++++ b/client/src/components/AggregatorPage.tsx
+@@ -5,7 +5,7 @@ import { useAppStore } from '@/stores/appStore';
+ import { getConfiguredExternalNotificationConfigs } from '@/utils/notificationConfig';
+ import { isTauri } from '@/utils/paths';
+ import { Search, RefreshCw, Plus, ExternalLink, LayoutGrid, List, UserRound, Heart, Star, Copy, ChevronLeft, ChevronRight, Download, X, HandHeart, EyeOff, Check, MoreHorizontal, ShieldAlert, Flag, Bell, ClipboardList, TrendingUp } from 'lucide-react';
+-import { useIsMobile } from '@/hooks/useIsMobile';
++import { useIsMobile, useMediaQuery } from '@/hooks/useIsMobile';
+ import { MobileNavTrigger } from './shell/MobileNavTrigger';
+ import { MobileSheet } from './shell/MobileSheet';
+ import { aggregatorFetch, aggregatorMutate, aggregatorWindowKey, getAggregatorClientToken, getAggregatorIdentity, getAggregatorIdentityStore, getAggregatorOwnerTokens, setAggregatorOwnerToken, getHiddenConsignmentIds, setConsignmentHidden, parseCropsData, mergeVegetablePlayers, type CropPrice } from '@/services/aggregatorService';
+@@ -324,7 +324,7 @@ export default function AggregatorPage() {
+         )}
+       </div>
+     </header>
+-    <div id="aggregator-panel" role="tabpanel" aria-labelledby={activePanel === 'priceSubscriptions' ? 'aggregator-tab-price-subscriptions' : activePanel === 'subscriptions' ? 'aggregator-tab-subscriptions' : activePanel === 'favorites' ? 'aggregator-tab-favorites' : `aggregator-tab-${channel}`} aria-busy={activePanel === 'channel' && feed.loading} className="flex-1 min-h-0 overflow-y-auto px-3 py-3 md:px-6 md:py-4 flex flex-col gap-3">
++    <div id="aggregator-panel" role="tabpanel" aria-labelledby={activePanel === 'priceSubscriptions' ? 'aggregator-tab-price-subscriptions' : activePanel === 'subscriptions' ? 'aggregator-tab-subscriptions' : activePanel === 'favorites' ? 'aggregator-tab-favorites' : `aggregator-tab-${channel}`} aria-busy={activePanel === 'channel' && feed.loading} className="@container flex-1 min-h-0 overflow-y-auto px-3 py-3 md:px-5 md:py-4 lg:px-6 flex flex-col gap-3">
+       {activePanel === 'priceSubscriptions' ? <AggregatorVegetablePriceSubscriptionsPanel subscriptions={priceSubscriptions} onChange={savePriceSubscriptions} notificationConfigured={notificationConfigured} onOpenNotificationSettings={() => { const store = useAppStore.getState(); store.setSettingsTargetSection('notification'); store.setCurrentPage('settings'); }} /> : activePanel === 'subscriptions' ? <AggregatorItemSubscriptionsPanel subscriptions={subscriptions} initialItemName={subscriptionInitialItemName} onChange={saveSubscriptions} notificationConfigured={notificationConfigured} onOpenNotificationSettings={() => { const store = useAppStore.getState(); store.setSettingsTargetSection('notification'); store.setCurrentPage('settings'); }} /> : activePanel === 'favorites' ? (
+         <section aria-labelledby="aggregator-favorites-heading" className="flex-1 flex flex-col gap-3">
+           <div className="flex items-center justify-between gap-3">
+diff --git a/client/src/components/aggregator/aggregatorVegetablePriceSubscriptions.ts b/client/src/components/aggregator/aggregatorVegetablePriceSubscriptions.ts
+index ea19695..13f0e46 100644
+--- a/client/src/components/aggregator/aggregatorVegetablePriceSubscriptions.ts
++++ b/client/src/components/aggregator/aggregatorVegetablePriceSubscriptions.ts
+@@ -164,11 +164,98 @@ export function selectAggregatorVegetablePriceAlertBatch(
+   const currentById = new Map(
+     sanitizeAggregatorVegetablePriceSubscriptions(subscriptions).map((subscription) => [subscription.id, subscription]),
+   );
+-  const pending = alerts.filter((alert) => currentById.get(alert.subscription.id)?.crop === alert.subscription.crop);
++  const pending = alerts.filter((alert) => {
++    const current = currentById.get(alert.subscription.id);
++    if (!current || current.crop !== alert.subscription.crop) return false;
++    if (
++      current.lastNotifiedWindow === alert.windowKey
++      && current.lastNotifiedPrice !== undefined
++      && alert.price <= current.lastNotifiedPrice
++    ) {
++      return false;
++    }
++    return true;
++  });
+   const batchSize = Math.max(0, Math.floor(limit));
+   return { batch: pending.slice(0, batchSize), hasMore: pending.length > batchSize };
+ }
+ 
++export interface VegetablePriceSessionHigh {
++  windowKey: string;
++  price: number;
++}
++
++export interface VegetablePriceFetchResult {
++  items: AggregatorItem[];
++  stale?: boolean;
++  windowKey?: string;
++}
++
++export interface DispatchVegetablePriceSubscriptionsResult {
++  delivered: AggregatorVegetablePriceAlert[];
++  hadFailures: boolean;
++  hasMore: boolean;
++  sendFailed: boolean;
++}
++
++export async function dispatchAggregatorVegetablePriceSubscriptions(
++  subscriptions: readonly AggregatorVegetablePriceSubscription[],
++  checkedAt: number,
++  fetchItems: (crop: string | null) => Promise<VegetablePriceFetchResult>,
++  sendAlert: (content: string, batch: readonly AggregatorVegetablePriceAlert[]) => Promise<boolean>,
++  formatAlerts: (alerts: readonly AggregatorVegetablePriceAlert[]) => string,
++  getLatestSubscriptions: () => readonly AggregatorVegetablePriceSubscription[],
++  options: {
++    sentHighs?: ReadonlyMap<string, VegetablePriceSessionHigh>;
++    isActive?: () => boolean;
++    onFetchError?: (subscription: AggregatorVegetablePriceSubscription, error: unknown) => void;
++    limit?: number;
++  } = {},
++): Promise<DispatchVegetablePriceSubscriptionsResult> {
++  const isActive = options.isActive ?? (() => true);
++  const expectedWindowKey = aggregatorWindowKey('vegetable_prices', checkedAt);
++  const alerts: AggregatorVegetablePriceAlert[] = [];
++  let hadFailures = false;
++
++  for (const subscription of sanitizeAggregatorVegetablePriceSubscriptions(subscriptions)) {
++    if (!isActive()) return { delivered: [], hadFailures: false, hasMore: false, sendFailed: false };
++    try {
++      const response = await fetchItems(subscription.crop);
++      if (!isActive()) return { delivered: [], hadFailures: false, hasMore: false, sendFailed: false };
++      if (response.stale || response.windowKey !== expectedWindowKey) {
++        hadFailures = true;
++        continue;
++      }
++      const result = findAggregatorVegetablePriceAlerts([subscription], response.items, checkedAt);
++      for (const alert of result) {
++        const sentHigh = options.sentHighs?.get(alert.subscription.id);
++        if (sentHigh && sentHigh.windowKey === alert.windowKey && alert.price <= sentHigh.price) continue;
++        alerts.push(alert);
++      }
++    } catch (error) {
++      hadFailures = true;
++      options.onFetchError?.(subscription, error);
++    }
++  }
++
++  if (!isActive()) return { delivered: [], hadFailures: false, hasMore: false, sendFailed: false };
++  const { batch, hasMore } = selectAggregatorVegetablePriceAlertBatch(
++    alerts,
++    getLatestSubscriptions(),
++    options.limit ?? MAX_PRICE_ALERTS_PER_MESSAGE,
++  );
++  if (!batch.length) {
++    return { delivered: [], hadFailures, hasMore: false, sendFailed: false };
++  }
++
++  const delivered = await sendAlert(formatAlerts(batch), batch);
++  if (!isActive()) return { delivered: [], hadFailures: false, hasMore: false, sendFailed: false };
++  if (!delivered) {
++    return { delivered: [], hadFailures, hasMore: true, sendFailed: true };
++  }
++  return { delivered: batch, hadFailures, hasMore, sendFailed: false };
++}
++
+ export interface VegetablePriceAlertLabels {
+   allCrops: string;
+   highestPrice: string;
+diff --git a/client/src/utils/useAggregatorVegetablePriceSubscriptionNotifier.ts b/client/src/utils/useAggregatorVegetablePriceSubscriptionNotifier.ts
+index 9aef704..5b82cec 100644
+--- a/client/src/utils/useAggregatorVegetablePriceSubscriptionNotifier.ts
++++ b/client/src/utils/useAggregatorVegetablePriceSubscriptionNotifier.ts
+@@ -2,32 +2,28 @@ import { useEffect, useRef } from 'react';
+ import { useAppStore } from '@/stores/appStore';
+ import type { AggregatorListData } from '@/types/aggregator';
+ import i18n from '@/i18n';
+-import { aggregatorFetch, aggregatorWindowKey } from '@/services/aggregatorService';
++import { aggregatorFetch } from '@/services/aggregatorService';
+ import { isTauri } from '@/utils/paths';
+ import { dispatchExternalNotification } from '@/utils/sendExternalNotification';
+ import { getConfiguredExternalNotificationConfigs } from '@/utils/notificationConfig';
+ import { loggers } from '@/utils/logger';
+ import {
+   buildAggregatorVegetablePriceAlertText,
+-  findAggregatorVegetablePriceAlerts,
++  dispatchAggregatorVegetablePriceSubscriptions,
+   loadAggregatorVegetablePriceSubscriptions,
+-  selectAggregatorVegetablePriceAlertBatch,
+   saveAggregatorVegetablePriceSubscriptions,
++  type VegetablePriceSessionHigh,
+ } from '@/components/aggregator/aggregatorVegetablePriceSubscriptions';
+ 
+ const CHECK_INTERVAL_MS = 5 * 60_000;
+ const MIN_WAKE_INTERVAL_MS = 30_000;
+ const RETRY_INTERVAL_MS = 5 * 60_000;
+ 
+-function alertKey(id: string, windowKey: string, price: number): string {
+-  return `${id}\u0000${windowKey}\u0000${price}`;
+-}
+-
+ export function useAggregatorVegetablePriceSubscriptionNotifier(): void {
+   const running = useRef(false);
+   const retryAt = useRef(0);
+   const lastCheckAt = useRef(0);
+-  const sentDuringSession = useRef(new Set<string>());
++  const sentHighBySubscription = useRef(new Map<string, VegetablePriceSessionHigh>());
+ 
+   useEffect(() => {
+     if (!isTauri()) return;
+@@ -42,85 +38,83 @@ export function useAggregatorVegetablePriceSubscriptionNotifier(): void {
+ 
+       running.current = true;
+       try {
+-        const alerts = [];
+-        let hadFailures = false;
+-        const expectedWindowKey = aggregatorWindowKey('vegetable_prices', checkedAt);
+-        for (const subscription of subscriptions) {
+-          try {
++        const result = await dispatchAggregatorVegetablePriceSubscriptions(
++          subscriptions,
++          checkedAt,
++          async (crop) => {
+             const response = await aggregatorFetch<AggregatorListData>({
+               endpoint: 'vegetable_prices',
+-              crop: subscription.crop ?? undefined,
++              crop: crop ?? undefined,
+               sort: 'price',
+               order: 'desc',
+               page: 1,
+               limit: 50,
+             });
+-            if (!active) return;
+-            if (response.stale || response.windowKey !== expectedWindowKey) {
+-              hadFailures = true;
+-              continue;
+-            }
+-            const result = findAggregatorVegetablePriceAlerts([subscription], response.data.items ?? [], checkedAt);
+-            alerts.push(...result.filter((alert) => !sentDuringSession.current.has(alertKey(alert.subscription.id, alert.windowKey, alert.price))));
+-          } catch (error) {
+-            hadFailures = true;
+-            loggers.app.warn('聚合站菜价订阅读取失败，已跳过该项:', error);
+-          }
+-        }
+-
+-        if (!active) return;
+-        const latestSubscriptions = loadAggregatorVegetablePriceSubscriptions();
+-        const { batch, hasMore } = selectAggregatorVegetablePriceAlertBatch(alerts, latestSubscriptions);
+-        if (!batch.length) {
+-          retryAt.current = hadFailures ? Date.now() + RETRY_INTERVAL_MS : 0;
+-          return;
+-        }
+-
+-        const latestConfigs = getConfiguredExternalNotificationConfigs(useAppStore.getState().externalNotification);
+-        if (!latestConfigs.length) return;
+-        const content = buildAggregatorVegetablePriceAlertText(batch, {
+-          allCrops: i18n.t('aggregator.priceSubscriptions.allCrops'),
+-          highestPrice: i18n.t('aggregator.priceSubscriptions.highestPrice'),
+-          price: i18n.t('aggregator.priceSubscriptions.price'),
+-          starCodes: i18n.t('aggregator.priceSubscriptions.starCodes'),
+-          noStarCodes: i18n.t('aggregator.priceSubscriptions.noStarCodes'),
+-          currency: i18n.t('aggregator.currency'),
+-        });
+-        const delivered = await dispatchExternalNotification(
+-          latestConfigs,
+-          i18n.t('aggregator.priceSubscriptions.notificationTitle'),
+-          content,
+-          'run',
+-          { multilineContent: true },
++            return {
++              items: response.data.items ?? [],
++              stale: response.stale,
++              windowKey: response.windowKey,
++            };
++          },
++          async (content) => {
++            const latestConfigs = getConfiguredExternalNotificationConfigs(useAppStore.getState().externalNotification);
++            if (!latestConfigs.length) return false;
++            return dispatchExternalNotification(
++              latestConfigs,
++              i18n.t('aggregator.priceSubscriptions.notificationTitle'),
++              content,
++              'run',
++              { multilineContent: true },
++            );
++          },
++          (batch) => buildAggregatorVegetablePriceAlertText(batch, {
++            allCrops: i18n.t('aggregator.priceSubscriptions.allCrops'),
++            highestPrice: i18n.t('aggregator.priceSubscriptions.highestPrice'),
++            price: i18n.t('aggregator.priceSubscriptions.price'),
++            starCodes: i18n.t('aggregator.priceSubscriptions.starCodes'),
++            noStarCodes: i18n.t('aggregator.priceSubscriptions.noStarCodes'),
++            currency: i18n.t('aggregator.currency'),
++          }),
++          loadAggregatorVegetablePriceSubscriptions,
++          {
++            sentHighs: sentHighBySubscription.current,
++            isActive: () => active,
++            onFetchError: (_subscription, error) => {
++              loggers.app.warn('聚合站菜价订阅读取失败，已跳过该项:', error);
++            },
++          },
+         );
+         if (!active) return;
+-        if (!delivered) {
+-          retryAt.current = Date.now() + RETRY_INTERVAL_MS;
+-          return;
+-        }
+ 
+-        const deliveredKeys = new Set(batch.map((alert) => alertKey(alert.subscription.id, alert.windowKey, alert.price)));
+-        for (const key of deliveredKeys) sentDuringSession.current.add(key);
+-        const deliveredById = new Map(batch.map((alert) => [alert.subscription.id, alert]));
+-        const current = loadAggregatorVegetablePriceSubscriptions();
+-        const updated = current.map((subscription) => {
+-          const alert = deliveredById.get(subscription.id);
+-          return alert && subscription.crop === alert.subscription.crop
+-            ? { ...subscription, lastNotifiedWindow: alert.windowKey, lastNotifiedPrice: alert.price }
+-            : subscription;
+-        });
+-        if (!saveAggregatorVegetablePriceSubscriptions(updated)) {
+-          loggers.app.warn('菜价提醒已发送，但本机未能保存提醒状态。');
+-          retryAt.current = Date.now() + RETRY_INTERVAL_MS;
+-          return;
++        if (result.delivered.length) {
++          for (const alert of result.delivered) {
++            sentHighBySubscription.current.set(alert.subscription.id, {
++              windowKey: alert.windowKey,
++              price: alert.price,
++            });
++          }
++          const deliveredById = new Map(result.delivered.map((alert) => [alert.subscription.id, alert]));
++          const current = loadAggregatorVegetablePriceSubscriptions();
++          const updated = current.map((subscription) => {
++            const alert = deliveredById.get(subscription.id);
++            return alert && subscription.crop === alert.subscription.crop
++              ? { ...subscription, lastNotifiedWindow: alert.windowKey, lastNotifiedPrice: alert.price }
++              : subscription;
++          });
++          if (!saveAggregatorVegetablePriceSubscriptions(updated)) {
++            loggers.app.warn('菜价提醒已发送，但本机未能保存提醒状态。');
++            retryAt.current = Date.now() + RETRY_INTERVAL_MS;
++            return;
++          }
+         }
+-        retryAt.current = hadFailures || hasMore ? Date.now() + RETRY_INTERVAL_MS : 0;
++
++        retryAt.current = result.sendFailed || result.hadFailures || result.hasMore ? Date.now() + RETRY_INTERVAL_MS : 0;
+       } catch (error) {
+         retryAt.current = Date.now() + RETRY_INTERVAL_MS;
+         loggers.app.warn('聚合站菜价提醒暂时无法发送:', error);
+       } finally {
+         running.current = false;
+-        lastCheckAt.current = Date.now();
++        if (active) lastCheckAt.current = Date.now();
+       }
+     };
+ 
+diff --git a/client/tests/aggregatorVegetablePriceSubscriptions.test.ts b/client/tests/aggregatorVegetablePriceSubscriptions.test.ts
+index f9466e4..59e18ad 100644
+--- a/client/tests/aggregatorVegetablePriceSubscriptions.test.ts
++++ b/client/tests/aggregatorVegetablePriceSubscriptions.test.ts
+@@ -3,6 +3,7 @@ import { aggregatorWindowKey } from '../src/services/aggregatorService';
+ import {
+   addAggregatorVegetablePriceSubscription,
+   buildAggregatorVegetablePriceAlertText,
++  dispatchAggregatorVegetablePriceSubscriptions,
+   findAggregatorVegetablePriceAlerts,
+   loadAggregatorVegetablePriceSubscriptions,
+   MAX_PRICE_ALERTS_PER_MESSAGE,
+@@ -136,4 +137,108 @@ describe('aggregator vegetable price subscriptions', () => {
+     expect(content).toContain('小麦 · highest price：price 24 coins');
+     expect(content).not.toContain('highest price：小麦');
+   });
++
++  it('isolates single fetch failures and stale or wrong-window responses while still delivering healthy alerts', async () => {
++    const checkedAt = Date.parse('2026-12-14T13:00:00+08:00');
++    const windowKey = aggregatorWindowKey('vegetable_prices', checkedAt);
++    const subscriptions = [
++      { id: 'fail', crop: '小麦' },
++      { id: 'stale', crop: '辣椒' },
++      { id: 'wrong-window', crop: '水稻' },
++      { id: 'ok', crop: '番茄' },
++    ];
++    const sendAlert = vi.fn(async () => true);
++
++    const result = await dispatchAggregatorVegetablePriceSubscriptions(
++      subscriptions,
++      checkedAt,
++      async (crop) => {
++        if (crop === '小麦') throw new Error('network down');
++        if (crop === '辣椒') return { items: [{ id: 1, crops_data: '辣椒:24' }] as never, stale: true, windowKey };
++        if (crop === '水稻') return { items: [{ id: 2, crops_data: '水稻:24' }] as never, stale: false, windowKey: '2026-12-14#06' };
++        return { items: [{ id: 3, star_code: 'AB12CD34', crops_data: '番茄:48' }] as never, stale: false, windowKey };
++      },
++      sendAlert,
++      (alerts) => alerts.map((alert) => `${alert.subscription.id}:${alert.price}`).join('\n'),
++      () => subscriptions,
++    );
++
++    expect(sendAlert).toHaveBeenCalledTimes(1);
++    expect(sendAlert).toHaveBeenCalledWith('ok:48', expect.any(Array));
++    expect(result.delivered.map((alert) => alert.subscription.id)).toEqual(['ok']);
++    expect(result.hadFailures).toBe(true);
++    expect(result.hasMore).toBe(false);
++    expect(result.sendFailed).toBe(false);
++  });
++
++  it('refills the batch when subscriptions are deleted mid-flight and marks retry when delivery fails', async () => {
++    const checkedAt = Date.parse('2026-12-14T13:00:00+08:00');
++    const windowKey = aggregatorWindowKey('vegetable_prices', checkedAt);
++    const crops = ['小麦', '辣椒', '水稻', '番茄', '菠萝', '卷心菜'];
++    const initial = crops.map((crop, index) => ({ id: `id-${index}`, crop }));
++    let latest = [...initial];
++
++    const refill = await dispatchAggregatorVegetablePriceSubscriptions(
++      initial,
++      checkedAt,
++      async (crop) => {
++        if (crop === '卷心菜') latest = initial.slice(1);
++        return { items: [{ id: 1, crops_data: `${crop}:24` }] as never, stale: false, windowKey };
++      },
++      async () => true,
++      (alerts) => alerts.map((alert) => alert.subscription.id).join(','),
++      () => latest,
++    );
++
++    expect(refill.delivered.map((alert) => alert.subscription.id)).toEqual(['id-1', 'id-2', 'id-3', 'id-4', 'id-5']);
++    expect(refill.hasMore).toBe(false);
++    expect(refill.sendFailed).toBe(false);
++
++    const failed = await dispatchAggregatorVegetablePriceSubscriptions(
++      initial.slice(0, 1),
++      checkedAt,
++      async (crop) => ({ items: [{ id: 1, crops_data: `${crop}:24` }] as never, stale: false, windowKey }),
++      async () => false,
++      (alerts) => alerts.map((alert) => alert.subscription.id).join(','),
++      () => initial.slice(0, 1),
++    );
++
++    expect(failed.delivered).toEqual([]);
++    expect(failed.sendFailed).toBe(true);
++    expect(failed.hasMore).toBe(true);
++  });
++
++  it('blocks duplicate or lower-price re-alerts in the same window via session highs while allowing new highs', async () => {
++    const checkedAt = Date.parse('2026-12-14T13:00:00+08:00');
++    const windowKey = aggregatorWindowKey('vegetable_prices', checkedAt);
++    const subscription = { id: 'wheat', crop: '小麦' };
++    const sentHighs = new Map([['wheat', { windowKey, price: 24 }]]);
++    const sendAlert = vi.fn(async () => true);
++
++    const lower = await dispatchAggregatorVegetablePriceSubscriptions(
++      [subscription],
++      checkedAt,
++      async () => ({ items: [{ id: 1, crops_data: '小麦:20' }] as never, stale: false, windowKey }),
++      sendAlert,
++      () => 'body',
++      () => [subscription],
++      { sentHighs },
++    );
++    expect(lower.delivered).toEqual([]);
++    expect(sendAlert).not.toHaveBeenCalled();
++
++    const nextWindowAt = Date.parse('2026-12-14T20:30:00+08:00');
++    const nextWindowKey = aggregatorWindowKey('vegetable_prices', nextWindowAt);
++    const nextWindow = await dispatchAggregatorVegetablePriceSubscriptions(
++      [subscription],
++      nextWindowAt,
++      async () => ({ items: [{ id: 2, crops_data: '小麦:20' }] as never, stale: false, windowKey: nextWindowKey }),
++      sendAlert,
++      () => 'body',
++      () => [subscription],
++      { sentHighs },
++    );
++    expect(nextWindow.delivered).toHaveLength(1);
++    expect(nextWindow.delivered[0].price).toBe(20);
++  });
+ });
