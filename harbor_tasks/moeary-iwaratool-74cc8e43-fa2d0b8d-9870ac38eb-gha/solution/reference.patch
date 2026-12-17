@@ -1,0 +1,734 @@
+diff --git a/AGENTS.md b/AGENTS.md
+index bc53495..52bca09 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -36,7 +36,7 @@
+ | 主题样张 | `pixi run -e flet theme-gallery` |
+ | Flet 打包（本机桌面平台，含审计与冒烟） | `pixi run -e flet build-flet`；macOS 加 `--install` 替换**唯一**的测试副本 `/Applications/IwaraTool Flet.app`（不要再把测试版复制到 `tmp/` 等别处，正式版 `/Applications/IwaraTool.app` 不动） |
+ | 尺寸验收截图（9.2 清单，临时数据目录） | `pixi run -e flet python scripts/tools/flet_viewports.py --out tmp/flet_viewports/x [--route /search] [--theme dark] [--lang en] [--account] [--only 360x800]` |
+-| 离线虚构数据运行（首页、搜索、详情、下载可用） | `pixi run -e flet start-flet --demo [--route /search]`（`flet_viewports.py` 也接受 `--demo --wait 4`）；`IWARATOOL_DEMO_PLAY=<mp4>` 在详情页播放本地片段，`IWARATOOL_DEMO_MENU=1` 在搜索页打开首个结果的动作面板；修复路由用 `IWARATOOL_DEMO_STEP=options|preview|done` 推进步骤；工具路由用 `IWARATOOL_DEMO_VIDEO=<视频>`（`IWARATOOL_DEMO_TOOL=covers` 封面预览，`IWARATOOL_DEMO_STEP=run` 开始压缩）；资料库路由用 `IWARATOOL_DEMO_STEP=viewer|tags|filters|play`（`play` 需配 `IWARATOOL_DEMO_PLAY`）；`--drawer` 打开手机导航抽屉 |
++| 离线虚构数据运行（首页、搜索、详情、下载可用） | `pixi run -e flet start-flet --demo [--route /search]`（`flet_viewports.py` 也接受 `--demo --wait 4`）；`IWARATOOL_DEMO_PLAY=<mp4>` 在详情页播放本地片段，`IWARATOOL_DEMO_MENU=1` 在搜索页打开首个结果的动作面板；修复路由用 `IWARATOOL_DEMO_STEP=options|preview|done` 推进步骤；工具路由用 `IWARATOOL_DEMO_VIDEO=<视频>`（`IWARATOOL_DEMO_TOOL=covers` 封面预览，`IWARATOOL_DEMO_STEP=run` 开始压缩）；资料库路由用 `IWARATOOL_DEMO_STEP=viewer|tags|filters|play`（`play` 需配 `IWARATOOL_DEMO_PLAY`）；`--drawer` 打开手机导航抽屉；`IWARATOOL_DEMO_LOGIN=1` 以虚构账号（含头像）登录 |
+ | 单次指定尺寸启动 / 截图 | `pixi run -e flet start-flet --viewport 360x800 [--route ...] [--shot 绝对路径.png]` |
+ | 按手机能力运行（隐藏修复 / 工具 / 文件夹等） | `start-flet --platform android`；`flet_viewports.py --platform android` |
+ | 新旧界面性能对比（P9；需桌面会话，两边各开窗口 3 次） | `pixi run -e flet python scripts/tools/compare_frontends.py --out tmp/compare [--runs 3] [--records 10000]` |
+diff --git a/app/config.py b/app/config.py
+index a960682..90d16cb 100644
+--- a/app/config.py
++++ b/app/config.py
+@@ -130,6 +130,9 @@ class AppConfig:
+         "subscription_auto_enqueue_confirm": False,  # automation also waits for confirmation
+         "global_speed_limit_enabled": False,
+         "global_speed_limit_kib": 0,
++        # Built-in downloader connections per file (core/download/segmented.py); 1 keeps a single stream.
++        # Classic keeps 1; the Flet interface raises the default (AppConfig.use_defaults).
++        "native_download_connections": 1,
+         "download_schedule_enabled": False,
+         "download_schedule_start": "00:00",
+         "download_schedule_end": "00:00",
+@@ -600,6 +603,22 @@ class AppConfig:
+     def global_speed_limit_kib(self, v: int):
+         self._set("global_speed_limit_kib", max(0, min(10 * 1024 * 1024, int(v))))
+ 
++    @property
++    def native_download_connections(self) -> int:
++        return max(1, min(16, int(self._get("native_download_connections") or 1)))
++
++    @native_download_connections.setter
++    def native_download_connections(self, v: int):
++        self._set("native_download_connections", max(1, min(16, int(v))))
++
++    @classmethod
++    def use_defaults(cls, **values) -> None:
++        """An interface's own defaults for settings never saved (the Flet app's data folder is its own)."""
++        unknown = set(values) - set(cls._DEFAULTS)
++        if unknown:
++            raise KeyError(f"unknown settings: {sorted(unknown)}")
++        cls._DEFAULTS.update(values)
++
+     download_schedule_enabled = _Setting()
+ 
+     @property
+diff --git a/app/core/download/integrity.py b/app/core/download/integrity.py
+index d009c11..0e4b7af 100644
+--- a/app/core/download/integrity.py
++++ b/app/core/download/integrity.py
+@@ -79,6 +79,7 @@ def incomplete_reason(
+ RESUME_META_SUFFIX = ".resume.json"
+ BACKEND_NATIVE = "native"
+ BACKEND_ARIA2 = "aria2"
++BACKEND_SEGMENTED = "native-segmented"  # several connections; the record holds each segment's progress
+ 
+ 
+ def resume_meta_path(temp_path: str) -> str:
+@@ -98,15 +99,19 @@ def read_resume_meta(temp_path: str) -> dict[str, Any]:
+         total = int(data.get("total", 0) or 0)
+     except (TypeError, ValueError, OverflowError):
+         return {}
+-    return {
++    meta = {
+         "source": str(data.get("source", "") or ""),
+         "total": max(0, total),
+         "backend": str(data.get("backend", "") or ""),
+     }
++    if isinstance(data.get("segments"), list):
++        meta["segments"] = data["segments"]  # checked by segmented.segments_from_meta
++    return meta
+ 
+ 
+-def write_resume_meta(temp_path: str, source: str, total: int, backend: str = BACKEND_NATIVE) -> None:
+-    """Atomically record what the partial file holds."""
++def write_resume_meta(temp_path: str, source: str, total: int, backend: str = BACKEND_NATIVE,
++                      segments: list[list[int]] | None = None) -> None:
++    """Atomically record what the partial file holds (and, segmented, how far each segment got)."""
+     target = resume_meta_path(temp_path)
+     tmp = ""
+     try:
+@@ -114,7 +119,10 @@ def write_resume_meta(temp_path: str, source: str, total: int, backend: str = BA
+         # already be close to the file-name length limit.
+         fd, tmp = tempfile.mkstemp(prefix=".resume-", suffix=".tmp", dir=os.path.dirname(target) or None)
+         with os.fdopen(fd, "w", encoding="utf-8") as stream:
+-            json.dump({"source": source, "total": int(total), "backend": backend}, stream)
++            record: dict[str, Any] = {"source": source, "total": int(total), "backend": backend}
++            if segments is not None:
++                record["segments"] = segments
++            json.dump(record, stream)
+         os.replace(tmp, target)
+     except OSError:
+         if tmp:
+@@ -147,7 +155,7 @@ def partial_file_reusable(temp_path: str, source: str, backend: str) -> bool:
+     if not meta or not source or meta.get("backend") != backend or meta.get("source") != source:
+         return False
+     has_control_file = os.path.exists(f"{temp_path}.aria2")
+-    if backend == BACKEND_NATIVE:
++    if backend in (BACKEND_NATIVE, BACKEND_SEGMENTED):
+         return not has_control_file  # aria2 writes segments with holes; only aria2 can continue it
+     return has_control_file  # without aria2's control file the segment map is lost
+ 
+diff --git a/app/core/download/segmented.py b/app/core/download/segmented.py
+new file mode 100644
+index 0000000..c501c6a
+--- /dev/null
++++ b/app/core/download/segmented.py
+@@ -0,0 +1,247 @@
++"""The built-in downloader over several connections, each fetching its own byte range.
++
++A video of ``MULTI_MIN_BYTES`` or more from a server that accepts ranges is
++split into up to ``native_download_connections`` segments.  The partial file
++is created at full size and each worker writes its segment in place, so a
++paused or failed download keeps every byte received: the segment map (where
++each segment has got to) is saved beside it in the resume record (backend
++``native-segmented``) and the next attempt continues each segment from there.
++A partial file written by the single-connection downloader, aria2 or another
++file / quality is never continued this way (``partial_file_reusable``).
++
++The connections share the global speed limit and the stall watchdog sees
++every chunk.  A segment that drops is retried a few times before the task
++fails; whatever it had written stays for the retry.
++"""
++from __future__ import annotations
++
++import os
++import threading
++import time
++from collections.abc import Callable
++from concurrent.futures import ThreadPoolExecutor, wait
++from dataclasses import dataclass
++
++from ...i18n import tr
++from ...logging_setup import get_logger
++from ...signal_bus import signal_bus
++from .integrity import BACKEND_SEGMENTED, parse_content_range, read_resume_meta, write_resume_meta
++from .speed_format import _fmt_bytes, _fmt_speed
++
++logger = get_logger(__name__)
++
++MULTI_MIN_BYTES = 8 * 1024 * 1024  # smaller files are not worth the extra connections
++SEGMENT_MIN_BYTES = 2 * 1024 * 1024
++MAX_CONNECTIONS = 16
++CHUNK_BYTES = 256 * 1024
++SEGMENT_RETRIES = 3
++REPORT_SECONDS = 0.5
++SAVE_SECONDS = 2.0
++
++
++class SegmentError(Exception):
++    """A segment could not be fetched (after its retries)."""
++
++
++@dataclass
++class Segment:
++    start: int
++    end: int  # inclusive
++    done: int = 0
++
++    @property
++    def size(self) -> int:
++        return self.end - self.start + 1
++
++    @property
++    def finished(self) -> bool:
++        return self.done >= self.size
++
++
++def plan_segments(total: int, connections: int) -> list[Segment]:
++    """Even segments of at least ``SEGMENT_MIN_BYTES``; one when the file is small."""
++    count = max(1, min(int(connections), MAX_CONNECTIONS, total // SEGMENT_MIN_BYTES or 1))
++    size = total // count
++    segments = []
++    for index in range(count):
++        start = index * size
++        end = total - 1 if index == count - 1 else start + size - 1
++        segments.append(Segment(start, end))
++    return segments
++
++
++def segments_from_meta(meta: dict, total: int) -> list[Segment] | None:
++    """The saved segment map when it covers ``total`` bytes exactly; else ``None``."""
++    raw = meta.get("segments")
++    if not isinstance(raw, list) or not raw or int(meta.get("total", 0) or 0) != total:
++        return None
++    segments: list[Segment] = []
++    expected = 0
++    for item in raw:
++        try:
++            start, end, done = (int(v) for v in item)
++        except (TypeError, ValueError):
++            return None
++        if start != expected or end < start or not 0 <= done <= end - start + 1:
++            return None
++        segments.append(Segment(start, end, done))
++        expected = end + 1
++    return segments if expected == total else None
++
++
++def save_segments(temp_path: str, source: str, total: int, segments: list[Segment]) -> None:
++    write_resume_meta(temp_path, source, total, BACKEND_SEGMENTED,
++                      segments=[[s.start, s.end, s.done] for s in segments])
++
++
++def accepts_ranges(headers) -> bool:
++    return "bytes" in str(headers.get("Accept-Ranges", "") or "").lower()
++
++
++def use_segments(total: int, headers, connections: int) -> bool:
++    return connections > 1 and total >= MULTI_MIN_BYTES and accepts_ranges(headers)
++
++
++class SegmentedTransferMixin:
++    """``_download_segmented``: the multi-connection transfer for ``TransferMixin``."""
++
++    def _saved_segments(self, task, temp_path: str) -> tuple[int, list[Segment]] | None:
++        """``(total, segments)`` of a segmented partial file this task may continue."""
++        from .integrity import partial_file_reusable
++
++        source = self._resume_source(task)
++        if not os.path.exists(temp_path) or not partial_file_reusable(temp_path, source, BACKEND_SEGMENTED):
++            return None
++        meta = read_resume_meta(temp_path)
++        total = int(meta.get("total", 0) or 0)
++        segments = segments_from_meta(meta, total)
++        if not segments or os.path.getsize(temp_path) != total:
++            return None
++        return total, segments
++
++    def _download_segmented(self, task, task_id: str, temp_path: str, final_path: str, total: int,
++                            segments: list[Segment] | None = None, connections: int = 4) -> None:
++        source = self._resume_source(task)
++        resumed = segments is not None
++        segments = segments or plan_segments(total, connections)
++        if not resumed:
++            with open(temp_path, "wb") as handle:
++                handle.truncate(total)  # full size up front: every worker writes in place
++        save_segments(temp_path, source, total, segments)
++        done_before = sum(s.done for s in segments)
++        signal_bus.log_message.emit(tr(
++            f"  {len(segments)} connections; " + (f"resuming at {_fmt_bytes(done_before)}" if resumed else "new download"),
++            f"  {len(segments)} 路连接；" + (f"断点续传，已有 {_fmt_bytes(done_before)}" if resumed else "全新下载"),
++            f"  {len(segments)} 本の接続；" + (f"レジューム（既存 {_fmt_bytes(done_before)}）" if resumed else "新規"),
++        ))
++        with self._lock:
++            task.total_bytes = total
++            task.downloaded_bytes = done_before
++            self._touch_task_activity_locked(task_id)
++
++        lock = threading.Lock()
++        stop = threading.Event()
++        errors: list[str] = []
++
++        def cancelled() -> bool:
++            return stop.is_set() or self._is_cancel_requested(task_id)
++
++        def run(segment: Segment) -> None:
++            try:
++                self._fetch_segment(task, task_id, temp_path, segment, lock, cancelled)
++            except Exception as exc:  # the first error stops the others; their bytes stay for the retry
++                with lock:
++                    errors.append(str(exc))
++                stop.set()
++
++        pending = [s for s in segments if not s.finished]
++        last_report = last_save = time.monotonic()
++        last_bytes = done_before
++        with ThreadPoolExecutor(max_workers=max(1, len(pending)), thread_name_prefix=f"segment-{task_id[:8]}") as pool:
++            futures = {pool.submit(run, s) for s in pending}
++            while futures:
++                _finished, futures = wait(futures, timeout=REPORT_SECONDS)
++                now = time.monotonic()
++                with lock:
++                    downloaded = sum(s.done for s in segments)
++                if self._is_cancel_requested(task_id):
++                    stop.set()
++                speed = (downloaded - last_bytes) / max(now - last_report, 1e-3)
++                last_report, last_bytes = now, downloaded
++                speed_str = _fmt_speed(speed)
++                with self._lock:
++                    task.downloaded_bytes = downloaded
++                    task.speed_str = speed_str
++                signal_bus.task_progress_updated.emit(task_id, downloaded, total, speed_str)
++                if now - last_save >= SAVE_SECONDS:
++                    with lock:
++                        save_segments(temp_path, source, total, segments)
++                    last_save = now
++        with lock:
++            save_segments(temp_path, source, total, segments)
++            downloaded = sum(s.done for s in segments)
++        signal_bus.task_progress_updated.emit(task_id, downloaded, total, "")
++
++        if self._cancel_if_requested(task_id):
++            return  # the partial file and its map stay for a resume
++        if errors or not all(s.finished for s in segments):
++            self._fail_task(task_id, tr(
++                f"Incomplete download ({errors[0] if errors else 'a connection stopped'}). Retry to resume.",
++                f"下载不完整（{errors[0] if errors else '有连接中断'}），重试可继续。",
++                f"ダウンロードが不完全です（{errors[0] if errors else '接続が途切れました'}）。再試行で再開できます。",
++            ))
++            return
++        if not self._finalize_temp_file(task_id, temp_path=temp_path, final_path=final_path):
++            return
++        signal_bus.log_message.emit(tr(
++            f"[Done] \"{task.title}\" total size {_fmt_bytes(total)}",
++            f"[完成] 《{task.title}》 总大小 {_fmt_bytes(total)}",
++            f"[完了] 「{task.title}」 合計サイズ {_fmt_bytes(total)}",
++        ))
++        self._complete_task(task_id)
++
++    def _fetch_segment(self, task, task_id: str, temp_path: str, segment: Segment, lock: threading.Lock,
++                       cancelled: Callable[[], bool]) -> None:
++        attempt = 0
++        with open(temp_path, "r+b") as handle:
++            while not segment.finished and not cancelled():
++                start = segment.start + segment.done
++                headers = {"Range": f"bytes={start}-{segment.end}"}
++                token = self._current_token()
++                if token:
++                    headers["Authorization"] = f"Bearer {token}"
++                try:
++                    with self.api.scraper.get(task.download_url, headers=headers, stream=True, timeout=60,
++                                              proxies=self._download_request_proxies()) as resp:
++                        if resp.status_code != 206:
++                            raise SegmentError(f"HTTP {resp.status_code} for a range request")
++                        got_start, _end, _total = parse_content_range(resp.headers.get("Content-Range"))
++                        if got_start is not None and got_start != start:
++                            raise SegmentError(f"range starts at {got_start}, asked for {start}")
++                        handle.seek(start)
++                        for chunk in resp.iter_content(chunk_size=CHUNK_BYTES):
++                            if cancelled():
++                                return
++                            if not chunk:
++                                continue
++                            room = segment.size - segment.done
++                            chunk = chunk[:room]  # never past the segment, whatever the server sends
++                            if not self._rate_limiter.throttle(len(chunk), cancelled=cancelled,
++                                                               on_wait=lambda: self._touch_task_activity(task_id)):
++                                return
++                            handle.write(chunk)
++                            with lock:
++                                segment.done += len(chunk)
++                            self._touch_task_activity(task_id)
++                            if segment.finished:
++                                break
++                    attempt = 0  # progress made: a later drop gets its full retries again
++                except SegmentError:
++                    raise
++                except Exception as exc:
++                    attempt += 1
++                    if attempt > SEGMENT_RETRIES:
++                        raise SegmentError(str(exc)) from exc
++                    logger.info("Segment %s-%s of %s dropped (%s); retrying", segment.start, segment.end, task_id, exc)
++                    time.sleep(min(2 ** attempt, 8))
++            handle.flush()
+diff --git a/app/core/download/transfer.py b/app/core/download/transfer.py
+index 06532a9..11b53a5 100644
+--- a/app/core/download/transfer.py
++++ b/app/core/download/transfer.py
+@@ -22,13 +22,14 @@ from .integrity import (
+     write_resume_meta,
+ )
+ from .locations import STORAGE_REMOTE
++from .segmented import SegmentedTransferMixin, use_segments
+ from .speed_format import _fmt_bytes, _fmt_speed
+ 
+ 
+ logger = get_logger(__name__)
+ 
+ 
+-class TransferMixin:
++class TransferMixin(SegmentedTransferMixin):
+     """Transfer a resolved task's file with the built-in downloader (or hand it to aria2)."""
+ 
+     def _download_task(self, task_id: str):
+@@ -119,8 +120,14 @@ class TransferMixin:
+             return
+ 
+         resp = None
++        connections = app_config.native_download_connections
+         try:
+             self._touch_task_activity(task_id)
++            saved = self._saved_segments(task, temp_path) if connections > 1 else None
++            if saved:
++                total, segments = saved
++                self._download_segmented(task, task_id, temp_path, final_path, total, segments)
++                return
+             resp, existing_size = self._open_download_response(task, task_id, temp_path)
+             self._touch_task_activity(task_id)
+             if self._cancel_if_requested(task_id):
+@@ -130,6 +137,13 @@ class TransferMixin:
+             )
+             if not self._accept_download_response(task_id, resp, existing_size, temp_path, final_path):
+                 return
++            total = int(resp.headers.get("Content-Length", 0) or 0)
++            if resp.status_code == 200 and use_segments(total, resp.headers, connections):
++                resp.close()  # this stream only told us the size; each segment opens its own
++                resp = None
++                self._discard_temp_file(temp_path)
++                self._download_segmented(task, task_id, temp_path, final_path, total, connections=connections)
++                return
+             total, existing_size = self._start_progress(task, task_id, resp, existing_size)
+             downloaded = self._stream_to_temp(task, task_id, resp, temp_path, existing_size, total)
+             if downloaded is None:
+diff --git a/app/ui_flet/components/account_panel.py b/app/ui_flet/components/account_panel.py
+index 2af20ca..d680e69 100644
+--- a/app/ui_flet/components/account_panel.py
++++ b/app/ui_flet/components/account_panel.py
+@@ -46,7 +46,8 @@ def _segments(selected: str, options: list[tuple[str, str, ft.IconData | None]],
+     )])
+ 
+ 
+-def panel_content(shell) -> ft.Control:
++def panel_content(shell, *, closable: bool = False) -> ft.Control:
++    """``closable``: a close button in the header (the phone sheet, which otherwise only closes by a swipe)."""
+     state = shell.state
+     logged_in = state.logged_in
+     narrow = state.layout.width_class == layout.WIDTH_COMPACT  # icons would wrap the theme labels
+@@ -81,8 +82,11 @@ def panel_content(shell) -> ft.Control:
+                 icon=AppIcon.LOGIN if not logged_in else None,
+                 on_click=lambda _e: shell.open(routes.route(routes.SETTINGS, "account")),
+             ),
++            ft.IconButton(icon=AppIcon.CLOSE, tooltip=tr("Close", "关闭", "閉じる"),
++                          on_click=lambda _e: shell.close_account()) if closable else None,
+         ],
+     )
++    account.controls = [c for c in account.controls if c is not None]
+     controls: list[ft.Control] = [
+         account,
+         ft.Divider(height=1),
+@@ -144,9 +148,10 @@ def AccountPanelHost():
+     state = shell.state
+     dialog = None
+     if state.account_open:
+-        content = panel_content(shell)
++        sheet = state.layout.nav_mode == layout.NAV_BAR
++        content = panel_content(shell, closable=sheet)
+         dismiss = lambda _e: shell.close_account()  # noqa: E731
+-        if state.layout.nav_mode == layout.NAV_BAR:
++        if sheet:
+             dialog = ft.BottomSheet(
+                 show_drag_handle=True,
+                 scrollable=True,
+diff --git a/app/ui_flet/components/navigation.py b/app/ui_flet/components/navigation.py
+index 1eeef27..021f35f 100644
+--- a/app/ui_flet/components/navigation.py
++++ b/app/ui_flet/components/navigation.py
+@@ -118,7 +118,8 @@ def build_bar(shell) -> ft.NavigationBar:
+     )
+ 
+ 
+-ACCOUNT_HINT = ("Account and preferences", "账号与偏好", "アカウントと設定")
++def account_hint() -> str:
++    return tr("Account and preferences", "账号与偏好", "アカウントと設定")
+ 
+ 
+ def account_avatar(shell, size: float) -> ft.Control:
+@@ -147,7 +148,7 @@ def account_button(shell, *, size: float = Size.AVATAR) -> ft.Control:
+         icon=account_avatar(shell, Size.ICON_LG * 1.4),
+         width=size,
+         height=size,
+-        tooltip=tr(*ACCOUNT_HINT),
++        tooltip=account_hint(),
+         on_click=lambda _e: shell.open_account(),
+     )
+ 
+@@ -163,7 +164,7 @@ def account_entry(shell, width: float | None = None, height: float | None = None
+         height=height,
+         padding=None if height else ft.Padding.symmetric(vertical=Space.SM),
+         border_radius=Radius.FULL,
+-        tooltip=tr(*ACCOUNT_HINT),
++        tooltip=account_hint(),
+         on_click=lambda _e: shell.open_account(),
+         content=ft.Row(spacing=Space.XS, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[
+             ft.Container(width=Size.NAV_INDICATOR_WIDTH, height=Size.NAV_INDICATOR_HEIGHT, alignment=ft.Alignment.CENTER,
+diff --git a/app/ui_flet/pages/settings/cards.py b/app/ui_flet/pages/settings/cards.py
+index 0fe43ad..368b8ea 100644
+--- a/app/ui_flet/pages/settings/cards.py
++++ b/app/ui_flet/pages/settings/cards.py
+@@ -514,6 +514,15 @@ def ConcurrencyCard():
+         row(page, stext("max_tasks_in_resolving_queued_downloading"), ft.Slider(
+             min=low, max=high, divisions=high - low, value=app_config.max_concurrent, label="{value}", width=260,
+             on_change_end=lambda e: (sv.set_max_concurrent(int(e.control.value)), refresh())), compact=_compact(shell)),
++        row(page, tr("Connections per file (built-in downloader)", "每个文件的连接数（内置下载器）",
++                     "ファイルごとの接続数（内蔵ダウンローダー）"),
++            dropdown(str(app_config.native_download_connections), [(str(n), str(n)) for n in (1, 2, 4, 8, 16)],
++                     lambda v: put("native_download_connections", int(v or 1)), width=120),
++            help=tr("Large files are fetched in that many parts at once and resume part by part. "
++                    "Not used while aria2 downloads.",
++                    "大文件分成这么多段同时下载，中断后按段续传。启用 aria2 时不使用。",
++                    "大きなファイルをこの数に分けて同時に取得し、中断後は部分ごとに再開します。aria2 使用中は無効です。"),
++            compact=_compact(shell)),
+         row(page, stext("auto_cancel_idle_task_after_seconds"),
+             number_field(app_config.task_stall_timeout_seconds, lambda t: (sv.set_stall_timeout(t), refresh()), key=f"stall:{tick}"),
+             compact=_compact(shell)),
+diff --git a/docs/flet_ui_plan.md b/docs/flet_ui_plan.md
+index a82ac26..67febc8 100644
+--- a/docs/flet_ui_plan.md
++++ b/docs/flet_ui_plan.md
+@@ -891,6 +891,9 @@ child_aspect_ratio = tile_w / (tile_w × 9 / 16 + text_h)
+ | 资料库：标签与 NFO | 新增标签筛选：读取每个视频旁的 NFO（`<stem>.nfo`，否则同目录 `movie.nfo`）的 genre / tag，没有 NFO 时用下载时保存的 Iwara 标签；可多选（须全部匹配），“全部字段”搜索也匹配标签。记录里显示 NFO 的标签（点一下即按它筛选）、简介和人物。NFO 按修改时间缓存，读取在后台线程 |
+ | 资料库：记录管理 | 记录的“管理”菜单：标记已看 / 未看、编辑信息（标题、作者、画质、发布时间）、重命名文件、重新定位文件（桌面，文件被手动移动后指回新位置并找回同名缩略图）、删除记录；多选时可批量标记已看 / 未看。手机的工具栏收成一行（搜索 + 筛选面板 + 视图切换），字段、状态、排序与标签都在筛选面板里 |
+ | 按钮行与账号入口 | 维护者反馈（2026-11-26）：设置卡片里的按钮按自然宽度挤在左侧、右边留空；改为等宽铺满一行，按卡片自身宽度（`on_size_change` 测量）决定每行几个并均衡分行，行内统一用描边按钮（主操作仍为实心）。账号面板的分段按钮铺满面板宽度；手机上叠放的下拉框与输入框占满卡片宽度。侧栏与抽屉底部的账号项在指示条位置显示头像，与上方“设置”的图标对齐；桌面侧栏此前只显示图标，现与抽屉一样加载并显示账号头像 |
++| 手机账号面板的关闭按钮 | 维护者反馈（2026-11-26）：底部弹出的账号面板此前只能下滑关闭；标题行右侧加关闭按钮（桌面对话框本就有“关闭”） |
++| 内置下载器多连接与分段续传 | 维护者反馈（2026-11-26）：内置下载器原为单连接（已支持断点续传）。新增 `core/download/segmented.py`：8 MiB 以上且服务器支持 Range 的文件按“每个文件的连接数”分段并发下载，临时文件预分配全长、各段原位写入，段进度记入 `*.resume.json`（后端 `native-segmented`），中断或失败后按段续传；单连接、aria2 或其他来源的临时文件不会被分段续传。连接共享全局限速与无响应检测。设置项 `native_download_connections`：Flet 默认 4（`AppConfig.use_defaults`），旧界面默认 1、行为不变 |
++| 旧版数据兼容（核实） | 2026-11-26 用本机旧版 1.2.x 数据（65 个订阅源、26 条更新、规则与设置）及按 v0.1 最早表结构构造的 history.db 走“从经典版导入”→重启应用恢复→Flet 核心读取，均完整读出，缺失列自动补齐 |
+ | 订阅页右栏的按钮 | 维护者实测后（2026-11-26）：右栏收成一行页头（头像、名称、统计、“下载当前 / 下载选中”、一个“更多”菜单）和一行筛选（标题搜索、状态、排序、封面大小）。原先的刷新按钮、第二个“更多”、作者订阅 / 关注状态行并入“更多”菜单或作者主页（“取消程序内订阅”即“删除订阅”，“在 Iwara 关注”在作者主页）；左右两栏之间的分隔线可拖动，宽度会记住 |
+ | 封面大小滑块 | 与经典版共用同一设置（`presentation/media/card_size.py`）：首页、搜索、订阅页有滑块，`Ctrl+=` / `Ctrl+-` / `Ctrl+0` 调整；订阅右栏按 80% 显示（同经典版）。只在桌面生效，手机仍按宽度自适应列数 |
+ | 与旧版共用数据（同一 data 目录） | 两版数据目录分开（避免争用 INI / SQLite / 队列）；改为“从经典版导入…”与首次启动提示，复用备份的暂存恢复，不复制凭据 |
+diff --git a/main_flet.py b/main_flet.py
+index e2d3566..237b98e 100644
+--- a/main_flet.py
++++ b/main_flet.py
+@@ -40,6 +40,10 @@ if "--demo" in sys.argv:
+     demo_fixture.install(language={"zh": "zh_CN", "ja": "ja_JP"}.get(_lang, "en_US"))
+ 
+ from app import bootstrap  # noqa: E402
++from app.config import AppConfig  # noqa: E402
++
++# Defaults of this interface for settings never saved (Classic keeps its own; the data folders differ).
++AppConfig.use_defaults(native_download_connections=4)
+ 
+ # A restore staged in Settings must land before app.config opens any file.
+ bootstrap.restore_pending_backup()
+diff --git a/scripts/tests/core/test_segmented_download.py b/scripts/tests/core/test_segmented_download.py
+new file mode 100644
+index 0000000..7f60831
+--- /dev/null
++++ b/scripts/tests/core/test_segmented_download.py
+@@ -0,0 +1,200 @@
++"""The built-in downloader over several connections, with resumable segments."""
++
++import os
++import random
++import shutil
++import tempfile
++import threading
++import unittest
++from types import SimpleNamespace
++from unittest import mock
++
++os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
++
++from app.core.download import segmented, transfer
++from app.core.download.integrity import BACKEND_NATIVE, BACKEND_SEGMENTED, read_resume_meta, write_resume_meta
++from app.core.download.manager import DownloadManager
++from app.core.download.segmented import Segment, plan_segments, segments_from_meta, use_segments
++from app.core.models import DownloadTask, TaskStatus
++
++SIZE = 9 * 1024 * 1024 + 123  # above MULTI_MIN_BYTES, not a multiple of anything
++
++
++class _Resp:
++    def __init__(self, status, headers, body=b"", fail_after=None):
++        self.status_code = status
++        self.headers = headers
++        self.text = ""
++        self._body = body
++        self._fail_after = fail_after
++
++    def iter_content(self, chunk_size=65536):
++        sent = 0
++        for start in range(0, len(self._body), chunk_size):
++            if self._fail_after is not None and sent >= self._fail_after:
++                raise ConnectionError("connection reset")
++            chunk = self._body[start:start + chunk_size]
++            sent += len(chunk)
++            yield chunk
++
++    def close(self):
++        pass
++
++    def __enter__(self):
++        return self
++
++    def __exit__(self, *exc):
++        return False
++
++
++class _Server:
++    """Serves ``data`` with Range support; ``broken_start`` makes the range starting there drop."""
++
++    def __init__(self, data, ranges=True, broken_start=None, fail_after=0):
++        self.data, self.ranges, self.broken_start, self.fail_after = data, ranges, broken_start, fail_after
++        self.requests = []
++        self._lock = threading.Lock()
++
++    def get(self, url, headers=None, **_kwargs):
++        headers = headers or {}
++        with self._lock:
++            self.requests.append(headers.get("Range", ""))
++        common = {"Accept-Ranges": "bytes"} if self.ranges else {}
++        spec = headers.get("Range")
++        if not spec or not self.ranges:
++            return _Resp(200, {**common, "Content-Length": str(len(self.data))}, self.data)
++        start, _, end = spec.removeprefix("bytes=").partition("-")
++        start, end = int(start), int(end) if end else len(self.data) - 1
++        body = self.data[start:end + 1]
++        fail = self.fail_after if self.broken_start is not None and start == self.broken_start else None
++        return _Resp(206, {**common, "Content-Length": str(len(body)),
++                           "Content-Range": f"bytes {start}-{end}/{len(self.data)}"}, body, fail)
++
++
++class PlanTests(unittest.TestCase):
++    def test_plan_covers_the_file_once(self):
++        for total, connections in ((SIZE, 4), (SIZE, 16), (3 * 1024 * 1024, 8), (100, 4)):
++            segments = plan_segments(total, connections)
++            self.assertEqual(segments[0].start, 0)
++            self.assertEqual(segments[-1].end, total - 1)
++            for left, right in zip(segments, segments[1:]):
++                self.assertEqual(left.end + 1, right.start)
++        self.assertEqual(len(plan_segments(100, 4)), 1)  # too small to split
++        self.assertEqual(len(plan_segments(3 * 1024 * 1024, 8)), 1)
++
++    def test_saved_map_must_cover_the_file(self):
++        meta = {"total": 10, "segments": [[0, 4, 5], [5, 9, 2]]}
++        self.assertEqual(segments_from_meta(meta, 10), [Segment(0, 4, 5), Segment(5, 9, 2)])
++        self.assertIsNone(segments_from_meta(meta, 11))
++        self.assertIsNone(segments_from_meta({"total": 10, "segments": [[0, 4, 5], [6, 9, 0]]}, 10))  # gap
++        self.assertIsNone(segments_from_meta({"total": 10, "segments": [[0, 9, 11]]}, 10))  # past the end
++        self.assertIsNone(segments_from_meta({"total": 10, "segments": [["x", 9, 0]]}, 10))
++
++    def test_only_large_files_from_range_servers_are_split(self):
++        self.assertTrue(use_segments(SIZE, {"Accept-Ranges": "bytes"}, 4))
++        self.assertFalse(use_segments(SIZE, {"Accept-Ranges": "bytes"}, 1))
++        self.assertFalse(use_segments(SIZE, {}, 4))
++        self.assertFalse(use_segments(1024, {"Accept-Ranges": "bytes"}, 4))
++
++
++class SegmentedDownloadTests(unittest.TestCase):
++    def setUp(self):
++        self._tmp = tempfile.mkdtemp(prefix="iwaratool-segmented-")
++        self.data = random.Random(7).randbytes(SIZE)
++        self.mgr = DownloadManager()
++        self.mgr._watchdog_stop.set()
++        self.final = os.path.join(self._tmp, "video.mp4")
++        self.temp = f"{self.final}_temp"
++        self.task = DownloadTask("t", "", "t", status=TaskStatus.DOWNLOADING, file_id="file-a", quality="Source")
++        self.task.file_path = self.final
++        self.task.download_url = "https://example.invalid/file"
++        self.mgr._tasks["t"] = self.task
++        self.failures, self.completed = [], []
++        self.mgr._fail_task = lambda task_id, reason: self.failures.append(reason)
++        self.mgr._complete_task = lambda task_id: self.completed.append(task_id)
++        patches = [
++            mock.patch.object(transfer, "app_config", SimpleNamespace(native_download_connections=4)),
++            mock.patch.object(segmented, "SEGMENT_RETRIES", 0),
++        ]
++        for patch in patches:
++            patch.start()
++            self.addCleanup(patch.stop)
++
++    def tearDown(self):
++        shutil.rmtree(self._tmp, ignore_errors=True)
++
++    def run_download(self, server):
++        self.mgr.api.scraper.get = server.get
++        self.mgr._download_task_native("t", final_path=self.final, temp_path=self.temp)
++
++    def test_downloads_in_four_ranges(self):
++        server = _Server(self.data)
++        self.run_download(server)
++        self.assertEqual(self.failures, [])
++        self.assertEqual(self.completed, ["t"])
++        with open(self.final, "rb") as handle:
++            self.assertEqual(handle.read(), self.data)
++        self.assertEqual(len([r for r in server.requests if r]), 4)
++        self.assertFalse(os.path.exists(self.temp))
++        self.assertEqual(read_resume_meta(self.temp), {})
++
++    def test_server_without_ranges_uses_one_stream(self):
++        server = _Server(self.data, ranges=False)
++        self.run_download(server)
++        self.assertEqual(self.completed, ["t"])
++        self.assertEqual(server.requests, [""])
++        with open(self.final, "rb") as handle:
++            self.assertEqual(handle.read(), self.data)
++
++    def test_a_dropped_segment_resumes_where_it_stopped(self):
++        second = plan_segments(SIZE, 4)[1]
++        self.run_download(_Server(self.data, broken_start=second.start, fail_after=512 * 1024))
++        self.assertEqual(self.completed, [])
++        self.assertEqual(len(self.failures), 1)
++        meta = read_resume_meta(self.temp)
++        self.assertEqual(meta["backend"], BACKEND_SEGMENTED)
++        saved = segments_from_meta(meta, SIZE)
++        self.assertGreater(saved[1].done, 0)
++        self.assertLess(saved[1].done, saved[1].size)
++
++        retry = _Server(self.data)
++        self.run_download(retry)
++        self.assertEqual(self.completed, ["t"])
++        with open(self.final, "rb") as handle:
++            self.assertEqual(handle.read(), self.data)
++        # Only what was missing was asked for again, starting where each segment stopped.
++        for spec in retry.requests:
++            start = int(spec.removeprefix("bytes=").partition("-")[0])
++            self.assertTrue(any(s.start + s.done == start and not s.finished for s in saved), spec)
++
++    def test_single_stream_partial_files_stay_single_stream(self):
++        with open(self.temp, "wb") as handle:
++            handle.write(self.data[:1000])
++        write_resume_meta(self.temp, "file-a:Source", SIZE, BACKEND_NATIVE)
++        server = _Server(self.data)
++        self.run_download(server)
++        self.assertEqual(server.requests, ["bytes=1000-"])
++        with open(self.final, "rb") as handle:
++            self.assertEqual(handle.read(), self.data)
++
++    def test_cancel_keeps_the_partial_file(self):
++        cancelled = []
++        self.mgr._cancel_task_terminal = lambda task_id, reason: cancelled.append(task_id)
++        server = _Server(self.data)
++        real_get = server.get
++
++        def get(url, headers=None, **kwargs):
++            if headers and headers.get("Range"):
++                self.task.cancel_requested = True
++            return real_get(url, headers=headers, **kwargs)
++
++        self.mgr.api.scraper.get = get
++        self.mgr._download_task_native("t", final_path=self.final, temp_path=self.temp)
++        self.assertEqual(self.completed, [])
++        self.assertEqual(cancelled, ["t"])
++        self.assertTrue(os.path.exists(self.temp))
++        self.assertEqual(read_resume_meta(self.temp)["backend"], BACKEND_SEGMENTED)
++
++
++if __name__ == "__main__":
++    unittest.main()
