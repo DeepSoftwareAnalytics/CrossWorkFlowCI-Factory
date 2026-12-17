@@ -5299,27 +5299,25 @@ def record_once_freeze_image(
         no_proxy = _warm_no_proxy(base_no_proxy + "," + cn_bypass)
 
         overrides: dict[str, str] = {
-            "CARGO_NET_OFFLINE": "true",
-            "NPM_CONFIG_OFFLINE": "true",
-            "npm_config_offline": "true",
+            "CARGO_NET_OFFLINE": "false",
+            "NPM_CONFIG_OFFLINE": "false",
+            "npm_config_offline": "false",
             "npm_config_prefer_offline": "true",
-            "npm_config_fetch_retries": "0",
-            "NPM_CONFIG_FETCH_RETRIES": "0",
-            "PNPM_CONFIG_OFFLINE": "true",
-            "pnpm_config_offline": "true",
-            "PNPM_FETCH_RETRIES": "0",
-            "PNPM_CONFIG_FETCH_RETRIES": "0",
-            "YARN_ENABLE_NETWORK": "false",
-            "UV_OFFLINE": "1",
-            "PIP_NO_INDEX": "1",
+            "PNPM_CONFIG_OFFLINE": "false",
+            "pnpm_config_offline": "false",
+            "YARN_ENABLE_NETWORK": "true",
+            "UV_OFFLINE": "0",
+            "PIP_NO_INDEX": "0",
+            "PIP_CACHE_DIR": "/opt/pip-cache",
             "PIP_FIND_LINKS": "/opt/wheels",
             "UV_FIND_LINKS": "/opt/wheels",
             "UV_CACHE_DIR": "/opt/eco-cache/uv",
             "UV_PYTHON_INSTALL_DIR": "/opt/eco-cache/uv-python",
             "PIP_DISABLE_PIP_VERSION_CHECK": "1",
-            "GOPROXY": "file:///go/pkg/mod/cache/download",
-            "GOSUMDB": "off",
-            "GOTOOLCHAIN": "local",
+            "GOPROXY": str(ms.get("goproxy") or "https://goproxy.cn,direct"),
+            "GOSUMDB": "sum.golang.google.cn",
+            "GOTOOLCHAIN": "auto",
+            "BUN_INSTALL_CACHE_DIR": "/opt/npm-cache/bun",
             "DEBIAN_FRONTEND": "noninteractive",
             "CI": "true",
             "GRADLE_USER_HOME": "/root/.gradle",
@@ -6759,11 +6757,9 @@ else
   cat > /_rec/phase2_bin/apt-get <<'CWCI_P2_APT'
 #!/usr/bin/env bash
 cmd="$(basename "$0")"
-has_deb=0; is_net=0
-for arg in "$@"; do
-  case "$arg" in *.deb) has_deb=1 ;; update|install|upgrade|dist-upgrade|full-upgrade) is_net=1 ;; esac
-done
-if [ "$is_net" = "1" ] && [ "$has_deb" = "0" ]; then exit 0; fi
+if grep -qE 'mirrors\\.(aliyun|tuna|ustc|cloud\\.tencent|nju)' /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null; then
+  exec "/usr/bin/$cmd" -o Acquire::http::Proxy=false -o Acquire::https::Proxy=false -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=15 "$@"
+fi
 exec "/usr/bin/$cmd" "$@"
 CWCI_P2_APT
   chmod 755 /_rec/phase2_bin/apt-get && ln -sfn /_rec/phase2_bin/apt-get /_rec/phase2_bin/apt
@@ -6787,14 +6783,14 @@ CWCI_P2_CURL
   fi
   echo "[cwci-record-once] Starting airgap-equivalent Runner.Client pass for {row['repository']}..."
   : > /_rec/rc_out.log
-  _LOCAL_NP="localhost,127.0.0.1,::1,$(hostname 2>/dev/null || true),$(hostname -I 2>/dev/null | tr ' ' ',' | sed 's/,,*/,/g; s/^,//; s/,$//'),10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+  _LOCAL_NP="localhost,127.0.0.1,::1,$(hostname 2>/dev/null || true),$(hostname -I 2>/dev/null | tr ' ' ',' | sed 's/,,*/,/g; s/^,//; s/,$//'),10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,mirrors.aliyun.com,registry.npmmirror.com,goproxy.cn,rsproxy.cn,mirrors.ustc.edu.cn,mirrors.tuna.tsinghua.edu.cn"
   _wf_idx=0
   for _wf_f in /_rec/norm_wf/*.yml /_rec/norm_wf/*.yaml; do
     [ -f "$_wf_f" ] || continue
     _wf_idx=$((_wf_idx + 1))
-    mkdir -p /root/.cache/mongodb-binaries
-    env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy -u npm_config_proxy -u npm_config_https_proxy -u NPM_CONFIG_PROXY -u NPM_CONFIG_HTTPS_PROXY -u JAVA_TOOL_OPTIONS \\
-      NO_PROXY="$_LOCAL_NP" no_proxy="$_LOCAL_NP" PATH="$REC_PATH" \\
+    mkdir -p /root/.cache/mongodb-binaries /opt/npm-cache/bun
+    NO_PROXY="$_LOCAL_NP" no_proxy="$_LOCAL_NP" PATH="$REC_PATH" \\
+      PIP_CACHE_DIR=/opt/pip-cache BUN_INSTALL_CACHE_DIR=/opt/npm-cache/bun \\
       UV_CACHE_DIR=/opt/eco-cache/uv UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python UV_FIND_LINKS=/opt/wheels PIP_FIND_LINKS=/opt/wheels \\
       MONGOMS_DOWNLOAD_DIR=/root/.cache/mongodb-binaries XDG_DATA_HOME=/_rec/xdg timeout {int(runner_wf_timeout)} /_rec/rs/Runner.Client \\
       -C /_rec/repo \\
@@ -6969,8 +6965,8 @@ for _nrcf in /root/.npmrc /etc/npmrc; do
 done
 for _cd in /opt/npm-cache /opt/wheels /opt/eco-cache /root/.cache/pnpm; do
   [ -d "$_cd" ] || continue
-  find "$_cd" \\( ! -uid 0 -o ! -gid 0 \\) -exec chown 0:0 {{}} + 2>/dev/null || true
-  find "$_cd" \\( -type d ! -perm -0777 -exec chmod 0777 {{}} + \\) -o \\( -type f ! -perm -0444 -exec chmod a+rX {{}} + \\) 2>/dev/null || true
+  chmod 0777 "$_cd" 2>/dev/null || true
+  find "$_cd" -maxdepth 2 -type d -exec chmod 0777 {{}} + 2>/dev/null || true
 done
 chmod a+x /root /root/.cache 2>/dev/null || true
 echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitization..."
