@@ -1,0 +1,1790 @@
+diff --git a/packages/typegpu-prune/README.md b/packages/typegpu-prune/README.md
+index 0be2db7..5fb55d4 100644
+--- a/packages/typegpu-prune/README.md
++++ b/packages/typegpu-prune/README.md
+@@ -9,15 +9,18 @@ WGSL, layouts and generated buffer codecs instead of TypeGPU.
+ import { tgpu, d } from 'typegpu';
+ import { init, precompile } from '@typegpu/prune';
+ 
+-const sim = precompile((root, rt: { format: GPUTextureFormat }) => {
++const sim = precompile((root) => {
+   const Params = d.struct({ speed: d.f32 });
+   const params = root.createUniform(Params, { speed: 1 });
+-  // ... shaders, layouts, pipelines
+-  return { Params, params, render: root.createRenderPipeline({ /* ... */ targets: { format: rt.format } }) };
++  // ... shaders, layouts
++  const render = (format: GPUTextureFormat) =>
++    root.createRenderPipeline({ /* ... */ targets: { format } });
++  return { Params, params, bgra: render('bgra8unorm'), rgba: render('rgba8unorm') };
+ });
+ 
+ const root = await init();
+-const gpu = sim(root, { format: navigator.gpu.getPreferredCanvasFormat() });
++const gpu = sim(root);
++const render = navigator.gpu.getPreferredCanvasFormat() === 'bgra8unorm' ? gpu.bgra : gpu.rgba;
+ gpu.params.write({ speed: 2 });
+ ```
+ 
+@@ -29,8 +32,8 @@ gpu.params.write({ speed: 2 });
+ 
+ - It may use imports, and module-level constants with literal values.
+ - Schemas, layouts and shader functions are defined inside of it, or imported.
+-- Its second parameter holds values only known at runtime. They can only be used in settings that
+-  don't change the WGSL (e.g. target formats); anything else is a build error.
++- It receives only the root. Settings known only at runtime (e.g. the canvas format) are
++  precompiled as variants and picked from at runtime. Variants share their WGSL.
+ - It may return plain data, schemas, buffers, samplers, bind group layouts, bind groups, vertex
+   layouts and compute, guarded compute, and render pipelines.
+ - `console.log` in shaders is compiled out.
+@@ -40,10 +43,12 @@ gpu.params.write({ speed: 2 });
+ ```ts
+ // vite.config.ts
+ import prune from '@typegpu/prune/vite';
+-import typegpu from 'unplugin-typegpu/vite';
+ 
+-export default { plugins: [prune(), typegpu()] };
++export default { plugins: [prune()] };
+ ```
+ 
++The prune plugin runs unplugin-typegpu itself, so it replaces it in the config (pass its options
++through `prune({ typegpu: { ... } })`).
++
+ Also available for Rollup, Rolldown, esbuild and webpack. Precompiling is on for `vite build`, and
+ otherwise when `NODE_ENV` is `production`; pass `{ precompile: true | false }` to override.
+diff --git a/packages/typegpu-prune/package.json b/packages/typegpu-prune/package.json
+index 7389ece..73a18db 100644
+--- a/packages/typegpu-prune/package.json
++++ b/packages/typegpu-prune/package.json
+@@ -34,6 +34,7 @@
+     "@babel/parser": "^7.29.0",
+     "@babel/traverse": "^7.29.0",
+     "@babel/types": "catalog:",
++    "@jridgewell/remapping": "^2.3.5",
+     "esbuild": "^0.25.11",
+     "magic-string": "^0.30.21",
+     "unplugin": "^3.0.0",
+diff --git a/packages/typegpu-prune/src/artifact.ts b/packages/typegpu-prune/src/artifact.ts
+index a5703bb..a8e6192 100644
+--- a/packages/typegpu-prune/src/artifact.ts
++++ b/packages/typegpu-prune/src/artifact.ts
+@@ -21,11 +21,6 @@ export interface Codec {
+   readonly read?: Reader | undefined;
+ }
+ 
+-/** A value only known at runtime, standing in a pipeline descriptor until the factory is called */
+-export interface HoleRef {
+-  readonly $hole: string;
+-}
+-
+ export type ResourceRef =
+   | { readonly buffer: number; readonly offset?: number; readonly size?: number }
+   | { readonly sampler: number };
+@@ -81,7 +76,7 @@ export interface RenderPipelineArtifact {
+   readonly vertexSlots: number[];
+   /** Vertex buffers bound at build time, as [vertex layout, buffer] */
+   readonly vertexBuffers: [number, number][];
+-  /** The pipeline descriptor without `layout` and shader modules, possibly containing holes */
++  /** The pipeline descriptor without `layout` and shader modules */
+   readonly descriptor: {
+     readonly vertex: Omit<GPUVertexState, 'module'>;
+     readonly fragment?: Omit<GPUFragmentState, 'module'>;
+@@ -116,6 +111,3 @@ export interface AttachContext {
+   guarded(id: number): unknown;
+   render(id: number): unknown;
+ }
+-
+-export const HOLE_PREFIX = '__tgpu_prune_hole__';
+-export const HOLE_SUFFIX = '__';
+diff --git a/packages/typegpu-prune/src/compiler/evaluate.ts b/packages/typegpu-prune/src/compiler/evaluate.ts
+new file mode 100644
+index 0000000..b02bc8f
+--- /dev/null
++++ b/packages/typegpu-prune/src/compiler/evaluate.ts
+@@ -0,0 +1,122 @@
++/**
++ * The build-time evaluator: bundles a `precompile()` arrow together with the serializer
++ * for Node (applying unplugin-typegpu), runs it, and returns the generated code.
++ */
++
++import { build, type Plugin } from 'esbuild';
++import { createHash } from 'node:crypto';
++import { existsSync } from 'node:fs';
++import { mkdir, realpath, rm, writeFile } from 'node:fs/promises';
++import { tmpdir } from 'node:os';
++import { dirname, join } from 'node:path';
++import { fileURLToPath, pathToFileURL } from 'node:url';
++import typegpuPlugin from 'unplugin-typegpu/esbuild';
++import type { SerializeResult } from './serialize.ts';
++import type { Options as TypegpuOptions } from 'unplugin-typegpu';
++
++function serializerPath(): string {
++  // Source in the monorepo, compiled output once published
++  const candidates = ['./serialize.ts', './serialize.js', './serialize.mjs'].map((file) =>
++    fileURLToPath(new URL(file, import.meta.url)),
++  );
++  const found = candidates.find((file) => existsSync(file));
++  if (!found) {
++    throw new Error('[@typegpu/prune] Could not find the build-time serializer.');
++  }
++  return found;
++}
++
++/** Resolves imports of the virtual arrow module, and every `typegpu` import, as if they came from the user's file */
++function resolveFromUserFile(arrowFile: string, userDir: string): Plugin {
++  return {
++    name: 'typegpu-prune:resolve',
++    setup(ctx) {
++      ctx.onResolve({ filter: /.*/ }, async (args) => {
++        const fromArrow = args.importer === arrowFile;
++        const isTypegpu = /^typegpu(\/.*)?$/.test(args.path);
++        if ((!fromArrow && !isTypegpu) || args.pluginData?.prune) {
++          return undefined;
++        }
++        const result = await ctx.resolve(args.path, {
++          kind: args.kind,
++          resolveDir: userDir,
++          pluginData: { prune: true },
++        });
++        if (result.errors.length > 0) {
++          return { errors: result.errors };
++        }
++        return { path: result.path, external: result.external, namespace: result.namespace };
++      });
++    },
++  };
++}
++
++export interface EvaluateOptions {
++  /** Absolute path of the file the call is in */
++  filename: string;
++  /** Source of the virtual module: imports, copied constants, `export default <arrow>` and `export const options` */
++  moduleSource: string;
++  /** Options for unplugin-typegpu, applied to everything the arrow imports */
++  typegpuOptions?: TypegpuOptions | undefined;
++}
++
++export async function evaluatePrecompile(options: EvaluateOptions): Promise<SerializeResult> {
++  const hash = createHash('sha256')
++    .update(options.filename)
++    .update(options.moduleSource)
++    .digest('hex')
++    .slice(0, 16);
++  const requestedDir = join(tmpdir(), 'typegpu-prune', `${hash}-${process.pid}-${Date.now()}`);
++  await mkdir(requestedDir, { recursive: true });
++  // esbuild reports importers by their real path (the temp dir is a symlink on macOS)
++  const workDir = await realpath(requestedDir);
++
++  const ext = /\.[cm]?tsx$|\.jsx$/.test(options.filename) ? 'tsx' : 'ts';
++  const arrowFile = join(workDir, `arrow.${ext}`);
++  const entryFile = join(workDir, 'entry.ts');
++  const outFile = join(workDir, 'out.mjs');
++
++  try {
++    await writeFile(arrowFile, options.moduleSource);
++    await writeFile(
++      entryFile,
++      `import { serializePrecompiled } from ${JSON.stringify(serializerPath())};
++import fn, { options } from ${JSON.stringify(arrowFile)};
++export default () => serializePrecompiled(fn, options);
++`,
++    );
++
++    await build({
++      entryPoints: [entryFile],
++      outfile: outFile,
++      bundle: true,
++      format: 'esm',
++      platform: 'node',
++      target: 'node20',
++      sourcemap: 'inline',
++      logLevel: 'silent',
++      plugins: [
++        resolveFromUserFile(arrowFile, dirname(options.filename)),
++        typegpuPlugin(options.typegpuOptions ?? {}),
++      ],
++    });
++
++    // Every evaluation brings its own copy of TypeGPU, which would otherwise warn about duplicates
++    const globals = globalThis as { __TYPEGPU_VERSION__?: unknown };
++    const hostVersion = globals.__TYPEGPU_VERSION__;
++    delete globals.__TYPEGPU_VERSION__;
++    let mod: { default: () => Promise<SerializeResult> };
++    try {
++      mod = await import(`${pathToFileURL(outFile).href}?t=${Date.now()}`);
++    } finally {
++      if (hostVersion === undefined) {
++        delete globals.__TYPEGPU_VERSION__;
++      } else {
++        globals.__TYPEGPU_VERSION__ = hostVersion;
++      }
++    }
++    return await mod.default();
++  } finally {
++    await rm(workDir, { recursive: true, force: true });
++  }
++}
+diff --git a/packages/typegpu-prune/src/compiler/recordingDevice.ts b/packages/typegpu-prune/src/compiler/recordingDevice.ts
+new file mode 100644
+index 0000000..1dcf95a
+--- /dev/null
++++ b/packages/typegpu-prune/src/compiler/recordingDevice.ts
+@@ -0,0 +1,211 @@
++/**
++ * A `GPUDevice` stand-in that records what TypeGPU creates on it, without a GPU.
++ * Lets `precompile()` arrows run at build time, in Node.
++ */
++
++export const $record = Symbol('typegpu-prune:record');
++
++export interface Recorded<TDesc = unknown> {
++  readonly [$record]: { readonly kind: string; readonly desc: TDesc };
++}
++
++export interface RecordedBuffer extends Recorded<GPUBufferDescriptor> {
++  readonly size: number;
++  readonly usage: number;
++  /** Contents as written during the build: initial data and `queue.writeBuffer` calls */
++  readonly shadow: Uint8Array;
++}
++
++export function recordOf<TDesc = Record<string, unknown>>(
++  value: unknown,
++): { kind: string; desc: TDesc } | undefined {
++  return (value as Partial<Recorded<TDesc>> | undefined)?.[$record];
++}
++
++// Defaults from the WebGPU spec, so that TypeGPU validates against the limits every device has
++const defaultLimits = {
++  maxTextureDimension1D: 8192,
++  maxTextureDimension2D: 8192,
++  maxTextureDimension3D: 2048,
++  maxTextureArrayLayers: 256,
++  maxBindGroups: 4,
++  maxBindGroupsPlusVertexBuffers: 24,
++  maxBindingsPerBindGroup: 1000,
++  maxDynamicUniformBuffersPerPipelineLayout: 8,
++  maxDynamicStorageBuffersPerPipelineLayout: 4,
++  maxSampledTexturesPerShaderStage: 16,
++  maxSamplersPerShaderStage: 16,
++  maxStorageBuffersPerShaderStage: 8,
++  maxStorageTexturesPerShaderStage: 4,
++  maxUniformBuffersPerShaderStage: 12,
++  maxUniformBufferBindingSize: 65536,
++  maxStorageBufferBindingSize: 134217728,
++  minUniformBufferOffsetAlignment: 256,
++  minStorageBufferOffsetAlignment: 256,
++  maxVertexBuffers: 8,
++  maxBufferSize: 268435456,
++  maxVertexAttributes: 16,
++  maxVertexBufferArrayStride: 2048,
++  maxInterStageShaderVariables: 16,
++  maxColorAttachments: 8,
++  maxColorAttachmentBytesPerSample: 32,
++  maxComputeWorkgroupStorageSize: 16384,
++  maxComputeInvocationsPerWorkgroup: 256,
++  maxComputeWorkgroupSizeX: 256,
++  maxComputeWorkgroupSizeY: 256,
++  maxComputeWorkgroupSizeZ: 64,
++  maxComputeWorkgroupsPerDimension: 65535,
++};
++
++function record<T extends object>(kind: string, desc: unknown, extra: T): T & Recorded {
++  return Object.assign(extra, { [$record]: { kind, desc } });
++}
++
++function notAtBuildTime(what: string): never {
++  throw new Error(
++    `[@typegpu/prune] ${what} can't run at build time. Precompiled arrows can only define resources and pipelines; ` +
++      'run GPU work from the code that uses the result.',
++  );
++}
++
++function toBytes(data: BufferSource | SharedArrayBuffer): Uint8Array {
++  return ArrayBuffer.isView(data)
++    ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
++    : new Uint8Array(data);
++}
++
++/** Sets the WebGPU constants TypeGPU reads, if the environment doesn't provide them */
++export function installWebGPUGlobals(): void {
++  const globals: Record<string, unknown> = {
++    GPUBufferUsage: {
++      MAP_READ: 0x1,
++      MAP_WRITE: 0x2,
++      COPY_SRC: 0x4,
++      COPY_DST: 0x8,
++      INDEX: 0x10,
++      VERTEX: 0x20,
++      UNIFORM: 0x40,
++      STORAGE: 0x80,
++      INDIRECT: 0x100,
++      QUERY_RESOLVE: 0x200,
++    },
++    GPUTextureUsage: {
++      COPY_SRC: 0x1,
++      COPY_DST: 0x2,
++      TEXTURE_BINDING: 0x4,
++      STORAGE_BINDING: 0x8,
++      RENDER_ATTACHMENT: 0x10,
++    },
++    GPUShaderStage: { VERTEX: 0x1, FRAGMENT: 0x2, COMPUTE: 0x4 },
++    GPUMapMode: { READ: 0x1, WRITE: 0x2 },
++    GPUColorWrite: { RED: 0x1, GREEN: 0x2, BLUE: 0x4, ALPHA: 0x8, ALL: 0xf },
++  };
++  for (const [name, value] of Object.entries(globals)) {
++    if (!(name in globalThis)) {
++      Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
++    }
++  }
++}
++
++export function createRecordingDevice(features: Iterable<string> = []): GPUDevice {
++  const device = {
++    label: 'typegpu-prune recording device',
++    features: new Set(features),
++    limits: { ...defaultLimits },
++    adapterInfo: { vendor: '', architecture: '', device: '', description: 'typegpu-prune' },
++    lost: new Promise(() => {}),
++    queue: {
++      label: '',
++      writeBuffer(
++        buffer: RecordedBuffer,
++        offset: number,
++        data: BufferSource | SharedArrayBuffer,
++        dataOffset = 0,
++        size?: number,
++      ) {
++        // For typed arrays, dataOffset and size are in elements
++        const elementSize = ArrayBuffer.isView(data)
++          ? ((data as unknown as { BYTES_PER_ELEMENT?: number }).BYTES_PER_ELEMENT ?? 1)
++          : 1;
++        const bytes = toBytes(data);
++        const start = dataOffset * elementSize;
++        const end = size !== undefined ? start + size * elementSize : bytes.byteLength;
++        buffer.shadow.set(bytes.subarray(start, end), offset);
++      },
++      submit: () => notAtBuildTime('Submitting GPU commands'),
++      onSubmittedWorkDone: async () => {},
++      writeTexture: () => notAtBuildTime('Writing textures'),
++      copyExternalImageToTexture: () => notAtBuildTime('Copying images to textures'),
++    },
++    addEventListener() {},
++    removeEventListener() {},
++    pushErrorScope() {},
++    popErrorScope: async () => null,
++    destroy() {},
++
++    createBuffer(desc: GPUBufferDescriptor) {
++      const shadow = new Uint8Array(desc.size);
++      let mapState: GPUBufferMapState = desc.mappedAtCreation ? 'mapped' : 'unmapped';
++      const mappedRanges: [offset: number, range: ArrayBuffer][] = [];
++      return record('buffer', desc, {
++        shadow,
++        size: desc.size,
++        usage: desc.usage,
++        label: desc.label ?? '',
++        get mapState() {
++          return mapState;
++        },
++        getMappedRange(offset = 0, size?: number) {
++          const range = new ArrayBuffer(size ?? desc.size - offset);
++          mappedRanges.push([offset, range]);
++          return range;
++        },
++        unmap() {
++          // Whatever was written into the mapped ranges becomes the recorded contents
++          for (const [offset, range] of mappedRanges) {
++            shadow.set(new Uint8Array(range), offset);
++          }
++          mappedRanges.length = 0;
++          mapState = 'unmapped';
++        },
++        mapAsync: () => notAtBuildTime('Reading buffers'),
++        destroy() {},
++      });
++    },
++    createShaderModule: (desc: GPUShaderModuleDescriptor) =>
++      record('shaderModule', desc, {
++        label: desc.label ?? '',
++        getCompilationInfo: async () => ({ messages: [] }),
++      }),
++    createBindGroupLayout: (desc: GPUBindGroupLayoutDescriptor) =>
++      record('bindGroupLayout', desc, { label: desc.label ?? '' }),
++    createPipelineLayout: (desc: GPUPipelineLayoutDescriptor) =>
++      record('pipelineLayout', desc, { label: desc.label ?? '' }),
++    createBindGroup: (desc: GPUBindGroupDescriptor) =>
++      record('bindGroup', desc, { label: desc.label ?? '' }),
++    createComputePipeline: (desc: GPUComputePipelineDescriptor) =>
++      record('computePipeline', desc, {
++        label: desc.label ?? '',
++        getBindGroupLayout: () => notAtBuildTime('Reading auto layouts'),
++      }),
++    createRenderPipeline: (desc: GPURenderPipelineDescriptor) =>
++      record('renderPipeline', desc, {
++        label: desc.label ?? '',
++        getBindGroupLayout: () => notAtBuildTime('Reading auto layouts'),
++      }),
++    async createComputePipelineAsync(desc: GPUComputePipelineDescriptor) {
++      return device.createComputePipeline(desc);
++    },
++    async createRenderPipelineAsync(desc: GPURenderPipelineDescriptor) {
++      return device.createRenderPipeline(desc);
++    },
++    createSampler: (desc: GPUSamplerDescriptor = {}) =>
++      record('sampler', desc, { label: desc.label ?? '' }),
++    createTexture: () => notAtBuildTime('Creating textures'),
++    createQuerySet: () => notAtBuildTime('Creating query sets'),
++    createCommandEncoder: () => notAtBuildTime('Encoding GPU commands'),
++    createRenderBundleEncoder: () => notAtBuildTime('Encoding render bundles'),
++    importExternalTexture: () => notAtBuildTime('Importing external textures'),
++  };
++  return device as unknown as GPUDevice;
++}
+diff --git a/packages/typegpu-prune/src/compiler/serialize.ts b/packages/typegpu-prune/src/compiler/serialize.ts
+new file mode 100644
+index 0000000..7f9aee7
+--- /dev/null
++++ b/packages/typegpu-prune/src/compiler/serialize.ts
+@@ -0,0 +1,474 @@
++/**
++ * Runs a `precompile()` arrow on a recording root and turns its result into JS code
++ * for the pruned runtime. Bundled together with the user's arrow by the evaluator,
++ * so that it shares the same `typegpu` instance.
++ */
++
++import { d, tgpu, type TgpuRoot } from 'typegpu';
++import { buildReader, buildWriter, snapshotResource } from 'typegpu/~internal';
++import {
++  type BindGroupArtifact,
++  type BufferArtifact,
++  type ComputePipelineArtifact,
++  type GroupArtifact,
++  type GuardedPipelineArtifact,
++  type LayoutArtifact,
++  type RenderPipelineArtifact,
++  type ResourceRef,
++  type VertexLayoutArtifact,
++} from '../artifact.ts';
++import {
++  createRecordingDevice,
++  installWebGPUGlobals,
++  type RecordedBuffer,
++  recordOf,
++} from './recordingDevice.ts';
++
++export interface SerializeOptions {
++  features?: GPUFeatureName[] | undefined;
++}
++
++export interface SerializeResult {
++  /** An expression calling `__tgpuPruneAttach`, to replace the `precompile()` call with */
++  code: string;
++  warnings: string[];
++}
++
++export class PrecompileError extends Error {
++  constructor(message: string) {
++    super(`[@typegpu/prune] ${message}`);
++    this.name = 'PrecompileError';
++  }
++}
++
++function isPlainObject(value: unknown): value is Record<string, unknown> {
++  if (typeof value !== 'object' || value === null) {
++    return false;
++  }
++  const proto = Object.getPrototypeOf(value);
++  return proto === Object.prototype || proto === null;
++}
++
++function toBase64(bytes: Uint8Array): string | undefined {
++  if (bytes.every((byte) => byte === 0)) {
++    return undefined;
++  }
++  let binary = '';
++  for (const byte of bytes) {
++    binary += String.fromCharCode(byte);
++  }
++  return btoa(binary);
++}
++
++function literal(value: unknown): string {
++  if (value === undefined) {
++    return 'undefined';
++  }
++  if (typeof value === 'number' && !Number.isFinite(value)) {
++    return String(value);
++  }
++  if (typeof value === 'bigint') {
++    return `${value}n`;
++  }
++  return JSON.stringify(value);
++}
++
++/** Like `JSON.stringify`, but keeps `undefined` out and tolerates recorded objects by refusing them */
++function data(value: unknown): string {
++  return JSON.stringify(value, (_, item) => {
++    if (recordOf(item)) {
++      throw new PrecompileError('Internal: a GPU object leaked into serialized data.');
++    }
++    return item;
++  });
++}
++
++class Serializer {
++  readonly root: TgpuRoot;
++  readonly warnings: string[] = [];
++
++  readonly codecs: string[] = [];
++  readonly shaders: string[] = [];
++  readonly buffers: BufferArtifact[] = [];
++  readonly samplers: GPUSamplerDescriptor[] = [];
++  readonly layouts: LayoutArtifact[] = [];
++  readonly bindGroups: BindGroupArtifact[] = [];
++  readonly vertexLayouts: VertexLayoutArtifact[] = [];
++  readonly computePipelines: ComputePipelineArtifact[] = [];
++  readonly guardedPipelines: GuardedPipelineArtifact[] = [];
++  readonly renderPipelines: RenderPipelineArtifact[] = [];
++
++  readonly #ids = new Map<unknown, number>();
++
++  constructor(root: TgpuRoot) {
++    this.root = root;
++  }
++
++  #memo<T>(key: unknown, table: T[], create: () => T): number {
++    const existing = this.#ids.get(key);
++    if (existing !== undefined) {
++      return existing;
++    }
++    const id = table.length;
++    this.#ids.set(key, id);
++    // Reserving the slot first, so that recursive references see the id
++    table.push(undefined as T);
++    table[id] = create();
++    return id;
++  }
++
++  codec(schema: d.BaseData): number {
++    return this.#memo(schema, this.codecs, () => {
++      const size = d.sizeOf(schema as d.AnyData);
++      const align = d.alignmentOf(schema as d.AnyData);
++      let write = 'undefined';
++      let read = 'undefined';
++      try {
++        const full = buildWriter(schema, 'offset', 'value', 0, false);
++        const partial = buildWriter(schema, 'offset', 'value', 0, true);
++        write = `function (output, offset, value, littleEndian = true, endOffset = output.byteLength) {\nif (offset > 0 || endOffset < output.byteLength) {\n${partial}} else {\n${full}}\n}`;
++      } catch {
++        // Not every schema can be written by a generated writer (e.g. runtime-sized arrays)
++      }
++      try {
++        read = `function (input, offset, littleEndian = true) {\nreturn ${buildReader(schema, 'offset')};\n}`;
++      } catch {
++        // Same as above
++      }
++      return `{ size: ${size}, align: ${align}, write: ${write}, read: ${read} }`;
++    });
++  }
++
++  /** Identical WGSL (e.g. of pipelines that differ only in their target format) is stored once */
++  shader(code: string): number {
++    return this.#memo(`shader:${code}`, this.shaders, () => code);
++  }
++
++  /** A buffer by its recorded GPU buffer, with the schema when it is known */
++  rawBuffer(raw: RecordedBuffer, schema?: d.BaseData): number {
++    const id = this.#memo(raw, this.buffers, () => ({
++      size: raw.size,
++      usage: raw.usage,
++      bytes: toBase64(raw.shadow),
++    }));
++    const art = this.buffers[id] as BufferArtifact;
++    if (schema && art.codec === undefined) {
++      this.buffers[id] = { ...art, codec: this.codec(schema) };
++    }
++    return id;
++  }
++
++  buffer(buffer: { dataType: d.BaseData }): number {
++    const raw = this.root.unwrap(buffer as never) as unknown as RecordedBuffer;
++    return this.rawBuffer(raw, buffer.dataType);
++  }
++
++  rawSampler(raw: unknown): number {
++    return this.#memo(raw, this.samplers, () => recordOf<GPUSamplerDescriptor>(raw)?.desc ?? {});
++  }
++
++  rawLayout(raw: unknown, keys?: (string | null)[]): number {
++    return this.#memo(raw, this.layouts, () => {
++      const desc = recordOf<GPUBindGroupLayoutDescriptor>(raw)?.desc;
++      if (!desc) {
++        throw new PrecompileError('Internal: expected a recorded bind group layout.');
++      }
++      const entries = [...desc.entries];
++      return {
++        keys: keys ?? entries.map(() => null),
++        entries: entries.map(({ binding, visibility, ...rest }) => ({
++          binding,
++          visibility,
++          ...rest,
++        })),
++      };
++    });
++  }
++
++  layout(layout: { entries: Record<string, unknown> }): number {
++    const raw = this.root.unwrap(layout as never);
++    const keys = Object.entries(layout.entries).map(([key, entry]) =>
++      entry === null ? null : key,
++    );
++    const id = this.rawLayout(raw, keys);
++    // A layout first seen through a bind group has no keys yet
++    const art = this.layouts[id] as LayoutArtifact;
++    if (art.keys.every((key) => key === null)) {
++      this.layouts[id] = { ...art, keys };
++    }
++    return id;
++  }
++
++  rawBindGroup(raw: unknown): number {
++    return this.#memo(raw, this.bindGroups, () => {
++      const desc = recordOf<GPUBindGroupDescriptor>(raw)?.desc;
++      if (!desc) {
++        throw new PrecompileError('Internal: expected a recorded bind group.');
++      }
++      const entries: (ResourceRef | null)[] = [];
++      for (const entry of desc.entries) {
++        entries[entry.binding] = this.#resource(entry.resource);
++      }
++      return {
++        layout: this.rawLayout(desc.layout),
++        entries: Array.from(entries, (entry) => entry ?? null),
++      };
++    });
++  }
++
++  #resource(resource: unknown): ResourceRef {
++    const kind = recordOf(resource)?.kind;
++    if (kind === 'buffer') {
++      return { buffer: this.rawBuffer(resource as RecordedBuffer) };
++    }
++    if (kind === 'sampler') {
++      return { sampler: this.rawSampler(resource) };
++    }
++    if (typeof resource === 'object' && resource !== null && 'buffer' in resource) {
++      const { buffer, offset, size } = resource as GPUBufferBinding;
++      return {
++        buffer: this.rawBuffer(buffer as unknown as RecordedBuffer),
++        ...(offset !== undefined && { offset }),
++        ...(size !== undefined && { size }),
++      };
++    }
++    throw new PrecompileError(
++      'Only buffers and samplers can be bound at build time. Bind textures from the code that uses the result.',
++    );
++  }
++
++  bindGroup(bindGroup: unknown): number {
++    const raw = recordOf(bindGroup) ? bindGroup : this.root.unwrap(bindGroup as never);
++    return this.rawBindGroup(raw);
++  }
++
++  vertexLayout(layout: { stride: number; stepMode: GPUVertexStepMode }): number {
++    return this.#memo(layout, this.vertexLayouts, () => ({
++      arrayStride: layout.stride,
++      stepMode: layout.stepMode,
++    }));
++  }
++
++  #groups(
++    usedLayouts: ({ entries: Record<string, unknown> } | undefined)[] | undefined,
++    bound: [unknown, unknown][] | undefined,
++  ): (GroupArtifact | null)[] {
++    return Array.from(usedLayouts ?? [], (layout) => {
++      if (!layout) {
++        return null;
++      }
++      const prior = bound?.find(([key]) => key === layout)?.[1];
++      return {
++        layout: this.layout(layout),
++        ...(prior !== undefined && { bindGroup: this.bindGroup(prior) }),
++      };
++    });
++  }
++
++  computePipeline(pipeline: object, label: string): number {
++    return this.#memo(pipeline, this.computePipelines, () => {
++      const soul = snapshotResource(pipeline) as unknown as {
++        raw: unknown;
++        usedBindGroupLayouts?: { entries: Record<string, unknown> }[];
++        bindGroups?: [unknown, unknown][];
++        usedImmediate?: unknown;
++      };
++      if (soul.usedImmediate) {
++        throw new PrecompileError(`${label}: immediates are not supported yet.`);
++      }
++      const desc = recordOf<GPUComputePipelineDescriptor>(soul.raw)?.desc;
++      if (!desc) {
++        throw new PrecompileError('Internal: expected a recorded compute pipeline.');
++      }
++      const code = recordOf<GPUShaderModuleDescriptor>(desc.compute.module)?.desc.code ?? '';
++      return {
++        shader: this.shader(code),
++        ...(desc.compute.entryPoint !== undefined && { entryPoint: desc.compute.entryPoint }),
++        groups: this.#groups(soul.usedBindGroupLayouts, soul.bindGroups),
++      };
++    });
++  }
++
++  guardedPipeline(pipeline: object, label: string): number {
++    return this.#memo(pipeline, this.guardedPipelines, () => {
++      const soul = snapshotResource(pipeline) as unknown as {
++        pipeline: object;
++        size: { uniform: object };
++        workgroupSize: ArrayLike<number>;
++      };
++      const sizeSoul = snapshotResource(soul.size.uniform) as unknown as {
++        buffer: { dataType: d.BaseData };
++      };
++      return {
++        pipeline: this.computePipeline(soul.pipeline, label),
++        sizeBuffer: this.buffer(sizeSoul.buffer),
++        workgroupSize: Array.from(soul.workgroupSize) as [number, number, number],
++      };
++    });
++  }
++
++  renderPipeline(pipeline: object, label: string): number {
++    return this.#memo(pipeline, this.renderPipelines, () => {
++      const soul = snapshotResource(pipeline) as unknown as {
++        raw: unknown;
++        usedBindGroupLayouts?: { entries: Record<string, unknown> }[];
++        bindGroups?: [unknown, unknown][];
++        usedVertexLayouts?: { stride: number; stepMode: GPUVertexStepMode }[];
++        vertexBuffers?: [
++          { stride: number; stepMode: GPUVertexStepMode },
++          { dataType?: d.BaseData },
++        ][];
++        indexBuffer?: unknown;
++        usedImmediate?: unknown;
++      };
++      if (soul.usedImmediate) {
++        throw new PrecompileError(`${label}: immediates are not supported yet.`);
++      }
++      if (soul.indexBuffer) {
++        throw new PrecompileError(
++          `${label}: index buffers bound at build time are not supported yet. Bind them with .withIndexBuffer() at runtime.`,
++        );
++      }
++      const desc = recordOf<GPURenderPipelineDescriptor>(soul.raw)?.desc;
++      if (!desc) {
++        throw new PrecompileError('Internal: expected a recorded render pipeline.');
++      }
++      const code = recordOf<GPUShaderModuleDescriptor>(desc.vertex.module)?.desc.code ?? '';
++      const { module: _vertexModule, ...vertex } = desc.vertex;
++      const fragment = desc.fragment
++        ? (({ module: _fragmentModule, ...rest }) => rest)(desc.fragment)
++        : undefined;
++
++      return {
++        shader: this.shader(code),
++        groups: this.#groups(soul.usedBindGroupLayouts, soul.bindGroups),
++        vertexSlots: (soul.usedVertexLayouts ?? []).map((layout) => this.vertexLayout(layout)),
++        vertexBuffers: (soul.vertexBuffers ?? []).map(([layout, buffer]) => {
++          const raw = (recordOf(buffer)
++            ? buffer
++            : this.root.unwrap(buffer as never)) as unknown as RecordedBuffer;
++          const schema = buffer.dataType;
++          return [this.vertexLayout(layout), this.rawBuffer(raw, schema)] as [number, number];
++        }),
++        descriptor: JSON.parse(
++          data({
++            vertex,
++            fragment,
++            primitive: desc.primitive,
++            depthStencil: desc.depthStencil,
++            multisample: desc.multisample,
++          }),
++        ) as RenderPipelineArtifact['descriptor'],
++      };
++    });
++  }
++
++  /** Turns the arrow's result into a JS expression over the attach context `c` */
++  value(value: unknown, path: string): string {
++    if (value === null || value === undefined || typeof value !== 'object') {
++      if (typeof value === 'function' && !d.isData(value)) {
++        throw new PrecompileError(
++          `${path}: functions can't be returned from precompile(). Return pipelines built from them instead.`,
++        );
++      }
++      if (typeof value === 'symbol') {
++        throw new PrecompileError(`${path}: symbols can't be returned from precompile().`);
++      }
++      if (!d.isData(value)) {
++        return literal(value);
++      }
++    }
++
++    if (d.isData(value)) {
++      return `c.codec(${this.codec(value as d.BaseData)})`;
++    }
++    if (Array.isArray(value)) {
++      return `[${value.map((item, idx) => this.value(item, `${path}[${idx}]`)).join(', ')}]`;
++    }
++    if (ArrayBuffer.isView(value) && !(value instanceof DataView)) {
++      return `new ${value.constructor.name}(${data(Array.from(value as unknown as ArrayLike<number>))})`;
++    }
++
++    const resourceType = (value as { resourceType?: string }).resourceType;
++    switch (resourceType) {
++      case 'buffer':
++        return `c.buffer(${this.buffer(value as { dataType: d.BaseData })})`;
++      case 'uniform':
++      case 'mutable':
++      case 'readonly': {
++        const soul = snapshotResource(value) as unknown as { buffer: { dataType: d.BaseData } };
++        return `c.buffer(${this.buffer(soul.buffer)})`;
++      }
++      case 'sampler':
++        return `c.sampler(${this.rawSampler(this.root.unwrap(value as never))})`;
++      case 'bind-group-layout':
++        return `c.layout(${this.layout(value as { entries: Record<string, unknown> })})`;
++      case 'bind-group':
++        return `c.bindGroup(${this.bindGroup(value)})`;
++      case 'vertex-layout':
++        return `c.vertexLayout(${this.vertexLayout(value as { stride: number; stepMode: GPUVertexStepMode })})`;
++      case 'compute-pipeline':
++        return `c.compute(${this.computePipeline(value, path)})`;
++      case 'guarded-compute-pipeline':
++        return `c.guarded(${this.guardedPipeline(value, path)})`;
++      case 'render-pipeline':
++        return `c.render(${this.renderPipeline(value, path)})`;
++      case undefined:
++        break;
++      default:
++        throw new PrecompileError(`${path}: '${resourceType}' can't be precompiled yet.`);
++    }
++
++    if (isPlainObject(value)) {
++      const props = Object.entries(value).map(
++        ([key, item]) => `${JSON.stringify(key)}: ${this.value(item, `${path}.${key}`)}`,
++      );
++      return `{ ${props.join(', ')} }`;
++    }
++
++    throw new PrecompileError(
++      `${path}: ${Object.prototype.toString.call(value)} can't be returned from precompile().`,
++    );
++  }
++
++  tables(): string {
++    return `{
++  codecs: [${this.codecs.join(',\n')}],
++  shaders: ${data(this.shaders)},
++  buffers: ${data(this.buffers)},
++  samplers: ${data(this.samplers)},
++  layouts: ${data(this.layouts)},
++  bindGroups: ${data(this.bindGroups)},
++  vertexLayouts: ${data(this.vertexLayouts)},
++  computePipelines: ${data(this.computePipelines)},
++  guardedPipelines: ${data(this.guardedPipelines)},
++  renderPipelines: ${data(this.renderPipelines)},
++}`;
++  }
++}
++
++export async function serializePrecompiled(
++  fn: (root: TgpuRoot) => unknown,
++  options: SerializeOptions = {},
++): Promise<SerializeResult> {
++  installWebGPUGlobals();
++
++  const device = createRecordingDevice(options.features ?? []);
++  const root = tgpu.initFromDevice({
++    device,
++    unstable_minify: true,
++    unstable_logOptions: { stripLogs: true },
++  });
++
++  const pending = fn(root);
++  const isAsync = pending instanceof Promise;
++  const result = await pending;
++
++  const serializer = new Serializer(root);
++  const value = serializer.value(result, 'result');
++
++  return {
++    code: `__tgpuPruneAttach(${serializer.tables()}, (c) => (${value}), ${isAsync})`,
++    warnings: serializer.warnings,
++  };
++}
+diff --git a/packages/typegpu-prune/src/compiler/transform.ts b/packages/typegpu-prune/src/compiler/transform.ts
+new file mode 100644
+index 0000000..695958f
+--- /dev/null
++++ b/packages/typegpu-prune/src/compiler/transform.ts
+@@ -0,0 +1,329 @@
++/**
++ * Finds `precompile()` calls in a module, evaluates them at build time,
++ * and replaces them with code for the pruned runtime.
++ */
++
++import * as parser from '@babel/parser';
++import _traverse, { type NodePath, type Binding } from '@babel/traverse';
++import * as t from '@babel/types';
++import MagicString from 'magic-string';
++import { evaluatePrecompile } from './evaluate.ts';
++import type { Options as TypegpuOptions } from 'unplugin-typegpu';
++
++// CommonJS interop
++let traverse = _traverse;
++if (typeof (traverse as unknown as { default: typeof traverse }).default === 'function') {
++  traverse = (traverse as unknown as { default: typeof traverse }).default;
++}
++
++export const PACKAGE_NAME = '@typegpu/prune';
++export const RUNTIME_ENTRY = '@typegpu/prune/runtime';
++const ATTACH = '__tgpuPruneAttach';
++
++export interface TransformOptions {
++  typegpuOptions?: TypegpuOptions | undefined;
++}
++
++export interface TransformResult {
++  code: string;
++  map: ReturnType<MagicString['generateMap']>;
++  warnings: string[];
++}
++
++class PrecompileSyntaxError extends Error {}
++
++function location(filename: string, node: t.Node): string {
++  const start = node.loc?.start;
++  return start ? `${filename}:${start.line}:${start.column + 1}` : filename;
++}
++
++/** Whether an expression is made only of literals, so it can be copied into build-time code as-is */
++function isLiteralish(node: t.Node | null | undefined): boolean {
++  if (!node) {
++    return false;
++  }
++  if (
++    t.isNumericLiteral(node) ||
++    t.isStringLiteral(node) ||
++    t.isBooleanLiteral(node) ||
++    t.isNullLiteral(node) ||
++    t.isBigIntLiteral(node)
++  ) {
++    return true;
++  }
++  if (t.isIdentifier(node)) {
++    return node.name === 'undefined' || node.name === 'NaN' || node.name === 'Infinity';
++  }
++  if (t.isTemplateLiteral(node)) {
++    return node.expressions.length === 0;
++  }
++  if (t.isUnaryExpression(node)) {
++    return ['-', '+', '!'].includes(node.operator) && isLiteralish(node.argument);
++  }
++  if (t.isArrayExpression(node)) {
++    return node.elements.every((element) => element !== null && isLiteralish(element));
++  }
++  if (t.isObjectExpression(node)) {
++    return node.properties.every(
++      (prop) => t.isObjectProperty(prop) && !prop.computed && isLiteralish(prop.value as t.Node),
++    );
++  }
++  if (
++    t.isTSAsExpression(node) ||
++    t.isTSSatisfiesExpression(node) ||
++    t.isParenthesizedExpression(node)
++  ) {
++    return isLiteralish(node.expression);
++  }
++  return false;
++}
++
++function importedName(spec: t.ImportSpecifier): string {
++  return t.isIdentifier(spec.imported) ? spec.imported.name : spec.imported.value;
++}
++
++function isPrecompileCallee(path: NodePath<t.CallExpression>): boolean {
++  const callee = path.node.callee;
++  if (!t.isIdentifier(callee)) {
++    return false;
++  }
++  const binding = path.scope.getBinding(callee.name);
++  if (binding?.kind !== 'module') {
++    return false;
++  }
++  const spec = binding.path.node;
++  const decl = binding.path.parent;
++  return (
++    t.isImportSpecifier(spec) &&
++    importedName(spec) === 'precompile' &&
++    t.isImportDeclaration(decl) &&
++    decl.source.value === PACKAGE_NAME
++  );
++}
++
++interface FoundCall {
++  node: t.CallExpression;
++  moduleSource: string;
++}
++
++function isProgramBinding(binding: Binding): boolean {
++  return binding.scope.path.isProgram();
++}
++
++/** Builds the virtual module evaluated at build time: what the arrow needs from the module, and the arrow */
++function collectCall(path: NodePath<t.CallExpression>, code: string, filename: string): FoundCall {
++  const [fn, options, ...rest] = path.node.arguments;
++  if (!(t.isArrowFunctionExpression(fn) || t.isFunctionExpression(fn)) || rest.length > 0) {
++    throw new PrecompileSyntaxError(
++      `${location(filename, path.node)}: precompile() takes an inline arrow function, and optionally an object literal of options.`,
++    );
++  }
++  if (fn.params.length > 1) {
++    throw new PrecompileSyntaxError(
++      `${location(filename, fn.params[1] as t.Node)}: a precompile() arrow only receives the root. ` +
++        'Values known only at runtime (e.g. the canvas format) are precompiled as variants instead: ' +
++        'return one pipeline per possible value, and pick one at runtime.',
++    );
++  }
++  if (options && !isLiteralish(options)) {
++    throw new PrecompileSyntaxError(
++      `${location(filename, options)}: the options of precompile() have to be an object literal of constant values.`,
++    );
++  }
++
++  const imports = new Map<string, string>();
++  const constants = new Map<string, string>();
++  const slice = (node: t.Node) => code.slice(node.start ?? 0, node.end ?? 0);
++
++  path.traverse({
++    Identifier(idPath) {
++      // Types are erased, so only values matter
++      if (!idPath.isReferencedIdentifier() || idPath.findParent((p) => p.isTSType())) {
++        return;
++      }
++      const name = idPath.node.name;
++      const binding = idPath.scope.getBinding(name);
++      if (!binding || !isProgramBinding(binding) || imports.has(name) || constants.has(name)) {
++        return;
++      }
++
++      if (binding.kind === 'module') {
++        const spec = binding.path.node;
++        const decl = binding.path.parent as t.ImportDeclaration;
++        const source = JSON.stringify(decl.source.value);
++        if (t.isImportDefaultSpecifier(spec)) {
++          imports.set(name, `import ${name} from ${source};`);
++        } else if (t.isImportNamespaceSpecifier(spec)) {
++          imports.set(name, `import * as ${name} from ${source};`);
++        } else if (t.isImportSpecifier(spec)) {
++          const imported = importedName(spec);
++          const specifier = !t.isValidIdentifier(imported)
++            ? `${JSON.stringify(imported)} as ${name}`
++            : imported === name
++              ? name
++              : `${imported} as ${name}`;
++          imports.set(name, `import { ${specifier} } from ${source};`);
++        }
++        return;
++      }
++
++      const declarator = binding.path.node;
++      if (
++        binding.kind === 'const' &&
++        t.isVariableDeclarator(declarator) &&
++        t.isIdentifier(declarator.id) &&
++        isLiteralish(declarator.init)
++      ) {
++        constants.set(name, `const ${name} = ${slice(declarator.init as t.Node)};`);
++        return;
++      }
++
++      throw new PrecompileSyntaxError(
++        `${location(filename, idPath.node)}: the precompile() arrow uses '${name}', a module-level value that isn't a constant literal. ` +
++          'Define it inside of the arrow, or move it to another module and import it.',
++      );
++    },
++  });
++
++  const moduleSource = [
++    ...imports.values(),
++    ...constants.values(),
++    `export default (${slice(fn)});`,
++    `export const options = ${options ? `(${slice(options)})` : 'undefined'};`,
++  ].join('\n');
++
++  return { node: path.node, moduleSource };
++}
++
++/**
++ * Precompiles every `precompile()` call of a module. Also points imports of
++ * `@typegpu/prune` at the pruned runtime. Returns `undefined` if nothing changed.
++ */
++export async function transformPrecompile(
++  code: string,
++  filename: string,
++  options: TransformOptions = {},
++): Promise<TransformResult | undefined> {
++  if (!code.includes(PACKAGE_NAME)) {
++    return undefined;
++  }
++
++  const ast = parser.parse(code, {
++    sourceType: 'module',
++    sourceFilename: filename,
++    plugins: /\.[cm]?tsx?$/.test(filename)
++      ? filename.endsWith('x')
++        ? ['typescript', 'jsx']
++        : ['typescript']
++      : ['jsx'],
++  });
++
++  const calls: FoundCall[] = [];
++  const pruneImports: t.ImportDeclaration[] = [];
++  const moduleBindings: Binding[] = [];
++
++  traverse(ast, {
++    Program(programPath) {
++      for (const binding of Object.values(programPath.scope.bindings)) {
++        if (binding.kind === 'module') {
++          moduleBindings.push(binding);
++        }
++      }
++    },
++    ImportDeclaration(declPath) {
++      if (declPath.node.source.value === PACKAGE_NAME) {
++        pruneImports.push(declPath.node);
++      }
++    },
++    CallExpression(callPath) {
++      if (isPrecompileCallee(callPath)) {
++        calls.push(collectCall(callPath, code, filename));
++        callPath.skip();
++      }
++    },
++  });
++
++  if (pruneImports.length === 0) {
++    return undefined;
++  }
++
++  const s = new MagicString(code);
++  const warnings: string[] = [];
++
++  for (const call of calls) {
++    let result;
++    try {
++      result = await evaluatePrecompile({
++        filename,
++        moduleSource: call.moduleSource,
++        typegpuOptions: options.typegpuOptions,
++      });
++    } catch (error) {
++      const message = error instanceof Error ? error.message : String(error);
++      throw new Error(`${location(filename, call.node)}: precompile() failed.\n${message}`, {
++        cause: error,
++      });
++    }
++    warnings.push(
++      ...result.warnings.map((warning) => `${location(filename, call.node)}: ${warning}`),
++    );
++    s.overwrite(call.node.start ?? 0, call.node.end ?? 0, result.code);
++  }
++
++  // Imports only the precompiled arrows used are not needed anymore
++  const inCall = (node: t.Node) =>
++    calls.some(
++      (call) =>
++        (node.start ?? 0) >= (call.node.start ?? 0) && (node.end ?? 0) <= (call.node.end ?? 0),
++    );
++  const unused = new Set<t.Node>();
++  for (const binding of moduleBindings) {
++    if (
++      binding.referencePaths.length > 0 &&
++      binding.referencePaths.every((ref) => inCall(ref.node))
++    ) {
++      unused.add(binding.path.node);
++    }
++  }
++
++  traverse(ast, {
++    ImportDeclaration(declPath) {
++      const decl = declPath.node;
++      const kept = decl.specifiers.filter((spec) => !unused.has(spec));
++      if (kept.length === decl.specifiers.length) {
++        if (decl.source.value === PACKAGE_NAME) {
++          s.overwrite(decl.source.start ?? 0, decl.source.end ?? 0, JSON.stringify(RUNTIME_ENTRY));
++        }
++        return;
++      }
++      if (kept.length === 0) {
++        s.remove(decl.start ?? 0, decl.end ?? 0);
++        return;
++      }
++      const source = decl.source.value === PACKAGE_NAME ? RUNTIME_ENTRY : decl.source.value;
++      const specs = kept.map((spec) => code.slice(spec.start ?? 0, spec.end ?? 0));
++      const defaults = kept.filter((spec) => !t.isImportSpecifier(spec));
++      const named = specs.filter((_, idx) => t.isImportSpecifier(kept[idx]));
++      const clauses = [
++        ...defaults.map((spec) => code.slice(spec.start ?? 0, spec.end ?? 0)),
++        ...(named.length > 0 ? [`{ ${named.join(', ')} }`] : []),
++      ];
++      const typeOnly = decl.importKind === 'type' ? 'type ' : '';
++      s.overwrite(
++        decl.start ?? 0,
++        decl.end ?? 0,
++        `import ${typeOnly}${clauses.join(', ')} from ${JSON.stringify(source)};`,
++      );
++    },
++  });
++
++  if (calls.length > 0) {
++    s.prepend(`import { ${ATTACH} } from ${JSON.stringify(RUNTIME_ENTRY)};\n`);
++  }
++
++  return {
++    code: s.toString(),
++    map: s.generateMap({ source: filename, includeContent: true, hires: true }),
++    warnings,
++  };
++}
+diff --git a/packages/typegpu-prune/src/index.ts b/packages/typegpu-prune/src/index.ts
+index a552fe2..395d05e 100644
+--- a/packages/typegpu-prune/src/index.ts
++++ b/packages/typegpu-prune/src/index.ts
+@@ -10,16 +10,11 @@ export interface PrecompileOptions {
+   features?: GPUFeatureName[] | undefined;
+ }
+ 
+-type HolesArg<THoles> = [THoles] extends [undefined] ? [holes?: undefined] : [holes: THoles];
+-
+ /**
+- * A factory returned by `precompile()`. Call it with a root (and the runtime values,
+- * if the arrow declared any) to get the result of the arrow, attached to that root.
++ * A factory returned by `precompile()`. Call it with a root to get the result of the arrow,
++ * attached to that root. Calling it again with the same root returns the same result.
+  */
+-export type PrecompiledFactory<TResult, THoles> = (
+-  root: TgpuRoot,
+-  ...holes: HolesArg<THoles>
+-) => TResult;
++export type PrecompiledFactory<TResult> = (root: TgpuRoot) => TResult;
+ 
+ /**
+  * Marks TypeGPU code to be compiled at build time.
+@@ -30,40 +25,35 @@ export type PrecompiledFactory<TResult, THoles> = (
+  * runs at runtime on full TypeGPU.
+  *
+  * The arrow may use imports and module-level constants with literal values. Schemas,
+- * layouts and shader functions have to be created inside of it, or imported.
+- *
+- * @param fn Receives a root, and an object of values only known at runtime ("holes").
+- *   Holes can only flow into settings that don't change the generated WGSL,
+- *   like render target formats.
++ * layouts and shader functions have to be created inside of it, or imported. It receives
++ * nothing known only at runtime, so settings that differ between devices (e.g. the canvas
++ * format) are precompiled as variants, and picked from at runtime.
+  *
+  * @example
+  * ```ts
+- * const boids = precompile((root, rt: { format: GPUTextureFormat }) => {
++ * const boids = precompile((root) => {
+  *   const params = root.createUniform(Params);
+- *   return { params, render: root.createRenderPipeline({ ..., targets: { format: rt.format } }) };
++ *   const render = (format: GPUTextureFormat) =>
++ *     root.createRenderPipeline({ ..., targets: { format } });
++ *   return { params, bgra: render('bgra8unorm'), rgba: render('rgba8unorm') };
+  * });
+  *
+  * const root = await init();
+- * const gpu = boids(root, { format: navigator.gpu.getPreferredCanvasFormat() });
++ * const gpu = boids(root);
++ * const render = navigator.gpu.getPreferredCanvasFormat() === 'bgra8unorm' ? gpu.bgra : gpu.rgba;
+  * ```
+  */
+-export function precompile<TResult, THoles = undefined>(
+-  fn: (root: TgpuRoot, holes: THoles) => TResult,
++export function precompile<TResult>(
++  fn: (root: TgpuRoot) => TResult,
+   _options?: PrecompileOptions,
+-): PrecompiledFactory<TResult, THoles> {
+-  const results = new WeakMap<TgpuRoot, Map<string, TResult>>();
++): PrecompiledFactory<TResult> {
++  const results = new WeakMap<TgpuRoot, TResult>();
+ 
+-  return (root, ...[holes]) => {
+-    let perRoot = results.get(root);
+-    if (!perRoot) {
+-      perRoot = new Map();
+-      results.set(root, perRoot);
+-    }
+-    const key = JSON.stringify(holes ?? {});
+-    let result = perRoot.get(key);
++  return (root) => {
++    let result = results.get(root);
+     if (result === undefined) {
+-      result = fn(root, (holes ?? {}) as THoles);
+-      perRoot.set(key, result);
++      result = fn(root);
++      results.set(root, result);
+     }
+     return result;
+   };
+diff --git a/packages/typegpu-prune/src/plugin/index.ts b/packages/typegpu-prune/src/plugin/index.ts
+index a0bda51..5973b55 100644
+--- a/packages/typegpu-prune/src/plugin/index.ts
++++ b/packages/typegpu-prune/src/plugin/index.ts
+@@ -1,5 +1,7 @@
++import remapping, { type EncodedSourceMap } from '@jridgewell/remapping';
+ import { createUnplugin, type UnpluginFactory } from 'unplugin';
+-import { PACKAGE_NAME, transformPrecompile } from '../build/transform.ts';
++import { createTypegpuTransform, type Options as TypegpuOptions } from 'unplugin-typegpu';
++import { transformPrecompile } from '../compiler/transform.ts';
+ 
+ export interface Options {
+   /**
+@@ -9,23 +11,20 @@ export interface Options {
+    * @default `true` for `vite build`, otherwise `process.env.NODE_ENV === 'production'`
+    */
+   precompile?: boolean | undefined;
+-  /** Options for unplugin-typegpu, applied to the code precompiled arrows import */
+-  typegpu?: Record<string, unknown> | undefined;
++  /**
++   * Options for unplugin-typegpu. This plugin runs it on every module itself,
++   * so it replaces unplugin-typegpu in the build config instead of going next to it.
++   */
++  typegpu?: TypegpuOptions | undefined;
+ }
+ 
+-export const unpluginFactory: UnpluginFactory<Options | undefined> = (options = {}, meta) => {
++export const unpluginFactory: UnpluginFactory<Options | undefined> = (options = {}) => {
+   let enabled = options.precompile ?? process.env.NODE_ENV === 'production';
+-
+-  // In esbuild, a plugin that loads a file stops the plugins after it from seeing it,
+-  // so when there's nothing to precompile, we stay out of the way of unplugin-typegpu.
+-  // Vite decides on `enabled` later, and chains transforms anyway.
+-  if (!enabled && meta.framework !== 'vite') {
+-    return { name: 'typegpu-prune' };
+-  }
++  const typegpuTransform = createTypegpuTransform(options.typegpu);
+ 
+   return {
+     name: 'typegpu-prune',
+-    // Before unplugin-typegpu, so that precompiled arrows never reach it
++    // Precompiled arrows have to be replaced before the TypeGPU transform sees them
+     enforce: 'pre',
+     vite: {
+       config(_, env) {
+@@ -33,26 +32,47 @@ export const unpluginFactory: UnpluginFactory<Options | undefined> = (options =
+           enabled = env.command === 'build';
+         }
+       },
++      configResolved(config) {
++        if (config.plugins.some((plugin) => plugin.name === 'unplugin-typegpu')) {
++          throw new Error(
++            '[@typegpu/prune] The prune plugin already runs unplugin-typegpu. ' +
++              'Remove unplugin-typegpu from the plugins, and pass its options through `typegpu` instead.',
++          );
++        }
++      },
+     },
+     transform: {
+       filter: {
+         id: /\.[cm]?[jt]sx?(?:\?.*)?$/,
+-        code: PACKAGE_NAME,
+       },
+-      async handler(code, id) {
+-        if (!enabled || id.includes('/node_modules/')) {
+-          return undefined;
++      async handler(code, rawId) {
++        const id = rawId.replace(/\?.*$/, '');
++        const warn = (message: string) => this.warn(message);
++
++        const precompiled =
++          enabled && !id.includes('/node_modules/')
++            ? await transformPrecompile(code, id, { typegpuOptions: options.typegpu })
++            : undefined;
++        for (const warning of precompiled?.warnings ?? []) {
++          warn(warning);
+         }
+-        const result = await transformPrecompile(code, id.replace(/\?.*$/, ''), {
+-          typegpuOptions: options.typegpu,
+-        });
+-        if (!result) {
+-          return undefined;
++
++        // Whatever runs at runtime (in dev, everything) still needs the TypeGPU transform
++        const transformed = typegpuTransform(precompiled?.code ?? code, rawId, warn);
++
++        if (!precompiled) {
++          return transformed && { code: transformed.code, map: transformed.map };
+         }
+-        for (const warning of result.warnings) {
+-          this.warn(warning);
++        if (!transformed) {
++          return { code: precompiled.code, map: precompiled.map };
+         }
+-        return { code: result.code, map: result.map };
++        return {
++          code: transformed.code,
++          map: remapping(
++            [transformed.map as EncodedSourceMap, precompiled.map as EncodedSourceMap],
++            () => null,
++          ).toString(),
++        };
+       },
+     },
+   };
+diff --git a/packages/typegpu-prune/src/runtime/attach.ts b/packages/typegpu-prune/src/runtime/attach.ts
+index 5d1c8f7..3da91e3 100644
+--- a/packages/typegpu-prune/src/runtime/attach.ts
++++ b/packages/typegpu-prune/src/runtime/attach.ts
+@@ -36,40 +36,13 @@ function memo<T>(create: (id: number) => T): (id: number) => T {
+   return (id) => (cache[id] ??= create(id));
+ }
+ 
+-function isHole(value: unknown): value is { $hole: string } {
+-  return typeof value === 'object' && value !== null && '$hole' in value;
+-}
+-
+-function fillHoles(value: unknown, holes: Record<string, unknown>): unknown {
+-  if (isHole(value)) {
+-    if (!(value.$hole in holes)) {
+-      throw new Error(`[@typegpu/prune] Missing runtime value '${value.$hole}'.`);
+-    }
+-    return holes[value.$hole];
+-  }
+-  if (Array.isArray(value)) {
+-    return value.map((item) => fillHoles(item, holes));
+-  }
+-  if (typeof value === 'object' && value !== null) {
+-    return Object.fromEntries(
+-      Object.entries(value).map(([key, item]) => [key, fillHoles(item, holes)]),
+-    );
+-  }
+-  return value;
+-}
+-
+ /** Objects shared by every root a precompiled result is attached to */
+ interface Shared {
+   layouts: PrunedLayout[];
+   vertexLayouts: PrunedVertexLayout[];
+ }
+ 
+-function createContext(
+-  tables: Tables,
+-  shared: Shared,
+-  root: PrunedRoot,
+-  holes: Record<string, unknown>,
+-): AttachContext {
++function createContext(tables: Tables, shared: Shared, root: PrunedRoot): AttachContext {
+   const device = root.device;
+ 
+   const buffer = memo((id) => {
+@@ -105,7 +78,6 @@ function createContext(
+     bindGroup,
+     buffer,
+     vertexLayout: (id) => at(shared.vertexLayouts, id),
+-    fillHoles: <T>(value: T) => fillHoles(value, holes) as T,
+   };
+ 
+   const compute = memo((id) => new PrunedComputePipeline(host, at(tables.computePipelines, id)));
+@@ -140,26 +112,20 @@ export function __tgpuPruneAttach<T>(
+   tables: Tables,
+   build: (ctx: AttachContext) => T,
+   isAsync: boolean,
+-): (root: PrunedRoot, holes?: Record<string, unknown>) => unknown {
++): (root: PrunedRoot) => unknown {
+   const shared: Shared = {
+     layouts: tables.layouts.map((layout) => new PrunedLayout(layout.keys, layout.entries)),
+     vertexLayouts: tables.vertexLayouts.map(
+       (layout) => new PrunedVertexLayout(layout.arrayStride, layout.stepMode),
+     ),
+   };
+-  const results = new WeakMap<PrunedRoot, Map<string, T>>();
++  const results = new WeakMap<PrunedRoot, T>();
+ 
+-  return (root, holes = {}) => {
+-    let perRoot = results.get(root);
+-    if (!perRoot) {
+-      perRoot = new Map();
+-      results.set(root, perRoot);
+-    }
+-    const key = JSON.stringify(holes);
+-    let result = perRoot.get(key);
++  return (root) => {
++    let result = results.get(root);
+     if (result === undefined) {
+-      result = build(createContext(tables, shared, root, holes));
+-      perRoot.set(key, result);
++      result = build(createContext(tables, shared, root));
++      results.set(root, result);
+     }
+     return isAsync ? Promise.resolve(result) : result;
+   };
+diff --git a/packages/typegpu-prune/src/runtime/pipelines.ts b/packages/typegpu-prune/src/runtime/pipelines.ts
+index 812ae07..957361f 100644
+--- a/packages/typegpu-prune/src/runtime/pipelines.ts
++++ b/packages/typegpu-prune/src/runtime/pipelines.ts
+@@ -19,7 +19,6 @@ export interface PipelineHost {
+   bindGroup(id: number): PrunedBindGroup;
+   buffer(id: number): PrunedBuffer;
+   vertexLayout(id: number): PrunedVertexLayout;
+-  fillHoles<T>(value: T): T;
+ }
+ 
+ type BindGroupLike = PrunedBindGroup | GPUBindGroup;
+@@ -231,7 +230,7 @@ export class PrunedRenderPipeline {
+     const host = this.#host;
+     if (!this.#cache.raw) {
+       const module = host.shaderModule(this.#art.shader);
+-      const { vertex, fragment, ...rest } = host.fillHoles(this.#art.descriptor);
++      const { vertex, fragment, ...rest } = this.#art.descriptor;
+       this.#cache.raw = host.root.device.createRenderPipeline({
+         ...rest,
+         layout: createPipelineLayout(host, this.#art.groups),
+diff --git a/packages/typegpu-prune/test/diagnostics.test.ts b/packages/typegpu-prune/test/diagnostics.test.ts
+index af0457f..a54a6f2 100644
+--- a/packages/typegpu-prune/test/diagnostics.test.ts
++++ b/packages/typegpu-prune/test/diagnostics.test.ts
+@@ -1,6 +1,6 @@
+ import { fileURLToPath } from 'node:url';
+ import { describe, expect, it } from 'vitest';
+-import { transformPrecompile } from '../src/build/transform.ts';
++import { transformPrecompile } from '../src/compiler/transform.ts';
+ 
+ // Doesn't need to exist, only its directory is used to resolve imports
+ const filename = fileURLToPath(new URL('./fixtures/inline.ts', import.meta.url));
+@@ -50,28 +50,20 @@ describe('precompile() diagnostics', () => {
+     ).rejects.toThrow(/result\.fn: functions can't be returned/);
+   });
+ 
+-  it('rejects runtime values that reach the shader code', async () => {
++  it('rejects runtime values passed into the arrow', async () => {
+     await expect(
+       transform(`
+-        import { tgpu, d } from 'typegpu';
+         import { precompile } from '@typegpu/prune';
+-        export const gpu = precompile((root, rt: { scale: number }) => {
+-          const scale = tgpu.slot<number>();
+-          const main = tgpu.computeFn({ workgroupSize: [1] })(() => {
+-            'use gpu';
+-            const x = d.f32(scale.$);
+-          });
+-          return { pipeline: root.createComputePipeline({ compute: main }).with(scale, rt.scale) };
+-        });
++        export const gpu = precompile((root, rt: { format: GPUTextureFormat }) => ({ count: 1 }));
+       `),
+-    ).rejects.toThrow(/runtime value \('scale'\)/);
++    ).rejects.toThrow(/inline\.ts:3:46: a precompile\(\) arrow only receives the root/);
+   });
+ 
+-  it('allows runtime values in settings that do not change the WGSL', async () => {
++  it('stores the WGSL of variants that differ only in their descriptor once', async () => {
+     const result = await transform(`
+       import { tgpu, d } from 'typegpu';
+       import { precompile } from '@typegpu/prune';
+-      export const gpu = precompile((root, rt: { format: GPUTextureFormat }) => {
++      export const gpu = precompile((root) => {
+         const vertex = tgpu.vertexFn({ in: { idx: d.builtin.vertexIndex }, out: { pos: d.builtin.position } })(() => {
+           'use gpu';
+           return { pos: d.vec4f() };
+@@ -80,10 +72,16 @@ describe('precompile() diagnostics', () => {
+           'use gpu';
+           return d.vec4f(1);
+         });
+-        return { pipeline: root.createRenderPipeline({ vertex, fragment, targets: { format: rt.format } }) };
++        const render = (format: GPUTextureFormat) =>
++          root.createRenderPipeline({ vertex, fragment, targets: { format } });
++        return { bgra: render('bgra8unorm'), rgba: render('rgba8unorm') };
+       });
+     `);
+-    expect(result?.code).toContain('{"format":{"$hole":"format"}}');
++    const code = result?.code ?? '';
++    expect(code.match(/shaders: (\[.*\]),/)?.[1]).toMatch(/^\["[^"]*"\]$/);
++    expect(code).toContain('{"format":"bgra8unorm"}');
++    expect(code).toContain('{"format":"rgba8unorm"}');
++    expect(code).toContain('"bgra": c.render(0), "rgba": c.render(1)');
+   });
+ 
+   it('compiles console.log out of precompiled shaders', async () => {
+diff --git a/packages/typegpu-prune/test/fixtures/boids/index.ts b/packages/typegpu-prune/test/fixtures/boids/index.ts
+index 7d34af4..9a350bc 100644
+--- a/packages/typegpu-prune/test/fixtures/boids/index.ts
++++ b/packages/typegpu-prune/test/fixtures/boids/index.ts
+@@ -14,7 +14,7 @@ const defaultParams = {
+   cohesionStrength: 0.001,
+ };
+ 
+-const boids = precompile((root, rt: { format: GPUTextureFormat }) => {
++const boids = precompile((root) => {
+   const Params = d.struct({
+     separationDistance: d.f32,
+     separationStrength: d.f32,
+@@ -57,18 +57,20 @@ const boids = precompile((root, rt: { format: GPUTextureFormat }) => {
+   const vertexLayout = tgpu.vertexLayout(d.arrayOf(d.vec2f));
+   const instanceLayout = tgpu.vertexLayout(TriangleDataArray, 'instance');
+ 
+-  const renderPipeline = root
+-    .createRenderPipeline({
+-      attribs: {
+-        v: vertexLayout.attrib,
+-        center: instanceLayout.attrib.position,
+-        velocity: instanceLayout.attrib.velocity,
+-      },
+-      vertex: mainVert,
+-      fragment: mainFrag,
+-      targets: { format: rt.format },
+-    })
+-    .with(vertexLayout, triangleVertexBuffer);
++  // The canvas format is only known at runtime, so both formats the canvas can prefer are precompiled
++  const renderPipeline = (format: GPUTextureFormat) =>
++    root
++      .createRenderPipeline({
++        attribs: {
++          v: vertexLayout.attrib,
++          center: instanceLayout.attrib.position,
++          velocity: instanceLayout.attrib.velocity,
++        },
++        vertex: mainVert,
++        fragment: mainFrag,
++        targets: { format },
++      })
++      .with(vertexLayout, triangleVertexBuffer);
+ 
+   const layout = tgpu.bindGroupLayout({
+     currentTrianglePos: { storage: TriangleDataArray },
+@@ -128,7 +130,10 @@ const boids = precompile((root, rt: { format: GPUTextureFormat }) => {
+     layout,
+     instanceLayout,
+     simulatePipeline: root.createGuardedComputePipeline(simulate),
+-    renderPipeline,
++    renderPipelines: {
++      bgra8unorm: renderPipeline('bgra8unorm'),
++      rgba8unorm: renderPipeline('rgba8unorm'),
++    },
+   };
+ });
+ 
+@@ -137,7 +142,11 @@ const boids = precompile((root, rt: { format: GPUTextureFormat }) => {
+ const root = await init();
+ const canvas = document.querySelector('canvas') as HTMLCanvasElement;
+ const context = root.configureContext({ canvas, alphaMode: 'premultiplied' });
+-const gpu = boids(root, { format: navigator.gpu.getPreferredCanvasFormat() });
++const gpu = boids(root);
++const renderPipeline =
++  navigator.gpu.getPreferredCanvasFormat() === 'bgra8unorm'
++    ? gpu.renderPipelines.bgra8unorm
++    : gpu.renderPipelines.rgba8unorm;
+ 
+ const createPositionsBuffer = () =>
+   root.createBuffer(gpu.Positions).$usage('storage', 'uniform', 'vertex');
+@@ -173,7 +182,7 @@ function frame() {
+ 
+   gpu.simulatePipeline.with(computeBindGroups[even ? 0 : 1]).dispatchThreads(triangleAmount);
+ 
+-  gpu.renderPipeline
++  renderPipeline
+     .withColorAttachment({ view: context, clearValue: [1, 1, 1, 1] })
+     .with(gpu.instanceLayout, trianglePosBuffers[even ? 1 : 0])
+     .draw(3, triangleAmount);
+diff --git a/packages/typegpu-prune/test/utils/build.ts b/packages/typegpu-prune/test/utils/build.ts
+index 46d6b3f..d8d53cd 100644
+--- a/packages/typegpu-prune/test/utils/build.ts
++++ b/packages/typegpu-prune/test/utils/build.ts
+@@ -3,7 +3,6 @@ import { mkdtemp, writeFile } from 'node:fs/promises';
+ import { tmpdir } from 'node:os';
+ import { join } from 'node:path';
+ import { fileURLToPath } from 'node:url';
+-import typegpu from 'unplugin-typegpu/esbuild';
+ import prune from '../../src/plugin/esbuild.ts';
+ 
+ export interface BuiltFixture {
+@@ -28,7 +27,7 @@ export async function buildFixture(
+     write: false,
+     outfile,
+     logLevel: 'silent',
+-    plugins: [prune({ precompile: options.precompile }), typegpu()],
++    plugins: [prune({ precompile: options.precompile })],
+   });
+   const code = result.outputFiles[0]?.text ?? '';
+   await writeFile(outfile, code);
+diff --git a/packages/unplugin-typegpu/src/core/transform.ts b/packages/unplugin-typegpu/src/core/transform.ts
+new file mode 100644
+index 0000000..62fa02e
+--- /dev/null
++++ b/packages/unplugin-typegpu/src/core/transform.ts
+@@ -0,0 +1,36 @@
++import type { UnpluginBuildContext, UnpluginContext } from 'unplugin';
++import { earlyPruneRegex, type Options } from './common.ts';
++import { unpluginFactory } from './factory.ts';
++import { createFilterForId } from './filter.ts';
++
++export interface TypegpuTransformResult {
++  code: string;
++  map: ReturnType<import('magic-string').default['generateMap']>;
++}
++
++export type TypegpuTransform = (
++  code: string,
++  id: string,
++  warn?: (message: string) => void,
++) => TypegpuTransformResult | undefined;
++
++/**
++ * Creates the transform unplugin-typegpu applies to each module, for tools that
++ * run it as part of their own plugin (e.g. `@typegpu/prune`).
++ * Applies the same `include`/`exclude` filters and early pruning as the plugin.
++ */
++export function createTypegpuTransform(options?: Options): TypegpuTransform {
++  const plugin = unpluginFactory(options, { framework: 'unloader' });
++  const filter = createFilterForId(plugin.transform.filter.id);
++
++  return (code, id, warn = (message) => console.warn(`[unplugin-typegpu] ${message}`)) => {
++    if (filter && !filter(id)) {
++      return undefined;
++    }
++    if (options?.earlyPruning !== false && earlyPruneRegex.every((p) => !p.test(code))) {
++      return undefined;
++    }
++    const context = { warn } as UnpluginBuildContext & UnpluginContext;
++    return plugin.transform.handler.call(context, code, id) as TypegpuTransformResult | undefined;
++  };
++}
+diff --git a/packages/unplugin-typegpu/src/index.ts b/packages/unplugin-typegpu/src/index.ts
+index 1bde48b..b422486 100644
+--- a/packages/unplugin-typegpu/src/index.ts
++++ b/packages/unplugin-typegpu/src/index.ts
+@@ -4,6 +4,11 @@ import { unpluginFactory } from './core/factory.ts';
+ const typegpu = /*#__PURE__*/ createUnplugin(unpluginFactory);
+ 
+ export type { Options } from './core/common.ts';
++export {
++  createTypegpuTransform,
++  type TypegpuTransform,
++  type TypegpuTransformResult,
++} from './core/transform.ts';
+ 
+ export default typegpu;
+ 
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 146223e..d0635ac 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -892,6 +892,9 @@ importers:
+       '@babel/types':
+         specifier: ^7.29.0
+         version: 7.29.8
++      '@jridgewell/remapping':
++        specifier: ^2.3.5
++        version: 2.3.5
+       esbuild:
+         specifier: ^0.25.11
+         version: 0.25.12
