@@ -73,20 +73,20 @@ def is_miner_scannable_fast_repo(full_name: str, md: dict) -> bool:
         return False
     stars = int(md.get("stargazers_count") or 0)
     sz = int(md.get("size") or 0)
-    if stars < 50 or sz < 100 or sz > 1500000:
+    if stars < 50 or sz < 100 or sz > 6000000:
         return False
     lang_raw = str(md.get("language") or "").strip()
-    if lang_raw == "C" and sz > 800000:
+    if lang_raw == "C" and sz > 2000000:
         return False
-    if lang_raw == "C++" and sz > 800000:
+    if lang_raw == "C++" and sz > 2000000:
         return False
-    if lang_raw in ("Java", "Kotlin") and sz > 800000:
+    if lang_raw in ("Java", "Kotlin") and sz > 2500000:
         return False
-    if lang_raw in ("C#", "F#", "Scala") and sz > 800000:
+    if lang_raw in ("C#", "F#", "Scala") and sz > 2500000:
         return False
-    if lang_raw == "Rust" and sz > 280000:
+    if lang_raw == "Rust" and sz > 1200000:
         return False
-    if lang_raw == "" and sz > 450000:
+    if lang_raw == "" and sz > 2000000:
         return False
     if lang_raw not in ALLOWED_FAST_CI_LANGS:
         return False
@@ -503,6 +503,24 @@ def _ge50_199_deep_orthogonal_queries(pushed_cutoff: str) -> list[tuple[str, str
             for lg in ("C++", "Java", "C#", "Kotlin", "C"):
                 for st in ("50..119", "120..399", "400..350000"):
                     queries.append((f'language:"{lg}" stars:{st} size:100..800000 fork:false archived:false is:public {pw}', "updated", "desc", pg))
+
+    # Wave O1 (FAST-FIRST: 5,300+ >=50* POLYGLOT FAST REPOS 220MB..2GB + 800+ >=50* ENTERPRISE Py/TS/Go/JS/PHP/Ruby 1.5GB..6GB MONOREPOS):
+    poly_o_excl = "-language:Python -language:TypeScript -language:JavaScript -language:Go -language:C++ -language:Java -language:C# -language:C -language:Rust -language:Swift -language:Objective-C"
+    for pg, od in ((1, "desc"), (2, "desc"), (3, "desc"), (4, "desc"), (1, "asc"), (2, "asc")):
+        for st in ("200..499", "500..1999", "2000..350000", "120..199", "80..119", "62..79", "50..61"):
+            queries.append((f"stars:{st} size:220001..2000000 {poly_o_excl} fork:false archived:false is:public pushed:>={pushed_cutoff}", "updated", od, pg))
+    for pg, od in ((1, "desc"), (2, "desc"), (3, "desc"), (1, "asc")):
+        for lg in ("Python", "TypeScript", "Go", "JavaScript", "PHP", "Ruby"):
+            for st in ("200..350000", "50..199"):
+                queries.append((f'language:"{lg}" stars:{st} size:1500001..6000000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", od, pg))
+
+    # Wave O2 (BACKFALL: >=50* Rust 280MB..1.2GB & Java/C#/Kotlin/C++/C 800MB..2.5GB, strictly behind fast languages):
+    for pg, od in ((1, "desc"), (2, "desc"), (3, "desc"), (1, "asc")):
+        for st in ("200..999", "1000..350000", "90..199", "50..89"):
+            queries.append((f'language:"Rust" stars:{st} size:280001..1200000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", od, pg))
+        for lg in ("Java", "C#", "Kotlin", "C++", "C"):
+            for st in ("200..350000", "50..199"):
+                queries.append((f'language:"{lg}" stars:{st} size:800001..2500000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", od, pg))
 
     # Wave J2 (BACKFALL RUST 50..199* PAGES 2..3 & UPDATED-ASC <=220MB, strictly behind fast languages):
     for lo in range(50, 200, 2):
