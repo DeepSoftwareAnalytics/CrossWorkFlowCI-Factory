@@ -12027,7 +12027,10 @@ def build_gha_image(
     _ts_cap = int(_early_policy.get("max_historical_test_count", os.environ.get("CWCI_MAX_HISTORICAL_TEST_COUNT", "15000")) or 0)
     _ts_fast_floor = int(_early_policy.get("fast_only_above_test_count", os.environ.get("CWCI_FAST_ONLY_ABOVE_TEST_COUNT", "3000")) or 3000)
     _ts_fast_max_sec = int(_early_policy.get("large_test_suite_max_ci_sec", os.environ.get("CWCI_LARGE_TEST_SUITE_MAX_CI_SEC", "480")) or 480)
-    if _ts_cap > 0 and not _has_local_image_repair:
+    _repo_slug_pfx = str(row.get("repository") or "").strip().casefold().replace("/", "-") + "-"
+    _ht_root = Path(__file__).resolve().parents[1] / "harbor_tasks"
+    _is_proven_pub_repo = bool(_repo_slug_pfx != "-" and _ht_root.is_dir() and any(_ht_root.glob(f"{_repo_slug_pfx}*-gha")))
+    if _ts_cap > 0 and not _has_local_image_repair and not _is_proven_pub_repo:
         try:
             _hist_tc = historical_failing_job_test_count(row)
         except Exception:
@@ -12651,7 +12654,7 @@ def build_gha_image(
                             ["docker", "build", *_net_flags("build"), "--pull=false", "--progress=plain", "-t", base_tag, str(rec_ctx)],
                             stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(600, _rem_build_sec(150)), env=build_env,
                         )
-                    rec_wall_budget = _rem_build_sec(90)
+                    rec_wall_budget = max(720, _rem_build_sec(90))
                     _is_compiled_eco = any(t in eco["tools"] for t in ("rust", "java", "cpp"))
                     _fast_lang_cap = int(os.environ.get("CWCI_FAST_LANG_RECORD_TIMEOUT", "720") or 720)
                     default_rc_to = "900" if _is_compiled_eco else str(_fast_lang_cap)

@@ -3157,20 +3157,25 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                         and eval_fail_repo_counts.get(repo_name.casefold(), 0) >= 3
                     )
                     is_heavy_ml_dep = (not is_rescue_priority) and (build_eco_tier >= 3)
+                    is_fast_proven_accepted = (
+                        not is_heavy
+                        and not is_heavy_ml_dep
+                        and repo_name.casefold() in eval_accepted_repos
+                    )
                     is_light_000_front = (
                         not is_heavy
                         and not is_repo_eval_cooldown
                         and not is_heavy_ml_dep
                         and build_eco_tier <= 1
-                        and (priority_000_ladder <= 3 or is_pure_000 or is_proven_zero or is_fast_000_gene)
+                        and (is_fast_proven_accepted or priority_000_ladder <= 3 or is_pure_000 or is_proven_zero or is_fast_000_gene)
                     )
                     return (
                         active_repos.get(repo_name, 0) >= repo_cap,
-                        not is_rescue_priority,
-                        eff_kickoff if is_rescue_priority else 0,
+                        not is_rescue_priority and not is_fast_proven_accepted,
+                        (eff_kickoff if is_rescue_priority else -100) if (is_rescue_priority or is_fast_proven_accepted) else 0,
                         is_repo_eval_cooldown,
                         is_heavy_ml_dep,
-                        not in_own_shard and not is_rescue_priority,
+                        not in_own_shard and not is_rescue_priority and not is_fast_proven_accepted,
                         bool(item[5]),
                         not is_rescue_priority and not is_light_000_front,
                         priority_000_ladder if is_light_000_front else 99,
