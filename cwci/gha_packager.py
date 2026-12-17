@@ -5349,7 +5349,7 @@ def record_once_freeze_image(
             shutil.copy2(las_src, stage_dir / "local_action_server.py")
 
         pass_prefix = str(row["right"])[:12]
-        fast_warm_flag = "0" if os.environ.get("CWCI_GHA_FAST_WARM", "0").strip().lower() in ("0", "false", "no") else "1"
+        fast_warm_flag = "1" if os.environ.get("CWCI_FORCE_SKIP_RECORD_RUNNER", "0").strip().lower() in ("1", "true", "yes") else "0"
 
         pnpm_ver = "10"
         pkg_json_txt = ""
