@@ -8623,7 +8623,7 @@ def build_gha_incremental_overlay(
     repair_spec: dict[str, Any],
     log,
     *,
-    timeout_sec: int = 600,
+    timeout_sec: int = 1200,
 ) -> str:
     """Fast 15-30s thin-layer `FROM <prev_tag>` environment repair with mandatory zero-leak reset."""
     from cwci.gha_engine.runner_engine import EnginePaths
@@ -8721,9 +8721,9 @@ def build_gha_incremental_overlay(
             else:
                 script_lines.append("timeout 90 apt-get -o Acquire::http::Proxy=false -o Acquire::https::Proxy=false -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=15 -o Acquire::Retries=2 update -qq >/dev/null 2>&1 || true")
         for cmd_str in extra_cmds:
-            script_lines.append(f"(cd /tmp/inc_work && timeout 110 bash -c {shlex.quote(cmd_str)}) || true")
+            script_lines.append(f"(cd /tmp/inc_work && timeout 1000 bash -c {shlex.quote(cmd_str)}) || true")
             if "/tmp/inc_work" not in cmd_str and "pip download -d /opt/wheels" not in cmd_str and "apt-get " not in cmd_str:
-                script_lines.append(f"if [ -d /tmp/inc_work_right ]; then (cd /tmp/inc_work_right && timeout 90 bash -c {shlex.quote(cmd_str)}) || true; fi")
+                script_lines.append(f"if [ -d /tmp/inc_work_right ]; then (cd /tmp/inc_work_right && timeout 1000 bash -c {shlex.quote(cmd_str)}) || true; fi")
         extra_env_map = repair_spec.get("extra_env") or {}
         if isinstance(extra_env_map, dict) and extra_env_map:
             script_lines.append("mkdir -p /etc/profile.d && touch /etc/profile.d/cwci-agent-env.sh")
@@ -10284,29 +10284,30 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
             "uv_bin = '/usr/local/bin/uv.cwci-real' if os.path.isfile('/usr/local/bin/uv.cwci-real') else 'uv'\n"
             "# Phase A: Priority-warm exact missing requirements from CI log FIRST (never starved by 48 AST pkgs)\n"
             "for py in interps[:3]:\n"
-            "    if time.monotonic() - _t0 > 180: break\n"
+            "    if time.monotonic() - _t0 > 850: break\n"
             "    for sp_req in _req_only:\n"
-            "        if time.monotonic() - _t0 > 180: break\n"
-            "        if subprocess.run([py, '-m', 'pip', 'download', '--timeout', '12', '-d', '/opt/wheels', '-i', 'https://repo.huaweicloud.com/repository/pypi/simple/', '--trusted-host', 'repo.huaweicloud.com', sp_req], env=env_hw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:\n"
-            "            subprocess.run([py, '-m', 'pip', 'download', '--timeout', '60', '-d', '/opt/wheels', '-i', 'https://pypi.org/simple/', sp_req], env=env_of, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "        if time.monotonic() - _t0 > 850: break\n"
+            "        if subprocess.run([py, '-m', 'pip', 'download', '--timeout', '45', '-d', '/opt/wheels', '-i', 'https://mirrors.aliyun.com/pypi/simple/', '--trusted-host', 'mirrors.aliyun.com', sp_req], env=env_hw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:\n"
+            "            if subprocess.run([py, '-m', 'pip', 'download', '--timeout', '45', '-d', '/opt/wheels', '-i', 'https://repo.huaweicloud.com/repository/pypi/simple/', '--trusted-host', 'repo.huaweicloud.com', sp_req], env=env_hw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:\n"
+            "                subprocess.run([py, '-m', 'pip', 'download', '--timeout', '90', '-d', '/opt/wheels', '-i', 'https://pypi.org/simple/', sp_req], env=env_of, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
             "# Phase B: Batch-warm remaining pyproject/AST/requirements packages within wall-clock budget\n"
             "for py in interps[:3]:\n"
-            "    if time.monotonic() - _t0 > 200: break\n"
+            "    if time.monotonic() - _t0 > 900: break\n"
             "    if clean_specs:\n"
             "        for chunk_i in range(0, min(len(clean_specs), 48), 16):\n"
-            "            if time.monotonic() - _t0 > 200: break\n"
+            "            if time.monotonic() - _t0 > 900: break\n"
             "            ch = clean_specs[chunk_i:chunk_i+16]\n"
-            "            r = subprocess.run([py, '-m', 'pip', 'download', '--timeout', '10', '-d', '/opt/wheels', '-i', 'https://repo.huaweicloud.com/repository/pypi/simple/', '--trusted-host', 'repo.huaweicloud.com', *ch], env=env_hw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "            r = subprocess.run([py, '-m', 'pip', 'download', '--timeout', '45', '-d', '/opt/wheels', '-i', 'https://mirrors.aliyun.com/pypi/simple/', '--trusted-host', 'mirrors.aliyun.com', *ch], env=env_hw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
             "            if r.returncode != 0:\n"
             "                for sp_one in ch:\n"
-            "                    if time.monotonic() - _t0 > 200: break\n"
-            "                    if subprocess.run([py, '-m', 'pip', 'download', '--timeout', '8', '-d', '/opt/wheels', '-i', 'https://repo.huaweicloud.com/repository/pypi/simple/', '--trusted-host', 'repo.huaweicloud.com', sp_one], env=env_hw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:\n"
-            "                        subprocess.run([py, '-m', 'pip', 'download', '--timeout', '25', '-d', '/opt/wheels', '-i', 'https://pypi.org/simple/', sp_one], env=env_of, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "                    if time.monotonic() - _t0 > 900: break\n"
+            "                    if subprocess.run([py, '-m', 'pip', 'download', '--timeout', '30', '-d', '/opt/wheels', '-i', 'https://mirrors.aliyun.com/pypi/simple/', '--trusted-host', 'mirrors.aliyun.com', sp_one], env=env_hw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:\n"
+            "                        subprocess.run([py, '-m', 'pip', 'download', '--timeout', '60', '-d', '/opt/wheels', '-i', 'https://pypi.org/simple/', sp_one], env=env_of, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
             "        subprocess.run([uv_bin, 'pip', 'install', '--python', py, '--system', '--find-links', '/opt/wheels', *clean_specs[:32]], env=env_of, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
             "    for rf in req_files:\n"
-            "        if time.monotonic() - _t0 > 210: break\n"
-            "        if subprocess.run([py, '-m', 'pip', 'download', '--timeout', '12', '-d', '/opt/wheels', '-i', 'https://repo.huaweicloud.com/repository/pypi/simple/', '--trusted-host', 'repo.huaweicloud.com', '-r', rf], env=env_hw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:\n"
-            "            subprocess.run([py, '-m', 'pip', 'download', '--timeout', '45', '-d', '/opt/wheels', '-i', 'https://pypi.org/simple/', '-r', rf], env=env_of, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "        if time.monotonic() - _t0 > 940: break\n"
+            "        if subprocess.run([py, '-m', 'pip', 'download', '--timeout', '45', '-d', '/opt/wheels', '-i', 'https://mirrors.aliyun.com/pypi/simple/', '--trusted-host', 'mirrors.aliyun.com', '-r', rf], env=env_hw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:\n"
+            "            subprocess.run([py, '-m', 'pip', 'download', '--timeout', '90', '-d', '/opt/wheels', '-i', 'https://pypi.org/simple/', '-r', rf], env=env_of, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
             "CWCI_PY_BATCH_WARM\n"
             f"(cp -rn /opt/wheels/* /opt/pip-wheelhouse/ 2>/dev/null || true)"
         )
@@ -10781,12 +10782,12 @@ def _agent_eval_hot_repair_plan(
         pip_q = " ".join(shlex.quote(p) for p in pip_pkgs)
         cmds.append(
             f"mkdir -p /opt/wheels /opt/eco-cache/uv /root/.cache && ln -sfn /opt/eco-cache/uv /root/.cache/uv && "
-            f"(env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY PIP_NO_INDEX=0 timeout 35 python3 -m pip download --timeout 8 -d /opt/wheels -i https://repo.huaweicloud.com/repository/pypi/simple/ --trusted-host repo.huaweicloud.com {pip_q} || PIP_NO_INDEX=0 timeout 120 python3 -m pip download -d /opt/wheels -i {shlex.quote(pypi_idx)} {pip_q}) && "
+            f"(env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY PIP_NO_INDEX=0 timeout 400 python3 -m pip download --timeout 45 -d /opt/wheels -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com {pip_q} || env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY PIP_NO_INDEX=0 timeout 300 python3 -m pip download --timeout 45 -d /opt/wheels -i https://repo.huaweicloud.com/repository/pypi/simple/ --trusted-host repo.huaweicloud.com {pip_q} || PIP_NO_INDEX=0 timeout 1000 python3 -m pip download --timeout 60 -d /opt/wheels -i {shlex.quote(pypi_idx)} {pip_q}) && "
             f"(UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv uv pip install --system --find-links /opt/wheels {pip_q} || "
             f"PIP_NO_INDEX=0 python3 -m pip install --no-index --find-links=/opt/wheels {pip_q} || true) && "
             f"for _apy in /opt/venv/bin/python python3 /opt/eco-cache/uv-python/*/bin/python3; do "
             f"_apb=$(command -v \"$_apy\" 2>/dev/null || echo \"$_apy\"); [ -x \"$_apb\" ] || continue; "
-            f"UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 90 uv pip install --python \"$_apb\" --target /tmp/_ag_uv_t {pip_q} || true; "
+            f"UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 300 uv pip install --python \"$_apb\" --target /tmp/_ag_uv_t {pip_q} || true; "
             f"rm -rf /tmp/_ag_uv_t; done && "
             f"if [ -x /usr/local/bin/uv ] && [ ! -e /usr/local/bin/uv.cwci-real ] && [ \"$(head -c 2 /usr/local/bin/uv 2>/dev/null || true)\" != \"#!\" ]; then "
             f"mv /usr/local/bin/uv /usr/local/bin/uv.cwci-real; fi && "
@@ -10797,7 +10798,7 @@ def _agent_eval_hot_repair_plan(
         )
     if npm_pkgs:
         npm_q = " ".join(shlex.quote(p) for p in npm_pkgs)
-        cmds.append(f"NPM_CONFIG_OFFLINE=false npm_config_offline=false timeout 120 npm install -g --registry={shlex.quote(npm_reg)} {npm_q}")
+        cmds.append(f"NPM_CONFIG_OFFLINE=false npm_config_offline=false timeout 1000 npm install -g --registry={shlex.quote(npm_reg)} {npm_q}")
     cmds.extend(warm_cmds)
     if not (apt_pkgs or cmds or safe_env):
         return "skip", [], [], {}, reason
@@ -11049,7 +11050,7 @@ def try_inline_eval_hot_repair(
                 log_f.write(f"[cwci-inline-hot-repair] side={side} tag={tag} agent={used_agent_plan} reason={reason}\n")
                 log_f.flush()
                 new_id = build_gha_incremental_overlay(
-                    row_stub, fault_tar, tag, tag, thin_spec, log_f, timeout_sec=360,
+                    row_stub, fault_tar, tag, tag, thin_spec, log_f, timeout_sec=1200,
                 )
             cfg["image"] = new_id
             save(lock_p, cfg)
