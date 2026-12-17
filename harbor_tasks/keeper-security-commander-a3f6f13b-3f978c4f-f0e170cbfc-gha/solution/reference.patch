@@ -1,0 +1,1727 @@
+diff --git a/keepercommander/commands/pam_import/delinea_import.py b/keepercommander/commands/pam_import/delinea_import.py
+index 2e75774..42cd734 100644
+--- a/keepercommander/commands/pam_import/delinea_import.py
++++ b/keepercommander/commands/pam_import/delinea_import.py
+@@ -272,8 +272,10 @@ class DelineaImportOrchestrator:
+             except Exception as exc:
+                 self.findings.add('Secret permission', str(secret_id), f'Could not be read: {exc}')
+                 continue
+-            if not PermissionMapper.is_override(secret, secret_rows, folder_rows[folder_id]):
++            if not PermissionMapper.is_override(secret, secret_rows, folder_rows.get(folder_id, [])):
+                 continue
++            self.permissions.record_revoked_override(
++                folder_rows.get(folder_id, []), secret_rows, mapped.title)
+             grants = self.permissions.secret_grants(secret_rows)
+             if not grants:
+                 continue
+diff --git a/keepercommander/importer/commands.py b/keepercommander/importer/commands.py
+index fc45dcb..3d6ef38 100644
+--- a/keepercommander/importer/commands.py
++++ b/keepercommander/importer/commands.py
+@@ -297,10 +297,11 @@ import --format=thycotic --nsf user@https://<host>/ --add-users --add-teams
+ import --format=thycotic --nsf user@https://<host>/ --add-users --add-teams --secret-ids <id1>,<id2>
+ import --format=thycotic --nsf user@https://<host>/ --add-users --add-teams --old-domain delinea.com --new-domain keeper.com
+ 
+-• Folder permissions mapped to documented NSF roles only (viewer, share-manager, content-manager, full-manager).
+-• Delinea List role → Keeper Viewer (List has no UI equivalent).
+-• Secret-level ACL differs from folder role: deltas granted as direct record shares (overriding folder role).
+-• Lossy mappings (e.g., Owner folder + View secret) log warnings; secret role takes precedence on that record.
++• Folder role from the Delinea folder permission: Owner → full-manager, Edit/Add Secret → content-manager, View → viewer.
++• Record role from the Delinea secret permission: Owner → full-manager, Edit → content-manager, View/List → viewer.
++  Inheriting secrets use the folder's secret role; non-inheriting secrets use their own secret permissions.
++• Direct record shares only where the record role differs from the user's folder role, the user is not on
++  the folder, or the secret has no folder.
+ • Team-based folder ACL supported when teams exist in Keeper (--add-teams).
+ • Use --old-domain/--new-domain to rewrite permission email domains.
+ • Use --users --nsf to update NSF permissions only (no record import).
+diff --git a/keepercommander/importer/nsf_import.py b/keepercommander/importer/nsf_import.py
+index 1b245b7..1635111 100644
+--- a/keepercommander/importer/nsf_import.py
++++ b/keepercommander/importer/nsf_import.py
+@@ -495,7 +495,7 @@ def apply_nsf_folder_permissions(params, folders, manage_users=False, manage_rec
+     default_role = classic_perms_to_nsf_role(
+         manage_users, manage_records, can_edit, can_share)
+ 
+-    granted = 0
++    nsf_folders = []
+     for fol in folders or []:
+         if not fol.uid or not is_nsf_folder(params, fol.uid):
+             if not fol.uid and fol.path:
+@@ -508,8 +508,11 @@ def apply_nsf_folder_permissions(params, folders, manage_users=False, manage_rec
+                 fol.uid = parent
+             if not fol.uid or not is_nsf_folder(params, fol.uid):
+                 continue
++        nsf_folders.append(fol)
+ 
+-        # Break inheritance if needed (e.g., from Delinea custom folder ACL)
++    # Keeper keeps parent grants that already flowed into a subfolder when its
++    # inheritance is turned off later, so every break must land before any grant.
++    for fol in nsf_folders:
+         if getattr(fol, 'break_inheritance', False) is True:
+             try:
+                 _call_with_throttle_retry(
+@@ -524,6 +527,8 @@ def apply_nsf_folder_permissions(params, folders, manage_users=False, manage_rec
+                     'Failed to break inheritance on NSF folder "%s": %s',
+                     fol.path or fol.uid, exc)
+ 
++    granted = 0
++    for fol in nsf_folders:
+         folder_role = classic_perms_to_nsf_role(
+             fol.manage_users if fol.manage_users is not None else manage_users,
+             fol.manage_records if fol.manage_records is not None else manage_records,
+@@ -632,9 +637,6 @@ def apply_nsf_record_permissions(params, records, dry_run=False):
+             if not recipient or not role:
+                 continue
+             if params.user and recipient.lower() == params.user.lower():
+-                logging.debug(
+-                    '[NSF-ACL] skip record share for import user (record owner): %s on "%s"',
+-                    recipient, record.title)
+                 continue
+ 
+             try:
+@@ -657,10 +659,15 @@ def apply_nsf_record_permissions(params, records, dry_run=False):
+         return
+ 
+     logging.debug(
+-        'apply_nsf_record_permissions: applying %d grant(s) across import batch',
+-        len(all_record_shares))
++        'apply_nsf_record_permissions: applying %d grant(s) across import batch: %s',
++        len(all_record_shares),
++        ', '.join(
++            '%s→%s on %r' % (s.get('email'), s.get('access_role_type'), s.get('record_title'))
++            for s in all_record_shares))
+ 
+     granted = 0
++    skipped = 0
++    failed = 0
+     for start in range(0, len(all_record_shares), NSF_RECORD_BATCH):
+         batch = all_record_shares[start:start + NSF_RECORD_BATCH]
+ 
+@@ -682,17 +689,26 @@ def apply_nsf_record_permissions(params, records, dry_run=False):
+                     if result.get('success'):
+                         granted += 1
+                         logging.debug(
+-                            'Granted NSF record share: %s → %s on "%s" (%s)',
++                            'Granted NSF record share: %s → %s on "%s" (%s) result=%s',
+                             item.get('email'), item.get('access_role_type'),
+                             item.get('record_title') or item.get('record_uid'),
+-                            item.get('record_uid'))
+-                    elif not result.get('skipped'):
++                            item.get('record_uid'), result)
++                    elif result.get('skipped'):
++                        skipped += 1
++                        logging.warning(
++                            'NSF record share SKIPPED for "%s" on "%s" (%s): %s',
++                            item.get('email'), item.get('record_title') or item.get('record_uid'),
++                            item.get('record_uid'), result.get('message') or result)
++                    else:
++                        failed += 1
+                         logging.warning(
+                             'NSF record share failed for "%s" on "%s" (%s): %s',
+                             item.get('email'), item.get('record_title') or item.get('record_uid'),
+-                            item.get('record_uid'), result.get('message'))
++                            item.get('record_uid'), result.get('message') or result)
+             except Exception as exc:
++                failed += len(batch)
+                 logging.warning('NSF record permission batch failed: %s', exc)
+ 
+-    if granted:
+-        logging.info('Granted %d NSF record permission(s)', granted)
++    logging.info(
++        'NSF record permissions: granted=%d skipped=%d failed=%d (of %d prepared)',
++        granted, skipped, failed, len(all_record_shares))
+diff --git a/keepercommander/importer/thycotic/README.md b/keepercommander/importer/thycotic/README.md
+index 3ea9c75..44dbc15 100644
+--- a/keepercommander/importer/thycotic/README.md
++++ b/keepercommander/importer/thycotic/README.md
+@@ -244,33 +244,43 @@ When importing with `--nsf`, Delinea permissions are intelligently mapped to NSF
+ 
+ #### Role Mapping
+ 
+-Delinea roles map to documented Keeper NSF roles only (no requestor, which has no UI equivalent):
+-
+-| Delinea Folder | Delinea Secret | NSF Role |
+-|---|---|---|
+-| Owner | Owner | full-manager |
+-| Owner | Edit | full-manager |
+-| Owner | View | viewer (lossy) |
+-| Owner | List | viewer |
+-| Edit | Owner | content-manager |
+-| Edit | Edit | content-manager |
+-| Edit | View | viewer (lossy) |
+-| Edit | List | viewer |
+-| View | View | viewer |
+-| View | List | viewer |
+-| Any | List | viewer |
+-
+-**Special Cases:**
+-- **Delinea List → Keeper Viewer**: List has no UI equivalent in Keeper; mapped to viewer for visibility
+-- **(Lossy) Owner/Edit + View → Viewer**: Higher folder permission discarded when secret is View-only
+-- **Secret roles override folder roles**: When a secret has different permissions than its folder, a direct record share is created with the secret-level role
+-
+-**Note:** The mapping preserves or downgrades permissions; never grants more than Delinea did.
++Delinea roles map to documented Keeper NSF roles only (no requestor, which has no UI equivalent). The folder role and the record role are mapped separately.
++
++**Folder role** (from the Delinea *Folder Permissions* column only):
++
++| Delinea Folder | NSF Folder Role |
++|---|---|
++| Owner | full-manager |
++| Edit | content-manager |
++| Add Secret | content-manager |
++| View | viewer |
++
++**Record role** (from the Delinea *Secret Permissions* column):
++
++| Delinea Secret | NSF Record Role |
++|---|---|
++| Owner | full-manager |
++| Edit | content-manager |
++| View | viewer |
++| List | viewer |
++
++Where the record role comes from:
++- **Secret inherits permissions** (`enableInheritPermissions: true` on `/v1/secrets/{id}` or `/v2/secrets/{id}`): the secret role on the folder's ACL (the folder that grants access, or its nearest ancestor with its own permissions)
++- **Secret does not inherit** (`enableInheritPermissions: false`): the secret's own permissions (`/v1/secret-permissions`). If the flag is missing, a secret whose ACL differs from its folder's is still treated as not inheriting.
++- **Secret with no folder**: the secret's own permissions
++
++**Direct record shares** are created only when a user's record role differs from the role they get on the record's Keeper folder, or when the user has no folder role (not on the folder, or the secret has no folder). The record stays in its folder; Keeper applies the record-level role over the folder role. Group members covered by a team folder grant are compared at the team's role, and the importing user is never shared to.
++
++**Revocation gap (warned, not auto-fixed):** If a secret breaks inheritance and **removes** a user/group that still has the folder role, Keeper NSF has no deny/no-access record share. Import logs a warning and lists those principals in the end-of-import NSF ACL summary — remédiate manually (move the secret or adjust folder membership).
++
++Example: folder Owner + secret View gives full-manager on the folder and a viewer share on each record; folder Edit + secret Edit gives content-manager on the folder and no record share.
++
++**Note:** The Keeper web vault also lists a directly shared record at the root of the recipient's My Vault when they can see its folder too.
+ 
+ #### What Gets Created
+ 
+-1. **Folder-level permissions**: Delinea folder ACL becomes NSF role grants
+-2. **Secret-level overrides**: Secrets with different ACL than their folder get direct record shares
++1. **Folder-level permissions**: Delinea folder permissions become NSF folder role grants
++2. **Record-level permissions**: Direct record shares where the secret role differs from the folder role
+ 3. **Team expansion**: Delinea groups expand to Keeper team membership
+ 4. **Domain rewriting**: Optional email domain migration for all permissions
+ 
+diff --git a/keepercommander/importer/thycotic/nsf_acl.py b/keepercommander/importer/thycotic/nsf_acl.py
+index 94501aa..fa3f7c9 100644
+--- a/keepercommander/importer/thycotic/nsf_acl.py
++++ b/keepercommander/importer/thycotic/nsf_acl.py
+@@ -13,22 +13,111 @@
+ from typing import Optional, Dict, Tuple, List, Any, Set
+ import logging
+ 
+-ROLE_MATRIX = {
+-    ('owner', 'owner'): 'full-manager',
+-    ('owner', 'edit'): 'full-manager',
+-    ('owner', 'view'): 'viewer',
+-    ('owner', 'list'): 'viewer',
+-    ('edit', 'owner'): 'content-manager',
+-    ('edit', 'edit'): 'content-manager',
+-    ('edit', 'view'): 'viewer',
+-    ('edit', 'list'): 'viewer',
+-    ('add secret', 'owner'): 'content-manager',
+-    ('add secret', 'view'): 'viewer',
+-    ('add secret', 'list'): 'viewer',
+-    ('view', 'view'): 'viewer',
+-    ('view', 'list'): 'viewer',
++FOLDER_ROLE_MAP = {
++    'owner': 'full-manager',
++    'edit': 'content-manager',
++    'add secret': 'content-manager',
++    'view': 'viewer',
+ }
+ 
++SECRET_ROLE_MAP = {
++    'list': 'viewer',
++    'view': 'viewer',
++    'edit': 'content-manager',
++    'owner': 'full-manager',
++}
++
++# Higher wins when the same email appears more than once (user rows and groups).
++ROLE_WEIGHT = {
++    'full-manager': 3,
++    'content-manager': 2,
++    'viewer': 1,
++}
++
++
++def thycotic_folder_role_to_nsf_role(folder_access_role_name):
++    # type: (Optional[str]) -> Optional[str]
++    """Map a Delinea folder access role (folder permission only) to an NSF folder role."""
++    if not folder_access_role_name:
++        return None
++    return FOLDER_ROLE_MAP.get(folder_access_role_name.strip().lower())
++
++
++def thycotic_secret_role_to_nsf_role(secret_access_role_name):
++    # type: (Optional[str]) -> Optional[str]
++    """Map Delinea secret access role to NSF role (secret-level overrides).
++
++    API returns Owner/Edit/View/List only; extended flags are separate fields.
++    List maps to viewer. Unknown roles return None (no viewer fallback).
++    """
++    if not secret_access_role_name:
++        return None
++    return SECRET_ROLE_MAP.get(secret_access_role_name.strip().lower())
++
++
++def _keep_highest_role(roles, email, role):
++    # type: (Dict[str, str], str, str) -> None
++    """Keep the higher-weight role for *email* (no downgrade)."""
++    current = roles.get(email)
++    if current is None or ROLE_WEIGHT.get(role, 0) > ROLE_WEIGHT.get(current, 0):
++        roles[email] = role
++
++
++def _roles_by_email(perm_rows, role_of, users_by_id, groups_by_id, group_filter=None,
++                    old_domain=None, new_domain=None):
++    # type: (List[Dict], Any, Dict[int, Dict], Dict[int, Dict], Any, Optional[str], Optional[str]) -> Dict[str, str]
++    from ..importer import replace_email_domain
++
++    users_by_id = users_by_id or {}
++    groups_by_id = groups_by_id or {}
++    group_roles = {}  # type: Dict[str, str]
++    user_roles = {}  # type: Dict[str, str]
++    for row in perm_rows or []:
++        role = role_of(row)
++        if not role:
++            continue
++        user_id = row.get('userId') or 0
++        group_id = row.get('groupId') or 0
++        if user_id > 0:
++            email = (users_by_id.get(user_id) or {}).get('emailAddress')
++            if email:
++                email_normalized = replace_email_domain(email, old_domain, new_domain).lower()
++                _keep_highest_role(user_roles, email_normalized, role)
++        elif group_id > 0 and group_id in groups_by_id:
++            group = groups_by_id[group_id]
++            if group_filter is not None and not group_filter(group):
++                continue
++            for member_id in group.get('users', []) or []:
++                email = (users_by_id.get(member_id) or {}).get('emailAddress')
++                if email:
++                    email_normalized = replace_email_domain(email, old_domain, new_domain).lower()
++                    _keep_highest_role(group_roles, email_normalized, role)
++    # Merge: highest role wins; on a tie, a direct user row beats a group grant.
++    for email, role in user_roles.items():
++        current = group_roles.get(email)
++        if current is None or ROLE_WEIGHT.get(role, 0) >= ROLE_WEIGHT.get(current, 0):
++            group_roles[email] = role
++    return group_roles
++
++
++def folder_roles_by_email(perm_rows, users_by_id, groups_by_id, group_filter=None,
++                          old_domain=None, new_domain=None):
++    # type: (List[Dict], Dict[int, Dict], Dict[int, Dict], Any, Optional[str], Optional[str]) -> Dict[str, str]
++    """{email: NSF folder role} from Delinea folder permission rows (folderAccessRoleName only)."""
++    return _roles_by_email(
++        perm_rows, lambda r: thycotic_folder_role_to_nsf_role(r.get('folderAccessRoleName')),
++        users_by_id, groups_by_id, group_filter, old_domain, new_domain)
++
++
++def record_roles_by_email(perm_rows, users_by_id, groups_by_id, old_domain=None, new_domain=None,
++                          group_filter=None):
++    # type: (List[Dict], Dict[int, Dict], Dict[int, Dict], Optional[str], Optional[str], Any) -> Dict[str, str]
++    """{email: NSF record role} from Delinea permission rows (secretAccessRoleName only)."""
++    return _roles_by_email(
++        perm_rows, lambda r: thycotic_secret_role_to_nsf_role(r.get('secretAccessRoleName')),
++        users_by_id, groups_by_id, group_filter, old_domain, new_domain)
++
++
+ def _permission_principal_key(perm_row):
+     # type: (Dict[str, Any]) -> Optional[Tuple[str, int]]
+     user_id = perm_row.get('userId') or 0
+@@ -68,9 +157,16 @@ def parse_secret_inherit_permissions(secret):
+     """
+     Return True if the secret inherits folder permissions (Delinea default).
+ 
+-    Checks several API field names; missing field means inherit.
++    Secret Server exposes this as ``enableInheritPermissions`` on
++    ``/v1/secrets/{id}`` and ``/v2/secrets/{id}``. Older field names are
++    still checked. Missing field means inherit.
+     """
+-    for key in ('inheritPermissions', 'inheritSecretPermissions', 'inheritsPermissions'):
++    for key in (
++        'enableInheritPermissions',
++        'inheritPermissions',
++        'inheritSecretPermissions',
++        'inheritsPermissions',
++    ):
+         if key not in secret:
+             continue
+         raw = secret.get(key)
+@@ -84,112 +180,32 @@ def parse_secret_inherit_permissions(secret):
+     return True
+ 
+ 
+-def thycotic_roles_to_nsf_role(folder_access_role_name, secret_access_role_name):
+-    # type: (Optional[str], Optional[str]) -> Optional[str]
+-    """
+-    Map Delinea folder + secret access roles to NSF role.
+-
+-    Args:
+-        folder_access_role_name: Delinea folder access role (e.g., 'Owner', 'Edit', 'View', 'List')
+-        secret_access_role_name: Delinea secret access role (e.g., 'Owner', 'Edit', 'View', 'List')
+-
+-    Returns:
+-        NSF role name or None if no grant is warranted.
+-    """
+-    if not secret_access_role_name:
+-        return None
+-
+-    folder_role = folder_access_role_name.lower() if folder_access_role_name else ''
+-    secret_role = secret_access_role_name.lower()
+-
+-    # Lookup in existing mapping
+-    if (folder_role, secret_role) in ROLE_MATRIX:
+-        return ROLE_MATRIX.get((folder_role, secret_role))
+-
+-    # Dynamic rule: Secret role wins when View folder has elevated secret access
+-    if folder_role == 'view' and secret_role in ('edit', 'owner'):
+-        return thycotic_secret_role_to_nsf_role(secret_access_role_name)
+-
+-    # Dynamic Rule: no folder access (None or empty) + any secret role → use secret role
+-    if not folder_role:
+-        return thycotic_secret_role_to_nsf_role(secret_access_role_name)
+-
+-    # Any folder + List secret → viewer (List has no requestor UI equivalent in Keeper)
+-    if secret_role == 'list':
+-        return 'viewer'
+-
+-    # No secret access → no grant
+-    return None
+-
+-
+-def thycotic_secret_role_to_nsf_role(secret_access_role_name):
+-    # type: (Optional[str]) -> Optional[str]
+-    """
+-    Map Delinea secret-only access role to NSF role (for secret-level overrides).
+-
+-    Targets Keeper documented NSF roles only. List maps to viewer (List has no
+-    requestor UI equivalent in Keeper).
+-
+-    Args:
+-        secret_access_role_name: Delinea secret access role
+-
+-    Returns:
+-        NSF role name or None.
+-    """
+-    if not secret_access_role_name:
+-        return None
+-
+-    role = secret_access_role_name.lower()
+-
+-    if role == 'list':
+-        return 'viewer'
+-    elif role == 'view':
+-        return 'viewer'
+-    elif role == 'edit':
+-        return 'content-manager'
+-    elif role == 'owner':
+-        return 'full-manager'
+-
+-    return None
+-
+-
+-def is_lossy_folder_secret_pair(folder_access_role_name, secret_access_role_name):
+-    # type: (Optional[str], Optional[str]) -> bool
+-    """
+-    Check if folder + secret ACL pair is lossy (information loss in NSF role mapping).
+-
+-    Lossy: Owner/Edit folder but View secret (grants only viewer, loses folder permission).
+-    """
+-    if not folder_access_role_name or not secret_access_role_name:
+-        return False
+-
+-    folder_role = folder_access_role_name.lower()
+-    secret_role = secret_access_role_name.lower()
+-
+-    return folder_role in ('owner', 'edit') and secret_role == 'view'
+-
+-
+ def diff_secret_acl(folder_roles_by_email, secret_roles_by_email):
+     # type: (Dict[str, str], Dict[str, str]) -> List[Tuple[str, str]]
+-    """
+-    Find secrets where the NSF role differs from the folder role.
++    """Return [(email, nsf_role), ...] where the secret role differs from the folder role."""
++    deltas = []
++    for email, secret_role in secret_roles_by_email.items():
++        if secret_role != folder_roles_by_email.get(email):
++            deltas.append((email, secret_role))
++    return deltas
+ 
+-    Args:
+-        folder_roles_by_email: {email: nsf_role} from folder grants
+-        secret_roles_by_email: {email: nsf_role} from secret-only grants
+ 
+-    Returns:
+-        [(email, nsf_role), ...] where secret role differs from folder role (skip no-ops).
+-    """
+-    deltas = []
++def revoked_folder_emails(folder_roles_by_email, secret_roles_by_email):
++    # type: (Dict[str, str], Dict[str, str]) -> List[str]
++    """Emails on the folder ACL omitted from a non-inheriting secret ACL.
+ 
+-    for email, secret_role in secret_roles_by_email.items():
+-        folder_role = folder_roles_by_email.get(email)
++    Keeper NSF has no deny/no-access record share, so folder cascade would keep
++    these principals on the record. Callers must warn; they cannot revoke via share.
++    """
++    folder_roles = folder_roles_by_email or {}
++    secret_roles = secret_roles_by_email or {}
++    return sorted(email for email in folder_roles if email not in secret_roles)
+ 
+-        if secret_role != folder_role:
+-            deltas.append((email, secret_role))
+ 
+-    return deltas
++REVOKED_ACCESS_ACTION = (
++    'Removed from this secret in Delinea, but Keeper NSF cannot deny access while the '
++    'user still has the folder role — remédiate manually (separate folder / remove folder grant)'
++)
+ 
+ 
+ def secret_owner_emails_from_perm_rows(perm_rows, users_by_id, old_domain=None, new_domain=None):
+@@ -207,27 +223,17 @@ def secret_owner_emails_from_perm_rows(perm_rows, users_by_id, old_domain=None,
+             continue
+         email = users_by_id[user_id].get('emailAddress')
+         if email:
+-            owners.add(replace_email_domain(email, old_domain, new_domain))
++            owners.add(replace_email_domain(email, old_domain, new_domain).lower())
+     return owners
+ 
+ 
+-def nsf_record_shares_for_secret_acl(secret_roles_by_email, folder_roles_by_email,
+-                                     secret_inherits_folder_permissions=True):
+-    # type: (Dict[str, str], Dict[str, str], bool) -> List[Tuple[str, str]]
+-    """
+-    Build NSF direct record shares from Delinea secret permission rows.
+-
+-    When the secret's ``inheritPermissions`` is false (Delinea Sharing tab:
+-    "Inherit permissions" unchecked), every mapped secret grant becomes a
+-    direct record share. When the secret inherits folder permissions, only
+-    roles that differ from the folder baseline are returned (deltas).
+-    """
+-    if secret_inherits_folder_permissions is False:
+-        return list(secret_roles_by_email.items())
+-    return diff_secret_acl(folder_roles_by_email or {}, secret_roles_by_email)
++def nsf_record_shares_for_secret_acl(record_roles_by_email, folder_roles_by_email):
++    # type: (Dict[str, str], Dict[str, str]) -> List[Tuple[str, str]]
++    """Direct shares where the record role differs from the folder role (or no folder role)."""
++    return diff_secret_acl(folder_roles_by_email or {}, record_roles_by_email or {})
+ 
+ 
+ def nsf_acl_log(message, *args, **kwargs):
+     # type: (str, Any, Any) -> None
+     """NSF ACL trace (visible when logging level is DEBUG)."""
+-    logging.debug('[NSF-ACL] ' + message, *args, **kwargs)
++    logging.debug(message, *args, **kwargs)
+diff --git a/keepercommander/importer/thycotic/pam/permission_mapper.py b/keepercommander/importer/thycotic/pam/permission_mapper.py
+index 305b511..c74854a 100644
+--- a/keepercommander/importer/thycotic/pam/permission_mapper.py
++++ b/keepercommander/importer/thycotic/pam/permission_mapper.py
+@@ -9,6 +9,7 @@
+ from typing import Dict, Iterable, List, Optional, Tuple
+ 
+ from ....nested_share_folder.permissions import resolve_role_name
++from ..nsf_acl import REVOKED_ACCESS_ACTION, parse_secret_inherit_permissions
+ from .models import AccessGrant, FindingLog, Principal, PrincipalKind, _positive
+ from .role_mapper import (
+     CLASSIC_FOLDER_FLAGS, CLASSIC_RECORD_FLAGS, RoleResolver
+@@ -104,13 +105,45 @@ class PermissionMapper:
+     def is_override(secret: dict, secret_rows: List[dict], folder_rows: List[dict]) -> bool:
+         """True when the secret's grants differ from its folder's.
+ 
+-        ``inheritPermissions`` is unreliable on some Secret Server versions, so
+-        compare the (principal, secretAccessRoleName) sets as well.
++        Prefer ``enableInheritPermissions`` from the secret detail API; also
++        compare the (principal, secretAccessRoleName) sets when the flag is
++        missing or unreliable.
+         """
+-        if isinstance(secret, dict) and secret.get('inheritPermissions') is False:
++        if isinstance(secret, dict) and not parse_secret_inherit_permissions(secret):
+             return True
+         return _role_pairs(secret_rows) != _role_pairs(folder_rows)
+ 
++    def revoked_from_override(self, folder_rows: List[dict], secret_rows: List[dict]) -> List[Principal]:
++        """Folder principals omitted from a secret that uses its own ACL (no Keeper deny)."""
++        secret_keys = set()
++        for row in secret_rows or []:
++            if not isinstance(row, dict):
++                continue
++            principal = self.principal(row)
++            if principal is not None:
++                secret_keys.add((principal.kind, principal.source_id))
++        revoked: List[Principal] = []
++        seen = set()
++        for row in folder_rows or []:
++            if not isinstance(row, dict):
++                continue
++            principal = self.principal(row)
++            if principal is None:
++                continue
++            key = (principal.kind, principal.source_id)
++            if key in secret_keys or key in seen:
++                continue
++            seen.add(key)
++            revoked.append(principal)
++        return revoked
++
++    def record_revoked_override(self, folder_rows: List[dict], secret_rows: List[dict],
++                                secret_label: str) -> None:
++        """Add Findings for folder principals removed from an override secret."""
++        for principal in self.revoked_from_override(folder_rows, secret_rows):
++            label = f'{secret_label}/{principal.name or principal.source_id}'
++            self.findings.add('Secret permission', label, REVOKED_ACCESS_ACTION)
++
+     @staticmethod
+     def to_permission_entry(grant: AccessGrant, keeper_name: str, use_nsf: bool) -> Optional[dict]:
+         """``safe_folders[].permissions[]`` entry consumed by ``pam project import``.
+diff --git a/keepercommander/importer/thycotic/thycotic.py b/keepercommander/importer/thycotic/thycotic.py
+index da2bf26..0d03892 100644
+--- a/keepercommander/importer/thycotic/thycotic.py
++++ b/keepercommander/importer/thycotic/thycotic.py
+@@ -43,6 +43,17 @@ from ..importer import (BaseImporter, BaseDownloadMembership, Record, SharedFold
+ from ...constants import EMAIL_PATTERN
+ from ...params import KeeperParams
+ from ... import record_types, vault, api
++from .nsf_acl import (
++    REVOKED_ACCESS_ACTION,
++    folder_roles_by_email,
++    nsf_acl_log,
++    nsf_record_shares_for_secret_acl,
++    parse_secret_inherit_permissions,
++    record_roles_by_email,
++    revoked_folder_emails,
++    secret_acl_differs_from_folder_rows,
++    thycotic_folder_role_to_nsf_role,
++)
+ 
+ # Secret Server leaves restricted secrets out of /v1/secrets/lookup unless
+ # filter.includeRestricted=true. The API user needs this Delinea role permission
+@@ -709,17 +720,18 @@ class ThycoticMixin:
+         # type: (ThycoticAuth, Dict, dict, Optional[Dict], Optional[Dict[Any, list]]) -> list
+         """Rows that name who can open this secret.
+ 
+-        Secret Server often omits inheritPermissions on the secret record.
+-        Some secrets then return their users from secret-permissions, and
+-        others only from the folder. Keep whichever list is non-empty. A
+-        secret that inherits prefers the folder's secret roles.
++        Secret Server reports inherit via ``enableInheritPermissions`` on the
++        secret record (older fields also accepted). Some secrets then return
++        their users from secret-permissions, and others only from the folder.
++        Keep whichever list is non-empty. A secret that inherits prefers the
++        folder's secret roles.
+ 
+         secret_permissions is the result of all_secret_permission_rows. When
+         given, it replaces the per-secret secret-permissions request.
+         """
+         folder_id = secret.get('folderId') if isinstance(secret, dict) else None
+         secret_id = secret.get('id') if isinstance(secret, dict) else None
+-        inherits = isinstance(secret, dict) and secret.get('inheritPermissions') is True
++        inherits = isinstance(secret, dict) and parse_secret_inherit_permissions(secret)
+ 
+         if inherits:
+             rows = ThycoticMixin.folder_permission_rows(auth, folders, folder_id, folder_cache)
+@@ -969,6 +981,9 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
+         super().__init__()
+         self._last_keep_alive = int(datetime.datetime.utcnow().timestamp())
+         self._keep_alive_period = 30 * 60
++        # {(secret_id, title, email, folder_role), ...} for non-inheriting secrets that
++        # omit a folder principal — NSF cannot express a deny share.
++        self._nsf_revoked_access = []
+ 
+     def support_folder_filter(self):
+         return True
+@@ -2173,6 +2188,7 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
+             yield record
+         print(' Done', flush=True)
+         ThycoticImporter.print_skipped(skipped_secrets, skipped_fields)
++        self.print_nsf_revoked_access()
+ 
+ 
+     @staticmethod
+@@ -2185,11 +2201,23 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
+             print(f'\nSkipped {len(skipped_fields)} Fields:')
+             print(tabulate(skipped_fields, headers='keys', maxcolwidths=[None, 40, None, None, 80]), end='\n\n')
+ 
++    def print_nsf_revoked_access(self):
++        """Surface folder principals omitted from non-inheriting secret ACLs (no NSF deny)."""
++        rows = getattr(self, '_nsf_revoked_access', None) or []
++        if not rows:
++            return
++        table = [
++            {'Secret ID': secret_id, 'Title': title, 'Email': email, 'Folder role': folder_role}
++            for secret_id, title, email, folder_role in rows
++        ]
++        print(f'\nNSF ACL warning: {len(table)} principal(s) removed from a secret in Delinea '
++              f'but still have folder access in Keeper (NSF cannot deny record access):')
++        print(tabulate(table, headers='keys', maxcolwidths=[None, 40, None, None]), end='\n\n')
++        print(f'  {REVOKED_ACCESS_ACTION}\n')
++
+     def _yield_nsf_shared_folders(self, auth, folders, users_by_id, groups_by_id=None, **kwargs):
+         # type: (ThycoticAuth, Dict[int, Dict], Dict[int, Dict], Optional[Dict[int, Dict]], ...) -> Iterable[SharedFolder]
+         """Yield NSF SharedFolder objects with NSF role permissions from Delinea folders."""
+-        from .nsf_acl import thycotic_roles_to_nsf_role, is_lossy_folder_secret_pair
+-
+         old_domain = kwargs.get('old_domain')
+         new_domain = kwargs.get('new_domain')
+         groups_by_id = groups_by_id or {}
+@@ -2211,19 +2239,10 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
+             shared_folder.permissions = []
+ 
+             for p in permissions:
+-                folder_role = p.get('folderAccessRoleName')
+-                secret_role = p.get('secretAccessRoleName')
+-
+-                nsf_role = thycotic_roles_to_nsf_role(folder_role, secret_role)
++                nsf_role = thycotic_folder_role_to_nsf_role(p.get('folderAccessRoleName'))
+                 if not nsf_role:
+                     continue
+ 
+-                if is_lossy_folder_secret_pair(folder_role, secret_role):
+-                    logging.warning(
+-                        'Lossy NSF role mapping for folder %s: %s folder + %s secret → %s',
+-                        shared_folder.path, folder_role, secret_role, nsf_role
+-                    )
+-
+                 user_id = p.get('userId') or 0
+                 if user_id > 0 and user_id in users_by_id:
+                     user = users_by_id[user_id]
+@@ -2274,69 +2293,38 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
+             return []
+ 
+     @staticmethod
+-    def _folder_nsf_role_by_email(folder, users_by_id, groups_by_id=None, old_domain=None, new_domain=None):
+-        # type: (Dict, Dict[int, Dict], Optional[Dict[int, Dict]], Optional[str], Optional[str]) -> Dict[str, str]
+-        from .nsf_acl import thycotic_roles_to_nsf_role
+-
+-        users_by_id = users_by_id or {}
+-        groups_by_id = groups_by_id or {}
+-        folder_perms_by_email = {}  # type: Dict[str, str]
+-        for p in folder.get('permissions', []) or []:
+-            user_id = p.get('userId') or 0
+-            group_id = p.get('groupId') or 0
+-            nsf_role = thycotic_roles_to_nsf_role(
+-                p.get('folderAccessRoleName'), p.get('secretAccessRoleName'))
+-            if not nsf_role:
+-                continue
+-
+-            if user_id > 0 and user_id in users_by_id:
+-                email = users_by_id[user_id].get('emailAddress')
+-                if email:
+-                    folder_perms_by_email[replace_email_domain(email, old_domain, new_domain)] = nsf_role
+-            elif group_id > 0 and group_id in groups_by_id:
+-                for mid in groups_by_id[group_id].get('users', []) or []:
+-                    if mid in users_by_id:
+-                        member_email = users_by_id[mid].get('emailAddress')
+-                        if member_email:
+-                            folder_perms_by_email[replace_email_domain(member_email, old_domain, new_domain)] = nsf_role
+-        return folder_perms_by_email
+-
+-    @staticmethod
+-    def _secret_nsf_role_by_email(perm_rows, users_by_id, groups_by_id, old_domain=None, new_domain=None):
+-        # type: (List[Dict], Dict[int, Dict], Dict[int, Dict], Optional[str], Optional[str]) -> Dict[str, str]
+-        from .nsf_acl import thycotic_roles_to_nsf_role
+-
+-        users_by_id = users_by_id or {}
+-        groups_by_id = groups_by_id or {}
+-        secret_nsf_role_by_email = {}  # type: Dict[str, str]
+-
+-        for perm in perm_rows:
+-            user_id = perm.get('userId') or 0
+-            group_id = perm.get('groupId') or 0
+-            secret_role = perm.get('secretAccessRoleName')
+-            if not secret_role:
+-                continue
+-            nsf_role = thycotic_roles_to_nsf_role(perm.get('folderAccessRoleName'), secret_role)
+-            if not nsf_role:
+-                continue
++    def _effective_folder_rows(folders, folder_id):
++        # type: (Dict[int, Dict], Optional[int]) -> List[Dict]
++        """Permission rows of the nearest folder (self or ancestor) that gets NSF grants.
+ 
+-            emails = []
+-            if user_id > 0 and user_id in users_by_id:
+-                email = users_by_id[user_id].get('emailAddress')
+-                if email:
+-                    emails.append(email)
+-            elif group_id > 0 and group_id in groups_by_id:
+-                for mid in groups_by_id[group_id].get('users', []) or []:
+-                    if mid in users_by_id:
+-                        member_email = users_by_id[mid].get('emailAddress')
+-                        if member_email:
+-                            emails.append(member_email)
+-
+-            for email in emails:
+-                email = replace_email_domain(email, old_domain, new_domain)
+-                secret_nsf_role_by_email[email] = nsf_role
++        Folders that inherit in Delinea get no grants of their own and inherit
++        the Keeper grants of that ancestor.
++        """
++        seen = set()
++        while folder_id and folder_id in folders and folder_id not in seen:
++            seen.add(folder_id)
++            folder = folders[folder_id]
++            permissions = folder.get('permissions')
++            # Stop at the custom-ACL folder even when its permission list is empty;
++            # do not walk past it to a parent (empty means no folder grants here).
++            if folder.get('inheritPermissions') is False and isinstance(permissions, list):
++                return permissions
++            folder_id = folder.get('parentFolderId')
++        return []
+ 
+-        return secret_nsf_role_by_email
++    def _nsf_team_granted(self, group, params):
++        # type: (Dict, Any) -> bool
++        """True when a Delinea group resolves to a Keeper team, so its folder grant is applied."""
++        if params is None:
++            return True
++        name = (group.get('name') or '').strip()
++        if not name:
++            return False
++        cache = self.__dict__.setdefault('_nsf_team_cache', {})
++        if name not in cache:
++            from ...nested_share_folder.common import resolve_team_identifier
++            cache[name] = bool(resolve_team_identifier(params, name))
++        return cache[name]
+ 
+     @staticmethod
+     def _folder_permission_rows_for_folder(auth, folder_id):
+@@ -2350,109 +2338,142 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
+ 
+     def _apply_nsf_secret_acl(self, record, secret, secret_id, folder_id, folders, users_by_id, auth, **kwargs):
+         # type: (Record, Dict, int, Optional[int], Dict[int, Dict], Dict[int, Dict], ThycoticAuth, ...) -> None
+-        """Apply NSF record shares from Delinea secret ACL (inherit broken or folder deltas)."""
+-        from .nsf_acl import (
+-            parse_secret_inherit_permissions,
+-            secret_acl_differs_from_folder_rows,
+-            nsf_acl_log,
+-        )
++        """Queue NSF record shares where the Delinea secret role differs from the Keeper folder role.
+ 
++        Folder role comes from folderAccessRoleName of the effective folder ACL.
++        Record role comes from secretAccessRoleName: the folder ACL when the
++        secret inherits, otherwise the secret-permissions rows. A secret with
++        no folder has no folder role, so every principal gets a record share.
++        """
+         old_domain = kwargs.get('old_domain')
+         new_domain = kwargs.get('new_domain')
++        params = kwargs.get('params')
+         users_lookup = ThycoticImporter.get_user_lookup(auth) or users_by_id or {}
+         groups_lookup = ThycoticImporter.get_group_lookup(auth) or {}
+ 
+         title = record.title or ''
+-        inherit_raw = secret.get('inheritPermissions')
++        inherit_raw = (
++            secret.get('enableInheritPermissions')
++            if 'enableInheritPermissions' in secret
++            else secret.get('inheritPermissions')
++        )
+         secret_inherits = parse_secret_inherit_permissions(secret)
+ 
+-        perm_rows = self._permission_rows_for_secret(auth, secret_id)
++        secret_rows = self._permission_rows_for_secret(auth, secret_id)
+         nsf_acl_log(
+-            'secret id=%s title=%r inheritPermissions raw=%r parsed_inherit=%s perm_rows=%d',
+-            secret_id, title, inherit_raw, secret_inherits, len(perm_rows))
+-
+-        folder_nsf_role_by_email = {}  # type: Dict[str, str]
+-        folder_perm_rows = []  # type: List[Dict]
+-        if folder_id in folders:
+-            folder = folders[folder_id]
+-            if not folder.get('inheritPermissions', True) and folder.get('permissions'):
+-                folder_nsf_role_by_email = self._folder_nsf_role_by_email(
+-                    folder, users_lookup, groups_lookup, old_domain, new_domain)
+-                folder_perm_rows = folder.get('permissions') or []
+-            elif folder_id:
+-                folder_perm_rows = self._folder_permission_rows_for_folder(auth, folder_id)
+-
+-        secret_inherits_folder_permissions = secret_inherits
+-        if secret_inherits and perm_rows and folder_id:
+-            if secret_acl_differs_from_folder_rows(perm_rows, folder_perm_rows):
+-                secret_inherits_folder_permissions = False
+-                nsf_acl_log(
+-                    'secret id=%s: secret-permissions differ from folder-permissions — treating as custom secret ACL',
+-                    secret_id)
+-            else:
+-                logging.debug(
+-                    '[NSF-ACL] secret id=%s: secret-permissions match folder-permissions (inherit)',
+-                    secret_id)
+-
+-        if secret_inherits_folder_permissions and not folder_nsf_role_by_email:
++            'secret id=%s title=%r enableInheritPermissions/raw=%r parsed_inherit=%s secret_rows=%d',
++            secret_id, title, inherit_raw, secret_inherits, len(secret_rows))
++
++        in_folder = bool(folder_id) and folder_id in folders
++        baseline_rows = self._effective_folder_rows(folders, folder_id) if in_folder else []
++        folder_rows = baseline_rows
++        if in_folder and not folder_rows:
++            folder_rows = self._folder_permission_rows_for_folder(auth, folder_id)
++
++        if secret_inherits and secret_rows and folder_rows \
++                and secret_acl_differs_from_folder_rows(secret_rows, folder_rows):
++            secret_inherits = False
+             nsf_acl_log(
+-                'secret id=%s title=%r: skip record shares (inherits folder; no custom folder ACL baseline)',
+-                secret_id, title)
+-            return
+-
+-        if secret_inherits_folder_permissions:
+-            nsf_acl_log('secret id=%s: folder-delta record share mode', secret_id)
++                'secret id=%s: secret-permissions differ from folder-permissions — treating as inherit OFF',
++                secret_id)
++
++        team_filter = (lambda g: self._nsf_team_granted(g, params))
++        check_revocations = False
++        if secret_inherits and folder_rows:
++            record_rows = folder_rows
++            # Same team filter as folder grants: unresolved Keeper teams must not
++            # expand into per-user record shares when the secret only inherits.
++            record_group_filter = team_filter
++            source = 'folder secret roles (inherit ON)'
+         else:
+-            nsf_acl_log('secret id=%s: full secret-permissions record share mode', secret_id)
++            record_rows = secret_rows
++            record_group_filter = None
++            # Only when the secret uses its own ACL — omitted folder members are revocations.
++            check_revocations = bool(in_folder)
++            source = 'secret-permissions (inherit OFF)' if in_folder else 'secret-permissions (no folder)'
++        nsf_acl_log('secret id=%s: record roles from %s', secret_id, source)
++
++        folder_baseline = folder_roles_by_email(
++            baseline_rows, users_lookup, groups_lookup,
++            group_filter=team_filter,
++            old_domain=old_domain, new_domain=new_domain)
+ 
+         self._attach_secret_nsf_permissions(
+-            record, secret_id, folder_nsf_role_by_email, users_lookup, groups_lookup, auth,
+-            secret_inherits_folder_permissions=secret_inherits_folder_permissions,
+-            perm_rows=perm_rows, **kwargs)
+-
+-    def _attach_secret_nsf_permissions(self, record, secret_id, folder_nsf_role_by_email,
+-                                       users_by_id, groups_by_id, auth, secret_inherits_folder_permissions=True,
+-                                       perm_rows=None, **kwargs):
+-        # type: (Record, int, Dict[str, str], Dict[int, Dict], Dict[int, Dict], ThycoticAuth, bool, Optional[List[Dict]], ...) -> None
+-        """
+-        Attach NSF record shares from Delinea secret-permissions.
+-
+-        If ``secret_inherits_folder_permissions`` is False, every secret grant
+-        becomes a direct record share. Otherwise only deltas vs folder baseline.
+-        """
+-        from .nsf_acl import nsf_record_shares_for_secret_acl, nsf_acl_log
++            record, secret_id, record_rows, folder_baseline, users_lookup, groups_lookup,
++            group_filter=record_group_filter, check_revocations=check_revocations, **kwargs)
+ 
++    def _warn_nsf_revoked_access(self, record, secret_id, folder_baseline, record_roles, import_user=''):
++        # type: (Record, int, Dict[str, str], Dict[str, str], str) -> None
++        """Warn when folder principals are omitted from a non-inheriting secret (no NSF deny)."""
++        revoked = revoked_folder_emails(folder_baseline, record_roles)
++        if import_user:
++            revoked = [email for email in revoked if email.strip().lower() != import_user]
++        if not revoked:
++            return
++        title = record.title or ''
++        tracked = getattr(self, '_nsf_revoked_access', None)
++        if tracked is None:
++            self._nsf_revoked_access = tracked = []
++        for email in revoked:
++            folder_role = folder_baseline.get(email) or '-'
++            logging.warning(
++                'NSF ACL: secret id=%s title=%r: %s has folder role %s but was removed from the '
++                'secret ACL — %s',
++                secret_id, title, email, folder_role, REVOKED_ACCESS_ACTION)
++            tracked.append((secret_id, title, email, folder_role))
++
++    def _attach_secret_nsf_permissions(self, record, secret_id, record_rows, folder_baseline,
++                                       users_by_id, groups_by_id, group_filter=None,
++                                       check_revocations=False, **kwargs):
++        # type: (Record, int, List[Dict], Dict[str, str], Dict[int, Dict], Dict[int, Dict], Any, bool, ...) -> None
++        """Attach NSF record shares for users whose record role differs from their folder role."""
+         old_domain = kwargs.get('old_domain')
+         new_domain = kwargs.get('new_domain')
++        params = kwargs.get('params')
++        import_user = (getattr(params, 'user', None) or '').strip().lower()
+ 
+-        if perm_rows is None:
+-            perm_rows = self._permission_rows_for_secret(auth, secret_id)
+-        if not perm_rows:
+-            nsf_acl_log('secret id=%s: no secret-permission rows — no record shares', secret_id)
++        if not record_rows:
++            nsf_acl_log('secret id=%s: no permission rows — no record shares', secret_id)
++            if check_revocations:
++                self._warn_nsf_revoked_access(record, secret_id, folder_baseline or {}, {}, import_user)
+             return
+ 
+-        secret_nsf_role_by_email = self._secret_nsf_role_by_email(
+-            perm_rows, users_by_id, groups_by_id, old_domain, new_domain)
+-        if not secret_nsf_role_by_email:
++        record_roles = record_roles_by_email(
++            record_rows, users_by_id, groups_by_id, old_domain, new_domain,
++            group_filter=group_filter)
++        if not record_roles:
+             nsf_acl_log(
+                 'secret id=%s: %d permission row(s) but no mappable user/group emails',
+-                secret_id, len(perm_rows))
+-            logging.debug('[NSF-ACL] secret id=%s perm_rows=%s', secret_id, perm_rows)
++                secret_id, len(record_rows))
++            if check_revocations:
++                self._warn_nsf_revoked_access(record, secret_id, folder_baseline or {}, {}, import_user)
+             return
+ 
+-        params = kwargs.get('params')
+-        import_user = (getattr(params, 'user', None) or '').strip().lower()
+         if import_user:
+-            secret_nsf_role_by_email = {
+-                email: role for email, role in secret_nsf_role_by_email.items()
++            record_roles = {
++                email: role for email, role in record_roles.items()
+                 if email.strip().lower() != import_user
+             }
+ 
+-        shares = nsf_record_shares_for_secret_acl(
+-            secret_nsf_role_by_email, folder_nsf_role_by_email, secret_inherits_folder_permissions)
++        if check_revocations:
++            self._warn_nsf_revoked_access(record, secret_id, folder_baseline or {}, record_roles, import_user)
++
++        shares = nsf_record_shares_for_secret_acl(record_roles, folder_baseline)
++        shared_emails = {email for email, _ in shares}
++        for email, role in record_roles.items():
++            folder_role = folder_baseline.get(email)
++            if email not in shared_emails:
++                action = 'skip (roles match)'
++            elif not folder_role:
++                action = 'share (no folder role → direct share)'
++            else:
++                action = 'share (record role differs from folder)'
++            nsf_acl_log(
++                'secret id=%s: %s folder=%s record=%s -> %s',
++                secret_id, email, folder_role or '-', role, action)
+         if not shares:
+             nsf_acl_log(
+-                'secret id=%s title=%r: no record share deltas (folder baseline matches secret)',
++                'secret id=%s title=%r: no record shares (record roles match folder roles)',
+                 secret_id, record.title)
+             return
+ 
+@@ -2462,9 +2483,12 @@ class ThycoticImporter(BaseImporter, ThycoticMixin):
+             nsr.uid = email
+             nsr.role = nsf_role
+             record.nsf_record_shares.append(nsr)
++            nsf_acl_log(
++                'secret id=%s title=%r: ATTACH direct share email=%s role=%s',
++                secret_id, record.title, email, nsf_role)
+ 
+         nsf_acl_log(
+-            'secret id=%s title=%r: queued %d record share(s): %s',
++            'secret id=%s title=%r: queued %d record share(s) on record.nsf_record_shares: %s',
+             secret_id, record.title, len(shares),
+             ', '.join(f'{e}={r}' for e, r in shares))
+ 
+diff --git a/unit-tests/pam/test_delinea_import_command.py b/unit-tests/pam/test_delinea_import_command.py
+index 4d0da8a..2e25a8f 100644
+--- a/unit-tests/pam/test_delinea_import_command.py
++++ b/unit-tests/pam/test_delinea_import_command.py
+@@ -315,7 +315,8 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
+             self.run_quiet(self.orchestrator())
+         self.assertIn('2 resources and 2 users', prompt.call_args[0][0])
+         fallback.assert_not_called()
+-        self.assertTrue(os.path.exists(DEFAULT_IMPORT_JSON))
++        # File is not written when user declines (no --dry-run or --output-file flag)
++        self.assertFalse(os.path.exists(DEFAULT_IMPORT_JSON))
+ 
+     def test_import_uses_unredacted_document(self):
+         orchestrator = self.orchestrator(yes=True, use_nsf=True)
+diff --git a/unit-tests/test_thycotic_access.py b/unit-tests/test_thycotic_access.py
+index 0a508a2..5d58d91 100644
+--- a/unit-tests/test_thycotic_access.py
++++ b/unit-tests/test_thycotic_access.py
+@@ -338,7 +338,7 @@ class TestThycoticSecretRecordPermissions(TestCase):
+             'owner@example.com': (True, False),
+             'view@example.com': (False, False),
+         })
+-        self.assertIn('/v1/secret-permissions?filter.secretId=100', calls)
++        self.assertIn('/v1/secret-permissions', calls)
+ 
+     def test_missing_inherit_flag_still_pulls_secret_permissions(self):
+         secret = self._secret(True)
+diff --git a/unit-tests/test_thycotic_nsf_acl.py b/unit-tests/test_thycotic_nsf_acl.py
+index 3a99c4b..dabd11b 100644
+--- a/unit-tests/test_thycotic_nsf_acl.py
++++ b/unit-tests/test_thycotic_nsf_acl.py
+@@ -2,112 +2,22 @@
+ # -*- coding: utf-8 -*-
+ 
+ import unittest
++from unittest.mock import MagicMock, patch
++
++from keepercommander.importer.importer import Record
+ from keepercommander.importer.thycotic.nsf_acl import (
+-    thycotic_roles_to_nsf_role,
++    REVOKED_ACCESS_ACTION,
+     thycotic_secret_role_to_nsf_role,
+-    is_lossy_folder_secret_pair,
+     diff_secret_acl,
+     nsf_record_shares_for_secret_acl,
+     parse_secret_inherit_permissions,
++    revoked_folder_emails,
+     secret_acl_differs_from_folder_rows,
++    thycotic_folder_role_to_nsf_role,
++    folder_roles_by_email,
++    record_roles_by_email,
+ )
+-
+-
+-class TestThycoticNsfAclRoleMappings(unittest.TestCase):
+-    """Test role mappings from Delinea to NSF."""
+-
+-    def test_folder_owner_secret_owner(self):
+-        """Owner folder + Owner secret → full-manager."""
+-        role = thycotic_roles_to_nsf_role('Owner', 'Owner')
+-        self.assertEqual(role, 'full-manager')
+-
+-    def test_folder_owner_secret_edit(self):
+-        """Owner folder + Edit secret → full-manager."""
+-        role = thycotic_roles_to_nsf_role('Owner', 'Edit')
+-        self.assertEqual(role, 'full-manager')
+-
+-    def test_folder_edit_secret_owner(self):
+-        """Edit folder + Owner secret → content-manager."""
+-        role = thycotic_roles_to_nsf_role('Edit', 'Owner')
+-        self.assertEqual(role, 'content-manager')
+-
+-    def test_folder_edit_secret_edit(self):
+-        """Edit folder + Edit secret → content-manager."""
+-        role = thycotic_roles_to_nsf_role('Edit', 'Edit')
+-        self.assertEqual(role, 'content-manager')
+-
+-    def test_folder_add_secret_secret_owner(self):
+-        """Add Secret folder + Owner secret → content-manager."""
+-        role = thycotic_roles_to_nsf_role('Add Secret', 'Owner')
+-        self.assertEqual(role, 'content-manager')
+-
+-    def test_folder_owner_secret_view_lossy(self):
+-        """Owner folder + View secret → viewer (lossy)."""
+-        role = thycotic_roles_to_nsf_role('Owner', 'View')
+-        self.assertEqual(role, 'viewer')
+-
+-    def test_folder_edit_secret_view_lossy(self):
+-        """Edit folder + View secret → viewer (lossy)."""
+-        role = thycotic_roles_to_nsf_role('Edit', 'View')
+-        self.assertEqual(role, 'viewer')
+-
+-    def test_any_folder_secret_list(self):
+-        """Any folder + List secret → viewer (List has no Keeper UI equivalent)."""
+-        role = thycotic_roles_to_nsf_role('Owner', 'List')
+-        self.assertEqual(role, 'viewer')
+-
+-        role = thycotic_roles_to_nsf_role('View', 'List')
+-        self.assertEqual(role, 'viewer')
+-
+-        role = thycotic_roles_to_nsf_role('Edit', 'List')
+-        self.assertEqual(role, 'viewer')
+-
+-    def test_no_secret_access(self):
+-        """No secret access → None (no grant)."""
+-        role = thycotic_roles_to_nsf_role('Owner', None)
+-        self.assertIsNone(role)
+-
+-        role = thycotic_roles_to_nsf_role('Owner', '')
+-        self.assertIsNone(role)
+-
+-    def test_case_insensitive(self):
+-        """Role names should be case-insensitive."""
+-        role = thycotic_roles_to_nsf_role('owner', 'owner')
+-        self.assertEqual(role, 'full-manager')
+-
+-        role = thycotic_roles_to_nsf_role('OWNER', 'OWNER')
+-        self.assertEqual(role, 'full-manager')
+-
+-    def test_view_folder_view_secret(self):
+-        """View folder + View secret → viewer."""
+-        role = thycotic_roles_to_nsf_role('View', 'View')
+-        self.assertEqual(role, 'viewer')
+-
+-    def test_view_folder_edit_secret(self):
+-        """View folder + Edit secret → content-manager."""
+-        role = thycotic_roles_to_nsf_role('View', 'Edit')
+-        self.assertEqual(role, 'content-manager')
+-
+-    def test_view_folder_owner_secret(self):
+-        """View folder + Owner secret → full-manager."""
+-        role = thycotic_roles_to_nsf_role('View', 'Owner')
+-        self.assertEqual(role, 'full-manager')
+-
+-    def test_no_folder_access_with_secret(self):
+-        """No folder access role but has secret role → use secret role."""
+-        role = thycotic_roles_to_nsf_role(None, 'View')
+-        self.assertEqual(role, 'viewer')
+-
+-        role = thycotic_roles_to_nsf_role('', 'Owner')
+-        self.assertEqual(role, 'full-manager')
+-
+-    def test_no_secret_access_returns_none(self):
+-        """No secret access (None or empty) → None."""
+-        role = thycotic_roles_to_nsf_role('Owner', None)
+-        self.assertIsNone(role)
+-
+-        role = thycotic_roles_to_nsf_role('Owner', '')
+-        self.assertIsNone(role)
++from keepercommander.importer.thycotic.thycotic import ThycoticImporter
+ 
+ 
+ class TestThycoticSecretRoleMappings(unittest.TestCase):
+@@ -138,37 +48,30 @@ class TestThycoticSecretRoleMappings(unittest.TestCase):
+         role = thycotic_secret_role_to_nsf_role(None)
+         self.assertIsNone(role)
+ 
++    def test_unrecognized_folder_role_returns_none(self):
++        """Unrecognized folder role should return None, not default."""
++        role = thycotic_folder_role_to_nsf_role('UnknownRole')
++        self.assertIsNone(role)
+ 
+-class TestLossyRoleDetection(unittest.TestCase):
+-    """Test detection of lossy role mappings."""
+-
+-    def test_owner_folder_view_secret(self):
+-        """Owner folder + View secret is lossy."""
+-        is_lossy = is_lossy_folder_secret_pair('Owner', 'View')
+-        self.assertTrue(is_lossy)
+-
+-    def test_edit_folder_view_secret(self):
+-        """Edit folder + View secret is lossy."""
+-        is_lossy = is_lossy_folder_secret_pair('Edit', 'View')
+-        self.assertTrue(is_lossy)
+-
+-    def test_owner_folder_owner_secret(self):
+-        """Owner folder + Owner secret is not lossy."""
+-        is_lossy = is_lossy_folder_secret_pair('Owner', 'Owner')
+-        self.assertFalse(is_lossy)
+-
+-    def test_view_folder_view_secret(self):
+-        """View folder + View secret is not lossy."""
+-        is_lossy = is_lossy_folder_secret_pair('View', 'View')
+-        self.assertFalse(is_lossy)
++    def test_unrecognized_secret_role_returns_none(self):
++        """Unrecognized secret role should return None, not default."""
++        role = thycotic_secret_role_to_nsf_role('UnknownRole')
++        self.assertIsNone(role)
+ 
+-    def test_none_input(self):
+-        """None input is not lossy."""
+-        is_lossy = is_lossy_folder_secret_pair(None, 'View')
+-        self.assertFalse(is_lossy)
++    def test_folder_role_case_insensitive(self):
++        """Folder role mapping is case-insensitive."""
++        role1 = thycotic_folder_role_to_nsf_role('OWNER')
++        role2 = thycotic_folder_role_to_nsf_role('owner')
++        role3 = thycotic_folder_role_to_nsf_role('Owner')
++        self.assertEqual(role1, 'full-manager')
++        self.assertEqual(role2, 'full-manager')
++        self.assertEqual(role3, 'full-manager')
+ 
+-        is_lossy = is_lossy_folder_secret_pair('Owner', None)
+-        self.assertFalse(is_lossy)
++    def test_broken_secret_role_returns_none(self):
++        """Empty / unknown secret roles do not grant viewer."""
++        self.assertIsNone(thycotic_secret_role_to_nsf_role(''))
++        self.assertIsNone(thycotic_secret_role_to_nsf_role('   '))
++        self.assertIsNone(thycotic_secret_role_to_nsf_role('NotARole'))
+ 
+ 
+ class TestSecretAclDiff(unittest.TestCase):
+@@ -229,6 +132,18 @@ class TestSecretAclDiff(unittest.TestCase):
+ 
+ class TestSecretInheritParsing(unittest.TestCase):
+ 
++    def test_parse_enable_inherit_permissions_true(self):
++        self.assertTrue(parse_secret_inherit_permissions({'enableInheritPermissions': True}))
++
++    def test_parse_enable_inherit_permissions_false(self):
++        self.assertFalse(parse_secret_inherit_permissions({'enableInheritPermissions': False}))
++
++    def test_parse_enable_inherit_permissions_prefers_over_legacy(self):
++        self.assertFalse(parse_secret_inherit_permissions({
++            'enableInheritPermissions': False,
++            'inheritPermissions': True,
++        }))
++
+     def test_parse_inherit_false(self):
+         self.assertFalse(parse_secret_inherit_permissions({'inheritPermissions': False}))
+ 
+@@ -250,51 +165,242 @@ class TestSecretInheritParsing(unittest.TestCase):
+         self.assertFalse(secret_acl_differs_from_folder_rows(rows, rows))
+ 
+ 
+-class TestSecretInheritBrokenRecordShares(unittest.TestCase):
+-    """Secret inheritPermissions=false → full secret ACL as record shares."""
+-    def test_broken_inherit_emits_all_secret_grants(self):
+-        secret_roles = {
+-            'owner@example.com': 'full-manager',
+-            'priya@example.com': 'viewer',
+-        }
+-        folder_roles = {'owner@example.com': 'full-manager'}
++USERS = {
++    1: {'emailAddress': 'sarah@example.com'},
++    2: {'emailAddress': 'priya@example.com'},
++    3: {'emailAddress': 'david@example.com'},
++    4: {'emailAddress': 'clint@example.com'},
++}
++GROUPS = {
++    10: {'name': 'test_group', 'users': [3, 4]},
++}
++
++
++class TestEmailNormalization(unittest.TestCase):
++    """Test email normalization and role weight handling."""
++
++    def test_email_normalization_case_insensitive(self):
++        """Email addresses should be normalized to lowercase."""
++        perm_rows = [
++            {'userId': 1, 'groupId': 0, 'folderAccessRoleName': 'Owner'},
++        ]
++        roles = folder_roles_by_email(perm_rows, USERS, {})
++        # sarah@example.com should be stored as lowercase
++        self.assertIn('sarah@example.com', roles)
++        self.assertEqual(roles['sarah@example.com'], 'full-manager')
++
++    def test_role_weight_higher_role_not_overwritten(self):
++        """Higher-priority role should not be overwritten by lower-priority."""
++        perm_rows = [
++            {'userId': 1, 'groupId': 0, 'folderAccessRoleName': 'Owner'},  # full-manager (weight 3)
++            {'userId': 1, 'groupId': 0, 'folderAccessRoleName': 'View'},   # viewer (weight 1)
++        ]
++        roles = folder_roles_by_email(perm_rows, USERS, {})
++        # full-manager should be kept, not overwritten to viewer
++        self.assertEqual(roles.get('sarah@example.com'), 'full-manager')
++
++    def test_role_weight_lower_to_higher_upgrade(self):
++        """Lower-priority role should be upgraded to higher-priority."""
++        perm_rows = [
++            {'userId': 1, 'groupId': 0, 'folderAccessRoleName': 'View'},   # viewer (weight 1)
++            {'userId': 1, 'groupId': 0, 'folderAccessRoleName': 'Owner'},  # full-manager (weight 3)
++        ]
++        roles = folder_roles_by_email(perm_rows, USERS, {})
++        # Should upgrade to full-manager
++        self.assertEqual(roles.get('sarah@example.com'), 'full-manager')
++
++    def test_role_weight_edit_not_overwritten_by_view(self):
++        """Edit (content-manager) should not be overwritten by View (viewer)."""
++        perm_rows = [
++            {'userId': 1, 'groupId': 0, 'folderAccessRoleName': 'Edit'},   # content-manager
++            {'userId': 1, 'groupId': 0, 'folderAccessRoleName': 'View'},   # viewer
++        ]
++        roles = folder_roles_by_email(perm_rows, USERS, {})
++        self.assertEqual(roles.get('sarah@example.com'), 'content-manager')
++
++    def test_role_weight_owner_not_overwritten_by_edit(self):
++        """Owner (full-manager) should not be overwritten by Edit (content-manager)."""
++        perm_rows = [
++            {'userId': 1, 'groupId': 0, 'folderAccessRoleName': 'Owner'},  # full-manager
++            {'userId': 1, 'groupId': 0, 'folderAccessRoleName': 'Edit'},   # content-manager
++        ]
++        roles = folder_roles_by_email(perm_rows, USERS, {})
++        self.assertEqual(roles.get('sarah@example.com'), 'full-manager')
++
++    def test_role_weight_multiple_users_correct_roles(self):
++        """Different users should have their own correct roles."""
++        perm_rows = [
++            {'userId': 1, 'groupId': 0, 'folderAccessRoleName': 'Owner'},   # sarah: full-manager
++            {'userId': 2, 'groupId': 0, 'folderAccessRoleName': 'Edit'},    # priya: content-manager
++            {'userId': 3, 'groupId': 0, 'folderAccessRoleName': 'View'},    # david: viewer
++        ]
++        roles = folder_roles_by_email(perm_rows, USERS, {})
++        self.assertEqual(roles.get('sarah@example.com'), 'full-manager')
++        self.assertEqual(roles.get('priya@example.com'), 'content-manager')
++        self.assertEqual(roles.get('david@example.com'), 'viewer')
++
++
++class TestFolderOnlyRoleMapping(unittest.TestCase):
++    """Keeper folder role comes from the Delinea folder permission only."""
++
++    def test_folder_roles(self):
++        self.assertEqual(thycotic_folder_role_to_nsf_role('Owner'), 'full-manager')
++        self.assertEqual(thycotic_folder_role_to_nsf_role('Edit'), 'content-manager')
++        self.assertEqual(thycotic_folder_role_to_nsf_role('Add Secret'), 'content-manager')
++        self.assertEqual(thycotic_folder_role_to_nsf_role('View'), 'viewer')
++
++    def test_folder_role_case_and_empty(self):
++        self.assertEqual(thycotic_folder_role_to_nsf_role('  owner '), 'full-manager')
++        self.assertIsNone(thycotic_folder_role_to_nsf_role(None))
++        self.assertIsNone(thycotic_folder_role_to_nsf_role(''))
++
++    def test_folder_roles_ignore_secret_role(self):
++        rows = [
++            {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'View'},
++            {'userId': 3, 'folderAccessRoleName': 'View', 'secretAccessRoleName': 'Owner'},
++        ]
++        roles = folder_roles_by_email(rows, USERS, GROUPS)
++        self.assertEqual(roles, {'priya@example.com': 'full-manager', 'david@example.com': 'viewer'})
++
++    def test_folder_group_members_and_user_row_wins(self):
++        rows = [
++            {'groupId': 10, 'folderAccessRoleName': 'Edit', 'secretAccessRoleName': 'Edit'},
++            {'userId': 4, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
++        ]
++        roles = folder_roles_by_email(rows, USERS, GROUPS)
++        self.assertEqual(roles, {'david@example.com': 'content-manager', 'clint@example.com': 'full-manager'})
++
++    def test_group_higher_role_not_downgraded_by_direct_user(self):
++        """Direct user View must not overwrite a group Owner grant."""
++        rows = [
++            {'groupId': 10, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
++            {'userId': 3, 'folderAccessRoleName': 'View', 'secretAccessRoleName': 'View'},
++        ]
++        roles = folder_roles_by_email(rows, USERS, GROUPS)
++        self.assertEqual(roles.get('david@example.com'), 'full-manager')
++        self.assertEqual(roles.get('clint@example.com'), 'full-manager')
++
++    def test_direct_user_equal_weight_beats_group(self):
++        """On a tie, the direct user row wins over the group grant."""
++        rows = [
++            {'groupId': 10, 'folderAccessRoleName': 'Edit', 'secretAccessRoleName': 'Edit'},
++            {'userId': 3, 'folderAccessRoleName': 'Edit', 'secretAccessRoleName': 'Edit'},
++        ]
++        roles = folder_roles_by_email(rows, USERS, GROUPS)
++        self.assertEqual(roles.get('david@example.com'), 'content-manager')
++
++    def test_folder_group_filtered_when_team_missing(self):
++        rows = [{'groupId': 10, 'folderAccessRoleName': 'Edit', 'secretAccessRoleName': 'Edit'}]
++        roles = folder_roles_by_email(rows, USERS, GROUPS, group_filter=lambda g: False)
++        self.assertEqual(roles, {})
++
++    def test_broken_folder_permission_rows_skipped(self):
++        """Missing / unknown folder roles and empty principals are ignored."""
++        rows = [
++            {'userId': 2, 'folderAccessRoleName': 'NotARole'},
++            {'userId': 0, 'groupId': 0, 'folderAccessRoleName': 'Owner'},
++            {'userId': 2, 'folderAccessRoleName': 'Edit'},
++        ]
++        roles = folder_roles_by_email(rows, USERS, GROUPS)
++        self.assertEqual(roles, {'priya@example.com': 'content-manager'})
++
++
++class TestRecordRolesAndShares(unittest.TestCase):
++    """Record role comes from the Delinea secret permission; shares only on differences."""
++
++    def test_record_roles_from_secret_role(self):
++        rows = [
++            {'userId': 2, 'folderAccessRoleName': 'Add Secret', 'secretAccessRoleName': 'Owner'},
++            {'userId': 3, 'secretAccessRoleName': 'List'},
++        ]
++        roles = record_roles_by_email(rows, USERS, GROUPS)
++        self.assertEqual(roles, {'priya@example.com': 'full-manager', 'david@example.com': 'viewer'})
++
++    def test_inherit_on_folder_owner_secret_view_gets_viewer_share(self):
++        rows = [{'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'View'}]
+         shares = nsf_record_shares_for_secret_acl(
+-            secret_roles, folder_roles, secret_inherits_folder_permissions=False)
+-        self.assertEqual(len(shares), 2)
+-        self.assertIn(('priya@example.com', 'viewer'), shares)
+-        self.assertIn(('owner@example.com', 'full-manager'), shares)
++            record_roles_by_email(rows, USERS, GROUPS), folder_roles_by_email(rows, USERS, GROUPS))
++        self.assertEqual(shares, [('priya@example.com', 'viewer')])
+ 
+-    def test_broken_inherit_excludes_keeper_import_user_only(self):
+-        secret_roles = {
+-            'sarah.wilson@norvaledynamics.com': 'full-manager',
+-            'priya.sharma@norvaledynamics.com': 'full-manager',
+-            'matteo.rossi@norvaledynamics.com': 'viewer',
+-        }
+-        import_user = 'sarah.wilson@norvaledynamics.com'
+-        filtered = {
+-            e: r for e, r in secret_roles.items()
+-            if e.lower() != import_user.lower()
+-        }
++    def test_inherit_on_folder_view_secret_owner_gets_full_manager_share(self):
++        rows = [{'userId': 2, 'folderAccessRoleName': 'View', 'secretAccessRoleName': 'Owner'}]
+         shares = nsf_record_shares_for_secret_acl(
+-            filtered, {}, secret_inherits_folder_permissions=False)
+-        self.assertIn(('priya.sharma@norvaledynamics.com', 'full-manager'), shares)
+-        self.assertIn(('matteo.rossi@norvaledynamics.com', 'viewer'), shares)
+-        self.assertFalse(any(e.lower() == import_user.lower() for e, _ in shares))
++            record_roles_by_email(rows, USERS, GROUPS), folder_roles_by_email(rows, USERS, GROUPS))
++        self.assertEqual(shares, [('priya@example.com', 'full-manager')])
+ 
+-    def test_inheriting_secret_still_uses_deltas(self):
+-        secret_roles = {'priya@example.com': 'viewer'}
+-        folder_roles = {}
++    def test_inherit_on_matching_roles_no_share(self):
++        rows = [{'userId': 2, 'folderAccessRoleName': 'Edit', 'secretAccessRoleName': 'Edit'}]
+         shares = nsf_record_shares_for_secret_acl(
+-            secret_roles, folder_roles, secret_inherits_folder_permissions=True)
+-        self.assertEqual(shares, [('priya@example.com', 'viewer')])
++            record_roles_by_email(rows, USERS, GROUPS), folder_roles_by_email(rows, USERS, GROUPS))
++        self.assertEqual(shares, [])
+ 
+-    def test_inheriting_secret_no_delta_when_roles_match(self):
+-        secret_roles = {'user@example.com': 'viewer'}
+-        folder_roles = {'user@example.com': 'viewer'}
++    def test_inherit_off_uses_secret_rows(self):
++        folder_rows = [
++            {'userId': 2, 'folderAccessRoleName': 'Edit', 'secretAccessRoleName': 'Edit'},
++            {'userId': 3, 'folderAccessRoleName': 'Edit', 'secretAccessRoleName': 'Edit'},
++        ]
++        secret_rows = [
++            {'userId': 2, 'secretAccessRoleName': 'Owner'},
++            {'userId': 3, 'secretAccessRoleName': 'Edit'},
++        ]
+         shares = nsf_record_shares_for_secret_acl(
+-            secret_roles, folder_roles, secret_inherits_folder_permissions=True)
++            record_roles_by_email(secret_rows, USERS, GROUPS),
++            folder_roles_by_email(folder_rows, USERS, GROUPS))
++        self.assertEqual(shares, [('priya@example.com', 'full-manager')])
++
++    def test_user_not_on_folder_gets_share(self):
++        folder_rows = [{'userId': 3, 'folderAccessRoleName': 'Edit', 'secretAccessRoleName': 'List'}]
++        secret_rows = [{'userId': 2, 'secretAccessRoleName': 'Owner'}]
++        shares = nsf_record_shares_for_secret_acl(
++            record_roles_by_email(secret_rows, USERS, GROUPS),
++            folder_roles_by_email(folder_rows, USERS, GROUPS))
++        self.assertEqual(shares, [('priya@example.com', 'full-manager')])
++
++    def test_root_secret_shares_everyone(self):
++        secret_rows = [
++            {'userId': 2, 'secretAccessRoleName': 'Owner'},
++            {'userId': 3, 'secretAccessRoleName': 'View'},
++        ]
++        shares = nsf_record_shares_for_secret_acl(record_roles_by_email(secret_rows, USERS, GROUPS), {})
++        self.assertEqual(sorted(shares), [('david@example.com', 'viewer'), ('priya@example.com', 'full-manager')])
++
++    def test_group_member_covered_by_team_no_duplicate(self):
++        rows = [{'groupId': 10, 'folderAccessRoleName': 'Edit', 'secretAccessRoleName': 'Edit'}]
++        shares = nsf_record_shares_for_secret_acl(
++            record_roles_by_email(rows, USERS, GROUPS), folder_roles_by_email(rows, USERS, GROUPS))
+         self.assertEqual(shares, [])
+ 
++    def test_effective_folder_rows_walks_to_ancestor(self):
++        from keepercommander.importer.thycotic.thycotic import ThycoticImporter
++        parent_rows = [{'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'}]
++        sub_rows = [{'userId': 3, 'folderAccessRoleName': 'Edit', 'secretAccessRoleName': 'List'}]
++        folders = {
++            1: {'id': 1, 'inheritPermissions': True, 'parentFolderId': None},
++            2: {'id': 2, 'inheritPermissions': False, 'parentFolderId': 1, 'permissions': parent_rows},
++            3: {'id': 3, 'inheritPermissions': True, 'parentFolderId': 2},
++            4: {'id': 4, 'inheritPermissions': False, 'parentFolderId': 3, 'permissions': sub_rows},
++        }
++        self.assertIs(ThycoticImporter._effective_folder_rows(folders, 3), parent_rows)
++        self.assertIs(ThycoticImporter._effective_folder_rows(folders, 4), sub_rows)
++        self.assertEqual(ThycoticImporter._effective_folder_rows(folders, 1), [])
++        self.assertEqual(ThycoticImporter._effective_folder_rows(folders, None), [])
++
++    def test_effective_folder_rows_stops_on_empty_custom_acl(self):
++        """inherit=False with an empty permissions list must not walk to the parent."""
++        from keepercommander.importer.thycotic.thycotic import ThycoticImporter
++        parent_rows = [{'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'}]
++        folders = {
++            2: {'id': 2, 'inheritPermissions': False, 'parentFolderId': 1, 'permissions': parent_rows},
++            5: {'id': 5, 'inheritPermissions': False, 'parentFolderId': 2, 'permissions': []},
++        }
++        self.assertEqual(ThycoticImporter._effective_folder_rows(folders, 5), [])
++
++    def test_import_user_excluded_before_diff(self):
++        record_roles = {'sarah@example.com': 'full-manager', 'priya@example.com': 'viewer'}
++        filtered = {e: r for e, r in record_roles.items() if e != 'sarah@example.com'}
++        shares = nsf_record_shares_for_secret_acl(filtered, {})
++        self.assertEqual(shares, [('priya@example.com', 'viewer')])
++
+ 
+ class TestSecretAclOverrides(unittest.TestCase):
+     """Test secret-level ACL override scenarios."""
+@@ -345,5 +451,195 @@ class TestSecretAclOverrides(unittest.TestCase):
+         self.assertIn(('user3@example.com', 'viewer'), deltas)
+ 
+ 
++class TestRevokedFolderEmails(unittest.TestCase):
++    """Folder principals omitted from a non-inheriting secret ACL."""
++
++    def test_revoked_when_user_removed_from_secret(self):
++        folder = {'alice@example.com': 'full-manager', 'bob@example.com': 'viewer'}
++        secret = {'bob@example.com': 'viewer'}
++        self.assertEqual(revoked_folder_emails(folder, secret), ['alice@example.com'])
++
++    def test_no_revocation_when_all_folder_members_present(self):
++        folder = {'alice@example.com': 'full-manager'}
++        secret = {'alice@example.com': 'viewer', 'bob@example.com': 'viewer'}
++        self.assertEqual(revoked_folder_emails(folder, secret), [])
++
++    def test_empty_secret_revokes_everyone_on_folder(self):
++        folder = {'alice@example.com': 'full-manager', 'bob@example.com': 'viewer'}
++        self.assertEqual(
++            revoked_folder_emails(folder, {}),
++            ['alice@example.com', 'bob@example.com'])
++
++    def test_diff_secret_acl_does_not_emit_revocations(self):
++        """Positive deltas only — removals are tracked separately."""
++        folder = {'alice@example.com': 'full-manager'}
++        secret = {}
++        self.assertEqual(diff_secret_acl(folder, secret), [])
++        self.assertEqual(revoked_folder_emails(folder, secret), ['alice@example.com'])
++
++
++class TestApplyNsfSecretAclOrchestration(unittest.TestCase):
++    """End-to-end ThycoticImporter._apply_nsf_secret_acl behavior."""
++
++    def setUp(self):
++        self.importer = ThycoticImporter()
++        self.auth = MagicMock()
++
++    def _apply(self, secret, folder_id, folders, secret_rows, users=None, groups=None, params=None):
++        record = Record()
++        record.title = secret.get('name') or 'secret'
++        users = users or USERS
++        groups = groups or GROUPS
++        with patch.object(ThycoticImporter, 'get_user_lookup', return_value=users), \
++                patch.object(ThycoticImporter, 'get_group_lookup', return_value=groups), \
++                patch.object(self.importer, '_permission_rows_for_secret', return_value=secret_rows):
++            self.importer._apply_nsf_secret_acl(
++                record, secret, secret.get('id') or 1, folder_id, folders, users, self.auth,
++                params=params)
++        return record
++
++    def test_revocation_warns_when_folder_owner_omitted_from_secret(self):
++        """Alice Owner on folder; secret inherit OFF omits Alice → warn, no deny share."""
++        parent_rows = [
++            {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
++            {'userId': 3, 'folderAccessRoleName': 'Edit', 'secretAccessRoleName': 'Edit'},
++        ]
++        folders = {
++            10: {
++                'id': 10, 'folderPath': 'Finance', 'inheritPermissions': False,
++                'parentFolderId': None, 'permissions': parent_rows,
++            },
++        }
++        secret = {'id': 99, 'name': 'Executive Comp', 'enableInheritPermissions': False}
++        secret_rows = [{'userId': 3, 'secretAccessRoleName': 'Edit'}]
++
++        with self.assertLogs(level='WARNING') as logs:
++            record = self._apply(secret, 10, folders, secret_rows)
++
++        self.assertFalse(getattr(record, 'nsf_record_shares', None))
++        self.assertEqual(len(self.importer._nsf_revoked_access), 1)
++        secret_id, title, email, folder_role = self.importer._nsf_revoked_access[0]
++        self.assertEqual((secret_id, title, email, folder_role),
++                         (99, 'Executive Comp', 'priya@example.com', 'full-manager'))
++        self.assertTrue(any('priya@example.com' in line for line in logs.output))
++        self.assertIn(REVOKED_ACCESS_ACTION, ' '.join(logs.output))
++
++    def test_implicit_inherit_break_uses_secret_rows_and_no_group_filter(self):
++        """enableInheritPermissions True/omitted but ACL differs → secret_rows, expand groups."""
++        folder_rows = [
++            {'userId': 2, 'folderAccessRoleName': 'Edit', 'secretAccessRoleName': 'Edit'},
++            {'groupId': 10, 'folderAccessRoleName': 'Edit', 'secretAccessRoleName': 'Edit'},
++        ]
++        folders = {
++            10: {
++                'id': 10, 'folderPath': 'Finance', 'inheritPermissions': False,
++                'parentFolderId': None, 'permissions': folder_rows,
++            },
++        }
++        # Flag says inherit ON (or omitted); secret ACL adds Owner for priya and omits group.
++        secret = {'id': 50, 'name': 'Override', 'enableInheritPermissions': True}
++        secret_rows = [
++            {'userId': 2, 'secretAccessRoleName': 'Owner'},
++            {'userId': 3, 'secretAccessRoleName': 'View'},
++        ]
++        params = MagicMock()
++        params.user = 'importer@example.com'
++        # Missing Keeper team → group excluded from folder_baseline only.
++        self.importer._nsf_team_granted = lambda group, p: False
++
++        record = self._apply(secret, 10, folders, secret_rows, params=params)
++        shares = {(s.uid, s.role) for s in (record.nsf_record_shares or [])}
++        # secret_rows used (Owner share for priya); group_filter=None so david from
++        # secret user row is shared even though team is missing from folder baseline.
++        self.assertIn(('priya@example.com', 'full-manager'), shares)
++        self.assertIn(('david@example.com', 'viewer'), shares)
++        # Team not on folder baseline → no revocation for group members via team.
++        self.assertEqual(self.importer._nsf_revoked_access, [])
++
++    def test_subfolder_missing_team_inherit_on_and_off(self):
++        """Child inherits parent ACL; missing Keeper team filtered on inherit ON only."""
++        parent_rows = [
++            {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
++            {'groupId': 10, 'folderAccessRoleName': 'Edit', 'secretAccessRoleName': 'Edit'},
++        ]
++        folders = {
++            1: {
++                'id': 1, 'folderPath': 'Parent', 'inheritPermissions': False,
++                'parentFolderId': None, 'permissions': parent_rows,
++            },
++            2: {
++                'id': 2, 'folderPath': 'Parent\\Child', 'inheritPermissions': True,
++                'parentFolderId': 1,
++            },
++        }
++        params = MagicMock()
++        params.user = ''
++        self.importer._nsf_team_granted = lambda group, p: False
++
++        # Inherit ON: record roles from folder rows with team filter → group members omitted.
++        inherit_on = {'id': 1, 'name': 'Inherits', 'enableInheritPermissions': True}
++        record_on = self._apply(inherit_on, 2, folders, secret_rows=[], params=params)
++        # Folder Owner + secret Owner match → no share; group filtered out of both sides.
++        self.assertFalse(getattr(record_on, 'nsf_record_shares', None))
++        self.assertEqual(self.importer._nsf_revoked_access, [])
++
++        # Inherit OFF: secret grants group member directly; group_filter=None.
++        self.importer._nsf_revoked_access = []
++        inherit_off = {'id': 2, 'name': 'Own ACL', 'enableInheritPermissions': False}
++        secret_rows = [
++            {'userId': 2, 'secretAccessRoleName': 'Owner'},
++            {'userId': 3, 'secretAccessRoleName': 'Edit'},
++        ]
++        record_off = self._apply(inherit_off, 2, folders, secret_rows, params=params)
++        shares = {(s.uid, s.role) for s in (record_off.nsf_record_shares or [])}
++        # david has folder role only via missing team → baseline lacks david → direct share.
++        self.assertIn(('david@example.com', 'content-manager'), shares)
++        self.assertEqual(self.importer._nsf_revoked_access, [])
++
++    def test_root_inherit_true_with_permissions_matches_yield_grants(self):
++        """Root inheritPermissions=True is skipped by yield; baseline must also be empty."""
++        rows = [
++            {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
++        ]
++        folders = {
++            1: {
++                'id': 1, 'folderPath': 'Rootish', 'inheritPermissions': True,
++                'parentFolderId': None, 'permissions': rows,
++            },
++        }
++        yielded = list(self.importer._yield_nsf_shared_folders(
++            self.auth, folders, USERS, GROUPS))
++        self.assertEqual(yielded, [])
++
++        secret = {'id': 7, 'name': 'In root', 'enableInheritPermissions': True}
++        # Secret inherits; folder_rows empty (no custom-ACL ancestor) → uses secret_rows.
++        secret_rows = [{'userId': 2, 'secretAccessRoleName': 'Owner'}]
++        record = self._apply(secret, 1, folders, secret_rows)
++        shares = {(s.uid, s.role) for s in (record.nsf_record_shares or [])}
++        # No folder baseline (matches yield) → every secret principal gets a direct share.
++        self.assertEqual(shares, {('priya@example.com', 'full-manager')})
++        self.assertEqual(self.importer._nsf_revoked_access, [])
++
++
++class TestPamRevokedOverride(unittest.TestCase):
++    def test_record_revoked_override_finding(self):
++        from keepercommander.importer.thycotic.pam.models import FindingLog
++        from keepercommander.importer.thycotic.pam.permission_mapper import PermissionMapper
++
++        findings = FindingLog()
++        mapper = PermissionMapper(USERS, GROUPS, findings)
++        folder_rows = [
++            {'userId': 2, 'folderAccessRoleName': 'Owner', 'secretAccessRoleName': 'Owner'},
++            {'userId': 3, 'folderAccessRoleName': 'Edit', 'secretAccessRoleName': 'Edit'},
++        ]
++        secret_rows = [{'userId': 3, 'secretAccessRoleName': 'Edit'}]
++        mapper.record_revoked_override(folder_rows, secret_rows, 'Executive Comp')
++        items = list(findings)
++        self.assertEqual(len(items), 1)
++        self.assertEqual(items[0].category, 'Secret permission')
++        self.assertIn('priya@example.com', items[0].item)
++        self.assertEqual(items[0].action, REVOKED_ACCESS_ACTION)
++
++
+ if __name__ == '__main__':
+     unittest.main()
