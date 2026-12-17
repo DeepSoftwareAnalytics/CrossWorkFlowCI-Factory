@@ -553,6 +553,17 @@ def _ge50_199_deep_orthogonal_queries(pushed_cutoff: str) -> list[tuple[str, str
             for st in wave_p_stars:
                 queries.append((f'language:"{lg}" stars:{st} size:100..6000000 fork:false archived:false is:public pushed:{q_start}..{q_end}', "updated", od, pg))
 
+    # Wave S (DAYS 15..44 AGO pushed:2026-11-03..2026-12-02 >=50* CORE & POLYGLOT FAST REPOS — fast15-0..2 REFRESH UNDER PLAN A!):
+    s1_end = (datetime.now(timezone.utc).date() - timedelta(days=15)).isoformat()
+    s1_start = (datetime.now(timezone.utc).date() - timedelta(days=29)).isoformat()
+    s2_end = (datetime.now(timezone.utc).date() - timedelta(days=30)).isoformat()
+    s2_start = (datetime.now(timezone.utc).date() - timedelta(days=44)).isoformat()
+    for pw_s in (f"{s1_start}..{s1_end}", f"{s2_start}..{s2_end}"):
+        for pg, od in ((1, "desc"), (2, "desc"), (3, "desc"), (4, "desc"), (5, "desc"), (1, "asc")):
+            for lg in ("Go", "Python", "TypeScript", "JavaScript", "PHP", "Ruby", "C", "Vue", "Svelte", "Elixir", "HCL", "Shell"):
+                for st in wave_p_stars:
+                    queries.append((f'language:"{lg}" stars:{st} size:100..6000000 fork:false archived:false is:public pushed:{pw_s}', "updated", od, pg))
+
     # Wave J2 (BACKFALL RUST 50..199* PAGES 2..3 & UPDATED-ASC <=220MB, strictly behind fast languages):
     for lo in range(50, 200, 2):
         hi = min(199, lo + 1)
@@ -890,7 +901,8 @@ def run_cycle(*, force: bool = False) -> None:
     ok_cnt = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
         for q_tuple, (ok, items) in zip(batch, ex.map(fetch_one, enumerate(batch))):
-            is_live_delta_q = (f"pushed:>={recent_28h}" in q_tuple[0]) or ("pushed:2026-12-" in q_tuple[0] and "size:100..6000000" in q_tuple[0])
+            is_live_delta_q = (f"pushed:>={recent_28h}" in q_tuple[0]) or (("pushed:2026-12-" in q_tuple[0] or "pushed:2026-11-" in q_tuple[0]) and "size:100..6000000" in q_tuple[0])
+            is_nov_delta_q = "pushed:2026-11-" in q_tuple[0] and "size:100..6000000" in q_tuple[0]
             if ok:
                 ok_cnt += 1
                 if len(items) < 95:
@@ -919,6 +931,7 @@ def run_cycle(*, force: bool = False) -> None:
                     "disabled": False,
                     "default_branch": it.get("default_branch") or "main",
                     "_live_delta": is_live_delta_q,
+                    "_nov_delta": is_nov_delta_q,
                 }
                 if core.repo_in_shard(fn):
                     cp205 = STATE_205 / "harvest" / "coverage" / (fn.replace("/", "__") + ".json")
@@ -937,11 +950,13 @@ def run_cycle(*, force: bool = False) -> None:
         now_205 = time.time()
         for fn, md in s0_items:
             is_ld = bool(md.pop("_live_delta", False))
+            is_nd = bool(md.pop("_nov_delta", False))
             write_upstream_md(up205, fn, md, force_update=is_ld)
             if is_ld:
-                f0_p = STATE_205 / "harvest" / "windows" / (fn.strip().replace("/", "__") + "-fast15-0.json")
-                if f0_p.is_file() and (now_205 - f0_p.stat().st_mtime >= 6 * 3600):
-                    f0_p.unlink(missing_ok=True)
+                for _w_idx in ((0, 1, 2) if is_nd else (0,)):
+                    f0_p = STATE_205 / "harvest" / "windows" / (fn.strip().replace("/", "__") + f"-fast15-{_w_idx}.json")
+                    if f0_p.is_file() and (now_205 - f0_p.stat().st_mtime >= 6 * 3600):
+                        f0_p.unlink(missing_ok=True)
         p205 = STATE_205 / "harvest" / "repositories.json"
         d205 = json.loads(p205.read_text(encoding="utf-8"))
         old = d205.get("repos") or []
@@ -997,15 +1012,17 @@ now_236 = time.time()
 add_names = []
 for fn, md in items:
     is_ld = bool(md.pop("_live_delta", False))
+    is_nd = bool(md.pop("_nov_delta", False))
     add_names.append(fn)
     mp = up / (hashlib.sha256(fn.encode()).hexdigest() + ".json")
     t = mp.with_suffix(".json.tmp")
     t.write_text(json.dumps(md))
     os.replace(t, mp)
     if is_ld:
-        f0_p = wdir / (fn.strip().replace("/", "__") + "-fast15-0.json")
-        if f0_p.is_file() and (now_236 - f0_p.stat().st_mtime >= 6 * 3600):
-            f0_p.unlink(missing_ok=True)
+        for _w_idx in ((0, 1, 2) if is_nd else (0,)):
+            f0_p = wdir / (fn.strip().replace("/", "__") + f"-fast15-{_w_idx}.json")
+            if f0_p.is_file() and (now_236 - f0_p.stat().st_mtime >= 6 * 3600):
+                f0_p.unlink(missing_ok=True)
 p = st / "harvest" / "repositories.json"
 d = json.loads(p.read_text())
 def d90(rn):
