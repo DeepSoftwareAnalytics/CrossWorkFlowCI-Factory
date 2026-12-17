@@ -1,0 +1,882 @@
+diff --git a/.github/workflows/pictures.yml b/.github/workflows/pictures.yml
+index 1b4a0cf..519106c 100644
+--- a/.github/workflows/pictures.yml
++++ b/.github/workflows/pictures.yml
+@@ -33,7 +33,7 @@ concurrency:
+   cancel-in-progress: true
+ 
+ env:
+-  DEFAULT_ROUTES: / /monitor/ /setup/ /dashboard/ /settings/ /settings/notifications/ /settings/models/ /nap/ /admin/ /privacy/ /faq/ /help/ /help/integrations/telegram/ /security/ /wildlife/
++  DEFAULT_ROUTES: / /monitor/ /setup/ /dashboard/ /settings/ /settings/notifications/ /settings/models/ /nap/ /admin/ /privacy/ /faq/ /help/ /help/integrations/telegram/ /security/ /wildlife/ /export/
+ 
+ jobs:
+   pictures:
+@@ -52,6 +52,15 @@ jobs:
+         with:
+           ref: ${{ matrix.version == 'before' && github.event.pull_request.base.sha || (github.event_name == 'workflow_dispatch' && inputs.ref || '') }}
+ 
++      # Both versions use the same session fixture and capture script.
++      - name: Use the pull request capture script
++        if: github.event_name == 'pull_request'
++        env:
++          CAPTURE_REF: ${{ github.event.pull_request.head.sha }}
++        run: |
++          git fetch origin "$CAPTURE_REF"
++          git show "$CAPTURE_REF:apps/guardian-ui/scripts/capture-pictures.mjs" > scripts/capture-pictures.mjs
++
+       - name: Setup Node.js
+         uses: actions/setup-node@v4
+         with:
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 339009c..770843d 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
+ - Resuming a guest profile with `POST /api/auth/session` needs that session's live token for the same device; the token is replaced in place.
+ 
+ ### Fixed
++- Browser alert writes and reads enforce a 500-record total, 100 monitoring records per owner, and a 24-hour age limit. Monitoring uses an ownership index, existing browser data upgrades in place, and synced acknowledgements keep their original creation time.
++- Profile and full exports include owned monitoring profiles and personal active choices by ownership, with matching export guidance and documented record limits.
+ - Push registration verifies the incoming session's live profile binding in the same write that saves the registration.
+ - Before-and-after picture capture also runs when a pull request opens.
+ - Telegram text and photo requests close after 15 seconds of transport inactivity.
+diff --git a/apps/guardian-ui/scripts/capture-pictures.mjs b/apps/guardian-ui/scripts/capture-pictures.mjs
+index 02a17f3..33a9170 100644
+--- a/apps/guardian-ui/scripts/capture-pictures.mjs
++++ b/apps/guardian-ui/scripts/capture-pictures.mjs
+@@ -41,6 +41,18 @@ try {
+           colorScheme: look,
+           deviceScaleFactor: 1,
+         });
++        if (route === '/export/') {
++          // Render the signed-in server export screen in both base and head builds.
++          await context.addInitScript(() => {
++            localStorage.setItem('safeos_backend_config', JSON.stringify({ apiUrl: 'https://pictures.example.test' }));
++            localStorage.setItem('safeos-auth', JSON.stringify({ state: {
++              isInitialized: true, isAuthenticated: true, sessionToken: 'picture-session',
++            }, version: 0 }));
++          });
++          await context.route('https://pictures.example.test/**', request => request.fulfill({
++            contentType: 'application/json', body: JSON.stringify({ status: 'ok' }),
++          }));
++        }
+         const page = await context.newPage();
+         const url = new URL(route, baseUrl).toString();
+         const file = path.join(outDir, `${slug(route)}-${size.width}-${look}.png`);
+@@ -49,6 +61,9 @@ try {
+           if (!response || !response.ok()) {
+             throw new Error(`HTTP ${response ? response.status() : 'no response'}`);
+           }
++          if (route === '/export/') {
++            await page.getByRole('button', { name: 'Download Export' }).waitFor();
++          }
+           await page.screenshot({ path: file, fullPage: true });
+           console.log(`captured ${file}`);
+         } catch (err) {
+diff --git a/apps/guardian-ui/src/app/export/page.tsx b/apps/guardian-ui/src/app/export/page.tsx
+index 1398891..3206123 100644
+--- a/apps/guardian-ui/src/app/export/page.tsx
++++ b/apps/guardian-ui/src/app/export/page.tsx
+@@ -92,14 +92,14 @@ const EXPORT_OPTIONS: ExportOption[] = [
+   {
+     id: 'profile',
+     label: 'Profile & Settings',
+-    description: 'Your profile, preferences, and notification settings',
++    description: 'Your profile, preferences, notification settings, monitoring profiles and active choices',
+     icon: exportIcons.profile,
+     formats: ['json'],
+   },
+   {
+     id: 'all',
+     label: 'Full Data Export',
+-    description: 'Complete data export (GDPR compliant)',
++    description: 'Your account profile, sessions, streams, alerts, analysis and monitoring settings',
+     icon: exportIcons.all,
+     formats: ['json'],
+   },
+@@ -356,9 +356,9 @@ export default function ExportPage() {
+             <div>
+               <h3 className="font-medium text-blue-300 mb-1">Your Data, Your Control</h3>
+               <p className="text-sm text-slate-400">
+-                Exports include all data associated with your account. The &quot;Full Data Export&quot;
+-                option provides a complete download of all your information as required by
+-                GDPR and CCPA regulations.
++                Server exports contain your account data. Full Data Export includes your profile,
++                sessions, owned monitoring settings and active choices, plus up to 1,000 streams
++                and 5,000 each of alerts and analysis results. Export browser-only history from History.
+               </p>
+             </div>
+           </div>
+diff --git a/apps/guardian-ui/src/lib/client-db.ts b/apps/guardian-ui/src/lib/client-db.ts
+index 4bed2a1..5b25a22 100644
+--- a/apps/guardian-ui/src/lib/client-db.ts
++++ b/apps/guardian-ui/src/lib/client-db.ts
+@@ -8,7 +8,7 @@
+  */
+ 
+ import { getLocalDataGeneration, isCurrentLocalData } from './local-data-generation';
+-import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
++import { openDB, type DBSchema, type IDBPDatabase, type IDBPObjectStore } from 'idb';
+ 
+ // =============================================================================
+ // Database Schema
+@@ -57,6 +57,8 @@ interface SafeOSDB extends DBSchema {
+     value: {
+       id: string;
+       monitoring?: boolean;
++      ownerId?: string;
++      cacheOwner: string;
+       alertType?: string;
+       thumbnailUrl?: string;
+       timestamp?: string;
+@@ -69,7 +71,7 @@ interface SafeOSDB extends DBSchema {
+       createdAt: string;
+       syncedAt: string;
+     };
+-    indexes: { 'by-stream': string; 'by-created': string };
++    indexes: { 'by-stream': string; 'by-created': string; 'by-owner-created': [string, string] };
+   };
+   frame_cache: {
+     key: string;
+@@ -224,10 +226,12 @@ interface SafeOSDB extends DBSchema {
+ // =============================================================================
+ 
+ const DB_NAME = 'safeos-guardian';
+-const DB_VERSION = 4; // Bumped for Custom Media and Animal Detection stores
++const DB_VERSION = 5; // Add ownership and creation time to the alert index
+ 
+ const FRAME_BUFFER_MINUTES = 5;
+ const MAX_CACHED_ALERTS = 500;
++export const MAX_MONITORING_ALERTS = 100;
++export const ALERT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+ const MAX_MATCH_FRAMES = 500;
+ 
+ // =============================================================================
+@@ -244,7 +248,7 @@ function getDB(): Promise<IDBPDatabase<SafeOSDB>> {
+ 
+   if (!dbPromise) {
+     dbPromise = openDB<SafeOSDB>(DB_NAME, DB_VERSION, {
+-      upgrade(db) {
++      async upgrade(db, oldVersion, _newVersion, transaction) {
+         // Create stores
+         if (!db.objectStoreNames.contains('local_session')) {
+           db.createObjectStore('local_session', { keyPath: 'id' });
+@@ -265,6 +269,11 @@ function getDB(): Promise<IDBPDatabase<SafeOSDB>> {
+           alertStore.createIndex('by-created', 'createdAt');
+         }
+ 
++        const alerts = transaction.objectStore('alert_cache');
++        if (!alerts.indexNames.contains('by-owner-created')) {
++          alerts.createIndex('by-owner-created', ['cacheOwner', 'createdAt']);
++        }
++
+         if (!db.objectStoreNames.contains('frame_cache')) {
+           const frameStore = db.createObjectStore('frame_cache', { keyPath: 'id' });
+           frameStore.createIndex('by-stream', 'streamId');
+@@ -320,7 +329,21 @@ function getDB(): Promise<IDBPDatabase<SafeOSDB>> {
+           animalStore.createIndex('by-type', 'type');
+           animalStore.createIndex('by-danger', 'dangerLevel');
+         }
++
++        if (oldVersion < 5) {
++          let cursor = await alerts.openCursor();
++          while (cursor) {
++            const record = cursor.value;
++            await cursor.update({ ...record, createdAt: record.createdAt || record.syncedAt || new Date().toISOString(), cacheOwner: alertOwner(record) });
++            cursor = await cursor.continue();
++          }
++        }
+       },
++    }).then(async db => {
++      const tx = db.transaction('alert_cache', 'readwrite');
++      await pruneAllAlerts(tx.store);
++      await tx.done;
++      return db;
+     });
+   }
+ 
+@@ -351,22 +374,76 @@ async function cleanupOldFrames(): Promise<void> {
+   }
+ }
+ 
++type AlertStore = IDBPObjectStore<SafeOSDB, ['alert_cache'], 'alert_cache', 'readwrite'>;
++
++function alertOwner(alert: { monitoring?: boolean; ownerId?: string }): string {
++  return alert.monitoring === true ? `monitoring:${alert.ownerId || ''}` : 'shared';
++}
++
++function ownerRange(owner: string): IDBKeyRange {
++  return IDBKeyRange.bound([owner], [owner, []]);
++}
++
++/** Retain an owner's newest records without materializing the store. */
++async function pruneOwnerAlerts(store: AlertStore, owner: string): Promise<void> {
++  const index = store.index('by-owner-created');
++  const cutoff = new Date(Date.now() - ALERT_MAX_AGE_MS).toISOString();
++  let expired = await index.openCursor(IDBKeyRange.bound([owner], [owner, cutoff], false, true));
++  while (expired) {
++    await expired.delete();
++    expired = await expired.continue();
++  }
++  const range = ownerRange(owner);
++  const maximum = owner === 'shared' ? MAX_CACHED_ALERTS : MAX_MONITORING_ALERTS;
++  let excess = (await index.count(range)) - maximum;
++  let cursor = excess > 0 ? await index.openCursor(range) : null;
++  while (cursor && excess-- > 0) {
++    await cursor.delete();
++    cursor = await cursor.continue();
++  }
++}
++
++/** Apply the overall age and count bounds in the same transaction as a write. */
++async function pruneGlobalAlerts(store: AlertStore): Promise<void> {
++  const index = store.index('by-created');
++  const cutoff = new Date(Date.now() - ALERT_MAX_AGE_MS).toISOString();
++  let expired = await index.openCursor(IDBKeyRange.upperBound(cutoff, true));
++  while (expired) {
++    await expired.delete();
++    expired = await expired.continue();
++  }
++  let excess = (await store.count()) - MAX_CACHED_ALERTS;
++  let cursor = excess > 0 ? await index.openCursor() : null;
++  while (cursor && excess-- > 0) {
++    await cursor.delete();
++    cursor = await cursor.continue();
++  }
++}
++
++/** Opening also brings legacy records within every owner's bound. */
++async function pruneAllAlerts(store: AlertStore): Promise<void> {
++  const counts = new Map<string, number>();
++  const cutoff = Date.now() - ALERT_MAX_AGE_MS;
++  let cursor = await store.index('by-created').openCursor(null, 'prev');
++  while (cursor) {
++    const record = cursor.value;
++    const owner = alertOwner(record);
++    const count = (counts.get(owner) || 0) + 1;
++    counts.set(owner, count);
++    if (!Number.isFinite(Date.parse(record.createdAt)) || Date.parse(record.createdAt) < cutoff ||
++        (record.monitoring && count > MAX_MONITORING_ALERTS)) await cursor.delete();
++    cursor = await cursor.continue();
++  }
++  await pruneGlobalAlerts(store);
++}
++
+ export async function cleanupCaches(): Promise<void> {
+   await cleanupOldFrames();
+-
+   try {
+     const db = await getDB();
+-
+-    // Limit alerts
+-    const alerts = await db.getAllFromIndex('alert_cache', 'by-created');
+-    if (alerts.length > MAX_CACHED_ALERTS) {
+-      const tx = db.transaction('alert_cache', 'readwrite');
+-      const toDelete = alerts.slice(0, alerts.length - MAX_CACHED_ALERTS);
+-      for (const alert of toDelete) {
+-        await tx.store.delete(alert.id);
+-      }
+-      await tx.done;
+-    }
++    const tx = db.transaction('alert_cache', 'readwrite');
++    await pruneAllAlerts(tx.store);
++    await tx.done;
+   } catch {
+     // Ignore cleanup errors
+   }
+@@ -488,9 +565,13 @@ export async function cacheAlert(alert: any): Promise<void> {
+   try {
+     const db = await getDB();
+     const tx = db.transaction('alert_cache', 'readwrite');
++    const createdAt = new Date(Math.min(new Date(alert.createdAt || alert.timestamp || Date.now()).getTime(), Date.now())).toISOString();
++    const cacheOwner = alertOwner(alert);
+     await tx.store.put({
+       id: alert.id,
+       monitoring: alert.monitoring === true,
++      ownerId: alert.monitoring === true ? alert.ownerId || '' : undefined,
++      cacheOwner,
+       alertType: alert.alertType,
+       thumbnailUrl: alert.thumbnailUrl,
+       timestamp: alert.timestamp,
+@@ -498,16 +579,13 @@ export async function cacheAlert(alert: any): Promise<void> {
+       severity: alert.severity,
+       message: alert.message,
+       description: alert.description,
+-      acknowledged: alert.acknowledged || false,
++      acknowledged: Boolean(alert.acknowledged),
+       acknowledgedAt: alert.acknowledgedAt,
+-      createdAt: alert.createdAt,
++      createdAt,
+       syncedAt: new Date().toISOString(),
+     });
+-    if (alert.monitoring === true) {
+-      const owned = (await tx.store.getAll()).filter(record => record.monitoring === true)
+-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+-      for (const stale of owned.slice(100)) await tx.store.delete(stale.id);
+-    }
++    await pruneOwnerAlerts(tx.store, cacheOwner);
++    await pruneGlobalAlerts(tx.store);
+     await tx.done;
+   } catch (error) {
+     console.warn('[ClientDB] Failed to cache alert:', error);
+@@ -517,42 +595,59 @@ export async function cacheAlert(alert: any): Promise<void> {
+ export async function getCachedAlerts(streamId?: string): Promise<any[]> {
+   try {
+     const db = await getDB();
+-
+-    if (streamId) {
+-      return await db.getAllFromIndex('alert_cache', 'by-stream', streamId);
++    const tx = db.transaction('alert_cache', 'readwrite');
++    await pruneAllAlerts(tx.store);
++    const alerts: SafeOSDB['alert_cache']['value'][] = [];
++    let cursor = streamId
++      ? await tx.store.index('by-stream').openCursor(streamId)
++      : await tx.store.index('by-created').openCursor(null, 'prev');
++    while (cursor && (streamId || alerts.length < MAX_MONITORING_ALERTS)) {
++      alerts.push(cursor.value);
++      cursor = await cursor.continue();
+     }
+-
+-    const alerts = await db.getAll('alert_cache');
+-    return alerts.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 100);
++    await tx.done;
++    return alerts.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+   } catch {
+     return [];
+   }
+ }
+ 
+-/** Monitoring owns only marked records; engine and sync alerts share this cache. */
+-export async function getCachedMonitoringAlerts(): Promise<any[]> {
++/** Unowned legacy history stays local; accounts read only their own index range. */
++export async function getCachedMonitoringAlerts(ownerId = ''): Promise<any[]> {
+   try {
+     const db = await getDB();
+-    return (await db.getAll('alert_cache')).filter(alert => alert.monitoring === true)
+-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 100);
++    const owner = alertOwner({ monitoring: true, ownerId });
++    const tx = db.transaction('alert_cache', 'readwrite');
++    await pruneOwnerAlerts(tx.store, owner);
++    const alerts: SafeOSDB['alert_cache']['value'][] = [];
++    let cursor = await tx.store.index('by-owner-created').openCursor(ownerRange(owner), 'prev');
++    while (cursor && alerts.length < MAX_MONITORING_ALERTS) {
++      alerts.push(cursor.value);
++      cursor = await cursor.continue();
++    }
++    await tx.done;
++    return alerts;
+   } catch {
+     return [];
+   }
+ }
+ 
+-export async function deleteCachedMonitoringAlert(id: string): Promise<void> {
++export async function deleteCachedMonitoringAlert(id: string, ownerId = ''): Promise<void> {
+   const db = await getDB();
+   const tx = db.transaction('alert_cache', 'readwrite');
+   const alert = await tx.store.get(id);
+-  if (alert?.monitoring) await tx.store.delete(id);
++  if (alert?.monitoring && (alert.ownerId || '') === ownerId) await tx.store.delete(id);
+   await tx.done;
+ }
+ 
+-export async function clearCachedMonitoringAlerts(): Promise<void> {
++export async function clearCachedMonitoringAlerts(ownerId = ''): Promise<void> {
+   const db = await getDB();
+   const tx = db.transaction('alert_cache', 'readwrite');
+-  for (const alert of await tx.store.getAll()) {
+-    if (alert.monitoring) await tx.store.delete(alert.id);
++  const owner = alertOwner({ monitoring: true, ownerId });
++  let cursor = await tx.store.index('by-owner-created').openCursor(ownerRange(owner));
++  while (cursor) {
++    await cursor.delete();
++    cursor = await cursor.continue();
+   }
+   await tx.done;
+ }
+diff --git a/apps/guardian-ui/src/lib/sync-service.ts b/apps/guardian-ui/src/lib/sync-service.ts
+index ad815dd..5047aef 100644
+--- a/apps/guardian-ui/src/lib/sync-service.ts
++++ b/apps/guardian-ui/src/lib/sync-service.ts
+@@ -164,6 +164,18 @@ export async function syncPendingActions(): Promise<{
+ // =============================================================================
+ 
+ async function handleSyncResponse(action: string, data: any): Promise<void> {
++  if (action === 'acknowledge_alert') {
++    const alert = data?.alert || data?.data;
++    if (alert) await cacheAlert({
++      ...alert,
++      streamId: alert.streamId ?? alert.stream_id,
++      alertType: alert.alertType ?? alert.alert_type,
++      acknowledged: Boolean(alert.acknowledged),
++      acknowledgedAt: alert.acknowledgedAt ?? alert.acknowledged_at,
++      createdAt: alert.createdAt ?? alert.created_at,
++    });
++    return;
++  }
+   if (!data?.data) return;
+ 
+   switch (action) {
+@@ -172,9 +184,6 @@ async function handleSyncResponse(action: string, data: any): Promise<void> {
+       await cacheStream(data.data);
+       break;
+ 
+-    case 'acknowledge_alert':
+-      await cacheAlert(data.data);
+-      break;
+   }
+ }
+ 
+diff --git a/apps/guardian-ui/src/stores/monitoring-store.ts b/apps/guardian-ui/src/stores/monitoring-store.ts
+index be0d805..cbd0e6a 100644
+--- a/apps/guardian-ui/src/stores/monitoring-store.ts
++++ b/apps/guardian-ui/src/stores/monitoring-store.ts
+@@ -8,7 +8,8 @@
+ 
+ import { create } from 'zustand';
+ import { persist } from 'zustand/middleware';
+-import { cacheAlert, getCachedMonitoringAlerts, deleteCachedMonitoringAlert, clearCachedMonitoringAlerts } from '../lib/client-db';
++import { useAuthStore } from './auth-store';
++import { cacheAlert, getCachedMonitoringAlerts, deleteCachedMonitoringAlert, clearCachedMonitoringAlerts, ALERT_MAX_AGE_MS, MAX_MONITORING_ALERTS } from '../lib/client-db';
+ 
+ // =============================================================================
+ // Types
+@@ -16,6 +17,7 @@ import { cacheAlert, getCachedMonitoringAlerts, deleteCachedMonitoringAlert, cle
+ 
+ export interface Alert {
+   id: string;
++  ownerId?: string;
+   streamId: string;
+   alertType?: string;
+   severity: 'info' | 'low' | 'medium' | 'high' | 'critical';
+@@ -136,6 +138,14 @@ function knownSeverity(severity: unknown): Alert['severity'] {
+   if (SEVERITIES.includes(severity as Alert['severity'])) return severity as Alert['severity'];
+   return severity === 'emergency' ? 'critical' : 'medium';
+ }
++function currentOwner(): string {
++  return useAuthStore.getState().profile?.id || '';
++}
++function currentAlerts(alerts: Alert[], ownerId: string): Alert[] {
++  const cutoff = Date.now() - ALERT_MAX_AGE_MS;
++  return alerts.filter(alert => (alert.ownerId || '') === ownerId &&
++    Date.parse(alert.createdAt || alert.timestamp || '') >= cutoff);
++}
+ function saveAlert(alert: Alert) {
+   return cacheAlert({ ...alert, monitoring: true, createdAt: alert.createdAt || alert.timestamp || new Date().toISOString() });
+ }
+@@ -178,39 +188,44 @@ export const useMonitoringStore = create<MonitoringState>()(
+       addAlert: (alert) => {
+         const dated = {
+           ...alert,
++          ownerId: currentOwner(),
+           severity: knownSeverity(alert.severity),
+           createdAt: alert.createdAt || alert.timestamp || new Date().toISOString(),
+         };
+-        set((state) => ({ alerts: [dated, ...state.alerts.filter(a => a.id !== dated.id)].slice(0, 100) }));
++        set((state) => ({ alerts: currentAlerts([dated, ...state.alerts.filter(a => a.id !== dated.id)], dated.ownerId).slice(0, MAX_MONITORING_ALERTS) }));
+         writeAlerts(() => saveAlert(dated));
+       },
+ 
+       removeAlert: (id) => {
+-        set((state) => ({ alerts: state.alerts.filter(a => a.id !== id) }));
+-        writeAlerts(() => deleteCachedMonitoringAlert(id));
++        const ownerId = currentOwner();
++        set((state) => ({ alerts: currentAlerts(state.alerts, ownerId).filter(a => a.id !== id) }));
++        writeAlerts(() => deleteCachedMonitoringAlert(id, ownerId));
+       },
+ 
+       acknowledgeAlert: (id) => {
+-        set((state) => ({ alerts: state.alerts.map(a => a.id === id ? { ...a, acknowledged: true } : a) }));
++        const ownerId = currentOwner();
++        set((state) => ({ alerts: currentAlerts(state.alerts, ownerId).map(a => a.id === id ? { ...a, acknowledged: true } : a) }));
+         const alert = get().alerts.find(a => a.id === id);
+         if (alert) writeAlerts(() => saveAlert(alert));
+       },
+ 
+       clearAlerts: () => {
+         set({ alerts: [] });
+-        writeAlerts(clearCachedMonitoringAlerts);
++        const ownerId = currentOwner();
++        writeAlerts(() => clearCachedMonitoringAlerts(ownerId));
+       },
+ 
+       hydrateAlerts: async () => {
+         await alertWrites;
+         const revision = alertRevision;
+-        const saved: Alert[] = (await getCachedMonitoringAlerts())
++        const ownerId = currentOwner();
++        const saved: Alert[] = (await getCachedMonitoringAlerts(ownerId))
+           .map((alert: Alert) => ({ ...alert, severity: knownSeverity(alert.severity) }));
+-        if (revision !== alertRevision) return get().hydrateAlerts();
++        if (revision !== alertRevision || ownerId !== currentOwner()) return get().hydrateAlerts();
+         set((state) => ({
+-          alerts: Array.from(new Map([...saved, ...state.alerts].map(a => [a.id, a])).values())
++          alerts: currentAlerts(Array.from(new Map([...saved, ...state.alerts].map(a => [a.id, a])).values()), ownerId)
+             .sort((a, b) => (b.createdAt || b.timestamp || '').localeCompare(a.createdAt || a.timestamp || ''))
+-            .slice(0, 100),
++            .slice(0, MAX_MONITORING_ALERTS),
+         }));
+       },
+ 
+@@ -291,7 +306,8 @@ export const useMonitoringStore = create<MonitoringState>()(
+       },
+ 
+       reset: () => {
+-        writeAlerts(clearCachedMonitoringAlerts);
++        const ownerId = currentOwner();
++        writeAlerts(() => clearCachedMonitoringAlerts(ownerId));
+         set({
+           isConnected: false,
+           isStreaming: false,
+diff --git a/apps/guardian-ui/tests/alert-cache-retention.test.ts b/apps/guardian-ui/tests/alert-cache-retention.test.ts
+index 4f637a9..f0e7d8f 100644
+--- a/apps/guardian-ui/tests/alert-cache-retention.test.ts
++++ b/apps/guardian-ui/tests/alert-cache-retention.test.ts
+@@ -22,6 +22,7 @@ beforeEach(async () => {
+   const db = await openDB('safeos-guardian');
+   await db.clear('alert_cache');
+   db.close();
++  useMonitoringStore.setState({ alerts: [] });
+ });
+ afterEach(() => jest.restoreAllMocks());
+ 
+@@ -53,7 +54,6 @@ it('expires shared and monitoring records after 24 hours even without new alerts
+   useMonitoringStore.getState().addAlert(alert('monitor-old', new Date(start).toISOString()));
+   await useMonitoringStore.getState().hydrateAlerts();
+   jest.spyOn(Date, 'now').mockReturnValue(start + DAY + 1);
+-  useMonitoringStore.setState({ alerts: [] });
+   await useMonitoringStore.getState().hydrateAlerts();
+   expect(useMonitoringStore.getState().alerts).toEqual([]);
+   expect(await getCachedAlerts()).toEqual([]);
+@@ -69,10 +69,12 @@ it('reads monitoring history through an owner index without loading the store',
+   useMonitoringStore.getState().addAlert(alert('bob-only'));
+   await useMonitoringStore.getState().hydrateAlerts();
+   const getAll = jest.spyOn(IDBObjectStore.prototype, 'getAll');
++  const cursors = jest.spyOn(IDBIndex.prototype, 'openCursor');
+   owner('alice');
+   await useMonitoringStore.getState().hydrateAlerts();
+   expect(useMonitoringStore.getState().alerts.map(a => a.id)).toEqual(['alice-only']);
+-  expect(getAll.mock.instances.some(store => store.name === 'alert_cache')).toBe(false);
++  expect(getAll.mock.contexts.some(store => (store as unknown as IDBObjectStore).name === 'alert_cache')).toBe(false);
++  expect(cursors.mock.contexts.map(index => (index as unknown as IDBIndex).name)).toContain('by-owner-created');
+ });
+ 
+ it('acknowledges and clears only the current owners history', async () => {
+@@ -87,3 +89,24 @@ it('acknowledges and clears only the current owners history', async () => {
+   await useMonitoringStore.getState().hydrateAlerts();
+   expect(useMonitoringStore.getState().alerts.map(a => a.id)).toEqual(['alice-only']);
+ });
++
++it('keeps the owner captured before a queued write runs', async () => {
++  useMonitoringStore.getState().addAlert(alert('queued-alice'));
++  owner('bob');
++  useMonitoringStore.getState().addAlert(alert('queued-bob'));
++  await useMonitoringStore.getState().hydrateAlerts();
++  expect(useMonitoringStore.getState().alerts.map(a => a.id)).toEqual(['queued-bob']);
++  owner('alice');
++  await useMonitoringStore.getState().hydrateAlerts();
++  expect(useMonitoringStore.getState().alerts.map(a => a.id)).toEqual(['queued-alice']);
++});
++
++it('removes expired records on write without needing a cleanup call', async () => {
++  const expired = new Date(Date.now() - DAY - 1).toISOString();
++  await cacheAlert(alert('old-shared', expired));
++  useMonitoringStore.getState().addAlert(alert('old-monitor', expired));
++  await useMonitoringStore.getState().hydrateAlerts();
++  const db = await openDB('safeos-guardian');
++  expect(await db.count('alert_cache')).toBe(0);
++  db.close();
++});
+diff --git a/apps/guardian-ui/tests/alert-producers.test.ts b/apps/guardian-ui/tests/alert-producers.test.ts
+new file mode 100644
+index 0000000..e0bbbda
+--- /dev/null
++++ b/apps/guardian-ui/tests/alert-producers.test.ts
+@@ -0,0 +1,44 @@
++/** @jest-environment jsdom */
++import { openDB } from 'idb';
++import { cacheAlert, getCachedAlerts, queueSyncAction } from '@/lib/client-db';
++import { localAlertEngine } from '@/lib/local-alert-engine';
++import { syncPendingActions } from '@/lib/sync-service';
++require('fake-indexeddb/auto');
++Object.defineProperty(global, 'structuredClone', { configurable: true, value: (value: unknown) =>
++  require('v8').deserialize(require('v8').serialize(value)),
++});
++beforeEach(async () => {
++  await getCachedAlerts();
++  const db = await openDB('safeos-guardian');
++  await db.clear('alert_cache');
++  await db.clear('sync_queue');
++  db.close();
++  jest.spyOn(console, 'log').mockImplementation(() => {});
++});
++afterEach(() => jest.restoreAllMocks());
++it('enforces the shared limit through the real local alert engine', async () => {
++  await localAlertEngine.updateConfig({ soundEnabled: false, notificationsEnabled: false });
++  await localAlertEngine.updateThresholds({ alertCooldown: 0 });
++  for (let i = 0; i < 505; i++) await localAlertEngine.createAlert('motion', 'info');
++  const db = await openDB('safeos-guardian');
++  expect(await db.count('alert_cache')).toBe(500);
++  db.close();
++});
++it('caches acknowledgement responses from the API with their original age and shared bound', async () => {
++  localStorage.setItem('safeos_backend_config', JSON.stringify({ apiUrl: 'https://api.example.test' }));
++  for (let i = 0; i < 500; i++) await cacheAlert({ id: `engine-${i}`, createdAt: new Date().toISOString() });
++  const rows = [
++    { id: 'synced-current', stream_id: 'camera', acknowledged: 1, created_at: new Date().toISOString() },
++    { id: 'synced-expired', stream_id: 'camera', acknowledged: 1, created_at: new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString() },
++  ];
++  global.fetch = jest.fn().mockImplementation(async (url: string) => ({ ok: true, json: async () => ({
++    alert: rows.find(row => url.includes(row.id)),
++  }) }));
++  for (const row of rows) await queueSyncAction({ action: 'acknowledge_alert', endpoint: `/api/alerts/${row.id}/acknowledge`, method: 'POST', body: null });
++  expect(await syncPendingActions()).toEqual({ synced: 2, failed: 0, pending: 0 });
++  const db = await openDB('safeos-guardian');
++  expect(await db.get('alert_cache', 'synced-current')).toMatchObject({ streamId: 'camera', acknowledged: true, createdAt: rows[0].created_at });
++  expect(await db.get('alert_cache', 'synced-expired')).toBeUndefined();
++  expect(await db.count('alert_cache')).toBe(500);
++  db.close();
++});
+diff --git a/apps/guardian-ui/tests/camera-alert-history.test.tsx b/apps/guardian-ui/tests/camera-alert-history.test.tsx
+index 51b59b8..30f1b47 100644
+--- a/apps/guardian-ui/tests/camera-alert-history.test.tsx
++++ b/apps/guardian-ui/tests/camera-alert-history.test.tsx
+@@ -41,7 +41,7 @@ it('writes a received monitor alert to IndexedDB and restores it in History afte
+   await act(async () => {});
+   act(() => BrowserSocket.instances.at(-1)!.receive({ type: 'alert', payload: {
+     id: 'persistent-camera-alert', streamId: 'camera-session', severity: 'low',
+-    message: 'Camera motion recorded', timestamp: '2026-11-11T10:00:00.000Z',
++    message: 'Camera motion recorded', timestamp: new Date().toISOString(),
+   } }));
+   expect(screen.getByText('Camera motion recorded')).toBeTruthy();
+   await waitFor(async () => {
+@@ -146,7 +146,7 @@ it('renders saved and received alerts whose severity the alert panel does not de
+   expect(screen.getByText('Received unknown severity')).toBeTruthy();
+ });
+ 
+-it('bounds persisted monitoring history without pruning other alert producers', async () => {
++it('bounds persisted monitoring history and expires old records from other producers', async () => {
+   await cacheAlert({ id: 'retained-engine-alert', streamId: 'engine', severity: 'low',
+     message: 'Engine record', acknowledged: true, createdAt: '2020-01-01T00:00:00.000Z' });
+   render(<MonitorPage />);
+@@ -161,8 +161,8 @@ it('bounds persisted monitoring history without pruning other alert producers',
+   });
+   await act(async () => { await useMonitoringStore.getState().hydrateAlerts(); });
+   const db = await openDB('safeos-guardian');
+-  expect(await db.count('alert_cache')).toBe(101);
+-  expect(await db.get('alert_cache', 'retained-engine-alert')).toBeTruthy();
++  expect(await db.count('alert_cache')).toBe(100);
++  expect(await db.get('alert_cache', 'retained-engine-alert')).toBeUndefined();
+   db.close();
+   expect(screen.getByText('Motion 104')).toBeTruthy();
+ });
+diff --git a/apps/guardian-ui/tests/export-contents.test.tsx b/apps/guardian-ui/tests/export-contents.test.tsx
+new file mode 100644
+index 0000000..f8a7e5d
+--- /dev/null
++++ b/apps/guardian-ui/tests/export-contents.test.tsx
+@@ -0,0 +1,12 @@
++/** @jest-environment jsdom */
++import React from 'react';
++import { render, screen } from '@testing-library/react';
++import ExportPage from '@/app/export/page';
++import { useAuthStore } from '@/stores/auth-store';
++it('describes owned monitoring settings and the full exports record limits', () => {
++  localStorage.setItem('safeos_backend_config', JSON.stringify({ apiUrl: 'https://api.example.test' }));
++  useAuthStore.setState({ isInitialized: true, isAuthenticated: true, sessionToken: 'export-session' });
++  render(<ExportPage />);
++  expect(screen.getByText(/monitoring profiles and active choices/i)).toBeTruthy();
++  expect(screen.getByText(/1,000 streams and 5,000 each/i)).toBeTruthy();
++});
+diff --git a/docs/API.md b/docs/API.md
+index 9a64937..8ddb5f1 100644
+--- a/docs/API.md
++++ b/docs/API.md
+@@ -528,7 +528,7 @@ Send a test payload.
+ All export routes: **signed in** with the `X-Session-Token` header, the caller's own data only. An expired session gets `401`.
+ 
+ #### GET /api/export/alerts
+-Export alerts as JSON or CSV.
++Export up to 10,000 owned alerts as JSON or CSV.
+ 
+ **Query Parameters:**
+ - `format` - `json` or `csv`
+@@ -536,16 +536,33 @@ Export alerts as JSON or CSV.
+ - `endDate` - ISO date
+ 
+ #### GET /api/export/analysis
+-Export analysis results.
++Export up to 10,000 owned analysis results as JSON or CSV.
+ 
+ #### GET /api/export/streams
+-Export stream history.
++Export up to 1,000 owned streams as JSON or CSV.
+ 
+ #### GET /api/export/profile
+-Export user profile and settings.
++Export the user profile and settings in `data`, including:
++
++- `monitoringProfiles`: every monitoring profile whose `owner_id` is the caller,
++  independent of its identifier. `is_active` reflects that caller's personal
++  choice for the scenario, rather than the legacy flag on the shared row.
++- `activeMonitoringProfiles`: the caller's rows from the personal choices table,
++  ordered by scenario, with `owner_id`, `scenario`, and `monitoring_profile_id`.
++  Built-in default selections and explicit `null` selections are retained.
++- `notifications`: the caller's push subscription endpoints and Telegram chats.
++
++Unowned defaults are not exported as owned profiles. Another person's profiles
++and active choices are excluded. Provider secrets remain redacted.
+ 
+ #### GET /api/export/all
+-Export all user data (GDPR compliant).
++Download a JSON object containing `profile`, `sessions`, `streams`, `alerts`,
++`analysisResults`, `monitoringProfiles`, and `activeMonitoringProfiles`.
++Monitoring profiles and choices use the same ownership rules and fields as
++`/api/export/profile`. Sessions omit tokens. Streams are capped at 1,000;
++alerts and analysis results are each capped at 5,000. Monitoring profiles and
++personal choices have no export count cap. This is server data only: browser
++history is exported separately from History's local timeline.
+ 
+ ---
+ 
+diff --git a/docs/MONITORING.md b/docs/MONITORING.md
+index 73671c9..165b2fa 100644
+--- a/docs/MONITORING.md
++++ b/docs/MONITORING.md
+@@ -40,9 +40,25 @@ and reconnect timer.
+ ## Alert history
+ 
+ Monitor alerts are written to the existing `safeos-guardian` IndexedDB alert cache.
+-Monitor and **History → Local Timeline** restore the latest 100 alerts after a
+-reload. Stored monitoring history is also capped at 100 records. An alert
+-acknowledged on Monitor stays in history marked acknowledged, also when the server
++Monitor and **History → Local Timeline** restore the latest 100 alerts for the
++current owner after a reload, using an owner-and-creation-time index instead of
++loading the whole alert store. Each owner's monitoring history is capped at 100
++records. The complete alert cache, including local-engine and sync records, is
++capped at 500 records; the oldest records are removed first. Both kinds expire
++24 hours after creation. The counts preserve the existing intended cache and
++panel limits; 24 hours covers the longest monitoring session without keeping
++an indefinite browser archive.
++
++The database prunes history on opening, each alert write, and history reads.
++Acknowledgement does not restart an alert's age. Monitoring reads and removals
++are scoped to the current owner, including writes queued before an owner change.
++The version 4 to 5 upgrade adds the index in place, retaining existing records
++and other stores. Legacy monitoring records with no owner remain in the local,
++unsigned-in history; they are not assigned to whichever account opens the app.
++Normal retention applies after opening. Browser-only data is not included in
++server exports; use History's local export for that data.
++
++An alert acknowledged on Monitor stays in history marked acknowledged, also when the server
+ cannot be reached. Dismissals and clearing alerts remove only monitoring-owned
+ records; alerts from other producers in the shared database are left intact. Alert
+ types and thumbnails are retained. A severity outside info, low, medium, high and
+diff --git a/src/api/routes/export.ts b/src/api/routes/export.ts
+index 26970e9..e2b0694 100644
+--- a/src/api/routes/export.ts
++++ b/src/api/routes/export.ts
+@@ -308,11 +308,7 @@ exportRouter.get('/profile', async (req, res) => {
+       [session.profile_id]
+     );
+ 
+-    // Get user's monitoring profiles
+-    const monitoringProfiles = await db.all(
+-      `SELECT * FROM monitoring_profiles WHERE id LIKE ?`,
+-      [`%${session.profile_id}%`]
+-    );
++    const monitoring = await getMonitoringExport(db, session.profile_id);
+ 
+     // Get notification settings
+     const pushSubscriptions = await db.all(
+@@ -329,7 +325,7 @@ exportRouter.get('/profile', async (req, res) => {
+       success: true,
+       data: {
+         profile: profile ? { ...profile, notification_settings: JSON.stringify(redactNotificationSettings(JSON.parse(profile.notification_settings || '{}'))) } : profile,
+-        monitoringProfiles,
++        ...monitoring,
+         notifications: {
+           pushSubscriptions,
+           telegramChats,
+@@ -397,7 +393,9 @@ exportRouter.get('/all', async (req, res) => {
+       [session.profile_id]
+     );
+ 
++    const monitoring = await getMonitoringExport(db, session.profile_id);
+     const exportData = {
++      ...monitoring,
+       exportedAt: new Date().toISOString(),
+       exportType: 'full_data_export',
+       profile: profile ? { ...profile, notification_settings: JSON.stringify(redactNotificationSettings(JSON.parse(profile.notification_settings || '{}'))) } : profile,
+@@ -453,22 +451,24 @@ function convertToCSV(data: Record<string, unknown>[], columns: string[]): strin
+ 
+ 
+ 
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
++/** Export ownership and personal choices use the same scope as profile reads. */
++async function getMonitoringExport(
++  db: Awaited<ReturnType<typeof getSafeOSDatabase>>,
++  ownerId: string
++) {
++  const monitoringProfiles = await db.all(
++    `SELECT p.id, p.name, p.scenario, p.settings, p.created_at, p.owner_id,
++      CASE WHEN a.monitoring_profile_id = p.id THEN 1 ELSE 0 END AS is_active
++     FROM monitoring_profiles p
++     LEFT JOIN active_monitoring_profiles a
++       ON a.owner_id = p.owner_id AND a.scenario = p.scenario
++     WHERE p.owner_id = ? ORDER BY p.scenario, p.id`,
++    [ownerId]
++  );
++  const activeMonitoringProfiles = await db.all(
++    `SELECT owner_id, scenario, monitoring_profile_id FROM active_monitoring_profiles
++     WHERE owner_id = ? ORDER BY scenario`,
++    [ownerId]
++  );
++  return { monitoringProfiles, activeMonitoringProfiles };
++}
+diff --git a/tests/integration/export-ownership.test.ts b/tests/integration/export-ownership.test.ts
+index 7cf6848..2182c6a 100644
+--- a/tests/integration/export-ownership.test.ts
++++ b/tests/integration/export-ownership.test.ts
+@@ -17,12 +17,14 @@ let server: SafeOSServer;
+ let alice: any;
+ let bob: any;
+ let foreignId: string;
++let client = 0;
+ beforeAll(async () => {
+   dir = mkdtempSync(join(tmpdir(), 'safeos-export-'));
+   db = await createDatabase({ file: join(dir, 'test.sqlite3'), priority: ['better-sqlite3'] } as any);
+   dbRef.current = db;
+   await runMigrations(db);
+   server = new SafeOSServer();
++  server.getApp().set('trust proxy', ['127.0.0.1', '::1']);
+   const guest = async (deviceId: string) => {
+     const response = await request(server.getApp()).post('/api/auth/session').send({ deviceId });
+     expect(response.status).toBe(201);
+@@ -47,7 +49,7 @@ afterAll(async () => {
+ });
+ describe.each(['profile', 'all'])('%s export ownership', (kind) => {
+   const exported = async () => {
+-    const response = await request(server.getApp()).get(`/api/export/${kind}`).set('X-Session-Token', alice.token);
++    const response = await request(server.getApp()).get(`/api/export/${kind}`).set('X-Forwarded-For', `198.51.100.${++client}`).set('X-Session-Token', alice.token);
+     expect(response.status).toBe(200);
+     return kind === 'profile' ? response.body.data : response.body;
+   };
