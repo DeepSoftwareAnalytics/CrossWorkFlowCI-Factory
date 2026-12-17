@@ -1,0 +1,462 @@
+diff --git a/app/test/w6-approvals-events-questions.test.mjs b/app/test/w6-approvals-events-questions.test.mjs
+index fbfc245..7e8f6ac 100644
+--- a/app/test/w6-approvals-events-questions.test.mjs
++++ b/app/test/w6-approvals-events-questions.test.mjs
+@@ -57,6 +57,7 @@ const { outputFiles } = await build({
+           export const InlineNotice = ({ children }) => children
+           export const Pill = ({ children }) => children
+           export const Button = ({ children }) => children
++          export const Modal = () => null
+           export const Tooltip = ({ children }) => children
+           export const formatDuration = ms => ms + 'ms'
+         `,
+diff --git a/ds-bot/client.js b/ds-bot/client.js
+index 8c56d68..185642f 100644
+--- a/ds-bot/client.js
++++ b/ds-bot/client.js
+@@ -37113,6 +37113,10 @@ var chatRoom = {
+ 
+ // src/client/popup-ownership.js
+ var owners = /* @__PURE__ */ new Map();
++function messagePopupRoot(anchor) {
++  const history = anchor.closest("[data-bt-history]");
++  return history?.querySelector("[data-bt-history-popups]") ?? anchor.ownerDocument.body;
++}
+ function registerPopupOwner(owner, popup) {
+   owners.set(popup, owner);
+   return () => {
+@@ -51527,8 +51531,12 @@ function loadEarlierImage(sessionId, attachmentId, preview = true) {
+   if (preview) earlierImageInflight.set(key, promise);
+   return promise;
+ }
+-function EarlierImageLightbox({ open, previewSrc, sessionId, attachmentId, alt, onClose }) {
++function EarlierImageLightbox({ popupRoot, previewSrc, sessionId, attachmentId, alt, onClose }) {
+   const [fullSrc, setFullSrc] = (0, import_react42.useState)(null);
++  const open = popupRoot !== null;
++  const dialog = (0, import_react42.useRef)(null);
++  const closeButton = (0, import_react42.useRef)(null);
++  useModalFocusTrap(dialog, open && popupRoot !== popupRoot.ownerDocument.body, { initialFocusRef: closeButton });
+   useEscape(onClose, open, { priority: ESCAPE_PRIORITY.LIGHTBOX });
+   (0, import_react42.useEffect)(() => {
+     if (!open || !sessionId || !attachmentId) {
+@@ -51543,11 +51551,12 @@ function EarlierImageLightbox({ open, previewSrc, sessionId, attachmentId, alt,
+       alive = false;
+     };
+   }, [open, sessionId, attachmentId]);
+-  if (!open || typeof document === "undefined" || !document.body) return null;
++  if (!open || !popupRoot) return null;
+   const shown = fullSrc || previewSrc;
+   return (0, import_react_dom7.createPortal)((0, import_react42.createElement)(
+     "div",
+     {
++      ref: dialog,
+       className: "bt-lightbox",
+       role: "dialog",
+       "aria-modal": true,
+@@ -51557,6 +51566,7 @@ function EarlierImageLightbox({ open, previewSrc, sessionId, attachmentId, alt,
+       }
+     },
+     (0, import_react42.createElement)("button", {
++      ref: closeButton,
+       type: "button",
+       className: "bt-lightbox-close",
+       "aria-label": t("Close"),
+@@ -51569,14 +51579,14 @@ function EarlierImageLightbox({ open, previewSrc, sessionId, attachmentId, alt,
+       (0, import_react42.createElement)("img", { className: "bt-lightbox-img", src: shown, alt }),
+       alt ? (0, import_react42.createElement)("figcaption", { className: "bt-lightbox-cap" }, alt) : null
+     )
+-  ), document.body);
++  ), popupRoot);
+ }
+ function EarlierUserImage({ sessionId, attachment }) {
+   const name = attachment?.name || t("Image");
+   const attachmentId = attachment?.attachmentId;
+   const cacheKey = sessionId && attachmentId ? `${sessionId}:${attachmentId}:p` : void 0;
+   const [src, setSrc] = (0, import_react42.useState)(() => cacheKey ? lruGet(earlierImageCache, cacheKey) ?? null : null);
+-  const [zoomed, setZoomed] = (0, import_react42.useState)(false);
++  const [popupRoot, setPopupRoot] = (0, import_react42.useState)(null);
+   (0, import_react42.useEffect)(() => {
+     if (!sessionId || !attachmentId) return void 0;
+     const cached = lruGet(earlierImageCache, `${sessionId}:${attachmentId}:p`);
+@@ -51608,9 +51618,9 @@ function EarlierUserImage({ sessionId, attachment }) {
+       className: "bt-uimg-btn",
+       title: name,
+       "aria-label": name,
+-      onClick: () => setZoomed(true)
++      onClick: (event) => setPopupRoot(messagePopupRoot(event.currentTarget))
+     }, (0, import_react42.createElement)("img", { className: "bt-uimg", src, alt: name, loading: "lazy" })),
+-    (0, import_react42.createElement)(EarlierImageLightbox, { open: zoomed, previewSrc: src, sessionId, attachmentId, alt: name, onClose: () => setZoomed(false) })
++    (0, import_react42.createElement)(EarlierImageLightbox, { popupRoot, previewSrc: src, sessionId, attachmentId, alt: name, onClose: () => setPopupRoot(null) })
+   );
+ }
+ function EarlierUserAttachments({ row, sessionId }) {
+@@ -52088,23 +52098,45 @@ function useDismiss(open, close, refs) {
+       window.removeEventListener("touchstart", onDown);
+     };
+   }, [open]);
+-  useEscape(close, open, { priority: ESCAPE_PRIORITY.MENU });
++  useEscape(() => close(true), open, { priority: ESCAPE_PRIORITY.MENU });
+ }
+ function MessageTools({ text, name, sessionId, react, actions, open: tapped }) {
+   const [panel, setPanel] = (0, import_react43.useState)(null);
+   const [copied, setCopied] = (0, import_react43.useState)(false);
+   const tools = (0, import_react43.useRef)(null);
+   const pop = (0, import_react43.useRef)(null);
++  const popupRoot = panel === null ? null : messagePopupRoot(panel.node);
++  const scoped2 = panel !== null && popupRoot !== panel.node.ownerDocument.body;
+   const tick = useViewport(panel !== null);
+-  const close = () => setPanel(null);
++  const close = (restoreFocus = false) => {
++    if (restoreFocus && scoped2) panel.node.focus({ preventScroll: true });
++    setPanel(null);
++  };
+   useDismiss(panel !== null, close, [tools, pop]);
+   const open = (kind, event) => {
+     if (panel?.kind === kind) {
+-      close();
++      close(true);
+       return;
+     }
+     setPanel({ kind, node: event.currentTarget });
+   };
++  (0, import_react43.useLayoutEffect)(() => {
++    if (scoped2) pop.current?.querySelector('[role="menuitem"]')?.focus({ preventScroll: true });
++  }, [scoped2, panel]);
++  const onMenuKeyDown = scoped2 ? (event) => {
++    if (!["Tab", "ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
++    event.preventDefault();
++    event.stopPropagation();
++    if (event.key === "Tab") {
++      close(true);
++      return;
++    }
++    const items = [...event.currentTarget.querySelectorAll('[role="menuitem"]')];
++    const index = items.indexOf(event.target);
++    const delta = event.key === "ArrowUp" || event.key === "ArrowLeft" ? -1 : 1;
++    const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 : (index + delta + items.length) % items.length;
++    items[next]?.focus();
++  } : void 0;
+   const place = (0, import_react43.useMemo)(() => {
+     if (!panel) return null;
+     const rect = panel.node.getBoundingClientRect();
+@@ -52127,7 +52159,7 @@ function MessageTools({ text, name, sessionId, react, actions, open: tapped }) {
+     setTimeout(() => URL.revokeObjectURL(url), 1e3);
+   };
+   const item = (label, Icon, run2) => (0, import_react43.createElement)("button", { key: label, type: "button", role: "menuitem", onClick: () => {
+-    close();
++    close(true);
+     run2();
+   } }, (0, import_react43.createElement)(Icon), label);
+   return (0, import_react43.createElement)(
+@@ -52138,18 +52170,18 @@ function MessageTools({ text, name, sessionId, react, actions, open: tapped }) {
+     (0, import_react43.createElement)("button", { type: "button", className: "bt-tool", "aria-label": t("More message actions"), title: t("More"), "aria-haspopup": "menu", "aria-expanded": panel?.kind === "more", onClick: (event) => open("more", event) }, copied ? (0, import_react43.createElement)(CheckIcon) : (0, import_react43.createElement)(DotsIcon)),
+     panel?.kind === "react" ? (0, import_react_dom8.createPortal)((0, import_react43.createElement)(
+       "div",
+-      { ref: pop, className: "bt-react-strip", role: "menu", "aria-label": t("Reactions"), style: place },
++      { ref: pop, className: "bt-react-strip", role: "menu", "aria-label": t("Reactions"), style: place, onKeyDown: onMenuKeyDown },
+       REACTIONS.map((emoji) => (0, import_react43.createElement)("button", { key: emoji, type: "button", role: "menuitem", "aria-label": emoji, onClick: () => {
+-        close();
++        close(true);
+         react(emoji);
+       } }, emoji))
+-    ), document.body) : null,
++    ), popupRoot) : null,
+     panel?.kind === "more" ? (0, import_react_dom8.createPortal)((0, import_react43.createElement)(
+       "div",
+-      { ref: pop, className: "bt-menu", role: "menu", "aria-label": t("Message actions"), style: place },
++      { ref: pop, className: "bt-menu", role: "menu", "aria-label": t("Message actions"), style: place, onKeyDown: onMenuKeyDown },
+       item(t("Copy"), CopyIcon, copy2),
+       item(t("Download"), DownloadIcon, download3)
+-    ), document.body) : null
++    ), popupRoot) : null
+   );
+ }
+ var MAX_THINKING_TIMES = 500;
+@@ -76900,17 +76932,22 @@ function CleanPartHistory({ sessionId, roster, actions, useUi }) {
+       { name: "earlier messages", reset: open, onDismiss: close, actions },
+       (0, import_react87.createElement)(
+         import_dsh_client_ui_primitives.Modal,
+-        { open, title: label, onClose: close, className: "bt-clean-history" },
++        { open, title: label, closeLabel: t("Close"), onClose: close, className: "bt-clean-history" },
+         (0, import_react87.createElement)(
+           "div",
+-          { className: "bt-dialog-log" },
+-          (0, import_react87.createElement)(EarlierParts, {
+-            sessionId,
+-            roster,
+-            actions,
+-            useUi,
+-            renderUserAttachments: (row) => (0, import_react87.createElement)(EarlierUserAttachments, { row, sessionId })
+-          })
++          { "data-bt-history": "" },
++          (0, import_react87.createElement)(
++            "div",
++            { className: "bt-dialog-log" },
++            (0, import_react87.createElement)(EarlierParts, {
++              sessionId,
++              roster,
++              actions,
++              useUi,
++              renderUserAttachments: (row) => (0, import_react87.createElement)(EarlierUserAttachments, { row, sessionId })
++            })
++          ),
++          (0, import_react87.createElement)("div", { "data-bt-history-popups": "" })
+         )
+       )
+     )
+diff --git a/ds-bot/src/client/cells.js b/ds-bot/src/client/cells.js
+index c02ef4f..f60a61f 100644
+--- a/ds-bot/src/client/cells.js
++++ b/ds-bot/src/client/cells.js
+@@ -33,6 +33,7 @@ import { EarlierUserAttachments, PresentedFiles, ViaTag } from './user-message.j
+ import { botReactionIdentity, firstPendingLegacyKey, postReactionIdentity, readReactionsFor } from './reaction-key.js'
+ import { layoutOf, thinkingShown } from './themes.js'
+ import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
++import { messagePopupRoot } from './popup-ownership.js'
+ import { lruGet, lruSet, memo, useRosterPick } from './memo.js'
+ import { safeRenderCard, wrapCellBoundary } from './error-boundary.js'
+ 
+@@ -271,7 +272,7 @@ function useDismiss(open, close, refs) {
+     window.addEventListener('touchstart', onDown)
+     return () => { window.removeEventListener('mousedown', onDown); window.removeEventListener('touchstart', onDown) }
+   }, [open])
+-  useEscape(close, open, { priority: ESCAPE_PRIORITY.MENU })
++  useEscape(() => close(true), open, { priority: ESCAPE_PRIORITY.MENU })
+ }
+ 
+ // The hover toolbar beside a reply bubble: Add reaction, Reply, More. `open` is
+@@ -283,10 +284,30 @@ function MessageTools({ text, name, sessionId, react, actions, open: tapped }) {
+   const [copied, setCopied] = useState(false)
+   const tools = useRef(null)
+   const pop = useRef(null)
++  const popupRoot = panel === null ? null : messagePopupRoot(panel.node)
++  const scoped = panel !== null && popupRoot !== panel.node.ownerDocument.body
+   const tick = useViewport(panel !== null)
+-  const close = () => setPanel(null)
++  const close = (restoreFocus = false) => {
++    if (restoreFocus && scoped) panel.node.focus({ preventScroll: true })
++    setPanel(null)
++  }
+   useDismiss(panel !== null, close, [tools, pop])
+-  const open = (kind, event) => { if (panel?.kind === kind) { close(); return } setPanel({ kind, node: event.currentTarget }) }
++  const open = (kind, event) => { if (panel?.kind === kind) { close(true); return } setPanel({ kind, node: event.currentTarget }) }
++  useLayoutEffect(() => {
++    if (scoped) pop.current?.querySelector('[role="menuitem"]')?.focus({ preventScroll: true })
++  }, [scoped, panel])
++  const onMenuKeyDown = scoped ? (event) => {
++    // DSH's parent modal leaves Tab handling to the active menu.
++    if (!['Tab', 'ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
++    event.preventDefault()
++    event.stopPropagation()
++    if (event.key === 'Tab') { close(true); return }
++    const items = [...event.currentTarget.querySelectorAll('[role="menuitem"]')]
++    const index = items.indexOf(event.target)
++    const delta = event.key === 'ArrowUp' || event.key === 'ArrowLeft' ? -1 : 1
++    const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (index + delta + items.length) % items.length
++    items[next]?.focus()
++  } : undefined
+   const place = useMemo(() => {
+     if (!panel) return null
+     const rect = panel.node.getBoundingClientRect()
+@@ -312,15 +333,15 @@ function MessageTools({ text, name, sessionId, react, actions, open: tapped }) {
+     link.click()
+     setTimeout(() => URL.revokeObjectURL(url), 1000)
+   }
+-  const item = (label, Icon, run) => h('button', { key: label, type: 'button', role: 'menuitem', onClick: () => { close(); run() } }, h(Icon), label)
++  const item = (label, Icon, run) => h('button', { key: label, type: 'button', role: 'menuitem', onClick: () => { close(true); run() } }, h(Icon), label)
+   return h('div', { ref: tools, className: 'bt-tools', 'data-open': panel !== null || tapped || undefined },
+     react ? h('button', { type: 'button', className: 'bt-tool', 'aria-label': t('Add reaction'), title: t('Add reaction'), 'aria-expanded': panel?.kind === 'react', onClick: event => open('react', event) }, h(SmileIcon)) : null,
+     sessionId ? h('button', { type: 'button', className: 'bt-tool', 'aria-label': t('Reply'), title: t('Reply'), onClick: () => actions.quote(sessionId, text) }, h(ReplyIcon)) : null,
+     h('button', { type: 'button', className: 'bt-tool', 'aria-label': t('More message actions'), title: t('More'), 'aria-haspopup': 'menu', 'aria-expanded': panel?.kind === 'more', onClick: event => open('more', event) }, copied ? h(CheckIcon) : h(DotsIcon)),
+-    panel?.kind === 'react' ? createPortal(h('div', { ref: pop, className: 'bt-react-strip', role: 'menu', 'aria-label': t('Reactions'), style: place },
+-      REACTIONS.map(emoji => h('button', { key: emoji, type: 'button', role: 'menuitem', 'aria-label': emoji, onClick: () => { close(); react(emoji) } }, emoji))), document.body) : null,
+-    panel?.kind === 'more' ? createPortal(h('div', { ref: pop, className: 'bt-menu', role: 'menu', 'aria-label': t('Message actions'), style: place },
+-      item(t('Copy'), CopyIcon, copy), item(t('Download'), DownloadIcon, download)), document.body) : null)
++    panel?.kind === 'react' ? createPortal(h('div', { ref: pop, className: 'bt-react-strip', role: 'menu', 'aria-label': t('Reactions'), style: place, onKeyDown: onMenuKeyDown },
++      REACTIONS.map(emoji => h('button', { key: emoji, type: 'button', role: 'menuitem', 'aria-label': emoji, onClick: () => { close(true); react(emoji) } }, emoji))), popupRoot) : null,
++    panel?.kind === 'more' ? createPortal(h('div', { ref: pop, className: 'bt-menu', role: 'menu', 'aria-label': t('Message actions'), style: place, onKeyDown: onMenuKeyDown },
++      item(t('Copy'), CopyIcon, copy), item(t('Download'), DownloadIcon, download)), popupRoot) : null)
+ }
+ 
+ // A Turn's settled thinking time, keyed per turn and refreshed as settled steps grow.
+diff --git a/ds-bot/src/client/header.js b/ds-bot/src/client/header.js
+index 75b300c..626643b 100644
+--- a/ds-bot/src/client/header.js
++++ b/ds-bot/src/client/header.js
+@@ -59,12 +59,14 @@ function CleanPartHistory({ sessionId, roster, actions, useUi }) {
+       'aria-haspopup': 'dialog', onClick: () => setOpen(true),
+     }, label),
+     h(OverlayBoundary, { name: 'earlier messages', reset: open, onDismiss: close, actions },
+-      h(Modal, { open, title: label, onClose: close, className: 'bt-clean-history' },
+-        h('div', { className: 'bt-dialog-log' },
+-          h(EarlierParts, {
+-            sessionId, roster, actions, useUi,
+-            renderUserAttachments: row => h(EarlierUserAttachments, { row, sessionId }),
+-          })))))
++      h(Modal, { open, title: label, closeLabel: t('Close'), onClose: close, className: 'bt-clean-history' },
++        h('div', { 'data-bt-history': '' },
++          h('div', { className: 'bt-dialog-log' },
++            h(EarlierParts, {
++              sessionId, roster, actions, useUi,
++              renderUserAttachments: row => h(EarlierUserAttachments, { row, sessionId }),
++            })),
++          h('div', { 'data-bt-history-popups': '' })))))
+ }
+ 
+ function followsCleanPart(owner, parts, sessionId) {
+diff --git a/ds-bot/src/client/popup-ownership.js b/ds-bot/src/client/popup-ownership.js
+index 69460fd..dd328da 100644
+--- a/ds-bot/src/client/popup-ownership.js
++++ b/ds-bot/src/client/popup-ownership.js
+@@ -1,5 +1,11 @@
+ const owners = new Map()
+ 
++// The stock history modal puts the rest of the document behind its dialog.
++export function messagePopupRoot(anchor) {
++  const history = anchor.closest('[data-bt-history]')
++  return history?.querySelector('[data-bt-history-popups]') ?? anchor.ownerDocument.body
++}
++
+ export function registerPopupOwner(owner, popup) {
+   owners.set(popup, owner)
+   return () => { owners.delete(popup) }
+diff --git a/ds-bot/src/client/user-message.js b/ds-bot/src/client/user-message.js
+index 32d8369..4940d26 100644
+--- a/ds-bot/src/client/user-message.js
++++ b/ds-bot/src/client/user-message.js
+@@ -13,7 +13,8 @@ import { CheckIcon, CloseIcon, CopyIcon, EyeIcon, FileIcon, HideIcon, ImageIcon
+ import { dateLocale, t } from './i18n.js'
+ import { lruGet, lruSet } from './memo.js'
+ import { noHover } from './motion.js'
+-import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
++import { ESCAPE_PRIORITY, useEscape, useModalFocusTrap } from './overlay-hooks.js'
++import { messagePopupRoot } from './popup-ownership.js'
+ import { clockLabel, messageClock } from './text.js'
+ import { messageAnchor } from './message-jump.js'
+ import { useFold } from './fold.js'
+@@ -203,8 +204,12 @@ function loadEarlierImage(sessionId, attachmentId, preview = true) {
+   return promise
+ }
+ 
+-function EarlierImageLightbox({ open, previewSrc, sessionId, attachmentId, alt, onClose }) {
++function EarlierImageLightbox({ popupRoot, previewSrc, sessionId, attachmentId, alt, onClose }) {
+   const [fullSrc, setFullSrc] = useState(null)
++  const open = popupRoot !== null
++  const dialog = useRef(null)
++  const closeButton = useRef(null)
++  useModalFocusTrap(dialog, open && popupRoot !== popupRoot.ownerDocument.body, { initialFocusRef: closeButton })
+   useEscape(onClose, open, { priority: ESCAPE_PRIORITY.LIGHTBOX })
+   useEffect(() => {
+     if (!open || !sessionId || !attachmentId) {
+@@ -217,9 +222,10 @@ function EarlierImageLightbox({ open, previewSrc, sessionId, attachmentId, alt,
+     })
+     return () => { alive = false }
+   }, [open, sessionId, attachmentId])
+-  if (!open || typeof document === 'undefined' || !document.body) return null
++  if (!open || !popupRoot) return null
+   const shown = fullSrc || previewSrc
+   return createPortal(h('div', {
++    ref: dialog,
+     className: 'bt-lightbox',
+     role: 'dialog',
+     'aria-modal': true,
+@@ -227,6 +233,7 @@ function EarlierImageLightbox({ open, previewSrc, sessionId, attachmentId, alt,
+     onClick: (event) => { if (event.target === event.currentTarget) onClose() },
+   },
+   h('button', {
++    ref: closeButton,
+     type: 'button',
+     className: 'bt-lightbox-close',
+     'aria-label': t('Close'),
+@@ -235,7 +242,7 @@ function EarlierImageLightbox({ open, previewSrc, sessionId, attachmentId, alt,
+   }, h(CloseIcon)),
+   h('figure', { className: 'bt-lightbox-fig' },
+     h('img', { className: 'bt-lightbox-img', src: shown, alt }),
+-    alt ? h('figcaption', { className: 'bt-lightbox-cap' }, alt) : null)), document.body)
++    alt ? h('figcaption', { className: 'bt-lightbox-cap' }, alt) : null)), popupRoot)
+ }
+ 
+ function EarlierUserImage({ sessionId, attachment }) {
+@@ -243,7 +250,7 @@ function EarlierUserImage({ sessionId, attachment }) {
+   const attachmentId = attachment?.attachmentId
+   const cacheKey = sessionId && attachmentId ? `${sessionId}:${attachmentId}:p` : undefined
+   const [src, setSrc] = useState(() => (cacheKey ? lruGet(earlierImageCache, cacheKey) ?? null : null))
+-  const [zoomed, setZoomed] = useState(false)
++  const [popupRoot, setPopupRoot] = useState(null)
+ 
+   useEffect(() => {
+     if (!sessionId || !attachmentId) return undefined
+@@ -267,9 +274,9 @@ function EarlierUserImage({ sessionId, attachment }) {
+       className: 'bt-uimg-btn',
+       title: name,
+       'aria-label': name,
+-      onClick: () => setZoomed(true),
++      onClick: event => setPopupRoot(messagePopupRoot(event.currentTarget)),
+     }, h('img', { className: 'bt-uimg', src, alt: name, loading: 'lazy' })),
+-    h(EarlierImageLightbox, { open: zoomed, previewSrc: src, sessionId, attachmentId, alt: name, onClose: () => setZoomed(false) }))
++    h(EarlierImageLightbox, { popupRoot, previewSrc: src, sessionId, attachmentId, alt: name, onClose: () => setPopupRoot(null) }))
+ }
+ 
+ // Rich attachment cards for earlier-part user messages in plugin mode, matching
+diff --git a/ds-bot/test/chat-rows.test.js b/ds-bot/test/chat-rows.test.js
+index af1b6a6..4473dde 100644
+--- a/ds-bot/test/chat-rows.test.js
++++ b/ds-bot/test/chat-rows.test.js
+@@ -315,7 +315,11 @@ test('MessageTools copy uses writeClipboard fallback and reports clipboard failu
+           useState: (initial) => {
+             if (toolsMode) {
+               const idx = sIdx++
+-              if (idx === 0) return [{ kind: 'more', node: { getBoundingClientRect: () => ({ left: 10, top: 100, bottom: 120, width: 28 }) } }, () => {}]
++              if (idx === 0) return [{ kind: 'more', node: {
++                ownerDocument: { body: {} },
++                closest: () => null,
++                getBoundingClientRect: () => ({ left: 10, top: 100, bottom: 120, width: 28 }),
++              } }, () => {}]
+             }
+             return [typeof initial === 'function' ? initial() : initial, () => {}]
+           },
+diff --git a/ds-bot/test/popup-ownership.test.js b/ds-bot/test/popup-ownership.test.js
+index 58214e2..99ab2d3 100644
+--- a/ds-bot/test/popup-ownership.test.js
++++ b/ds-bot/test/popup-ownership.test.js
+@@ -1,6 +1,6 @@
+ import assert from 'node:assert/strict'
+ import { test } from 'node:test'
+-import { registerPopupOwner, ownedPopups } from '../src/client/popup-ownership.js'
++import { messagePopupRoot, registerPopupOwner, ownedPopups } from '../src/client/popup-ownership.js'
+ 
+ function element(parent = null) {
+   return {
+@@ -13,6 +13,15 @@ function element(parent = null) {
+   }
+ }
+ 
++test('message popups stay inside the history dialog and use the body elsewhere', () => {
++  const body = element()
++  const popupRoot = element()
++  const history = { querySelector: selector => selector === '[data-bt-history-popups]' ? popupRoot : null }
++  const anchor = { ownerDocument: { body }, closest: selector => selector === '[data-bt-history]' ? history : null }
++  assert.equal(messagePopupRoot(anchor), popupRoot)
++  assert.equal(messagePopupRoot({ ...anchor, closest: () => null }), body)
++})
++
+ test('popup ownership excludes unrelated, missing, disconnected and closing popups', t => {
+   const target = element()
+   const unrelated = element()
+diff --git a/ds-bot/test/reaction-continuity.test.js b/ds-bot/test/reaction-continuity.test.js
+index c4a462f..0195e81 100644
+--- a/ds-bot/test/reaction-continuity.test.js
++++ b/ds-bot/test/reaction-continuity.test.js
+@@ -313,7 +313,11 @@ test('P1-1: real DSH AssistantCell live reaction survives rollover through real
+   // Open reaction menu on bubble 0 and click 👍.
+   const reactOpenBtn = all(liveTree, n => n.type === 'button' && n.props?.['aria-label'] === 'Add reaction')[0]
+   assert.ok(reactOpenBtn, 'live settled plugin bubble must render Add reaction button')
+-  reactOpenBtn.props.onClick({ currentTarget: { getBoundingClientRect: () => ({ left: 100, top: 100, width: 24, bottom: 124 }) } })
++  reactOpenBtn.props.onClick({ currentTarget: {
++    ownerDocument: { body: {} },
++    closest: () => null,
++    getBoundingClientRect: () => ({ left: 100, top: 100, width: 24, bottom: 124 }),
++  } })
+   liveTree = liveInst.render()
+   const thumbsUp = all(liveTree, n => n.type === 'button' && n.props?.['aria-label'] === '👍')[0]
+   assert.ok(thumbsUp)
