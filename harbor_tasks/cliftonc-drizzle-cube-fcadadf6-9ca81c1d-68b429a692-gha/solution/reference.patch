@@ -1,0 +1,1046 @@
+diff --git a/src/client/charts/chartConfigs.ts b/src/client/charts/chartConfigs.ts
+index f8fcfdd..75a9792 100644
+--- a/src/client/charts/chartConfigs.ts
++++ b/src/client/charts/chartConfigs.ts
+@@ -193,25 +193,23 @@ export interface ChartAvailabilityContext {
+    */
+   timeDimensionCount: number
+   /**
+-   * The chart type of the card. Set only for the chart picker, so a chart can
+-   * refuse a switch from a chart whose config it cannot take over. The same
+-   * chart reaches `buildChartConfig` as `previousChartType`.
++   * The chart type of the card, so a chart can refuse a switch from a chart
++   * whose config it cannot take over. The same chart reaches
++   * `buildChartConfig` as `previousChartType`. The analysis builder sets it in
++   * every check: the chart picker and the auto-switch. When it is the chart's
++   * own type, the check asks whether the card can keep the chart, and
++   * unavailable lets the auto-switch move the card to another chart.
+    */
+   chartType?: ChartType
+-  /**
+-   * The chart config of the card. Set only for the chart picker, with
+-   * `chartType`.
+-   */
++  /** The chart config of the card. Set with `chartType`. */
+   chartConfig?: ChartAxisConfig
+-  /**
+-   * The display config of the card. Set only for the chart picker, with
+-   * `chartType`.
+-   */
++  /** The display config of the card. Set with `chartType`. */
+   displayConfig?: ChartDisplayConfig
+   /**
+-   * True while the cube metadata loads. Set only for the chart picker, with
+-   * `chartType`. A chart that needs the metadata to take over the card can
+-   * return unavailable until it loads.
++   * True while the cube metadata loads, false once it has loaded. Set with
++   * `chartType`, and `undefined` only when a caller checks availability
++   * without the card. A chart that needs the metadata to take over the card
++   * can return unavailable while this is true.
+    */
+   metadataPending?: boolean
+ }
+@@ -367,7 +365,10 @@ export interface ChartTypeConfig {
+ export interface ChartTypeSelectedContext {
+   /** The chart type the card leaves. */
+   previousChartType: ChartType
+-  /** The chart config of the new chart type, after `buildChartConfig`. */
++  /**
++   * The chart config of the new chart type: the axes from the auto-switch or
++   * the AI response, or else the result of `buildChartConfig`.
++   */
+   chartConfig: ChartAxisConfig
+   /**
+    * The display config of the card, after the `onChartTypeDeselected` of the
+diff --git a/src/client/hooks/useAnalysisBuilderHook.ts b/src/client/hooks/useAnalysisBuilderHook.ts
+index 835b029..b018476 100644
+--- a/src/client/hooks/useAnalysisBuilderHook.ts
++++ b/src/client/hooks/useAnalysisBuilderHook.ts
+@@ -286,7 +286,12 @@ export interface UseAnalysisBuilderResult {
+     setRetentionPeriods: (periods: number) => void
+     setRetentionType: (type: import('../types/retention.js').RetentionType) => void
+     setRetentionDisplayConfig: (config: ChartDisplayConfig) => void
+-    setChartType: (type: ChartType) => void
++    /**
++     * Switches the chart type and returns false when the next chart's
++     * `onChartTypeSelected` cancels the switch. Pass the axes of the new chart
++     * when you have them; otherwise they are built for the new chart type.
++     */
++    setChartType: (type: ChartType, chartConfig?: ChartAxisConfig) => boolean
+     setChartConfig: (config: ChartAxisConfig) => void
+     setDisplayConfig: (config: ChartDisplayConfig) => void
+     setLocalPaletteName: (name: string) => void
+diff --git a/src/client/hooks/useAnalysisEffects.ts b/src/client/hooks/useAnalysisEffects.ts
+index fabfce2..2845ba2 100644
+--- a/src/client/hooks/useAnalysisEffects.ts
++++ b/src/client/hooks/useAnalysisEffects.ts
+@@ -15,6 +15,7 @@
+ 
+ import { useState, useEffect, useRef, useCallback } from 'react'
+ import { useCubeApi } from '../providers/CubeApiProvider.js'
++import { useCubeMeta } from '../providers/CubeProvider.js'
+ import { parseShareUrl, clearShareHash, compressWithFallback } from '../utils/shareUtils.js'
+ import { sendGeminiMessage, extractTextFromResponse } from '../components/AIAssistant/utils.js'
+ import { generateId, generateMetricLabel } from '../components/AnalysisBuilder/utils/index.js'
+@@ -104,7 +105,8 @@ export function useAnalysisEffects(options: UseAnalysisEffectsOptions) {
+   // =========================================================================
+   // Chart-type auto-switch (the sole consumer of hasDebounced)
+   // =========================================================================
+-  const { combinedMetrics, combinedBreakdowns, chartType, chartConfig, userManuallySelectedChart } = state
++  const { combinedMetrics, combinedBreakdowns, chartType, chartConfig, displayConfig, userManuallySelectedChart } = state
++  const { metaLoading: metadataPending } = useCubeMeta()
+   const { hasDebounced } = query
+   const { setChartType, setChartConfig } = actions
+   const prevMetricsBreakdownsRef = useRef<string>('')
+@@ -135,12 +137,16 @@ export function useAnalysisEffects(options: UseAnalysisEffectsOptions) {
+     const previousFields = prevFieldsRef.current
+     prevFieldsRef.current = fields
+ 
++    // Each availability check gets the card's chart, as in the chart picker,
++    // so a saved card that its own chart accepts stays on that chart.
++    const currentChart = { chartType, chartConfig, displayConfig, metadataPending }
+     const newChartType = shouldAutoSwitchChartType(
+       combinedMetrics,
+       combinedBreakdowns,
+       chartType,
+       userManuallySelectedChart,
+-      hiddenChartTypes
++      hiddenChartTypes,
++      currentChart
+     )
+ 
+     if (newChartType) {
+@@ -148,11 +154,11 @@ export function useAnalysisEffects(options: UseAnalysisEffectsOptions) {
+         combinedMetrics,
+         combinedBreakdowns,
+         newChartType,
+-        hiddenChartTypes
++        hiddenChartTypes,
++        undefined,
++        currentChart
+       )
+-      setChartType(newChartType)
+-      setChartConfig(newConfig)
+-      actions.setUserManuallySelectedChart(false)
++      if (setChartType(newChartType, newConfig)) actions.setUserManuallySelectedChart(false)
+     } else if (combinedMetrics.length > 0 || combinedBreakdowns.length > 0) {
+       if (chartType === 'table' || chartType === 'recordsTable') {
+         // Table columns should reflect all selected fields — append any
+@@ -184,7 +190,9 @@ export function useAnalysisEffects(options: UseAnalysisEffectsOptions) {
+             combinedMetrics,
+             combinedBreakdowns,
+             chartType,
+-            hiddenChartTypes
++            hiddenChartTypes,
++            undefined,
++            currentChart
+           )
+           setChartConfig(smartDefaults)
+         } else if (previousFields && !chartReplaced) {
+@@ -201,6 +209,8 @@ export function useAnalysisEffects(options: UseAnalysisEffectsOptions) {
+     userManuallySelectedChart,
+     hiddenChartTypes,
+     chartConfig,
++    displayConfig,
++    metadataPending,
+     setChartType,
+     setChartConfig,
+     actions,
+@@ -331,11 +341,7 @@ export function useAnalysisEffects(options: UseAnalysisEffectsOptions) {
+ 
+         // Apply funnel chart type (setUserManuallySelectedChart is intentionally
+         // a no-op here — the store owns the manual flag via setChartTypeManual)
+-        actions.setChartType('funnel')
+-
+-        if (aiChartConfig) {
+-          actions.setChartConfig(aiChartConfig)
+-        }
++        actions.setChartType('funnel', aiChartConfig)
+ 
+         actions.setActiveView('chart')
+ 
+@@ -383,12 +389,11 @@ export function useAnalysisEffects(options: UseAnalysisEffectsOptions) {
+         actions.setAnalysisType('query')
+       }
+ 
+-      // Apply chart type if provided by AI (manual flag owned by store)
++      // Apply chart type if provided by AI (manual flag owned by store). The
++      // AI axes go with the switch, so a cancelled switch keeps both.
+       if (aiChartType) {
+-        actions.setChartType(aiChartType)
+-      }
+-
+-      if (aiChartConfig) {
++        actions.setChartType(aiChartType, aiChartConfig)
++      } else if (aiChartConfig) {
+         actions.setChartConfig(aiChartConfig)
+       }
+ 
+diff --git a/src/client/hooks/useAnalysisState.ts b/src/client/hooks/useAnalysisState.ts
+index ece0097..769acc4 100644
+--- a/src/client/hooks/useAnalysisState.ts
++++ b/src/client/hooks/useAnalysisState.ts
+@@ -20,7 +20,7 @@
+  * Pure leaf helpers stay extracted (`buildCubeQuery`, multi-query validators).
+  */
+ 
+-import { useState, useMemo, useCallback, useSyncExternalStore } from 'react'
++import { useState, useMemo, useCallback, useEffect, useRef, useSyncExternalStore } from 'react'
+ import { useShallow } from 'zustand/react/shallow'
+ import {
+   useAnalysisBuilderStore,
+@@ -29,9 +29,9 @@ import {
+ } from '../stores/analysisBuilderStore.js'
+ import { validateMultiQueryConfig, type MultiQueryValidationResult } from '../utils/multiQueryValidation.js'
+ import { buildCubeQuery } from '../components/AnalysisBuilder/utils/index.js'
+-import { chartConfigRegistry, isRecordGrainChart } from '../charts/chartConfigRegistry.js'
++import { isRecordGrainChart } from '../charts/chartConfigRegistry.js'
+ import { chartPluginRegistry } from '../charts/chartPlugin.js'
+-import { getAllChartAvailability, getSmartChartDefaults } from '../shared/chartDefaults.js'
++import { getAllChartAvailability, resolveChartSwitch } from '../shared/chartDefaults.js'
+ import { getColorPalette, type ColorPalette } from '../utils/colorPalettes.js'
+ import { useCubeMeta } from '../providers/CubeProvider.js'
+ import type {
+@@ -41,12 +41,64 @@ import type {
+   ChartDisplayConfig,
+ } from '../types.js'
+ import type {
++  AnalysisBuilderState,
+   MetricItem,
+   BreakdownItem,
+ } from '../components/AnalysisBuilder/types.js'
+ import type { ChartAvailabilityMap } from '../shared/chartDefaults.js'
+ import type { MetaField } from '../shared/types.js'
+ 
++/**
++ * The metrics of the card: in multi-query mode the metrics of every query,
++ * each label marked with its query, and otherwise the active query's metrics.
++ */
++function combineMetrics(
++  queryStates: AnalysisBuilderState[],
++  isMultiQueryMode: boolean,
++  activeMetrics: MetricItem[]
++): MetricItem[] {
++  if (!isMultiQueryMode) return activeMetrics
++  const seen = new Set<string>()
++  const combined: MetricItem[] = []
++  for (let qIndex = 0; qIndex < queryStates.length; qIndex++) {
++    const qs = queryStates[qIndex]
++    for (const metric of qs.metrics) {
++      const key = `Q${qIndex + 1}:${metric.field}`
++      if (!seen.has(key)) {
++        seen.add(key)
++        combined.push({
++          ...metric,
++          label: `${metric.label} (Q${qIndex + 1})`,
++        })
++      }
++    }
++  }
++  return combined
++}
++
++/**
++ * The breakdowns of the card: in multi-query mode the breakdowns of every
++ * query once each, and otherwise the active query's breakdowns.
++ */
++function combineBreakdowns(
++  queryStates: AnalysisBuilderState[],
++  isMultiQueryMode: boolean,
++  activeBreakdowns: BreakdownItem[]
++): BreakdownItem[] {
++  if (!isMultiQueryMode) return activeBreakdowns
++  const seen = new Set<string>()
++  const combined: BreakdownItem[] = []
++  for (const qs of queryStates) {
++    for (const breakdown of qs.breakdowns) {
++      if (!seen.has(breakdown.field)) {
++        seen.add(breakdown.field)
++        combined.push(breakdown)
++      }
++    }
++  }
++  return combined
++}
++
+ export interface UseAnalysisStateOptions {
+   /** External color palette (overrides local) */
+   externalColorPalette?: string[] | ColorPalette
+@@ -141,40 +193,15 @@ export function useAnalysisState(options: UseAnalysisStateOptions = {}) {
+   // =========================================================================
+   // Combined Fields (multi-query field merging)
+   // =========================================================================
+-  const combinedMetrics = useMemo(() => {
+-    if (!isMultiQueryMode) return queryState.metrics
+-    const seen = new Set<string>()
+-    const combined: MetricItem[] = []
+-    for (let qIndex = 0; qIndex < queryStates.length; qIndex++) {
+-      const qs = queryStates[qIndex]
+-      for (const metric of qs.metrics) {
+-        const key = `Q${qIndex + 1}:${metric.field}`
+-        if (!seen.has(key)) {
+-          seen.add(key)
+-          combined.push({
+-            ...metric,
+-            label: `${metric.label} (Q${qIndex + 1})`,
+-          })
+-        }
+-      }
+-    }
+-    return combined
+-  }, [isMultiQueryMode, queryStates, queryState.metrics])
+-
+-  const combinedBreakdowns = useMemo(() => {
+-    if (!isMultiQueryMode) return queryState.breakdowns
+-    const seen = new Set<string>()
+-    const combined: BreakdownItem[] = []
+-    for (const qs of queryStates) {
+-      for (const breakdown of qs.breakdowns) {
+-        if (!seen.has(breakdown.field)) {
+-          seen.add(breakdown.field)
+-          combined.push(breakdown)
+-        }
+-      }
+-    }
+-    return combined
+-  }, [isMultiQueryMode, queryStates, queryState.breakdowns])
++  const combinedMetrics = useMemo(
++    () => combineMetrics(queryStates, isMultiQueryMode, queryState.metrics),
++    [isMultiQueryMode, queryStates, queryState.metrics]
++  )
++
++  const combinedBreakdowns = useMemo(
++    () => combineBreakdowns(queryStates, isMultiQueryMode, queryState.breakdowns),
++    [isMultiQueryMode, queryStates, queryState.breakdowns]
++  )
+ 
+   // Effective breakdowns for the current view
+   // In merge mode, Q2+ should visually show Q1's breakdowns since they're shared
+@@ -325,12 +352,10 @@ export function useAnalysisState(options: UseAnalysisStateOptions = {}) {
+   const localPaletteName = useAnalysisBuilderStore((state) => state.localPaletteName)
+ 
+   // Store actions - Query mode chart
+-  const setChartTypeManual = useAnalysisBuilderStore((state) => state.setChartTypeManual)
+   const setQueryChartConfig = useAnalysisBuilderStore((state) => state.setChartConfig)
+   const setQueryDisplayConfig = useAnalysisBuilderStore((state) => state.setDisplayConfig)
+ 
+   // Store actions - Funnel mode chart
+-  const setFunnelChartType = useAnalysisBuilderStore((state) => state.setFunnelChartType)
+   const setFunnelChartConfig = useAnalysisBuilderStore((state) => state.setFunnelChartConfig)
+   const setFunnelDisplayConfig = useAnalysisBuilderStore((state) => state.setFunnelDisplayConfig)
+ 
+@@ -339,64 +364,48 @@ export function useAnalysisState(options: UseAnalysisStateOptions = {}) {
+   const setUserManuallySelectedChart = useAnalysisBuilderStore((state) => state.setUserManuallySelectedChart)
+ 
+   // The cube metadata, for the chart hooks that run when the chart type
+-  // changes and for chart availability.
++  // changes and for chart availability. `setChartType` reads the ref, so a
++  // call after an await gets the metadata of the latest render.
+   const { meta: metadata, metaLoading: metadataPending } = useCubeMeta()
+-
+-  // Mode-aware setters - route to appropriate store action based on analysis type
++  const metadataRef = useRef({ metadata, metadataPending })
++  useEffect(() => {
++    metadataRef.current = { metadata, metadataPending }
++  }, [metadata, metadataPending])
++
++  // Switches the chart type of the current mode. It reads the store, not the
++  // render, because a caller can change the query or the analysis type just
++  // before, or call it after an await. It returns false when the next chart's
++  // `onChartTypeSelected` cancels the switch.
+   const setChartType = useCallback(
+-    (type: ChartType) => {
+-      if (analysisType === 'funnel') {
+-        setFunnelChartType(type)
+-      } else {
+-        const { chartConfig: smartConfig } = getSmartChartDefaults(
+-          combinedMetrics,
+-          combinedBreakdowns,
+-          type,
+-          [],
+-          // The chart the user leaves, so the new chart's builder can keep
+-          // a config that the two charts share.
+-          { chartType, chartConfig }
+-        )
+-        // A chart can hand over its display config to the next chart, and
+-        // the next chart can set up its display config or cancel the switch.
+-        let nextDisplayConfig = displayConfig
+-        if (type !== chartType) {
+-          const onChartTypeDeselected = chartConfigRegistry[chartType]?.onChartTypeDeselected
+-          if (onChartTypeDeselected) nextDisplayConfig = onChartTypeDeselected(nextDisplayConfig, type)
+-          const onChartTypeSelected = chartConfigRegistry[type]?.onChartTypeSelected
+-          if (onChartTypeSelected) {
+-            const selectedDisplayConfig = onChartTypeSelected({
+-              previousChartType: chartType,
+-              chartConfig: smartConfig,
+-              displayConfig: nextDisplayConfig,
+-              query: currentQuery,
+-              metadata,
+-              metadataPending,
+-            })
+-            if (selectedDisplayConfig === undefined) return
+-            nextDisplayConfig = selectedDisplayConfig
+-          }
+-        }
+-        setChartTypeManual(type)
+-        setQueryChartConfig(smartConfig)
+-        if (nextDisplayConfig !== displayConfig) setQueryDisplayConfig(nextDisplayConfig)
++    (type: ChartType, chartConfig?: ChartAxisConfig): boolean => {
++      const state = storeApi.getState()
++      if (state.analysisType === 'funnel') {
++        state.setFunnelChartType(type)
++        if (chartConfig) state.setFunnelChartConfig(chartConfig)
++        return true
+       }
++
++      const isMultiQuery = state.isMultiQueryMode()
++      const activeState = state.getCurrentState()
++      const next = resolveChartSwitch(selectChartConfig(state), type, {
++        metrics: combineMetrics(state.queryStates, isMultiQuery, activeState.metrics),
++        breakdowns: combineBreakdowns(state.queryStates, isMultiQuery, activeState.breakdowns),
++        query: state.buildCurrentQuery(),
++        ...metadataRef.current,
++        chartConfig,
++      })
++      if (!next) return false
++
++      const mode = state.analysisType
++      storeApi.setState((current) => ({
++        charts: { ...current.charts, [mode]: { ...current.charts[mode], ...next } },
++        userManuallySelectedChart: true,
++        activeView: 'chart' as const,
++        activeViews: { ...current.activeViews, [mode]: 'chart' as const },
++      }))
++      return true
+     },
+-    [
+-      analysisType,
+-      combinedMetrics,
+-      combinedBreakdowns,
+-      chartType,
+-      chartConfig,
+-      displayConfig,
+-      currentQuery,
+-      metadata,
+-      metadataPending,
+-      setFunnelChartType,
+-      setChartTypeManual,
+-      setQueryChartConfig,
+-      setQueryDisplayConfig,
+-    ]
++    [storeApi]
+   )
+ 
+   const setChartConfig = useCallback(
+diff --git a/src/client/shared/chartDefaults.ts b/src/client/shared/chartDefaults.ts
+index 912822c..b0a44ab 100644
+--- a/src/client/shared/chartDefaults.ts
++++ b/src/client/shared/chartDefaults.ts
+@@ -5,7 +5,7 @@
+  * the user's current metrics and breakdowns selection.
+  */
+ 
+-import type { ChartType, ChartAxisConfig, ChartDisplayConfig } from '../types.js'
++import type { ChartType, ChartAxisConfig, ChartDisplayConfig, CubeMeta, CubeQuery } from '../types.js'
+ import type { MetricItem, BreakdownItem } from '../components/AnalysisBuilder/types.js'
+ import { chartConfigRegistry } from '../charts/chartConfigRegistry.js'
+ import type { ChartAvailability, ChartAvailabilityContext } from '../charts/chartConfigs.js'
+@@ -76,7 +76,10 @@ function getTimeDimensions(breakdowns: BreakdownItem[]): BreakdownItem[] {
+ // Chart Availability
+ // ============================================================================
+ 
+-/** The chart of the card, which the chart picker would replace. */
++/**
++ * The chart of the card. Every availability check gets it, so that a chart
++ * sees the same context in the chart picker and in the auto-switch.
++ */
+ export interface CurrentChart {
+   chartType: ChartType
+   chartConfig: ChartAxisConfig
+@@ -129,8 +132,8 @@ export function getChartAvailability(
+ }
+ 
+ /**
+- * Get availability for all chart types. Pass the chart of the card for the
+- * chart picker, so that each chart can check the switch from it.
++ * Get availability for all chart types. Pass the chart of the card, so that
++ * each chart can check the switch from it.
+  */
+ export function getAllChartAvailability(
+   metrics: MetricItem[],
+@@ -163,15 +166,18 @@ export function getAllChartAvailability(
+  *    - Has measures only → bar (or kpiNumber if single measure + no breakdowns)
+  *    - No fields → keep current
+  * 3. Never switch to a type in `hiddenChartTypes` — keep current instead
++ *
++ * @param currentChart - The chart of the card, for the availability context.
+  */
+ export function selectBestChartType(
+   metrics: MetricItem[],
+   breakdowns: BreakdownItem[],
+   currentChartType: ChartType,
+-  hiddenChartTypes: readonly ChartType[] = []
++  hiddenChartTypes: readonly ChartType[] = [],
++  currentChart?: CurrentChart
+ ): ChartType {
+   // Check if current chart type is still valid
+-  const currentAvailability = getChartAvailability(currentChartType, metrics, breakdowns)
++  const currentAvailability = getChartAvailability(currentChartType, metrics, breakdowns, currentChart)
+   if (currentAvailability.available) {
+     return currentChartType
+   }
+@@ -239,16 +245,18 @@ export interface PreviousChart {
+  *
+  * @param previousChart - The chart the user leaves, when they pick another
+  *   chart type. A chart's `buildChartConfig` receives it.
++ * @param currentChart - The chart of the card, for the availability context.
+  */
+ export function getSmartChartDefaults(
+   metrics: MetricItem[],
+   breakdowns: BreakdownItem[],
+   currentChartType: ChartType,
+   hiddenChartTypes: readonly ChartType[] = [],
+-  previousChart?: PreviousChart
++  previousChart?: PreviousChart,
++  currentChart?: CurrentChart
+ ): SmartChartDefaults {
+   // First, determine the best chart type
+-  const chartType = selectBestChartType(metrics, breakdowns, currentChartType, hiddenChartTypes)
++  const chartType = selectBestChartType(metrics, breakdowns, currentChartType, hiddenChartTypes, currentChart)
+ 
+   // Then, auto-configure the chart axes based on chart type
+   const chartConfig = buildChartConfig(chartType, metrics, breakdowns, previousChart)
+@@ -277,6 +285,86 @@ function buildChartConfig(
+   })
+ }
+ 
++// ============================================================================
++// Chart Type Switch
++// ============================================================================
++
++/**
++ * The chart of a card: its type, axes and display config.
++ */
++export interface CardChart {
++  chartType: ChartType
++  chartConfig: ChartAxisConfig
++  displayConfig: ChartDisplayConfig
++}
++
++/**
++ * What a chart type switch needs besides the two chart types.
++ */
++export interface ChartSwitchContext {
++  metrics: MetricItem[]
++  breakdowns: BreakdownItem[]
++  /** The query of the card. */
++  query: CubeQuery
++  /** The cube metadata, or `null` when it has not loaded. */
++  metadata: CubeMeta | null
++  /** True while the cube metadata loads. */
++  metadataPending: boolean
++  /**
++   * The axes of the new chart, when the caller has them (an auto-switch or an
++   * AI response). Omit it to build the axes for the new chart type.
++   */
++  chartConfig?: ChartAxisConfig
++}
++
++/**
++ * Resolve a switch of the card from one chart type to another. The axes are
++ * built for the chart type the switch goes to, without a new recommendation.
++ * When the type changes, the `onChartTypeDeselected` of the chart the card
++ * leaves and then the `onChartTypeSelected` of the next chart set the display
++ * config.
++ *
++ * @param from - The chart of the card.
++ * @param to - The chart type the card switches to.
++ * @param context - The fields, query and metadata of the card.
++ * @returns The chart of the card after the switch, or `null` when
++ *   `onChartTypeSelected` cancels it.
++ */
++export function resolveChartSwitch(
++  from: CardChart,
++  to: ChartType,
++  context: ChartSwitchContext
++): CardChart | null {
++  const chartConfig =
++    context.chartConfig ??
++    buildChartConfig(to, context.metrics, context.breakdowns, {
++      chartType: from.chartType,
++      chartConfig: from.chartConfig,
++    })
++  if (to === from.chartType) {
++    return { chartType: to, chartConfig, displayConfig: from.displayConfig }
++  }
++
++  const onChartTypeDeselected = chartConfigRegistry[from.chartType]?.onChartTypeDeselected
++  const handedOver = onChartTypeDeselected
++    ? onChartTypeDeselected(from.displayConfig, to)
++    : from.displayConfig
++  const onChartTypeSelected = chartConfigRegistry[to]?.onChartTypeSelected
++  if (!onChartTypeSelected) {
++    return { chartType: to, chartConfig, displayConfig: handedOver }
++  }
++
++  const displayConfig = onChartTypeSelected({
++    previousChartType: from.chartType,
++    chartConfig,
++    displayConfig: handedOver,
++    query: context.query,
++    metadata: context.metadata,
++    metadataPending: context.metadataPending,
++  })
++  return displayConfig === undefined ? null : { chartType: to, chartConfig, displayConfig }
++}
++
+ // ============================================================================
+ // Update Logic for AnalysisBuilder
+ // ============================================================================
+@@ -291,24 +379,26 @@ function buildChartConfig(
+  * @param currentChartType - Current chart type
+  * @param userManuallySelected - Whether user manually selected the current chart type
+  * @param hiddenChartTypes - Chart types the host hid; never recommended
++ * @param currentChart - The chart of the card, for the availability context
+  */
+ export function shouldAutoSwitchChartType(
+   metrics: MetricItem[],
+   breakdowns: BreakdownItem[],
+   currentChartType: ChartType,
+   userManuallySelected: boolean,
+-  hiddenChartTypes: readonly ChartType[] = []
++  hiddenChartTypes: readonly ChartType[] = [],
++  currentChart?: CurrentChart
+ ): ChartType | null {
+   // If user manually selected this chart type, only switch if it becomes invalid
+   if (userManuallySelected) {
+-    const availability = getChartAvailability(currentChartType, metrics, breakdowns)
++    const availability = getChartAvailability(currentChartType, metrics, breakdowns, currentChart)
+     if (availability.available) {
+       return null // Keep user's choice
+     }
+   }
+ 
+   // Check if a better chart type should be used
+-  const recommendedType = selectBestChartType(metrics, breakdowns, currentChartType, hiddenChartTypes)
++  const recommendedType = selectBestChartType(metrics, breakdowns, currentChartType, hiddenChartTypes, currentChart)
+ 
+   // Only suggest switch if recommended type is different
+   if (recommendedType !== currentChartType) {
+diff --git a/tests/client/components/AnalysisBuilder/DisplayOptionEditor.test.tsx b/tests/client/components/AnalysisBuilder/DisplayOptionEditor.test.tsx
+index db39521..732720c 100644
+--- a/tests/client/components/AnalysisBuilder/DisplayOptionEditor.test.tsx
++++ b/tests/client/components/AnalysisBuilder/DisplayOptionEditor.test.tsx
+@@ -6,7 +6,8 @@
+  * `renderInput`, for example to show a URL field for one choice of a select.
+  */
+ import { describe, it, expect, vi } from 'vitest'
+-import { fireEvent, render, screen } from '@testing-library/react'
++import { render, screen } from '@testing-library/react'
++import userEvent from '@testing-library/user-event'
+ import DisplayOptionControl from '../../../../src/client/components/AnalysisBuilder/DisplayOptionControl'
+ import type { DisplayOptionConfig, DisplayOptionEditorProps } from '../../../../src/client/charts/chartConfigs'
+ import type { ChartAxisConfig, ChartDisplayConfig } from '../../../../src/client/types'
+@@ -43,18 +44,17 @@ describe('DisplayOptionControl — editor', () => {
+ 
+     expect(screen.getByText('custom editor for Employees.name')).toBeInTheDocument()
+     expect(screen.queryByRole('checkbox')).not.toBeInTheDocument()
+-    expect(editor).toHaveBeenCalledExactlyOnceWith(
+-      {
+-        chartConfig,
+-        displayConfig,
+-        onDisplayConfigChange: expect.any(Function),
+-        renderInput: expect.any(Function)
+-      },
+-      undefined
+-    )
++    expect(editor).toHaveBeenCalledTimes(1)
++    expect(editor.mock.calls[0][0]).toEqual({
++      chartConfig,
++      displayConfig,
++      onDisplayConfigChange: expect.any(Function),
++      renderInput: expect.any(Function)
++    })
+   })
+ 
+-  it('lets the editor change several display options in one update', () => {
++  it('lets the editor change several display options in one update', async () => {
++    const user = userEvent.setup()
+     const onDisplayConfigChange = renderOption({
+       ...hideHeaderOption,
+       editor: ({ displayConfig: current, onDisplayConfigChange: change }) => (
+@@ -64,28 +64,30 @@ describe('DisplayOptionControl — editor', () => {
+       )
+     })
+ 
+-    fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
++    await user.click(screen.getByRole('button', { name: 'Apply' }))
+ 
+     expect(onDisplayConfigChange).toHaveBeenCalledExactlyOnceWith({ hideHeader: true, showLegend: false })
+   })
+ 
+-  it('sends a change in the standard control from renderInput to the handler of the editor', () => {
++  it('sends a change in the standard control from renderInput to the handler of the editor', async () => {
++    const user = userEvent.setup()
+     const onInputChange = vi.fn()
+     const onDisplayConfigChange = renderOption({
+       ...hideHeaderOption,
+       editor: ({ renderInput }) => <div>{renderInput(onInputChange)}</div>
+     })
+ 
+-    fireEvent.click(screen.getByRole('checkbox', { name: 'Hide header' }))
++    await user.click(screen.getByRole('checkbox', { name: 'Hide header' }))
+ 
+     expect(onInputChange).toHaveBeenCalledExactlyOnceWith({ showLegend: true, hideHeader: true })
+     expect(onDisplayConfigChange).not.toHaveBeenCalled()
+   })
+ 
+-  it('sends a change in the standard control to onDisplayConfigChange when the option has no editor', () => {
++  it('sends a change in the standard control to onDisplayConfigChange when the option has no editor', async () => {
++    const user = userEvent.setup()
+     const onDisplayConfigChange = renderOption(hideHeaderOption)
+ 
+-    fireEvent.click(screen.getByRole('checkbox', { name: 'Hide header' }))
++    await user.click(screen.getByRole('checkbox', { name: 'Hide header' }))
+ 
+     expect(onDisplayConfigChange).toHaveBeenCalledExactlyOnceWith({ showLegend: true, hideHeader: true })
+   })
+diff --git a/tests/client/hooks/useAnalysisBuilderHook.test.tsx b/tests/client/hooks/useAnalysisBuilderHook.test.tsx
+index 8e007fe..7492fd8 100644
+--- a/tests/client/hooks/useAnalysisBuilderHook.test.tsx
++++ b/tests/client/hooks/useAnalysisBuilderHook.test.tsx
+@@ -17,6 +17,7 @@ import { useAnalysisBuilder } from '../../../src/client/hooks/useAnalysisBuilder
+ import { AnalysisBuilderStoreProvider } from '../../../src/client/stores/analysisBuilderStore'
+ import { useCubeFeatures, useCubeMeta } from '../../../src/client/providers/CubeProvider'
+ import { chartPluginRegistry } from '../../../src/client/charts/chartPlugin'
++import { sendGeminiMessage } from '../../../src/client/components/AIAssistant/utils'
+ import type { ChartConfigBuildContext, ChartTypeConfig } from '../../../src/client/charts/chartConfigs'
+ import type { ChartAxisConfig, ChartDisplayConfig, CubeMeta, CubeQuery, SimpleFilter } from '../../../src/client/types'
+ 
+@@ -73,6 +74,12 @@ vi.mock('../../../src/client/providers/CubeProvider', () => ({
+   })),
+ }))
+ 
++// Mock the AI request; the tests set its response
++vi.mock('../../../src/client/components/AIAssistant/utils', async (importOriginal) => ({
++  ...(await importOriginal<typeof import('../../../src/client/components/AIAssistant/utils')>()),
++  sendGeminiMessage: vi.fn(),
++}))
++
+ // Mock CubeApiProvider
+ const mockCubeApi = {
+   load: vi.fn().mockResolvedValue({
+@@ -1304,6 +1311,124 @@ describe('useAnalysisBuilder', () => {
+       expect(result.current.chartType).toBe('line')
+       expect(result.current.displayConfig).toEqual(displayConfig)
+     })
++
++    const rowLinkRequired: ChartTypeConfig['isAvailable'] = ({ displayConfig }) =>
++      displayConfig?.rowLink ? { available: true } : { available: false, reason: 'Set a row link' }
++
++    function mockAIResponse(response: object) {
++      vi.mocked(sendGeminiMessage).mockResolvedValue({ query: JSON.stringify(response) })
++    }
++
++    async function generateAI(result: { current: ReturnType<typeof useAnalysisBuilder> }) {
++      act(() => {
++        result.current.actions.setAIPrompt('Employees by department')
++      })
++      await act(async () => {
++        await result.current.actions.generateAI()
++      })
++    }
++
++    it('builds the axes of the chart the user picks when its availability needs the display config', async () => {
++      registerChart('linkTable', {
++        isAvailable: rowLinkRequired,
++        onChartTypeSelected: ({ displayConfig }) => ({ ...displayConfig, rowLink: { urlTemplate: '' } }),
++      })
++      const { result } = await renderWithFields()
++
++      act(() => {
++        result.current.actions.setChartType('linkTable')
++      })
++
++      expect(result.current.chartType).toBe('linkTable')
++      expect(result.current.chartConfig).toEqual(tableChartConfig)
++    })
++
++    it('keeps a saved card on a chart whose isAvailable accepts the display config of the card', async () => {
++      const onChartTypeDeselected = vi.fn((displayConfig: ChartDisplayConfig): ChartDisplayConfig => displayConfig)
++      registerChart('linkTable', { isAvailable: rowLinkRequired, onChartTypeDeselected })
++      const displayConfig = { rowLink: { urlTemplate: '/employees/{{Employees.department}}' } }
++
++      const { result } = renderHook(() => useAnalysisBuilder(), {
++        wrapper: createWrapper({
++          initialQuery: { measures: ['Employees.count'], dimensions: ['Employees.department'] },
++          initialChartConfig: { chartType: 'linkTable', chartConfig: tableChartConfig, displayConfig },
++        }),
++      })
++
++      await waitFor(() => {
++        expect(mockCubeApi.load).toHaveBeenCalled()
++      })
++      expect(result.current.chartType).toBe('linkTable')
++      expect(result.current.displayConfig).toEqual(displayConfig)
++      expect(onChartTypeDeselected).not.toHaveBeenCalled()
++    })
++
++    it('saves the axes of an AI response with the switch to its chart type', async () => {
++      const aiChartConfig = { xAxis: ['Employees.count', 'Employees.department'] }
++      const onChartTypeSelected = vi.fn(
++        ({ displayConfig }: { displayConfig: ChartDisplayConfig }): ChartDisplayConfig => displayConfig
++      )
++      registerChart('customTable', { onChartTypeSelected })
++      const { result } = await renderWithFields()
++      mockAIResponse({
++        query: { measures: ['Employees.count'], dimensions: ['Employees.department'] },
++        chartType: 'customTable',
++        chartConfig: aiChartConfig,
++      })
++
++      await generateAI(result)
++
++      expect(onChartTypeSelected).toHaveBeenCalledExactlyOnceWith(
++        expect.objectContaining({ previousChartType: 'bar', chartConfig: aiChartConfig })
++      )
++      expect(result.current.chartType).toBe('customTable')
++      expect(result.current.chartConfig).toEqual(aiChartConfig)
++    })
++
++    it('keeps the chart and its axes when onChartTypeSelected cancels the switch to the chart of an AI response', async () => {
++      registerChart('customTable', { onChartTypeSelected: () => undefined })
++      const { result } = await renderWithFields()
++      mockAIResponse({
++        query: { measures: ['Employees.count'], dimensions: ['Employees.department'] },
++        chartType: 'customTable',
++        chartConfig: { xAxis: ['Employees.count'] },
++      })
++
++      await generateAI(result)
++
++      expect(result.current.chartType).toBe('bar')
++      expect(result.current.chartConfig).toEqual(barChartConfig)
++    })
++
++    it('does not run onChartTypeDeselected of the query chart when an AI response switches to a funnel', async () => {
++      const onChartTypeDeselected = vi.fn(
++        (displayConfig: ChartDisplayConfig): ChartDisplayConfig => ({ ...displayConfig, hideHeader: true })
++      )
++      registerChart('legacyTable', { onChartTypeDeselected })
++      const { result } = await renderWithFields()
++      act(() => {
++        result.current.actions.setChartType('legacyTable')
++      })
++      mockAIResponse({
++        query: {
++          funnel: {
++            bindingKey: 'Employees.id',
++            timeDimension: 'Employees.createdAt',
++            steps: [
++              { name: 'Hired', cube: 'Employees' },
++              { name: 'Promoted', cube: 'Employees' },
++            ],
++          },
++        },
++      })
++
++      await generateAI(result)
++
++      expect(onChartTypeDeselected).not.toHaveBeenCalled()
++      expect(result.current.analysisType).toBe('funnel')
++      expect(result.current.chartType).toBe('funnel')
++      expect(result.current.displayConfig).not.toHaveProperty('hideHeader')
++    })
+   })
+ 
+   // ==========================================================================
+@@ -1426,11 +1551,16 @@ describe('useAnalysisBuilder', () => {
+       })
+ 
+       try {
+-        const { result } = renderHook(() => useAnalysisBuilder(), {
++        const { result, rerender } = renderHook(() => useAnalysisBuilder(), {
+           wrapper: createWrapper(),
+         })
+ 
+         expect(result.current.chartAvailability.lateChart).toEqual(waiting)
++
++        if (cubeMetaImplementation) cubeMetaMock.mockImplementation(cubeMetaImplementation)
++        rerender()
++
++        expect(result.current.chartAvailability.lateChart).toEqual({ available: true })
+       } finally {
+         if (cubeMetaImplementation) cubeMetaMock.mockImplementation(cubeMetaImplementation)
+       }
+diff --git a/tests/client/shared/chartDefaults.test.ts b/tests/client/shared/chartDefaults.test.ts
+index 4da245a..fe2ae2d 100644
+--- a/tests/client/shared/chartDefaults.test.ts
++++ b/tests/client/shared/chartDefaults.test.ts
+@@ -5,10 +5,13 @@ import {
+   getSmartChartDefaults,
+   getChartAvailability,
+   getAllChartAvailability,
++  resolveChartSwitch,
++  type CardChart,
++  type ChartSwitchContext,
+ } from '../../../src/client/shared/chartDefaults'
+ import { chartPluginRegistry } from '../../../src/client/charts/chartPlugin'
+ import type { ChartConfigBuildContext, ChartTypeConfig } from '../../../src/client/charts/chartConfigs'
+-import type { ChartAxisConfig } from '../../../src/client/types'
++import type { ChartAxisConfig, ChartDisplayConfig } from '../../../src/client/types'
+ import type { MetricItem, BreakdownItem } from '../../../src/client/components/AnalysisBuilder/types'
+ 
+ const count: MetricItem = { id: 'm1', field: 'Employees.count', label: 'A' }
+@@ -234,3 +237,151 @@ describe('chart availability with the current chart', () => {
+     expect(availability.pivotChart).toEqual(refused)
+   })
+ })
++
++describe('availability context of the card', () => {
++  const linkTableConfig: ChartAxisConfig = { xAxis: ['Employees.departmentName', 'Employees.count'] }
++  const withRowLink: ChartDisplayConfig = { rowLink: { urlTemplate: '/employees/{{Employees.departmentName}}' } }
++
++  afterEach(() => {
++    for (const type of chartPluginRegistry.getCustomTypes()) {
++      chartPluginRegistry.unregister(type)
++    }
++  })
++
++  function registerLinkTable() {
++    chartPluginRegistry.register({
++      type: 'linkTable',
++      label: 'Link table',
++      config: {
++        dropZones: [],
++        isAvailable: ({ displayConfig }) =>
++          displayConfig?.rowLink ? { available: true } : { available: false, reason: 'Set a row link' },
++      },
++      component: () => null,
++    })
++  }
++
++  it('keeps a chart whose isAvailable accepts the display config of the card', () => {
++    registerLinkTable()
++
++    expect(
++      shouldAutoSwitchChartType([count], [department], 'linkTable', false, [], {
++        chartType: 'linkTable',
++        chartConfig: linkTableConfig,
++        displayConfig: withRowLink,
++        metadataPending: false,
++      })
++    ).toBeNull()
++  })
++
++  it('keeps the chart type in the smart defaults when isAvailable accepts the display config of the card', () => {
++    registerLinkTable()
++
++    expect(
++      getSmartChartDefaults([count], [department], 'linkTable', [], undefined, {
++        chartType: 'linkTable',
++        chartConfig: linkTableConfig,
++        displayConfig: withRowLink,
++        metadataPending: false,
++      }).chartType
++    ).toBe('linkTable')
++  })
++})
++
++describe('resolveChartSwitch', () => {
++  const barChart: CardChart = {
++    chartType: 'bar',
++    chartConfig: { xAxis: ['Employees.departmentName'], yAxis: ['Employees.count'] },
++    displayConfig: { showLegend: true },
++  }
++  const tableConfig: ChartAxisConfig = { xAxis: ['Employees.departmentName', 'Employees.count'] }
++  const context: ChartSwitchContext = {
++    metrics: [count],
++    breakdowns: [department],
++    query: { measures: ['Employees.count'], dimensions: ['Employees.departmentName'] },
++    metadata: null,
++    metadataPending: false,
++  }
++
++  function registerChart(type: string, config: Partial<ChartTypeConfig>) {
++    chartPluginRegistry.register({
++      type,
++      label: type,
++      config: { dropZones: [], buildChartConfig: () => tableConfig, ...config },
++      component: () => null,
++    })
++  }
++
++  afterEach(() => {
++    for (const type of chartPluginRegistry.getCustomTypes()) {
++      chartPluginRegistry.unregister(type)
++    }
++  })
++
++  it('builds the axes of the chart type the switch goes to when that chart is not available', () => {
++    registerChart('linkTable', { isAvailable: () => ({ available: false, reason: 'Set a row link' }) })
++
++    expect(resolveChartSwitch(barChart, 'linkTable', context)).toEqual({
++      chartType: 'linkTable',
++      chartConfig: tableConfig,
++      displayConfig: { showLegend: true },
++    })
++  })
++
++  it('passes the display config from onChartTypeDeselected to onChartTypeSelected', () => {
++    const onChartTypeSelected = vi.fn(
++      ({ displayConfig }: { displayConfig: ChartDisplayConfig }): ChartDisplayConfig => ({ ...displayConfig, hideHeader: true })
++    )
++    registerChart('legacyTable', { onChartTypeDeselected: (displayConfig) => ({ ...displayConfig, showGrid: false }) })
++    registerChart('customTable', { onChartTypeSelected })
++    const legacyChart: CardChart = { chartType: 'legacyTable', chartConfig: tableConfig, displayConfig: {} }
++
++    expect(resolveChartSwitch(legacyChart, 'customTable', context)).toEqual({
++      chartType: 'customTable',
++      chartConfig: tableConfig,
++      displayConfig: { showGrid: false, hideHeader: true },
++    })
++    expect(onChartTypeSelected).toHaveBeenCalledExactlyOnceWith({
++      previousChartType: 'legacyTable',
++      chartConfig: tableConfig,
++      displayConfig: { showGrid: false },
++      query: context.query,
++      metadata: null,
++      metadataPending: false,
++    })
++  })
++
++  it('returns null when onChartTypeSelected cancels the switch', () => {
++    registerChart('customTable', { onChartTypeSelected: () => undefined })
++
++    expect(resolveChartSwitch(barChart, 'customTable', { ...context, metadataPending: true })).toBeNull()
++  })
++
++  it('uses the axes of the caller and passes them to onChartTypeSelected', () => {
++    const aiConfig: ChartAxisConfig = { xAxis: ['Employees.count'] }
++    const onChartTypeSelected = vi.fn(({ displayConfig }: { displayConfig: ChartDisplayConfig }) => displayConfig)
++    registerChart('customTable', { onChartTypeSelected })
++
++    expect(resolveChartSwitch(barChart, 'customTable', { ...context, chartConfig: aiConfig })).toEqual({
++      chartType: 'customTable',
++      chartConfig: aiConfig,
++      displayConfig: { showLegend: true },
++    })
++    expect(onChartTypeSelected).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ chartConfig: aiConfig }))
++  })
++
++  it('does not run the hooks when the chart type does not change', () => {
++    const onChartTypeSelected = vi.fn(() => undefined)
++    const onChartTypeDeselected = vi.fn((displayConfig: ChartDisplayConfig) => displayConfig)
++    registerChart('customTable', { onChartTypeSelected, onChartTypeDeselected })
++    const customChart: CardChart = { chartType: 'customTable', chartConfig: {}, displayConfig: { hideHeader: true } }
++
++    expect(resolveChartSwitch(customChart, 'customTable', context)).toEqual({
++      chartType: 'customTable',
++      chartConfig: tableConfig,
++      displayConfig: { hideHeader: true },
++    })
++    expect(onChartTypeSelected).not.toHaveBeenCalled()
++    expect(onChartTypeDeselected).not.toHaveBeenCalled()
++  })
++})
