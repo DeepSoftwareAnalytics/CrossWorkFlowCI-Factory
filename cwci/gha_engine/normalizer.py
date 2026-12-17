@@ -715,7 +715,6 @@ def _normalize_steps(
 ) -> list[Any]:
     out_steps = []
     has_nextest_archive = any("--archive-file" in str(st.get("run") or "") for st in steps if isinstance(st, dict))
-    has_checkout_step = any("actions/checkout" in str(st.get("uses") or "").lower() for st in steps if isinstance(st, dict))
     for step in steps:
         if not isinstance(step, dict):
             out_steps.append(step)
@@ -1060,33 +1059,6 @@ def _normalize_steps(
                         '  echo "RUSTUP_TOOLCHAIN=nightly" >> "$GITHUB_ENV"\n'
                         "fi\n"
                     )
-            org_wrapper_install_lines = ""
-            if (
-                not has_checkout_step
-                and not is_core_prebaked
-                and base not in OFFLINE_ONLY_SETUP_ACTIONS
-                and not any(base.startswith(p + "/") for p in OFFLINE_ONLY_SETUP_ACTIONS)
-                and not any("actions/checkout" in str((s or {}).get("uses") or "").lower() for s in out_steps if isinstance(s, dict))
-            ):
-                discovered_actions.add("actions/checkout@v4")
-                out_steps.append({
-                    "name": "Checkout (synthesized for org setup wrapper)",
-                    "uses": "actions/checkout@v4",
-                })
-                org_wrapper_install_lines = (
-                    "if [ ! -d node_modules ]; then\n"
-                    "  if [ -f pnpm-lock.yaml ] && command -v pnpm >/dev/null 2>&1; then\n"
-                    "    pnpm install --offline --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store || pnpm install --offline --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store || true\n"
-                    "  elif [ -f package-lock.json ]; then\n"
-                    "    npm ci --offline --ignore-scripts --cache /opt/npm-cache || npm install --offline --ignore-scripts --cache /opt/npm-cache || true\n"
-                    "  elif [ -f yarn.lock ] && command -v yarn >/dev/null 2>&1; then\n"
-                    "    yarn install --offline --ignore-scripts || true\n"
-                    "  elif ( [ -f bun.lock ] || [ -f bun.lockb ] ) && command -v bun >/dev/null 2>&1; then\n"
-                    "    bun install --offline || true\n"
-                    "  fi\n"
-                    "fi\n"
-                )
-                rule_notes.append(f"R4: synthesized actions/checkout@v4 + offline install for wrapper `{uses}`")
             rule_notes.append(f"R4: pre-baked toolchain step `{uses}` (using frozen runner image toolchain)")
             out_steps.append({
                 "name": step.get("name") or f"[hermetic-toolchain] {base}",
@@ -1117,7 +1089,6 @@ def _normalize_steps(
                     + uv_py_lines
                     + gradle_offline_lines
                     + rust_nightly_lines
-                    + org_wrapper_install_lines
                     + f"echo '[cwci offline normalizer R4] using pre-baked hermetic toolchain for {uses}'"
                 ),
             })

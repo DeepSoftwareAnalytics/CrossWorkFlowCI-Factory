@@ -1148,39 +1148,28 @@ def _try_agent_live_container_rescue(
             if pln.startswith("diff --git a/"):
                 patch_files.append(pln.partition(" b/")[2].strip())
 
-    _is_pure_cold_timeout = (
-        "RUNNER_WF_TIMEOUT_CAP_REACHED" in rc_txt
-        and not re.search(r"\] Failed:\s", rc_txt)
+    prompt = (
+        "You are the Live Container Rescue Engineer for an airgapped Linux GitHub Actions build container (`cwci-rec`).\n"
+        f"Repository: {row.get('repository')} (right_sha={str(row.get('right') or '')[:8]} — MUST PASS all required CI jobs offline!)\n"
+        f"Changed files in developer.patch: {patch_files[:20]}\n"
+        f"Target workflows/jobs: prim_wfs={prim_wfs}, jobs_map={jobs_map}\n\n"
+        "Phase 1 online dependency pre-warm already ran, then Phase 2 airgapped `Runner.Client` (proxies set to 127.0.0.1:9) failed on `right_sha`.\n"
+        "=== Focused Error Lines from /_rec/rc_out.log ===\n" + "\n".join(err_focus) + "\n\n"
+        "=== Last 90 Lines of /_rec/rc_out.log ===\n" + "\n".join(tail_90) + "\n\n"
+        + "\n".join(wf_blobs) + "\n\n"
+        "Decide:\n"
+        "- verdict='infeasible': if the test suite itself genuinely requires live external internet/public APIs (e.g. api.github.com, registry.terraform.io), cloud secrets, nested Docker/GUI, OR right_sha's own business assertions fail upstream.\n"
+        "- verdict='transient_network': ONLY if a local action server / runner infra glitch occurred.\n"
+        "- verdict='repairable': if the failure is caused by 1-4 missing Ubuntu 24.04 apt packages, missing Python wheels/packages, missing global npm CLI tools, a missed subdirectory dependency install / codegen step, or a missing safe env var that we can install online inside the STILL-RUNNING container in 45s and re-run Phase 2!"
     )
-    if _is_pure_cold_timeout:
-        verdict = "repairable"
-        reason = "cold_cache_timeout_warm_rerun (0 failed steps before timeout; re-running against warmed container caches)"
-        plan = {}
-        log.write(f"[cwci-agent-rescue] Verdict={verdict} reason={reason}\n")
-        log.flush()
-    else:
-        prompt = (
-            "You are the Live Container Rescue Engineer for an airgapped Linux GitHub Actions build container (`cwci-rec`).\n"
-            f"Repository: {row.get('repository')} (right_sha={str(row.get('right') or '')[:8]} — MUST PASS all required CI jobs offline!)\n"
-            f"Changed files in developer.patch: {patch_files[:20]}\n"
-            f"Target workflows/jobs: prim_wfs={prim_wfs}, jobs_map={jobs_map}\n\n"
-            "Phase 1 online dependency pre-warm already ran, then Phase 2 airgapped `Runner.Client` (proxies set to 127.0.0.1:9) failed on `right_sha`.\n"
-            "=== Focused Error Lines from /_rec/rc_out.log ===\n" + "\n".join(err_focus) + "\n\n"
-            "=== Last 90 Lines of /_rec/rc_out.log ===\n" + "\n".join(tail_90) + "\n\n"
-            + "\n".join(wf_blobs) + "\n\n"
-            "Decide:\n"
-            "- verdict='infeasible': if the test suite itself genuinely requires live external internet/public APIs (e.g. api.github.com, registry.terraform.io), cloud secrets, nested Docker/GUI, OR right_sha's own business assertions fail upstream.\n"
-            "- verdict='transient_network': ONLY if a local action server / runner infra glitch occurred.\n"
-            "- verdict='repairable': if the failure is caused by 1-4 missing Ubuntu 24.04 apt packages, missing Python wheels/packages, missing global npm CLI tools, a missed subdirectory dependency install / codegen step, or a missing safe env var that we can install online inside the STILL-RUNNING container in 45s and re-run Phase 2!"
-        )
-        plan = _ask_agent_fast(prompt, _AGENT_LIVE_RESCUE_SCHEMA, timeout_sec=240)
-        if not isinstance(plan, dict):
-            return False, rc_txt, ""
+    plan = _ask_agent_fast(prompt, _AGENT_LIVE_RESCUE_SCHEMA, timeout_sec=240)
+    if not isinstance(plan, dict):
+        return False, rc_txt, ""
 
-        verdict = str(plan.get("verdict") or "").strip()
-        reason = str(plan.get("reason") or "").strip()
-        log.write(f"[cwci-agent-rescue] Verdict={verdict} reason={reason[:220]}\n")
-        log.flush()
+    verdict = str(plan.get("verdict") or "").strip()
+    reason = str(plan.get("reason") or "").strip()
+    log.write(f"[cwci-agent-rescue] Verdict={verdict} reason={reason[:220]}\n")
+    log.flush()
     if verdict == "transient_network":
         raise RuntimeError(f"transient_record_once_network_error: {reason[:240]}")
     if verdict == "infeasible":
@@ -1192,7 +1181,7 @@ def _try_agent_live_container_rescue(
     warm_cmds = _sanitize_agent_warm_cmds(plan.get("extra_prewarm_cmds"), max_cmds=4)
     safe_env = _sanitize_agent_env(plan.get("offline_safe_env"), max_items=6)
 
-    if not _is_pure_cold_timeout and not (apt_pkgs or pip_pkgs or npm_pkgs or warm_cmds or safe_env):
+    if not (apt_pkgs or pip_pkgs or npm_pkgs or warm_cmds or safe_env):
         return False, rc_txt, f"agent_live_rescue_no_actionable_fix: {reason[:200]}"
 
     if safe_env:
@@ -1202,11 +1191,10 @@ def _try_agent_live_container_rescue(
                 if isinstance(wf_doc, dict):
                     wf_doc["env"] = merge_workflow_env_case_insensitive(wf_doc.get("env"), safe_env)
                     wf_f.write_text(yaml.safe_dump(wf_doc, sort_keys=False), encoding="utf-8")
-                    with wf_f.open("rb") as _wfin:
-                        subprocess.run(
-                            ["docker", "exec", "-i", cname, "sh", "-c", f"cat > /_rec/norm_wf/{shlex.quote(wf_f.name)}"],
-                            stdin=_wfin, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=15,
-                        )
+                    subprocess.run(
+                        ["docker", "exec", "-i", cname, "sh", "-c", f"cat > /_rec/norm_wf/{shlex.quote(wf_f.name)}"],
+                        input=wf_f.read_bytes(), check=False, timeout=15,
+                    )
             except Exception:
                 pass
         if out_meta is not None:
@@ -1585,7 +1573,7 @@ def detect_repo_ecosystems(
         if go_vers_found:
             go_vers_found.sort(key=lambda x: x[0])
             go_ver = go_vers_found[-1][1]
-        m_wf = re.search(r"go-version[s]?:\s*(?:\[\s*|\n\s*-\s*)?['\"]?(\d+\.\d+)", wf_blob)
+        m_wf = re.search(r"go-version:\s*['\"]?(\d+\.\d+)", wf_blob)
         if not go_ver and m_wf:
             go_ver = m_wf.group(1)
         tools["go"] = _pick_cached_or_pinned_version("go", go_ver, pins)
@@ -1601,19 +1589,9 @@ def detect_repo_ecosystems(
 
     if has_python:
         py_ver = None
-        py_matches: list[str] = []
-        for _pm in re.finditer(r"python-version[s]?:\s*(?:\[([^\]]+)\]|((?:\n\s*-\s*['\"]?3\.\d+['\"]?)+)|['\"]?(3\.\d+))", wf_blob):
-            _seg = _pm.group(1) or _pm.group(2) or _pm.group(3) or ""
-            for _pv in re.findall(r"\b(3\.\d+)\b", _seg):
-                if _pv not in py_matches:
-                    py_matches.append(_pv)
-        if py_matches:
-            for _pref in ("3.12", "3.11", "3.13", "3.10"):
-                if _pref in py_matches:
-                    py_ver = _pref
-                    break
-            if not py_ver:
-                py_ver = py_matches[0]
+        m_wf = re.search(r"python-version:\s*['\"]?(3\.\d+)", wf_blob)
+        if m_wf:
+            py_ver = m_wf.group(1)
         tools["python"] = _pick_cached_or_pinned_version("python", py_ver, pins)
 
     if has_node:
@@ -1623,7 +1601,7 @@ def detect_repo_ecosystems(
             m_eng = re.search(r'"engines"\s*:\s*\{[^}]*"node"\s*:\s*"[^"]*?(24|22|20|18)\b', pj_txt, re.S)
             if m_eng:
                 nd_ver = m_eng.group(1)
-        m_wf = re.search(r"node-version[s]?:\s*(?:\[\s*|\n\s*-\s*)?['\"]?(\d+)", wf_blob)
+        m_wf = re.search(r"node-version:\s*['\"]?(\d+)", wf_blob)
         if not nd_ver and m_wf:
             nd_ver = m_wf.group(1)
         tools["node"] = _pick_cached_or_pinned_version("node", nd_ver, pins)
@@ -1953,9 +1931,9 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
                      "timeout 120 pip install --prefer-binary --cache-dir /opt/pip-cache -e . || true; fi; }; fi")
         lines.append("if [ \"${CWCI_IN_RECORD_ONCE:-0}\" != \"1\" ] || [ \"${CWCI_WARM_DELTA:-0}\" = \"1\" ]; then "
                      "for req in $(find . -maxdepth 4 \\( -name 'requirements*.txt' -o -name '*-requirements.txt' \\) -not -path '*/.git/*' -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 12); do "
-                     '{ (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY timeout 150 pip download --timeout 30 -d /opt/wheels -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com -r "$req" || timeout 180 pip download -d /opt/wheels -r "$req"); _rrc=$?; [ "$_rrc" -eq 124 ] || timeout 120 pip install --cache-dir /opt/pip-cache --find-links /opt/wheels -r "$req" || true; }; done; fi')
-        lines.append("if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY timeout 120 pip download --timeout 30 -d /opt/wheels -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com uv pip setuptools setuptools-scm wheel build packaging hatchling hatch-vcs pathspec pluggy trove-classifiers editables flit-core poetry-core typing-extensions pytest pytest-asyncio pytest-xdist || timeout 120 pip download -d /opt/wheels uv pip setuptools setuptools-scm wheel build packaging hatchling hatch-vcs pathspec pluggy trove-classifiers editables flit-core poetry-core typing-extensions pytest pytest-asyncio pytest-xdist || true); fi")
-        lines.append("if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ] && command -v uv >/dev/null 2>&1; then timeout 60 uv pip install --python /opt/venv/bin/python --find-links /opt/wheels pip setuptools setuptools-scm wheel build packaging hatchling hatch-vcs pathspec pluggy trove-classifiers editables flit-core poetry-core || true; fi")
+                     '{ (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY timeout 25 pip download --timeout 8 -d /opt/wheels -i https://repo.huaweicloud.com/repository/pypi/simple/ --trusted-host repo.huaweicloud.com -r "$req" || timeout 90 pip download -d /opt/wheels -r "$req"); _rrc=$?; [ "$_rrc" -eq 124 ] || timeout 90 pip install --cache-dir /opt/pip-cache --find-links /opt/wheels -r "$req" || true; }; done; fi')
+        lines.append("if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY timeout 20 pip download --timeout 8 -d /opt/wheels -i https://repo.huaweicloud.com/repository/pypi/simple/ --trusted-host repo.huaweicloud.com uv pip setuptools setuptools-scm wheel build packaging hatchling hatch-vcs pathspec pluggy trove-classifiers editables flit-core poetry-core typing-extensions pytest pytest-asyncio pytest-xdist || timeout 60 pip download -d /opt/wheels uv pip setuptools setuptools-scm wheel build packaging hatchling hatch-vcs pathspec pluggy trove-classifiers editables flit-core poetry-core typing-extensions pytest pytest-asyncio pytest-xdist || true); fi")
+        lines.append("if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ] && command -v uv >/dev/null 2>&1; then timeout 60 uv pip install --python /opt/venv/bin/python --find-links /opt/wheels setuptools setuptools-scm wheel build packaging hatchling hatch-vcs pathspec pluggy trove-classifiers editables flit-core poetry-core || true; fi")
         lines.append("if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then timeout 60 pip install --cache-dir /opt/pip-cache --find-links /opt/wheels pytest pytest-asyncio pytest-xdist || true; fi")
         lines.append("find /opt/pip-cache /root/.cache/pip -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec ln -sft /opt/wheels {} + 2>/dev/null || true")
     if "node" in tools:
@@ -1972,35 +1950,32 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             lines.append(
                 "if [ \"${CWCI_PNPM_ALREADY_WARMED:-0}\" != \"1\" ] || [ \"${CWCI_WARM_DELTA:-0}\" = \"1\" ]; then "
                 "mkdir -p /opt/eco-cache/pnpm /root/.config/pnpm; "
-                "export COREPACK_NPM_REGISTRY=https://registry.npmmirror.com PRISMA_ENGINES_MIRROR=https://registry.npmmirror.com/-/binary/prisma; "
-                "printf 'registry=https://registry.npmmirror.com\\n' > /root/.npmrc; "
-                "printf 'registry=https://registry.npmmirror.com\\nmanage-package-manager-versions=false\\nstore-dir=/opt/npm-cache/pnpm-store\\nminimum-release-age=0\\nverify-deps-before-run=false\\n' > /root/.config/pnpm/rc; "
+                "printf 'manage-package-manager-versions=false\\nstore-dir=/opt/npm-cache/pnpm-store\\nminimum-release-age=0\\nverify-deps-before-run=false\\n' > /root/.config/pnpm/rc; "
                 "if ! command -v pnpm >/dev/null 2>&1 || [ ! -x /opt/eco-cache/pnpm/pnpm ]; then "
                 "_pmv=$(sed -n 's/.*\"packageManager\"[[:space:]]*:[[:space:]]*\"pnpm@\\([0-9][0-9.]*\\).*/\\1/p' package.json 2>/dev/null | head -n1 || true); "
                 "if [ -z \"$_pmv\" ] && [ -d .github/workflows ]; then _pmv=$(grep -rh -A 6 'pnpm/action-setup' .github/workflows 2>/dev/null | sed -n \"s/^[[:space:]]*version:[[:space:]]*[\\\"']\\?v\\?\\([0-9][0-9.]*\\).*/\\1/p\" | head -n1 || true); fi; "
                 "case \"$_pmv\" in 8) _pmv=8.15.9 ;; 9) _pmv=9.15.9 ;; 10|\"\") _pmv=10.27.0 ;; 11) _pmv=11.7.0 ;; 12) _pmv=12.28.0 ;; esac; "
                 "mkdir -p /usr/local/lib/node_modules/pnpm /opt/eco-cache/pnpm; "
-                "((env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy curl -fsSL --retry 2 -m 20 \"https://registry.npmmirror.com/pnpm/-/pnpm-${_pmv}.tgz\" -o /tmp/_cwci_pnpm.tgz && tar -xzf /tmp/_cwci_pnpm.tgz --strip-components=1 -C /usr/local/lib/node_modules/pnpm) || "
-                "(curl -fsSL --retry 2 -m 35 \"https://registry.npmjs.org/pnpm/-/pnpm-${_pmv}.tgz\" -o /tmp/_cwci_pnpm.tgz && tar -xzf /tmp/_cwci_pnpm.tgz --strip-components=1 -C /usr/local/lib/node_modules/pnpm)); rm -f /tmp/_cwci_pnpm.tgz; "
+                "((curl -fsSL --retry 2 -m 35 \"https://registry.npmjs.org/pnpm/-/pnpm-${_pmv}.tgz\" -o /tmp/_cwci_pnpm.tgz && tar -xzf /tmp/_cwci_pnpm.tgz --strip-components=1 -C /usr/local/lib/node_modules/pnpm) || "
+                "(curl -fsSL --retry 2 -m 35 \"__CWCI_NPM_REGISTRY__/pnpm/-/pnpm-${_pmv}.tgz\" -o /tmp/_cwci_pnpm.tgz && tar -xzf /tmp/_cwci_pnpm.tgz --strip-components=1 -C /usr/local/lib/node_modules/pnpm) || "
+                "(env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy curl -fsSL --retry 1 -m 25 \"https://registry.npmmirror.com/pnpm/-/pnpm-${_pmv}.tgz\" -o /tmp/_cwci_pnpm.tgz && tar -xzf /tmp/_cwci_pnpm.tgz --strip-components=1 -C /usr/local/lib/node_modules/pnpm)); rm -f /tmp/_cwci_pnpm.tgz; "
                 "[ -f /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs ] && "
                 "chmod +x /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs /usr/local/lib/node_modules/pnpm/bin/pnpx.cjs && "
                 "ln -sfn /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs /usr/local/bin/pnpm && "
                 "ln -sfn /usr/local/lib/node_modules/pnpm/bin/pnpx.cjs /usr/local/bin/pnpx && "
                 "ln -sfn /usr/local/bin/pnpm /opt/eco-cache/pnpm/pnpm || "
-                "(env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy npm install -g \"pnpm@${_pmv}\" --cache /opt/npm-cache --registry=https://registry.npmmirror.com) || corepack enable || true; fi; "
+                "npm install -g \"pnpm@${_pmv}\" --cache /opt/npm-cache || corepack enable || true; fi; "
                 "export PATH=\"/opt/eco-cache/pnpm:$PATH\"; "
                 "if [ \"${CWCI_PNPM_ALREADY_WARMED:-0}\" != \"1\" ] || [ \"${CWCI_WARM_DELTA:-0}\" = \"1\" ]; then "
                 "for _pl in $(find . -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort | head -n 16); do "
                 "_pdir=$(dirname \"$_pl\"); "
                 "(cd \"$_pdir\" && { "
-                "env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 240 pnpm fetch --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmmirror.com --network-concurrency=8 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false "
-                "|| timeout 360 pnpm fetch --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmjs.org --network-concurrency=6 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false; _pfc=$?; "
+                "timeout 360 pnpm fetch --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmjs.org --network-concurrency=6 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false; _pfc=$?; "
                 "[ \"$_pfc\" -eq 124 ] && exit 124; "
-                "if [ \"$_pfc\" -ne 0 ]; then env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 240 pnpm fetch --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmmirror.com --network-concurrency=8 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || timeout 360 pnpm fetch --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmjs.org --network-concurrency=6 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false; _pfc2=$?; [ \"$_pfc2\" -eq 124 ] && exit 124; fi; } && "
-                "{ env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 240 pnpm install -r --include-workspace-root --prefer-offline --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmmirror.com --network-concurrency=8 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false "
-                "|| timeout 360 pnpm install -r --include-workspace-root --prefer-offline --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmjs.org --network-concurrency=6 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false; _pic=$?; "
+                "if [ \"$_pfc\" -ne 0 ]; then timeout 360 pnpm fetch --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmjs.org --network-concurrency=6 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false; _pfc2=$?; [ \"$_pfc2\" -eq 124 ] && exit 124; fi; } && "
+                "{ timeout 360 pnpm install -r --include-workspace-root --prefer-offline --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmjs.org --network-concurrency=6 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false; _pic=$?; "
                 "[ \"$_pic\" -eq 124 ] && exit 124; "
-                "if [ \"$_pic\" -ne 0 ]; then env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 240 pnpm install -r --include-workspace-root --prefer-offline --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmmirror.com --network-concurrency=8 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || timeout 360 pnpm install -r --include-workspace-root --prefer-offline --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmjs.org --network-concurrency=6 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false; _pic2=$?; [ \"$_pic2\" -eq 124 ] && exit 124; fi; }); "
+                "if [ \"$_pic\" -ne 0 ]; then timeout 360 pnpm install -r --include-workspace-root --prefer-offline --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmjs.org --network-concurrency=6 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false; _pic2=$?; [ \"$_pic2\" -eq 124 ] && exit 124; fi; }); "
                 "done; fi; fi"
             )
         if eco.get("has_yarn"):
@@ -2019,20 +1994,20 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             "for _nl in $(find . -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort | head -n 16); do "
             "_ndir=$(dirname \"$_nl\"); "
             "_npm_warmed_dirs=\"$_npm_warmed_dirs $_ndir \"; "
-            "(cd \"$_ndir\" && { cp -pf package-lock.json package-lock.json.cwci_bak 2>/dev/null || true; sed -i 's|https://registry.npmjs.org/|https://registry.npmmirror.com/|g' package-lock.json 2>/dev/null || true; "
-            "env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 240 npm ci --ignore-scripts --cache /opt/npm-cache --registry=https://registry.npmmirror.com; _nrc=$?; "
-            "if [ \"$_nrc\" -ne 0 ] && [ \"$_nrc\" -ne 124 ]; then env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 240 npm install --ignore-scripts --cache /opt/npm-cache --registry=https://registry.npmmirror.com || true; fi; "
-            "[ -f package-lock.json.cwci_bak ] && mv -f package-lock.json.cwci_bak package-lock.json || true; }); "
+            "(cd \"$_ndir\" && { timeout 240 npm ci --ignore-scripts --cache /opt/npm-cache --registry=__CWCI_NPM_REGISTRY__; _nrc=$?; "
+            "if [ \"$_nrc\" -ne 0 ] && [ \"$_nrc\" -ne 124 ]; then timeout 240 npm install --ignore-scripts --cache /opt/npm-cache --registry=__CWCI_NPM_REGISTRY__ || true; fi; "
+            "if [ \"__CWCI_NPM_REGISTRY__\" != \"https://registry.npmjs.org\" ] && grep -ql 'registry.npmjs.org' package-lock.json 2>/dev/null; then "
+            "timeout 180 npm ci --ignore-scripts --cache /opt/npm-cache --registry=https://registry.npmjs.org || true; fi; }); "
             "done; "
             "for _pj in $(find . -maxdepth 4 -name package.json -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' -not -path '*/docs/*' -not -path '*/examples/*' 2>/dev/null | sort | head -n 6); do "
             "_pjd=$(dirname \"$_pj\"); "
             "case \"$_npm_warmed_dirs\" in *\" $_pjd \"*) continue ;; esac; "
             "[ -f \"$_pjd/pnpm-lock.yaml\" ] || [ -f \"$_pjd/yarn.lock\" ] || [ -f \"$_pjd/bun.lock\" ] || [ -f \"$_pjd/bun.lockb\" ] && continue; "
             "[ -f pnpm-lock.yaml ] || [ -f yarn.lock ] || [ -f bun.lock ] || [ -f bun.lockb ] && continue; "
-            "(cd \"$_pjd\" && (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 90 npm install --ignore-scripts --no-audit --no-fund --cache /opt/npm-cache --registry=https://registry.npmmirror.com || timeout 180 npm install --ignore-scripts --no-audit --no-fund --cache /opt/npm-cache --registry=__CWCI_NPM_REGISTRY__ || true)); "
+            "(cd \"$_pjd\" && timeout 240 npm install --ignore-scripts --no-audit --no-fund --cache /opt/npm-cache --registry=__CWCI_NPM_REGISTRY__ || true); "
             "done; "
             "if grep -rql 'node-gyp' .github/workflows package.json 2>/dev/null; then "
-            "env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 45 npm cache add node-gyp --cache /opt/npm-cache --registry=https://registry.npmmirror.com || true; fi; fi"
+            "timeout 60 npm cache add node-gyp --cache /opt/npm-cache --registry=__CWCI_NPM_REGISTRY__ || true; fi; fi"
         )
     if eco.get("has_cargo_deny"):
         lines.append(
@@ -2052,11 +2027,11 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
         )
     if eco.get("has_bun"):
         lines.append("echo '[cwci-gha-warm] Installing Bun and warming bun cache...'")
-        lines.append("mkdir -p /opt/npm-cache/bun /opt/eco-cache/bun && export BUN_INSTALL_CACHE_DIR=/opt/npm-cache/bun BUN_CONFIG_REGISTRY=https://registry.npmmirror.com && printf '[install]\\nregistry = \"https://registry.npmmirror.com\"\\n' > /root/.bunfig.toml")
+        lines.append("mkdir -p /opt/npm-cache/bun /opt/eco-cache/bun && export BUN_INSTALL_CACHE_DIR=/opt/npm-cache/bun")
         lines.append(
             "if [ ! -x /opt/eco-cache/bun/bun ]; then "
-            "(env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 60 npm install -g --prefix /opt/eco-cache/bun-global --registry=https://registry.npmmirror.com bun && ln -sfn /opt/eco-cache/bun-global/bin/bun /opt/eco-cache/bun/bun && ln -sfn /opt/eco-cache/bun/bun /usr/local/bin/bun) || "
             "(timeout 90 npm install -g --prefix /opt/eco-cache/bun-global --registry=__CWCI_NPM_REGISTRY__ bun && ln -sfn /opt/eco-cache/bun-global/bin/bun /opt/eco-cache/bun/bun && ln -sfn /opt/eco-cache/bun/bun /usr/local/bin/bun) || "
+            "(timeout 90 npm install -g --prefix /opt/eco-cache/bun-global bun && ln -sfn /opt/eco-cache/bun-global/bin/bun /opt/eco-cache/bun/bun && ln -sfn /opt/eco-cache/bun/bun /usr/local/bin/bun) || "
             "(curl -fsSL https://bun.sh/install | BUN_INSTALL=/opt/eco-cache/bun-root bash && ln -sfn /opt/eco-cache/bun-root/bin/bun /opt/eco-cache/bun/bun && ln -sfn /opt/eco-cache/bun/bun /usr/local/bin/bun) || true; fi"
         )
         lines.append('export PATH="/opt/eco-cache/bun:$PATH"')
@@ -2064,7 +2039,7 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             "if command -v bun >/dev/null 2>&1; then "
             "for _bl in $(find . -maxdepth 3 \\( -name bun.lock -o -name bun.lockb \\) -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort); do "
             "_bdir=$(dirname \"$_bl\"); "
-            "(cd \"$_bdir\" && (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy NPM_CONFIG_REGISTRY=https://registry.npmmirror.com timeout 120 bun install --registry=https://registry.npmmirror.com --frozen-lockfile || env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy NPM_CONFIG_REGISTRY=https://registry.npmmirror.com timeout 120 bun install --registry=https://registry.npmmirror.com || true)); "
+            "(cd \"$_bdir\" && (timeout 150 bun install --frozen-lockfile || timeout 150 bun install || true)); "
             "done; fi"
         )
     if "php" in tools:
@@ -2265,10 +2240,10 @@ REPAIR_NPM_LOCK
                             if ! command -v pnpm >/dev/null 2>&1; then
                                 _pmv=$(sed -n 's/.*"packageManager"[[:space:]]*:[[:space:]]*"pnpm@\([0-9][0-9.]*\).*/\1/p' package.json 2>/dev/null | head -n1 || true)
                                 [[ -n "$_pmv" ]] || _pmv=10.27.0
-                                (mkdir -p /usr/local/lib/node_modules/pnpm && env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy curl -fsSL --retry 2 -m 20 "https://registry.npmmirror.com/pnpm/-/pnpm-${_pmv}.tgz" -o /tmp/_cwci_pnpm.tgz && tar -xzf /tmp/_cwci_pnpm.tgz --strip-components=1 -C /usr/local/lib/node_modules/pnpm && rm -f /tmp/_cwci_pnpm.tgz && chmod +x /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs && ln -sfn /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs /usr/local/bin/pnpm) || env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy npm install -g "pnpm@${_pmv}" --cache /opt/npm-cache --registry=https://registry.npmmirror.com || COREPACK_NPM_REGISTRY=https://registry.npmmirror.com corepack enable || true
+                                (mkdir -p /usr/local/lib/node_modules/pnpm && curl -fsSL --retry 2 -m 35 "https://registry.npmjs.org/pnpm/-/pnpm-${_pmv}.tgz" -o /tmp/_cwci_pnpm.tgz && tar -xzf /tmp/_cwci_pnpm.tgz --strip-components=1 -C /usr/local/lib/node_modules/pnpm && rm -f /tmp/_cwci_pnpm.tgz && chmod +x /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs && ln -sfn /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs /usr/local/bin/pnpm) || npm install -g "pnpm@${_pmv}" --cache /opt/npm-cache --registry=https://registry.npmjs.org || corepack enable || true
                             fi
-                            (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy pnpm fetch --frozen-lockfile --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmmirror.com --config.fetch-timeout=25000 --config.fetch-retries=1 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false ||
-                             env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmmirror.com --config.fetch-timeout=25000 --config.fetch-retries=1 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false)
+                            (pnpm fetch --frozen-lockfile --store-dir=/opt/npm-cache/pnpm-store --config.fetch-timeout=25000 --config.fetch-retries=1 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false ||
+                             pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.fetch-timeout=25000 --config.fetch-retries=1 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false)
                             (NPM_CONFIG_OFFLINE=true npm_config_offline=true pnpm install -r --include-workspace-root --offline --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false ||
                              pnpm install -r --include-workspace-root --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.fetch-timeout=25000 --config.fetch-retries=1 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false ||
                              pnpm install -r --include-workspace-root --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.fetch-timeout=25000 --config.fetch-retries=1 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false) ;;
@@ -2579,9 +2554,9 @@ def generate_gha_dockerfile(
     ])
     if eco.get("has_bun"):
         common.append(
-            "RUN env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy "
-            "NPM_CONFIG_REGISTRY=https://registry.npmmirror.com "
-            "timeout 60 npm install -g --registry=https://registry.npmmirror.com bun || true"
+            f"RUN no_proxy=registry.npmmirror.com,mirrors.aliyun.com NO_PROXY=registry.npmmirror.com,mirrors.aliyun.com "
+            f"NPM_CONFIG_REGISTRY={shlex.quote(mirror_settings().get('npm_registry') or 'https://registry.npmmirror.com')} "
+            "timeout 90 npm install -g bun || true"
         )
 
     npm_registry = str(mirror_settings().get("npm_registry") or "https://registry.npmjs.org")
@@ -4178,14 +4153,6 @@ def extract_auto_matrix_pin(
                             v for v in mv
                             if not NON_LINUX_RE.search(str(v)) and not NON_X64_RE.search(str(v))
                         ]
-                    # Drop EOL Python <=3.9 (e.g. 3.7, 3.8, 3.9 not in modern Ubuntu 24.04 toolcache) when >=3.10 exists
-                    if re.match(r"^python(?:[-_]?version[s]?)?$", str(mk).strip(), re.I) and len(linux_vals) >= 2:
-                        modern_py = [
-                            v for v in linux_vals
-                            if not re.match(r"^(?:2\.\d+|3\.[0-9])(?:\.\d+|\.x|\*)?$", str(v).strip())
-                        ]
-                        if modern_py:
-                            linux_vals = modern_py
                     if len(linux_vals) < len(mv):
                         needs_pin = True
                     if linux_vals:
@@ -4226,10 +4193,7 @@ def extract_auto_matrix_pin(
                         # Anti-dilution Guardrail #2: version-specific failure -> keep failed version + primary!
                         # Otherwise align 100% with ci-bench-test v2 (e.g. uvicorn-config-ci & gorm-multidb-migration):
                         # pin pure runtime-version axes to 1 primary LTS version even on single-job tasks.
-                        # Pin Python runtime matrix strictly to 1 ABI matching the single container-warmed wheelhouse;
-                        # other runtimes keep failed + primary (max 2) on version-specific failures.
-                        is_py_ver_axis = bool(re.match(r"^python(?:[-_]?version[s]?)?$", str(mk).strip(), re.I))
-                        is_version_specific_bug = (not is_py_ver_axis) and (0 < len(matched) < len(lvals))
+                        is_version_specific_bug = 0 < len(matched) < len(lvals)
                         if is_version_specific_bug:
                             chosen = list(matched[:2])
                             if rep_val not in chosen and len(chosen) < 2:
@@ -5293,14 +5257,8 @@ def record_once_freeze_image(
                 "RUSTUP_HOME": "/usr/local/rustup",
                 "GOPROXY": ms.get("goproxy") or "https://goproxy.cn,direct",
                 "NPM_CONFIG_CACHE": "/opt/npm-cache",
-                "npm_config_registry": "https://registry.npmmirror.com",
-                "NPM_CONFIG_REGISTRY": "https://registry.npmmirror.com",
-                "YARN_NPM_REGISTRY_SERVER": "https://registry.npmmirror.com",
-                "COREPACK_NPM_REGISTRY": "https://registry.npmmirror.com",
-                "PRISMA_ENGINES_MIRROR": "https://registry.npmmirror.com/-/binary/prisma",
-            "BUN_CONFIG_REGISTRY": "https://registry.npmmirror.com",
-                "PIP_INDEX_URL": str(ms.get("pypi_index") or "https://mirrors.aliyun.com/pypi/simple/"),
-                "UV_DEFAULT_INDEX": str(ms.get("pypi_index") or "https://mirrors.aliyun.com/pypi/simple/"),
+                "npm_config_registry": ms.get("npm_registry") or "https://registry.npmjs.org",
+                "NPM_CONFIG_REGISTRY": ms.get("npm_registry") or "https://registry.npmjs.org",
                 "npm_config_store_dir": "/opt/npm-cache/pnpm-store",
                 "YARN_CACHE_FOLDER": "/opt/npm-cache/yarn",
                 "YARN_GLOBAL_FOLDER": "/opt/npm-cache/yarn",
@@ -5329,33 +5287,27 @@ def record_once_freeze_image(
         no_proxy = _warm_no_proxy(base_no_proxy + "," + cn_bypass)
 
         overrides: dict[str, str] = {
-            "CARGO_NET_OFFLINE": "false",
-            "NPM_CONFIG_OFFLINE": "false",
-            "npm_config_offline": "false",
+            "CARGO_NET_OFFLINE": "true",
+            "NPM_CONFIG_OFFLINE": "true",
+            "npm_config_offline": "true",
             "npm_config_prefer_offline": "true",
-            "npm_config_registry": "https://registry.npmmirror.com",
-            "NPM_CONFIG_REGISTRY": "https://registry.npmmirror.com",
-            "YARN_NPM_REGISTRY_SERVER": "https://registry.npmmirror.com",
-            "COREPACK_NPM_REGISTRY": "https://registry.npmmirror.com",
-            "PRISMA_ENGINES_MIRROR": "https://registry.npmmirror.com/-/binary/prisma",
-            "BUN_CONFIG_REGISTRY": "https://registry.npmmirror.com",
-            "PNPM_CONFIG_OFFLINE": "false",
-            "pnpm_config_offline": "false",
-            "YARN_ENABLE_NETWORK": "true",
-            "UV_OFFLINE": "0",
-            "PIP_NO_INDEX": "0",
-            "PIP_INDEX_URL": str(ms.get("pypi_index") or "https://mirrors.aliyun.com/pypi/simple/"),
-            "UV_DEFAULT_INDEX": str(ms.get("pypi_index") or "https://mirrors.aliyun.com/pypi/simple/"),
-            "PIP_CACHE_DIR": "/opt/pip-cache",
+            "npm_config_fetch_retries": "0",
+            "NPM_CONFIG_FETCH_RETRIES": "0",
+            "PNPM_CONFIG_OFFLINE": "true",
+            "pnpm_config_offline": "true",
+            "PNPM_FETCH_RETRIES": "0",
+            "PNPM_CONFIG_FETCH_RETRIES": "0",
+            "YARN_ENABLE_NETWORK": "false",
+            "UV_OFFLINE": "1",
+            "PIP_NO_INDEX": "1",
             "PIP_FIND_LINKS": "/opt/wheels",
             "UV_FIND_LINKS": "/opt/wheels",
             "UV_CACHE_DIR": "/opt/eco-cache/uv",
             "UV_PYTHON_INSTALL_DIR": "/opt/eco-cache/uv-python",
             "PIP_DISABLE_PIP_VERSION_CHECK": "1",
-            "GOPROXY": str(ms.get("goproxy") or "https://goproxy.cn,direct"),
-            "GOSUMDB": "sum.golang.google.cn",
-            "GOTOOLCHAIN": "auto",
-            "BUN_INSTALL_CACHE_DIR": "/opt/npm-cache/bun",
+            "GOPROXY": "file:///go/pkg/mod/cache/download",
+            "GOSUMDB": "off",
+            "GOTOOLCHAIN": "local",
             "DEBIAN_FRONTEND": "noninteractive",
             "CI": "true",
             "GRADLE_USER_HOME": "/root/.gradle",
@@ -5365,8 +5317,6 @@ def record_once_freeze_image(
             "COREPACK_ENABLE_STRICT": "0",
             "GIT_DISCOVERY_ACROSS_FILESYSTEM": "1",
         }
-        if proxy_url:
-            overrides["CARGO_HTTP_PROXY"] = proxy_url
         if extra_env:
             overrides.update(extra_env)
         # NOTE (v1021): Do NOT inject http_proxy/https_proxy/JAVA_TOOL_OPTIONS into `wf_doc["env"]`!
@@ -5387,12 +5337,7 @@ def record_once_freeze_image(
             shutil.copy2(las_src, stage_dir / "local_action_server.py")
 
         pass_prefix = str(row["right"])[:12]
-        _want_fw = os.environ.get("CWCI_GHA_FAST_WARM", "1").strip().lower() not in ("0", "false", "no")
-        _has_repair_req = (dest / "workflow-build" / "gha-model-repair.json").is_file()
-        fast_warm_flag = "1" if (
-            os.environ.get("CWCI_FORCE_SKIP_RECORD_RUNNER", "0").strip().lower() in ("1", "true", "yes")
-            or (_want_fw and not _has_repair_req)
-        ) else "0"
+        fast_warm_flag = "0" if os.environ.get("CWCI_GHA_FAST_WARM", "0").strip().lower() in ("0", "false", "no") else "1"
 
         pnpm_ver = "10"
         pkg_json_txt = ""
@@ -5536,14 +5481,12 @@ def record_once_freeze_image(
             docker_cmd.extend(["-e", f"PIP_INDEX_URL={ms['pypi_index']}", "-e", f"UV_DEFAULT_INDEX={ms['pypi_index']}", "-e", "UV_HTTP_TIMEOUT=120"])
         if ms.get("pypi_extra_index"):
             docker_cmd.extend(["-e", f"PIP_EXTRA_INDEX_URL={ms['pypi_extra_index']}", "-e", f"UV_EXTRA_INDEX_URL={ms['pypi_extra_index']}"])
-        docker_cmd.extend([
-            "-e", "npm_config_registry=https://registry.npmmirror.com",
-            "-e", "NPM_CONFIG_REGISTRY=https://registry.npmmirror.com",
-            "-e", "YARN_NPM_REGISTRY_SERVER=https://registry.npmmirror.com",
-            "-e", "COREPACK_NPM_REGISTRY=https://registry.npmmirror.com",
-            "-e", "PRISMA_ENGINES_MIRROR=https://registry.npmmirror.com/-/binary/prisma",
-            "-e", "BUN_CONFIG_REGISTRY=https://registry.npmmirror.com",
-        ])
+        if ms.get("npm_registry"):
+            docker_cmd.extend([
+                "-e", f"npm_config_registry={ms['npm_registry']}",
+                "-e", f"NPM_CONFIG_REGISTRY={ms['npm_registry']}",
+                "-e", f"YARN_NPM_REGISTRY_SERVER={ms['npm_registry']}",
+            ])
 
         docker_cmd.extend([base_tag, "sleep", str(max(10800, int(timeout_sec) + 1800))])
         subprocess.run(docker_cmd, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=900)
@@ -6037,24 +5980,21 @@ if find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*
     11) _pnpm_tgz="11.7.0" ;;
     12) _pnpm_tgz="12.28.0" ;;
   esac
-  mkdir -p /usr/local/lib/node_modules/pnpm /root/.config/pnpm
-  export COREPACK_NPM_REGISTRY=https://registry.npmmirror.com PRISMA_ENGINES_MIRROR=https://registry.npmmirror.com/-/binary/prisma
-  printf 'registry=https://registry.npmmirror.com\\n' > /root/.npmrc
-  printf 'registry=https://registry.npmmirror.com\\nstore-dir=/opt/npm-cache/pnpm-store\\nmanage-package-manager-versions=false\\nminimum-release-age=0\\ntrust-policy=off\\n' > /root/.config/pnpm/rc
-  if (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy curl -fsSL -m 20 "https://registry.npmmirror.com/pnpm/-/pnpm-${{_pnpm_tgz}}.tgz" | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm) \\
-     || (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy curl -fsSL -m 20 "https://registry.npmmirror.com/pnpm/-/pnpm-10.27.0.tgz" | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm) \\
-     || (curl -fsSL -m 25 "https://registry.npmjs.org/pnpm/-/pnpm-${{_pnpm_tgz}}.tgz" | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm); then
+  mkdir -p /usr/local/lib/node_modules/pnpm
+  if (curl -fsSL -m 25 "https://registry.npmjs.org/pnpm/-/pnpm-${{_pnpm_tgz}}.tgz" | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm) \\
+     || (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY curl -fsSL -m 25 "https://registry.npmmirror.com/pnpm/-/pnpm-${{_pnpm_tgz}}.tgz" | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm) \\
+     || (curl -fsSL -m 25 "https://registry.npmjs.org/pnpm/-/pnpm-10.10.0.tgz" | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm); then
     chmod +x /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs /usr/local/lib/node_modules/pnpm/bin/pnpx.cjs 2>/dev/null || true
     ln -sf /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs /usr/local/bin/pnpm
     ln -sf /usr/local/lib/node_modules/pnpm/bin/pnpx.cjs /usr/local/bin/pnpx 2>/dev/null || true
   fi
-  command -v pnpm >/dev/null 2>&1 || env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 60 npm install -g --force --registry=https://registry.npmmirror.com "pnpm@$_rec_pnpm_ver" || true
+  command -v pnpm >/dev/null 2>&1 || timeout 60 npm install -g --force "pnpm@$_rec_pnpm_ver" || true
   if [ -x /usr/local/bin/pnpm ] && [ -e /opt/eco-cache/pnpm/pnpm ]; then
     ln -sfn /usr/local/bin/pnpm /opt/eco-cache/pnpm/pnpm 2>/dev/null || true
   fi
   for pdir in $(find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 16); do
     (cd "$pdir" && {{
-      env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 240 pnpm fetch --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmmirror.com --network-concurrency=8 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false \\
+      env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 75 pnpm fetch --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmmirror.com --network-concurrency=8 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false \\
         || timeout 360 pnpm fetch --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmjs.org --network-concurrency=6 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false
       _pfc=$?
       [ "$_pfc" -eq 124 ] && exit 124
@@ -6063,50 +6003,16 @@ if find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*
         _pfc2=$?
         [ "$_pfc2" -eq 124 ] && exit 124
       fi
-      env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 240 pnpm install -r --include-workspace-root --prefer-offline --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmmirror.com --network-concurrency=8 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 240 pnpm install -r --include-workspace-root --prefer-offline --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmmirror.com --network-concurrency=8 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || timeout 240 pnpm install -r --include-workspace-root --prefer-offline --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmjs.org --network-concurrency=6 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true
+      timeout 240 pnpm install -r --include-workspace-root --prefer-offline --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmjs.org --network-concurrency=6 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || timeout 240 pnpm install -r --include-workspace-root --prefer-offline --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmjs.org --network-concurrency=6 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true
     }}) || {{ [ "$?" -eq 124 ] && exit 124 || true; }}
   done
   export CWCI_PNPM_ALREADY_WARMED=1
 fi
 if find /_rec/repo -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
-  _need_npm_meta=0
-  grep -rqE 'npm[[:space:]]+(install|i)([[:space:]]|$)|npx[[:space:]]' /_rec/repo/.github/workflows /_rec/norm_wf 2>/dev/null && _need_npm_meta=1 || true
   for ndir in $(find /_rec/repo -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 16); do
-    (cd "$ndir" && {{
-      cp -pf package-lock.json package-lock.json.cwci_bak 2>/dev/null || true
-      sed -i 's|https://registry.npmjs.org/|https://registry.npmmirror.com/|g' package-lock.json 2>/dev/null || true
-      env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 240 npm ci --ignore-scripts --include=optional --maxsockets=8 --cache /opt/npm-cache --registry=https://registry.npmmirror.com --prefer-online || true
-      if [ "$_need_npm_meta" = "1" ] || grep -qE '"optionalDependencies"|"@cloudflare/workerd|"@esbuild/|"@rollup/|"@swc/' package-lock.json 2>/dev/null; then
-        env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 180 npm install --no-save --package-lock=false --ignore-scripts --include=optional --maxsockets=8 --cache /opt/npm-cache --registry=https://registry.npmmirror.com --prefer-online || true
-      fi
-      [ -f package-lock.json.cwci_bak ] && mv -f package-lock.json.cwci_bak package-lock.json || true
-    }})
+    (cd "$ndir" && timeout 180 npm ci --ignore-scripts --maxsockets=6 --cache /opt/npm-cache --registry=https://registry.npmjs.org --prefer-online || true)
   done
   export CWCI_NPM_ALREADY_WARMED=1
-fi
-if find /_rec/repo -maxdepth 5 \\( -name bun.lock -o -name bun.lockb \\) -not -path '*/node_modules/*' 2>/dev/null | grep -q . || grep -rqE '(^|[[:space:]])bun[[:space:]]+(install|i|test|run|x|build)([[:space:]]|$)|oven-sh/setup-bun|(^|[[:space:]])bunx[[:space:]]' /_rec/repo/.github/workflows /_rec/norm_wf 2>/dev/null; then
-  mkdir -p /opt/npm-cache/bun /opt/eco-cache/bun
-  export BUN_INSTALL_CACHE_DIR=/opt/npm-cache/bun PATH="/opt/eco-cache/bun:$PATH"
-  printf '[install]\\nregistry = "https://registry.npmmirror.com"\\n' > /root/.bunfig.toml
-  if [ ! -x /opt/eco-cache/bun/bun ] && ! command -v bun >/dev/null 2>&1; then
-    (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy NPM_CONFIG_OFFLINE=false npm_config_offline=false timeout 90 npm install -g --prefix /opt/eco-cache/bun-global --registry=https://registry.npmmirror.com bun && ln -sfn /opt/eco-cache/bun-global/bin/bun /opt/eco-cache/bun/bun && ln -sfn /opt/eco-cache/bun/bun /usr/local/bin/bun) \\
-      || (NPM_CONFIG_OFFLINE=false npm_config_offline=false timeout 120 npm install -g --prefix /opt/eco-cache/bun-global bun && ln -sfn /opt/eco-cache/bun-global/bin/bun /opt/eco-cache/bun/bun && ln -sfn /opt/eco-cache/bun/bun /usr/local/bin/bun) \\
-      || (timeout 120 curl -fsSL https://bun.sh/install | BUN_INSTALL=/opt/eco-cache/bun-root bash && ln -sfn /opt/eco-cache/bun-root/bin/bun /opt/eco-cache/bun/bun && ln -sfn /opt/eco-cache/bun/bun /usr/local/bin/bun) || true
-  fi
-  if command -v bun >/dev/null 2>&1; then
-    for _bl in $(find /_rec/repo -maxdepth 5 \\( -name bun.lock -o -name bun.lockb \\) -not -path '*/node_modules/*' -not -path '*/.git/*' 2>/dev/null | sort | head -n 12); do
-      _bdir=$(dirname "$_bl")
-      (cd "$_bdir" && (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy BUN_CONFIG_REGISTRY=https://registry.npmmirror.com NPM_CONFIG_REGISTRY=https://registry.npmmirror.com timeout 180 bun install --registry=https://registry.npmmirror.com --frozen-lockfile || env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy BUN_CONFIG_REGISTRY=https://registry.npmmirror.com NPM_CONFIG_REGISTRY=https://registry.npmmirror.com timeout 180 bun install --registry=https://registry.npmmirror.com || true))
-    done
-  fi
-fi
-if find /_rec/repo -maxdepth 5 -name yarn.lock -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
-  mkdir -p /opt/npm-cache/yarn /opt/eco-cache/corepack
-  command -v corepack >/dev/null 2>&1 && (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy COREPACK_NPM_REGISTRY=https://registry.npmmirror.com corepack enable >/dev/null 2>&1 || true)
-  for _yl in $(find /_rec/repo -maxdepth 5 -name yarn.lock -not -path '*/node_modules/*' -not -path '*/.git/*' 2>/dev/null | sort | head -n 12); do
-    _ydir=$(dirname "$_yl")
-    (cd "$_ydir" && (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy COREPACK_NPM_REGISTRY=https://registry.npmmirror.com YARN_ENABLE_NETWORK=true YARN_CACHE_FOLDER=/opt/npm-cache/yarn YARN_GLOBAL_FOLDER=/opt/npm-cache/yarn YARN_REGISTRY=https://registry.npmmirror.com YARN_NPM_REGISTRY_SERVER=https://registry.npmmirror.com npm_config_registry=https://registry.npmmirror.com timeout 210 yarn install --ignore-scripts || YARN_ENABLE_NETWORK=true YARN_CACHE_FOLDER=/opt/npm-cache/yarn YARN_GLOBAL_FOLDER=/opt/npm-cache/yarn timeout 210 yarn install --ignore-scripts || true))
-  done
 fi
 if [ -f /_rec/repo/composer.json ] && command -v composer >/dev/null 2>&1; then
   (cd /_rec/repo && (timeout 180 composer install --no-interaction --no-scripts --no-progress --prefer-dist || timeout 180 composer install --no-interaction --no-scripts --no-progress --prefer-dist || true))
@@ -6604,12 +6510,11 @@ for step_wd, rf, cons_t in sorted(pip_req_constraints)[:8]:
     subprocess.run(["bash", "-c", f"mkdir -p /opt/wheels && python3 -m pip download -d /opt/wheels -r {{shlex.quote(rf)}} {{c_args}} || true"], cwd=step_wd, env=base_env, timeout=180)
 
 # 4. Generic workflow-declared Python versions x uv sync variants -> /opt/eco-cache/uv
-if os.path.isfile("/_rec/repo/uv.lock") or os.path.isfile("/_rec/repo/pyproject.toml") or bool(uv_sync_cmds):
+if os.path.isfile("/_rec/repo/uv.lock") or os.path.isfile("/_rec/repo/pyproject.toml"):
     if subprocess.run(["sh", "-c", "command -v uv"], stdout=subprocess.DEVNULL).returncode == 0:
         subprocess.run(["bash", "-c", "uv venv /tmp/_cwci_bs_venv && uv pip install --python /tmp/_cwci_bs_venv/bin/python setuptools setuptools-scm wheel build packaging hatchling hatch-vcs pathspec pluggy trove-classifiers editables flit-core poetry-core; rm -rf /tmp/_cwci_bs_venv || true"], env=base_env, timeout=120)
-        for pv in sorted(py_versions)[:4]:
-            if subprocess.run(["uv", "python", "find", pv], env=base_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
-                subprocess.run(["uv", "python", "install", pv], env=base_env, timeout=150)
+        for pv in sorted(py_versions)[:5]:
+            subprocess.run(["uv", "python", "install", pv], env=base_env, timeout=150)
             for extra_flags in (["--all-packages", "--all-extras", "--all-groups"], ["--all-packages", "--only-dev"], *[shlex.split(c) for c in sorted(uv_sync_cmds)[:3]]):
                 clean_f = [f for f in extra_flags if f != "--python"]
                 t_env = dict(base_env, UV_PROJECT_ENVIRONMENT=f"/tmp/_cwci_wfreplay_{{pv}}")
@@ -6618,12 +6523,12 @@ if os.path.isfile("/_rec/repo/uv.lock") or os.path.isfile("/_rec/repo/pyproject.
 
 # 5. Generic workflow-declared sub-directory Node/Prisma installs
 for nwd in sorted(workdir_node_installs)[:6]:
-    subprocess.run(["bash", "-c", "if [ -f pnpm-lock.yaml ] && command -v pnpm >/dev/null 2>&1; then env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 150 pnpm fetch --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmmirror.com --network-concurrency=8 --config.minimum-release-age=0 --config.manage-package-manager-versions=false || pnpm fetch --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmjs.org --network-concurrency=6 --config.minimum-release-age=0 --config.manage-package-manager-versions=false || true; env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 150 pnpm install --prefer-offline --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmmirror.com --network-concurrency=8 --config.minimum-release-age=0 --config.manage-package-manager-versions=false || pnpm install --prefer-offline --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmjs.org --network-concurrency=6 --config.minimum-release-age=0 --config.manage-package-manager-versions=false || true; elif [ -f package-lock.json ]; then env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 150 npm ci --ignore-scripts --maxsockets=8 --cache /opt/npm-cache --registry=https://registry.npmmirror.com || npm ci --ignore-scripts --maxsockets=6 --cache /opt/npm-cache --registry=https://registry.npmjs.org || true; fi"], cwd=nwd, env=base_env, timeout=240)
+    subprocess.run(["bash", "-c", "if [ -f pnpm-lock.yaml ] && command -v pnpm >/dev/null 2>&1; then env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY timeout 60 pnpm fetch --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmmirror.com --network-concurrency=8 --config.minimum-release-age=0 --config.manage-package-manager-versions=false || pnpm fetch --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmjs.org --network-concurrency=6 --config.minimum-release-age=0 --config.manage-package-manager-versions=false || true; pnpm install --prefer-offline --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmjs.org --network-concurrency=6 --config.minimum-release-age=0 --config.manage-package-manager-versions=false || true; elif [ -f package-lock.json ]; then npm ci --ignore-scripts --maxsockets=6 --cache /opt/npm-cache --registry=https://registry.npmjs.org || true; fi"], cwd=nwd, env=base_env, timeout=150)
 PY_GENERIC_WF_REPLAY
 if [ "${{CWCI_PNPM_ALREADY_WARMED:-0}}" != "1" ] && find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' 2>/dev/null | grep -q . && command -v pnpm >/dev/null 2>&1; then
   for pdir in $(find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 16); do
     (cd "$pdir" && export pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false && {{
-      env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 240 pnpm fetch --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmmirror.com --network-concurrency=8 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false \\
+      env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 75 pnpm fetch --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmmirror.com --network-concurrency=8 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false \\
         || timeout 360 pnpm fetch --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmjs.org --network-concurrency=6 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false
       _rc=$?
       [ "$_rc" -eq 124 ] && exit 124
@@ -6653,11 +6558,11 @@ if [ -f /_rec/repo/uv.lock ] && command -v uv >/dev/null; then
     [ "$_urc2" -eq 124 ] && exit 124
     UV_OFFLINE=0 timeout 420 uv sync $_UV_AE --all-groups --no-install-project || {{ [ "$?" -eq 124 ] && exit 124 || true; }}
   }}
-  for _uvpy in $(grep -rhoE '3\\.(10|11|12|13|14)' /_cwci_stage/norm_wf .github/workflows 2>/dev/null | sort -u | head -n 4); do
+  for _uvpy in $(grep -rhoE '3\\.(10|11|12|13|14)' .github/workflows 2>/dev/null | sort -u | head -n 5); do
     UV_OFFLINE=0 timeout 240 uv sync --python "$_uvpy" --all-packages $_UV_AE --all-groups --no-install-project || UV_OFFLINE=0 timeout 240 uv sync --python "$_uvpy" $_UV_AE --all-groups --no-install-project || {{ [ "$?" -eq 124 ] && exit 124 || true; }}
   done
   (UV_PROJECT_ENVIRONMENT=/tmp/_cwci_uv_proj UV_OFFLINE=0 timeout 240 uv sync --all-packages $_UV_AE --all-groups || UV_PROJECT_ENVIRONMENT=/tmp/_cwci_uv_proj UV_OFFLINE=0 timeout 240 uv sync $_UV_AE --all-groups || true); rm -rf /tmp/_cwci_uv_proj
-  for _uvpy2 in $(grep -rhoE '3\\.(10|11|12|13|14)' /_cwci_stage/norm_wf .github/workflows 2>/dev/null | sort -u | head -n 4) ""; do
+  for _uvpy2 in $(grep -rhoE '3\\.(10|11|12|13|14)' .github/workflows 2>/dev/null | sort -u | head -n 4) ""; do
     _py_arg=""; [ -n "$_uvpy2" ] && _py_arg="--python $_uvpy2"
     grep -hoE 'python3? -m scripts\\.install_[A-Za-z0-9_.-]+( --[A-Za-z0-9_-]+)*' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null | sort -u | head -n 3 | while IFS= read -r _scmd; do
       (UV_PROJECT_ENVIRONMENT="/tmp/_cwci_sc_${{_uvpy2:-def}}" UV_OFFLINE=0 PIP_NO_INDEX=0 PIP_CACHE_DIR=/opt/pip-cache UV_CACHE_DIR=/opt/eco-cache/uv timeout 180 uv sync $_py_arg $_UV_AE --all-groups --no-install-project >/dev/null 2>&1 || true
@@ -6668,26 +6573,11 @@ if [ -f /_rec/repo/uv.lock ] && command -v uv >/dev/null; then
   grep -hoE 'uv tool install [^\\n;&|]+' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null | sort -u | head -n 3 | while IFS= read -r _utcmd; do
     (UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 90 sh -c "$_utcmd" || true)
   done
-  find /opt/pip-cache /root/.cache/pip /opt/eco-cache/uv -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec cp -n {{}} /opt/wheels/ \\; 2>/dev/null || true
+  find /opt/pip-cache /root/.cache/pip -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec cp -n {{}} /opt/wheels/ \\; 2>/dev/null || true
   if grep -rq 'lowest-direct' .github 2>/dev/null && [ -x /opt/venv/bin/python ]; then
     UV_OFFLINE=0 timeout 300 uv sync --python /opt/venv/bin/python --resolution lowest-direct || true
   fi
-  if [ -x /opt/venv/bin/python ] && ! /opt/venv/bin/python -m pip --version >/dev/null 2>&1; then
-    (UV_OFFLINE=0 uv pip install --python /opt/venv/bin/python --find-links /opt/wheels pip setuptools wheel || /opt/venv/bin/python -m ensurepip --upgrade || true)
-  fi
-fi
-if ( [ -f /_rec/repo/pyproject.toml ] || [ -f /_rec/repo/setup.py ] || find /_rec/repo -maxdepth 3 -name 'requirements*.txt' 2>/dev/null | grep -q . ) && command -v python3 >/dev/null; then
-  mkdir -p /opt/wheels
-  if ! ls /opt/wheels/setuptools_scm*.whl >/dev/null 2>&1 || ! ls /opt/wheels/hatchling*.whl >/dev/null 2>&1; then
-    env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 120 python3 -m pip download --find-links /opt/wheels -d /opt/wheels -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com setuptools setuptools-scm wheel build packaging hatchling hatch-vcs flit-core poetry-core editables pathspec pluggy trove-classifiers typing-extensions pytest pytest-asyncio >/dev/null 2>&1 \\
-      || timeout 120 python3 -m pip download --find-links /opt/wheels -d /opt/wheels setuptools setuptools-scm wheel build packaging hatchling hatch-vcs flit-core poetry-core editables pathspec pluggy trove-classifiers typing-extensions pytest pytest-asyncio >/dev/null 2>&1 || true
-  fi
-  for _rq in $(find /_rec/repo -maxdepth 3 \\( -name 'requirements*.txt' -o -path '*/requirements/*.txt' \\) -not -path '*/.git/*' 2>/dev/null | head -n 8); do
-    env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 180 python3 -m pip download --find-links /opt/wheels -d /opt/wheels -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com -r "$_rq" >/dev/null 2>&1 \\
-      || timeout 180 python3 -m pip download --find-links /opt/wheels -d /opt/wheels -r "$_rq" >/dev/null 2>&1 || true
-  done
-fi
-if [ -f /_rec/repo/pyproject.toml ] && command -v python3 >/dev/null; then
+elif [ -f /_rec/repo/pyproject.toml ] && command -v python3 >/dev/null; then
   mkdir -p /opt/wheels
   _py_extras=$(python3 - <<'PY_EXTRAS' 2>/dev/null || true
 import tomllib
@@ -6700,21 +6590,19 @@ PY_EXTRAS
 )
   for _ex in $_py_extras ".[dev]" ".[development]" ".[test]" ".[tests]" ".[ci]" "."; do
     (cd /_rec/repo && {{
-      env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 240 python3 -m pip download --find-links /opt/wheels -d /opt/wheels -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com --no-build-isolation "$_ex" >/dev/null 2>&1 \\
-        || timeout 240 python3 -m pip download --find-links /opt/wheels -d /opt/wheels --no-build-isolation "$_ex" >/dev/null 2>&1
+      timeout 300 python3 -m pip download --find-links /opt/wheels -d /opt/wheels --no-build-isolation "$_ex" >/dev/null 2>&1
       [ "$?" -eq 124 ] && exit 124
       if [ -x /opt/venv/bin/python ] && command -v uv >/dev/null 2>&1; then
-        timeout 240 uv pip install --python /opt/venv/bin/python --no-deps --find-links /opt/wheels "$_ex" >/dev/null 2>&1 || timeout 240 uv pip install --python /opt/venv/bin/python "$_ex" >/dev/null 2>&1 || true
+        timeout 300 uv pip install --python /opt/venv/bin/python --no-deps --find-links /opt/wheels "$_ex" >/dev/null 2>&1 || timeout 300 uv pip install --python /opt/venv/bin/python "$_ex" >/dev/null 2>&1 || true
       fi
     }}) || {{ [ "$?" -eq 124 ] && exit 124 || true; }}
   done
-  find /opt/pip-cache /root/.cache/pip /opt/eco-cache/uv -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec cp -n {{}} /opt/wheels/ \\; 2>/dev/null || true
 fi
 if find /_rec/repo -maxdepth 5 -name schema.prisma -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
   mkdir -p /root/.cache/prisma
   for _ps in $(find /_rec/repo -maxdepth 5 -name schema.prisma -not -path '*/node_modules/*' 2>/dev/null | head -n 4); do
     _pdir=$(dirname "$(dirname "$_ps")")
-    (cd "$_pdir" && (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy PRISMA_ENGINES_MIRROR=https://registry.npmmirror.com/-/binary/prisma XDG_CACHE_HOME=/root/.cache timeout 90 pnpm exec prisma generate --schema "$_ps" 2>/dev/null || env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy PRISMA_ENGINES_MIRROR=https://registry.npmmirror.com/-/binary/prisma XDG_CACHE_HOME=/root/.cache timeout 90 npx prisma generate --schema "$_ps" 2>/dev/null || true))
+    (cd "$_pdir" && (XDG_CACHE_HOME=/root/.cache timeout 120 pnpm exec prisma generate --schema "$_ps" 2>/dev/null || XDG_CACHE_HOME=/root/.cache timeout 120 npx prisma generate --schema "$_ps" 2>/dev/null || true))
   done
 fi
 CWCI_WARM_REPAIR
@@ -6814,13 +6702,11 @@ if [ "$_lock_changed" = "1" ]; then
           timeout 360 pnpm fetch --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmjs.org --network-concurrency=6 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false
           [ "$?" -eq 124 ] && exit 124
         fi
-        env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 90 pnpm install -r --include-workspace-root --prefer-offline --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmmirror.com --network-concurrency=10 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false \\
-          || timeout 360 pnpm install -r --include-workspace-root --prefer-offline --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmjs.org --network-concurrency=6 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false
+        timeout 360 pnpm install -r --include-workspace-root --prefer-offline --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmjs.org --network-concurrency=6 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false
         _pic=$?
         [ "$_pic" -eq 124 ] && exit 124
         if [ "$_pic" -ne 0 ]; then
-          env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 90 pnpm install -r --include-workspace-root --prefer-offline --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmmirror.com --network-concurrency=10 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false \\
-            || timeout 360 pnpm install -r --include-workspace-root --prefer-offline --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmjs.org --network-concurrency=6 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false
+          timeout 360 pnpm install -r --include-workspace-root --prefer-offline --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmjs.org --network-concurrency=6 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false
           [ "$?" -eq 124 ] && exit 124
         fi
       }}) || {{ [ "$?" -eq 124 ] && exit 124 || true; }}
@@ -6828,12 +6714,7 @@ if [ "$_lock_changed" = "1" ]; then
   fi
   if find /_rec/wrong_warm -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
     for ndir in $(find /_rec/wrong_warm -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 16); do
-      (cd "$ndir" && {{
-        cp -pf package-lock.json package-lock.json.cwci_bak 2>/dev/null || true
-        sed -i 's|https://registry.npmjs.org/|https://registry.npmmirror.com/|g' package-lock.json 2>/dev/null || true
-        env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy NPM_CONFIG_FETCH_RETRIES=2 NPM_CONFIG_FETCH_TIMEOUT=20000 timeout 180 npm ci --ignore-scripts --cache /opt/npm-cache --registry=https://registry.npmmirror.com --prefer-online || true
-        [ -f package-lock.json.cwci_bak ] && mv -f package-lock.json.cwci_bak package-lock.json || true
-      }})
+      (cd "$ndir" && NPM_CONFIG_FETCH_RETRIES=2 NPM_CONFIG_FETCH_TIMEOUT=20000 timeout 90 npm ci --ignore-scripts --cache /opt/npm-cache --registry="${{NPM_CONFIG_REGISTRY:-https://registry.npmjs.org}}" --prefer-online || true)
     done
   fi
 CWCI_WARM_DELTA_SCRIPT
@@ -6866,9 +6747,11 @@ else
   cat > /_rec/phase2_bin/apt-get <<'CWCI_P2_APT'
 #!/usr/bin/env bash
 cmd="$(basename "$0")"
-if grep -qE 'mirrors\\.(aliyun|tuna|ustc|cloud\\.tencent|nju)|huaweicloud\\.com' /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null; then
-  exec "/usr/bin/$cmd" -o Acquire::http::Proxy=false -o Acquire::https::Proxy=false -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=15 "$@"
-fi
+has_deb=0; is_net=0
+for arg in "$@"; do
+  case "$arg" in *.deb) has_deb=1 ;; update|install|upgrade|dist-upgrade|full-upgrade) is_net=1 ;; esac
+done
+if [ "$is_net" = "1" ] && [ "$has_deb" = "0" ]; then exit 0; fi
 exec "/usr/bin/$cmd" "$@"
 CWCI_P2_APT
   chmod 755 /_rec/phase2_bin/apt-get && ln -sfn /_rec/phase2_bin/apt-get /_rec/phase2_bin/apt
@@ -6882,82 +6765,24 @@ mkdir -p "${{HOME:-/root}}/.local/bin" "${{HOME:-/root}}/.cargo/bin"
 [ -x /usr/local/bin/uvx ] && ln -sf /usr/local/bin/uvx "${{HOME:-/root}}/.local/bin/uvx"
 CWCI_UV_B
     exit 0 ;;
-  *127.0.0.1*|*localhost*|*mirrors.aliyun.com*|*huaweicloud.com*|*npmmirror.com*|*goproxy.cn*|*rsproxy.cn*)
-    exec /usr/bin/curl "$@" ;;
 esac
-if [ -n "${{CWCI_REC_PROXY:-}}" ]; then
-  exec /usr/bin/curl -x "$CWCI_REC_PROXY" "$@"
-fi
 exec /usr/bin/curl "$@"
 CWCI_P2_CURL
   chmod 755 /_rec/phase2_bin/curl
-  if [ -x /usr/local/bin/uv ]; then
-    cat > /_rec/phase2_bin/uv <<'CWCI_P2_UV'
-#!/bin/sh
-if [ "${{1:-}}" = "python" ] && [ -n "${{CWCI_REC_PROXY:-}}" ]; then
-  exec env HTTPS_PROXY="$CWCI_REC_PROXY" HTTP_PROXY="$CWCI_REC_PROXY" https_proxy="$CWCI_REC_PROXY" http_proxy="$CWCI_REC_PROXY" /usr/local/bin/uv "$@"
-fi
-exec /usr/local/bin/uv "$@"
-CWCI_P2_UV
-    chmod 755 /_rec/phase2_bin/uv
-  fi
-  if [ -x /usr/local/bin/pnpm ]; then
-    cat > /_rec/phase2_bin/pnpm <<'CWCI_P2_PNPM'
-#!/bin/sh
-export COREPACK_NPM_REGISTRY=https://registry.npmmirror.com PRISMA_ENGINES_MIRROR=https://registry.npmmirror.com/-/binary/prisma
-exec env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy npm_config_registry=https://registry.npmmirror.com NPM_CONFIG_REGISTRY=https://registry.npmmirror.com /usr/local/bin/pnpm --config.registry=https://registry.npmmirror.com "$@"
-CWCI_P2_PNPM
-    chmod 755 /_rec/phase2_bin/pnpm
-  fi
-  if [ -x /usr/local/bin/corepack ]; then
-    cat > /_rec/phase2_bin/corepack <<'CWCI_P2_COREPACK'
-#!/bin/sh
-export COREPACK_NPM_REGISTRY=https://registry.npmmirror.com
-exec env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy /usr/local/bin/corepack "$@"
-CWCI_P2_COREPACK
-    chmod 755 /_rec/phase2_bin/corepack
-  fi
-  if [ -x /usr/local/bin/npm ]; then
-    cat > /_rec/phase2_bin/npm <<'CWCI_P2_NPM'
-#!/usr/bin/env bash
-export COREPACK_NPM_REGISTRY=https://registry.npmmirror.com PRISMA_ENGINES_MIRROR=https://registry.npmmirror.com/-/binary/prisma
-case " $* " in
-  *" ci "*|*" ci"|*" install "*|*" install"|*" i "*|*" i")
-    _baks=()
-    for _plf in package-lock.json npm-shrinkwrap.json; do
-      if [ -f "$_plf" ] && grep -q 'https://registry.npmjs.org/' "$_plf" 2>/dev/null; then
-        cp -pf "$_plf" "${{_plf}}.cwci_p2bak" 2>/dev/null && _baks+=("$_plf")
-        sed -i 's|https://registry.npmjs.org/|https://registry.npmmirror.com/|g' "$_plf" 2>/dev/null || true
-      fi
-    done
-    env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy npm_config_registry=https://registry.npmmirror.com NPM_CONFIG_REGISTRY=https://registry.npmmirror.com /usr/local/bin/npm --registry=https://registry.npmmirror.com "$@"
-    _rc=$?
-    for _plf in "${{_baks[@]}}"; do
-      [ -f "${{_plf}}.cwci_p2bak" ] && mv -f "${{_plf}}.cwci_p2bak" "$_plf" 2>/dev/null || true
-    done
-    exit $_rc
-    ;;
-esac
-exec env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy npm_config_registry=https://registry.npmmirror.com NPM_CONFIG_REGISTRY=https://registry.npmmirror.com /usr/local/bin/npm "$@"
-CWCI_P2_NPM
-    chmod 755 /_rec/phase2_bin/npm
-  fi
   REC_PATH="/_rec/phase2_bin:$PATH"
   if [ -x /_cwci_stage/shim_bin/docker ]; then
     REC_PATH="/_cwci_stage/shim_bin:/_rec/phase2_bin:$PATH"
   fi
   echo "[cwci-record-once] Starting airgap-equivalent Runner.Client pass for {row['repository']}..."
   : > /_rec/rc_out.log
-  _REC_PXY="${{HTTPS_PROXY:-${{http_proxy:-}}}}"
-  _LOCAL_NP="localhost,127.0.0.1,::1,$(hostname 2>/dev/null || true),$(hostname -I 2>/dev/null | tr ' ' ',' | sed 's/,,*/,/g; s/^,//; s/,$//'),10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,mirrors.aliyun.com,registry.npmmirror.com,goproxy.cn,rsproxy.cn,mirrors.ustc.edu.cn,mirrors.tuna.tsinghua.edu.cn"
+  _LOCAL_NP="localhost,127.0.0.1,::1,$(hostname 2>/dev/null || true),$(hostname -I 2>/dev/null | tr ' ' ',' | sed 's/,,*/,/g; s/^,//; s/,$//'),10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
   _wf_idx=0
   for _wf_f in /_rec/norm_wf/*.yml /_rec/norm_wf/*.yaml; do
     [ -f "$_wf_f" ] || continue
     _wf_idx=$((_wf_idx + 1))
-    mkdir -p /root/.cache/mongodb-binaries /opt/npm-cache/bun
+    mkdir -p /root/.cache/mongodb-binaries
     env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy -u npm_config_proxy -u npm_config_https_proxy -u NPM_CONFIG_PROXY -u NPM_CONFIG_HTTPS_PROXY -u JAVA_TOOL_OPTIONS \\
-      CWCI_REC_PROXY="$_REC_PXY" NO_PROXY="$_LOCAL_NP" no_proxy="$_LOCAL_NP" PATH="$REC_PATH" \\
-      PIP_CACHE_DIR=/opt/pip-cache BUN_INSTALL_CACHE_DIR=/opt/npm-cache/bun \\
+      NO_PROXY="$_LOCAL_NP" no_proxy="$_LOCAL_NP" PATH="$REC_PATH" \\
       UV_CACHE_DIR=/opt/eco-cache/uv UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python UV_FIND_LINKS=/opt/wheels PIP_FIND_LINKS=/opt/wheels \\
       MONGOMS_DOWNLOAD_DIR=/root/.cache/mongodb-binaries XDG_DATA_HOME=/_rec/xdg timeout {int(runner_wf_timeout)} /_rec/rs/Runner.Client \\
       -C /_rec/repo \\
@@ -7132,8 +6957,8 @@ for _nrcf in /root/.npmrc /etc/npmrc; do
 done
 for _cd in /opt/npm-cache /opt/wheels /opt/eco-cache /root/.cache/pnpm; do
   [ -d "$_cd" ] || continue
-  chmod 0777 "$_cd" 2>/dev/null || true
-  find "$_cd" -maxdepth 2 -type d -exec chmod 0777 {{}} + 2>/dev/null || true
+  find "$_cd" \\( ! -uid 0 -o ! -gid 0 \\) -exec chown 0:0 {{}} + 2>/dev/null || true
+  find "$_cd" \\( -type d ! -perm -0777 -exec chmod 0777 {{}} + \\) -o \\( -type f ! -perm -0444 -exec chmod a+rX {{}} + \\) 2>/dev/null || true
 done
 chmod a+x /root /root/.cache 2>/dev/null || true
 echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitization..."
@@ -7559,10 +7384,10 @@ done
                                 except subprocess.TimeoutExpired:
                                     pass
                                 cf_host = stage_dir / "cf_rc_out.log"
-                                with cf_host.open("wb") as _cfout:
+                                with cf_host.open("wb") as _cf_f:
                                     subprocess.run(
                                         ["docker", "exec", cname, "cat", "/_rec/cf_rc_out.log"],
-                                        stdout=_cfout, stderr=subprocess.DEVNULL, check=False, timeout=20,
+                                        stdout=_cf_f, stderr=subprocess.DEVNULL, check=False, timeout=20,
                                     )
                                 cf_rc_txt = cf_host.read_text(encoding="utf-8", errors="replace") if cf_host.is_file() else ""
                                 if cf_rc_txt.strip():
@@ -7905,8 +7730,8 @@ if [ -f /_rec/repo/package.json ] || [ -d /_rec/repo/.github/workflows ]; then
   case "$_pm_pin" in 8) _pm_pin=8.15.9 ;; 9) _pm_pin=9.15.9 ;; 10) _pm_pin=10.27.0 ;; 11) _pm_pin=11.7.0 ;; 12) _pm_pin=12.28.0 ;; esac
   if [ -n "$_pm_pin" ] && [ "$(pnpm --version 2>/dev/null || true)" != "$_pm_pin" ]; then
     rm -rf /usr/local/lib/node_modules/pnpm && mkdir -p /usr/local/lib/node_modules/pnpm /opt/eco-cache/pnpm
-    if (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy curl -fsSL -m 20 "https://registry.npmmirror.com/pnpm/-/pnpm-${{_pm_pin}}.tgz" | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm) \\
-       || (curl -fsSL -m 25 "https://registry.npmjs.org/pnpm/-/pnpm-${{_pm_pin}}.tgz" | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm); then
+    if (curl -fsSL -m 25 "https://registry.npmjs.org/pnpm/-/pnpm-${{_pm_pin}}.tgz" | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm) \\
+       || (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY curl -fsSL -m 25 "https://registry.npmmirror.com/pnpm/-/pnpm-${{_pm_pin}}.tgz" | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm); then
       chmod +x /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs /usr/local/lib/node_modules/pnpm/bin/pnpx.cjs 2>/dev/null || true
       ln -sfn /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs /usr/local/bin/pnpm
       ln -sfn /usr/local/lib/node_modules/pnpm/bin/pnpx.cjs /usr/local/bin/pnpx 2>/dev/null || true
@@ -7970,7 +7795,7 @@ for _ps_src in /_rec/xdg/pnpm/store /root/.local/share/pnpm/store; do
     cp -an "$_ps_src/." /opt/npm-cache/pnpm-store/ 2>/dev/null || true
   fi
 done
-for _pip_src in /opt/pip-cache /root/.cache/pip /_rec/xdg/pip /opt/eco-cache/uv; do
+for _pip_src in /opt/pip-cache /root/.cache/pip /_rec/xdg/pip; do
   [ -d "$_pip_src" ] && find "$_pip_src" -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec cp -n {{}} /opt/wheels/ \\; 2>/dev/null || true
 done
 python3 - <<'PY_HARVEST_HTTPV2_WHEELS' 2>/dev/null || true
@@ -8001,52 +7826,6 @@ for root_d in ('/opt/pip-cache', '/root/.cache/pip', '/_rec/xdg/pip'):
         except Exception:
             pass
 PY_HARVEST_HTTPV2_WHEELS
-python3 - <<'PY_DUAL_CACACHE_NPMMIRROR' 2>/dev/null || true
-import glob, hashlib, json, os, re, time
-roots = [r for r in ('/opt/npm-cache', '/root/.npm') if os.path.isdir(r + '/_cacache')]
-def put_idx(r, url, integ, sz, ctype='application/octet-stream'):
-    key = f'make-fetch-happen:request-cache:{{url}}'
-    kh = hashlib.sha256(key.encode()).hexdigest()
-    ip = f'{{r}}/_cacache/index-v5/{{kh[:2]}}/{{kh[2:4]}}/{{kh[4:]}}'
-    if os.path.exists(ip): return
-    os.makedirs(os.path.dirname(ip), exist_ok=True)
-    now = int(time.time() * 1000)
-    body = json.dumps({{'key': key, 'integrity': integ, 'time': now, 'size': sz, 'metadata': {{'time': now, 'url': url, 'reqHeaders': {{}}, 'resHeaders': {{'content-type': ctype}}, 'status': 200}}}}, separators=(',', ':')).encode()
-    open(ip, 'ab').write(b'\\n' + hashlib.sha1(body).hexdigest().encode() + b'\\t' + body)
-cdn_re = re.compile(r'^https://cdn\\.npmmirror\\.com/packages/(@[^/]+/[^/]+|[^/]+)/[^/]+/([^/]+\\.tgz)$')
-for r in roots:
-    for p in glob.glob(r + '/_cacache/index-v5/*/*/*'):
-        for ln in open(p, 'rb').read().splitlines():
-            if b'\\t' not in ln or (b'npmmirror.com/' not in ln): continue
-            try:
-                d = json.loads(ln.split(b'\\t', 1)[1])
-                u = d.get('metadata', {{}}).get('url', '') or d.get('key', '').split('request-cache:')[-1]
-                ct = (d.get('metadata', {{}}).get('resHeaders') or {{}}).get('content-type', 'application/octet-stream')
-                targets = set()
-                if 'registry.npmmirror.com/' in u:
-                    nu = u.replace('registry.npmmirror.com/', 'registry.npmjs.org/')
-                    targets.add(nu)
-                    if '/@' in nu and '/-/' not in nu:
-                        sc = nu.split('registry.npmjs.org/', 1)[1]
-                        if '/' in sc and not sc.endswith('.tgz'):
-                            targets.add('https://registry.npmjs.org/' + sc.replace('/', '%2f', 1))
-                            targets.add('https://registry.npmjs.org/' + sc.replace('/', '%2F', 1))
-                    elif '%2f' in nu.lower() and '/-/' not in nu:
-                        sc = nu.split('registry.npmjs.org/', 1)[1]
-                        raw_sc = re.sub(r'%2[fF]', '/', sc, count=1)
-                        targets.add('https://registry.npmjs.org/' + raw_sc)
-                        targets.add('https://registry.npmjs.org/' + raw_sc.replace('/', '%2f', 1))
-                        targets.add('https://registry.npmjs.org/' + raw_sc.replace('/', '%2F', 1))
-                m = cdn_re.match(u)
-                if m:
-                    targets.add(f'https://registry.npmjs.org/{{m.group(1)}}/-/{{m.group(2)}}')
-                for nu in targets:
-                    for rr in roots: put_idx(rr, nu, d['integrity'], d['size'], ct)
-            except Exception:
-                pass
-PY_DUAL_CACACHE_NPMMIRROR
-rm -f /root/.npmrc /etc/npmrc /root/.bunfig.toml 2>/dev/null || true
-[ -f /root/.config/pnpm/rc ] && sed -i '/^registry=/d' /root/.config/pnpm/rc 2>/dev/null || true
 rm -rf /app /_rec/* /_rec/.[!.]* /_rec/..?* /_rec /_work /github /tmp/* /tmp/.[!.]* /var/tmp/* /root/.bash_history /root/.gitconfig /root/.aspnet /var/cache/apt/archives/* 2>/dev/null || true
 rm -rf /opt/cargo-target/llvm-cov-target /opt/cargo-target/*/incremental /opt/cargo-target/*/*/incremental /opt/cargo-target/debug/examples /opt/cargo-target/release/examples 2>/dev/null || true
 find /opt/cargo-target/debug/deps /opt/cargo-target/release/deps -maxdepth 1 -type f -executable ! -name '*.so' ! -name '*.so.*' ! -name '*.dylib' ! -name '*.rlib' ! -name '*.rmeta' ! -name '*.a' -size +8M -delete 2>/dev/null || true
@@ -9698,7 +9477,7 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
     for m in re.finditer(r"(?:^|\s|:\s*)([A-Za-z0-9_.-]+):\s+command not found\b", ci_log, re.M):
         cmd_name = m.group(1).strip()
         if cmd_name == "bun":
-            bun_cmd = "env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy npm install -g --prefix /opt/eco-cache/bun-global --registry=https://registry.npmmirror.com bun && ln -sfn /opt/eco-cache/bun-global/bin/bun /usr/local/bin/bun"
+            bun_cmd = "npm install -g --prefix /opt/eco-cache/bun-global --registry=https://registry.npmjs.org bun && ln -sfn /opt/eco-cache/bun-global/bin/bun /usr/local/bin/bun"
             if bun_cmd not in cmds:
                 cmds.append(bun_cmd)
                 reasons.append("cmd:bun")
@@ -10348,30 +10127,29 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
             "uv_bin = '/usr/local/bin/uv.cwci-real' if os.path.isfile('/usr/local/bin/uv.cwci-real') else 'uv'\n"
             "# Phase A: Priority-warm exact missing requirements from CI log FIRST (never starved by 48 AST pkgs)\n"
             "for py in interps[:3]:\n"
-            "    if time.monotonic() - _t0 > 850: break\n"
+            "    if time.monotonic() - _t0 > 180: break\n"
             "    for sp_req in _req_only:\n"
-            "        if time.monotonic() - _t0 > 850: break\n"
-            "        if subprocess.run([py, '-m', 'pip', 'download', '--timeout', '45', '-d', '/opt/wheels', '-i', 'https://mirrors.aliyun.com/pypi/simple/', '--trusted-host', 'mirrors.aliyun.com', sp_req], env=env_hw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:\n"
-            "            if subprocess.run([py, '-m', 'pip', 'download', '--timeout', '45', '-d', '/opt/wheels', '-i', 'https://repo.huaweicloud.com/repository/pypi/simple/', '--trusted-host', 'repo.huaweicloud.com', sp_req], env=env_hw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:\n"
-            "                subprocess.run([py, '-m', 'pip', 'download', '--timeout', '90', '-d', '/opt/wheels', '-i', 'https://pypi.org/simple/', sp_req], env=env_of, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "        if time.monotonic() - _t0 > 180: break\n"
+            "        if subprocess.run([py, '-m', 'pip', 'download', '--timeout', '12', '-d', '/opt/wheels', '-i', 'https://repo.huaweicloud.com/repository/pypi/simple/', '--trusted-host', 'repo.huaweicloud.com', sp_req], env=env_hw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:\n"
+            "            subprocess.run([py, '-m', 'pip', 'download', '--timeout', '60', '-d', '/opt/wheels', '-i', 'https://pypi.org/simple/', sp_req], env=env_of, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
             "# Phase B: Batch-warm remaining pyproject/AST/requirements packages within wall-clock budget\n"
             "for py in interps[:3]:\n"
-            "    if time.monotonic() - _t0 > 900: break\n"
+            "    if time.monotonic() - _t0 > 200: break\n"
             "    if clean_specs:\n"
             "        for chunk_i in range(0, min(len(clean_specs), 48), 16):\n"
-            "            if time.monotonic() - _t0 > 900: break\n"
+            "            if time.monotonic() - _t0 > 200: break\n"
             "            ch = clean_specs[chunk_i:chunk_i+16]\n"
-            "            r = subprocess.run([py, '-m', 'pip', 'download', '--timeout', '45', '-d', '/opt/wheels', '-i', 'https://mirrors.aliyun.com/pypi/simple/', '--trusted-host', 'mirrors.aliyun.com', *ch], env=env_hw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "            r = subprocess.run([py, '-m', 'pip', 'download', '--timeout', '10', '-d', '/opt/wheels', '-i', 'https://repo.huaweicloud.com/repository/pypi/simple/', '--trusted-host', 'repo.huaweicloud.com', *ch], env=env_hw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
             "            if r.returncode != 0:\n"
             "                for sp_one in ch:\n"
-            "                    if time.monotonic() - _t0 > 900: break\n"
-            "                    if subprocess.run([py, '-m', 'pip', 'download', '--timeout', '30', '-d', '/opt/wheels', '-i', 'https://mirrors.aliyun.com/pypi/simple/', '--trusted-host', 'mirrors.aliyun.com', sp_one], env=env_hw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:\n"
-            "                        subprocess.run([py, '-m', 'pip', 'download', '--timeout', '60', '-d', '/opt/wheels', '-i', 'https://pypi.org/simple/', sp_one], env=env_of, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "                    if time.monotonic() - _t0 > 200: break\n"
+            "                    if subprocess.run([py, '-m', 'pip', 'download', '--timeout', '8', '-d', '/opt/wheels', '-i', 'https://repo.huaweicloud.com/repository/pypi/simple/', '--trusted-host', 'repo.huaweicloud.com', sp_one], env=env_hw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:\n"
+            "                        subprocess.run([py, '-m', 'pip', 'download', '--timeout', '25', '-d', '/opt/wheels', '-i', 'https://pypi.org/simple/', sp_one], env=env_of, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
             "        subprocess.run([uv_bin, 'pip', 'install', '--python', py, '--system', '--find-links', '/opt/wheels', *clean_specs[:32]], env=env_of, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
             "    for rf in req_files:\n"
-            "        if time.monotonic() - _t0 > 940: break\n"
-            "        if subprocess.run([py, '-m', 'pip', 'download', '--timeout', '45', '-d', '/opt/wheels', '-i', 'https://mirrors.aliyun.com/pypi/simple/', '--trusted-host', 'mirrors.aliyun.com', '-r', rf], env=env_hw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:\n"
-            "            subprocess.run([py, '-m', 'pip', 'download', '--timeout', '90', '-d', '/opt/wheels', '-i', 'https://pypi.org/simple/', '-r', rf], env=env_of, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "        if time.monotonic() - _t0 > 210: break\n"
+            "        if subprocess.run([py, '-m', 'pip', 'download', '--timeout', '12', '-d', '/opt/wheels', '-i', 'https://repo.huaweicloud.com/repository/pypi/simple/', '--trusted-host', 'repo.huaweicloud.com', '-r', rf], env=env_hw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:\n"
+            "            subprocess.run([py, '-m', 'pip', 'download', '--timeout', '45', '-d', '/opt/wheels', '-i', 'https://pypi.org/simple/', '-r', rf], env=env_of, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
             "CWCI_PY_BATCH_WARM\n"
             f"(cp -rn /opt/wheels/* /opt/pip-wheelhouse/ 2>/dev/null || true)"
         )
@@ -10565,7 +10343,7 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
             "  mu=u.replace('https://registry.npmjs.org/','https://registry.npmmirror.com/')\n"
             "  nu_first=u.replace('https://registry.npmmirror.com/','https://registry.npmjs.org/')\n"
             "  data=None\n"
-            "  for cu in ([mu,nu_first] if nu_first!=mu else [u]):\n"
+            "  for cu in ([nu_first,mu] if nu_first!=mu else [u]):\n"
             "   try:\n"
             "    op=urllib.request.build_opener(urllib.request.ProxyHandler({})) if 'npmmirror.com' in cu else urllib.request.build_opener()\n"
             "    with op.open(cu,timeout=25) as resp: raw=resp.read()\n"
@@ -10846,12 +10624,12 @@ def _agent_eval_hot_repair_plan(
         pip_q = " ".join(shlex.quote(p) for p in pip_pkgs)
         cmds.append(
             f"mkdir -p /opt/wheels /opt/eco-cache/uv /root/.cache && ln -sfn /opt/eco-cache/uv /root/.cache/uv && "
-            f"(env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY PIP_NO_INDEX=0 timeout 400 python3 -m pip download --timeout 45 -d /opt/wheels -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com {pip_q} || env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY PIP_NO_INDEX=0 timeout 300 python3 -m pip download --timeout 45 -d /opt/wheels -i https://repo.huaweicloud.com/repository/pypi/simple/ --trusted-host repo.huaweicloud.com {pip_q} || PIP_NO_INDEX=0 timeout 1000 python3 -m pip download --timeout 60 -d /opt/wheels -i {shlex.quote(pypi_idx)} {pip_q}) && "
+            f"(env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY PIP_NO_INDEX=0 timeout 35 python3 -m pip download --timeout 8 -d /opt/wheels -i https://repo.huaweicloud.com/repository/pypi/simple/ --trusted-host repo.huaweicloud.com {pip_q} || PIP_NO_INDEX=0 timeout 120 python3 -m pip download -d /opt/wheels -i {shlex.quote(pypi_idx)} {pip_q}) && "
             f"(UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv uv pip install --system --find-links /opt/wheels {pip_q} || "
             f"PIP_NO_INDEX=0 python3 -m pip install --no-index --find-links=/opt/wheels {pip_q} || true) && "
             f"for _apy in /opt/venv/bin/python python3 /opt/eco-cache/uv-python/*/bin/python3; do "
             f"_apb=$(command -v \"$_apy\" 2>/dev/null || echo \"$_apy\"); [ -x \"$_apb\" ] || continue; "
-            f"UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 300 uv pip install --python \"$_apb\" --target /tmp/_ag_uv_t {pip_q} || true; "
+            f"UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 90 uv pip install --python \"$_apb\" --target /tmp/_ag_uv_t {pip_q} || true; "
             f"rm -rf /tmp/_ag_uv_t; done && "
             f"if [ -x /usr/local/bin/uv ] && [ ! -e /usr/local/bin/uv.cwci-real ] && [ \"$(head -c 2 /usr/local/bin/uv 2>/dev/null || true)\" != \"#!\" ]; then "
             f"mv /usr/local/bin/uv /usr/local/bin/uv.cwci-real; fi && "
@@ -10862,7 +10640,7 @@ def _agent_eval_hot_repair_plan(
         )
     if npm_pkgs:
         npm_q = " ".join(shlex.quote(p) for p in npm_pkgs)
-        cmds.append(f"NPM_CONFIG_OFFLINE=false npm_config_offline=false timeout 1000 npm install -g --registry={shlex.quote(npm_reg)} {npm_q}")
+        cmds.append(f"NPM_CONFIG_OFFLINE=false npm_config_offline=false timeout 120 npm install -g --registry={shlex.quote(npm_reg)} {npm_q}")
     cmds.extend(warm_cmds)
     if not (apt_pkgs or cmds or safe_env):
         return "skip", [], [], {}, reason
@@ -11733,12 +11511,6 @@ def build_gha_image(
             return out
 
     if not (dest / "wrong").is_dir() or not (dest / "right").is_dir():
-        if not (dest / "source.git").is_dir() and row.get("wrong") and row.get("right"):
-            try:
-                (dest / "source-status.json").unlink(missing_ok=True)
-                auditor.stage(row)
-            except Exception:
-                pass
         if (dest / "source.git").is_dir() and row.get("wrong") and row.get("right"):
             for _side in ("wrong", "right"):
                 _sdir = dest / _side
@@ -11778,14 +11550,15 @@ def build_gha_image(
                 stale_src.unlink()
             except OSError:
                 pass
-        receipt.unlink(missing_ok=True)
-        return dict(
+        out = dict(
             pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src.get("trees") or {},
             recipe="gha-runner", state="build_failed", attempt=0,
             retry_after=time.time() + 60,
             reason="missing_source_trees (wrong/right directory absent; invalidated stale source-status.json)",
             updated=time.time(),
         )
+        save(receipt, out)
+        return out
 
     _rt_policy = read(auditor.STORE / "policy.json") if (auditor.STORE / "policy.json").is_file() else {}
     if (
@@ -12095,7 +11868,7 @@ def build_gha_image(
         save(receipt, out)
         return out
 
-    if _rt_policy.get("strict_killer_000_gate") and not _rt_policy.get("accept_all_difficulties") and not row.get("salvage_override"):
+    if _rt_policy.get("strict_killer_000_gate") and not row.get("salvage_override"):
         killer_rej = _evaluate_strict_killer_000_gate(dest, row, jobs_map, wf_texts=wf_texts)
         if killer_rej:
             out = dict(
@@ -12152,7 +11925,7 @@ def build_gha_image(
                 combined_jblob,
                 re.I | re.M,
             ))
-            if not _rt_policy.get("accept_all_difficulties") and not has_behavioral_test_or_arch_gate and re.search(
+            if not has_behavioral_test_or_arch_gate and re.search(
                 r"\b(?:build|compile|lint|ruff|flake8|eslint|biome|prettier|clippy|fmt|typecheck|tsc)\b",
                 combined_jblob,
                 re.I,
@@ -12307,15 +12080,10 @@ def build_gha_image(
     # historical log reports >3000 tests convert ~3x worse (92% of such evaluations end in oracle_unexpected_reward /
     # nop_offline_env_error / nop_unexpected_reward) because a handful of environment-coupled tests in a huge suite
     # can never all go green offline. Reject them BEFORE docker build (v2-consistent: select, never cherry-pick tests).
-    _ts_cap = int(_early_policy.get("max_historical_test_count", os.environ.get("CWCI_MAX_HISTORICAL_TEST_COUNT", "15000")) or 0)
+    _ts_cap = int(_early_policy.get("max_historical_test_count", os.environ.get("CWCI_MAX_HISTORICAL_TEST_COUNT", "6000")) or 0)
     _ts_fast_floor = int(_early_policy.get("fast_only_above_test_count", os.environ.get("CWCI_FAST_ONLY_ABOVE_TEST_COUNT", "3000")) or 3000)
     _ts_fast_max_sec = int(_early_policy.get("large_test_suite_max_ci_sec", os.environ.get("CWCI_LARGE_TEST_SUITE_MAX_CI_SEC", "480")) or 480)
-    if _early_policy.get("accept_all_difficulties"):
-        _ts_fast_max_sec = max(_ts_fast_max_sec, 1200)
-    _repo_slug_pfx = str(row.get("repository") or "").strip().casefold().replace("/", "-") + "-"
-    _ht_root = Path(__file__).resolve().parents[1] / "harbor_tasks"
-    _is_proven_pub_repo = bool(_repo_slug_pfx != "-" and _ht_root.is_dir() and any(_ht_root.glob(f"{_repo_slug_pfx}*-gha")))
-    if _ts_cap > 0 and not _has_local_image_repair and not _is_proven_pub_repo:
+    if _ts_cap > 0 and not _has_local_image_repair:
         try:
             _hist_tc = historical_failing_job_test_count(row)
         except Exception:
@@ -12346,7 +12114,6 @@ def build_gha_image(
     if (
         os.environ.get("CWCI_ENFORCE_MINIMAL_FIX_BREADTH", "1") == "1"
         and _hsg_policy.get("hard_source_gate", True)
-        and not _hsg_policy.get("accept_all_difficulties")
         and dev_patch_file.is_file()
     ):
         from cwci.auditor import golden_domain, hard_source_gate, non_test_changed_files, passes_minimal_fix_breadth_gate
@@ -12423,11 +12190,6 @@ def build_gha_image(
 
     matrix_pin = extract_auto_matrix_pin(dest, all_wfs, jobs_map, candidates)
     eco = detect_repo_ecosystems(dest / "source.git", row["wrong"], wf_texts, candidates)
-    for _mpk, _mpv in (matrix_pin or {}).items():
-        if re.match(r"^python(?:[-_]?version)?$", str(_mpk).strip(), re.I) and isinstance(_mpv, list) and _mpv:
-            _m_py = re.search(r"\b(3\.\d+)\b", str(_mpv[0]))
-            if _m_py and "python" in (eco.get("tools") or {}):
-                eco["tools"]["python"] = _pick_cached_or_pinned_version("python", _m_py.group(1), {})
     if repair_doc.get("extra_apt_packages"):
         eco["apt_packages"] = sorted(_resolve_apt_conflicts(set(eco.get("apt_packages") or []) | set(repair_doc["extra_apt_packages"])))
 
@@ -12940,12 +12702,12 @@ def build_gha_image(
                             ["docker", "build", *_net_flags("build"), "--pull=false", "--progress=plain", "-t", base_tag, str(rec_ctx)],
                             stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(600, _rem_build_sec(150)), env=build_env,
                         )
-                    rec_wall_budget = max(2100, _rem_build_sec(90))
-                    _is_compiled_eco = any(t in eco["tools"] for t in ("rust", "java", "cpp", "go"))
-                    _fast_lang_cap = int(os.environ.get("CWCI_FAST_LANG_RECORD_TIMEOUT", "1320") or 1320)
-                    default_rc_to = "1500" if _is_compiled_eco else str(_fast_lang_cap)
+                    rec_wall_budget = _rem_build_sec(90)
+                    _is_compiled_eco = any(t in eco["tools"] for t in ("rust", "java", "cpp"))
+                    _fast_lang_cap = int(os.environ.get("CWCI_FAST_LANG_RECORD_TIMEOUT", "720") or 720)
+                    default_rc_to = "900" if _is_compiled_eco else str(_fast_lang_cap)
                     cfg_rec_timeout = int(os.environ.get("HARDCI_GHA_RECORD_TIMEOUT", default_rc_to) or default_rc_to)
-                    if cfg_rec_timeout <= 720 and int(default_rc_to) > cfg_rec_timeout:
+                    if cfg_rec_timeout == 600 and int(default_rc_to) > 600:
                         cfg_rec_timeout = int(default_rc_to)
                     if not _is_compiled_eco:
                         cfg_rec_timeout = min(cfg_rec_timeout, _fast_lang_cap)

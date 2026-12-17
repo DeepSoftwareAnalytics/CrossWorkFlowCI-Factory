@@ -399,9 +399,9 @@ def mirror_settings() -> dict[str, Any]:
         has_outbound_proxy = bool(
             (os.environ.get("CWCI_GHA_RECORD_PROXY") or os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY") or "").strip()
         )
-        default_npm = "https://registry.npmmirror.com"
+        default_npm = "https://registry.npmjs.org" if has_outbound_proxy else "https://registry.npmmirror.com"
         default_pip = "https://mirrors.aliyun.com/pypi/simple/"
-        default_pip_extra = ""
+        default_pip_extra = "https://pypi.org/simple" if has_outbound_proxy else "https://mirrors.aliyun.com/pypi/simple/"
         raw_pip_idx = (os.environ.get("HARDCI_PIP_INDEX_URL") or "").strip()
         raw_pip_extra = (os.environ.get("HARDCI_PIP_EXTRA_INDEX_URL") or "").strip()
         if "nju.edu.cn" in raw_pip_idx:

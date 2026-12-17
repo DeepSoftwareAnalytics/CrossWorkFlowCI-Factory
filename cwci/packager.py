@@ -2688,10 +2688,10 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                 manual_cap = 0
                 effective_workers = 0
             else:
-                manual_cap = max(1, raw_manual_cap if cap_key in throttle else min(workers, raw_manual_cap))
+                manual_cap = max(1, min(workers, raw_manual_cap))
                 default_floor = 1 if boost else max(4, (manual_cap * 3) // 5)
                 min_w = max(1, min(manual_cap, int(throttle.get("min_build_workers", default_floor))))
-                effective_workers = min(manual_cap, _adaptive_worker_cap(max(workers, manual_cap), iowait_pct, lpc, min_workers=min_w))
+                effective_workers = min(manual_cap, _adaptive_worker_cap(workers, iowait_pct, lpc, min_workers=min_w))
             if effective_workers != last_cap:
                 print(
                     f"[io-throttle] image-build workers {last_cap} -> {effective_workers} "
@@ -2788,27 +2788,22 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                 )
                 if not is_salvage and not is_shared_prio and not _has_local_src_probe and not core.repo_in_shard(row["repository"]):
                     continue
-                _accept_all_b = bool(hard_policy.get("accept_all_difficulties"))
                 _hf_v2_b = bool(
                     hard_policy.get("hard_funnel_v2")
                     or os.environ.get("CWCI_HARD_FUNNEL_V2", "").strip().lower() in ("1", "true", "yes")
                 )
-                if _accept_all_b:
-                    min_b_lines = int(hard_policy.get("minimum_non_test_lines", 6) or 0)
-                    min_b_files = int(hard_policy.get("minimum_non_test_files", 1) or 0)
-                else:
-                    _default_min_l = "35" if _hf_v2_b else "80"
-                    min_b_lines = int(os.environ.get("CWCI_MIN_BUILD_NON_TEST_LINES", _default_min_l) or 0)
-                    min_b_files = int(os.environ.get("CWCI_MIN_BUILD_NON_TEST_FILES", "2") or 0)
+                _default_min_l = "35" if _hf_v2_b else "80"
+                min_b_lines = int(os.environ.get("CWCI_MIN_BUILD_NON_TEST_LINES", _default_min_l) or 0)
+                min_b_files = int(os.environ.get("CWCI_MIN_BUILD_NON_TEST_FILES", "2") or 0)
                 if not is_salvage and row.get("non_test_lines_count") is not None and min_b_lines > 0 and int(row.get("non_test_lines_count") or 0) < min_b_lines:
                     continue
                 if not is_salvage and row.get("non_test_files_count") is not None and min_b_files > 0 and int(row.get("non_test_files_count") or 0) < min_b_files:
                     continue
-                # Triple-fail historical filter: disabled when CWCI_HARD_FUNNEL_V2=1 or accept_all_difficulties
-                _skip_zero_test_default = "0" if (_hf_v2_b or _accept_all_b) else "1"
+                # Triple-fail historical filter: disabled when CWCI_HARD_FUNNEL_V2=1 so sea-orm-caliber
+                # (0/0/1, 56L, tL=0) pure-source-fix hard tasks are never skipped.
+                _skip_zero_test_default = "0" if _hf_v2_b else "1"
                 if (
                     not is_salvage
-                    and not _accept_all_b
                     and os.environ.get("CWCI_SKIP_ZERO_TEST_SINGLE_JOB_EASY", _skip_zero_test_default) == "1"
                     and row.get("test_lines_count") is not None
                     and int(row.get("test_lines_count") or 0) == 0
@@ -2954,7 +2949,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                         _kp >= 0
                         and _rcf not in eval_accepted_repos
                         and _rcf not in _pzero_build
-                        and eval_fail_repo_counts.get(_rcf, 0) >= 3
+                        and eval_fail_repo_counts.get(_rcf, 0) >= 1
                     ):
                         seen[_it[1]] = _it[2]
                         continue
@@ -3207,43 +3202,25 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                         not is_rescue_priority
                         and not is_proven_zero
                         and repo_name.casefold() not in eval_accepted_repos
-                        and eval_fail_repo_counts.get(repo_name.casefold(), 0) >= 3
+                        and eval_fail_repo_counts.get(repo_name.casefold(), 0) >= 1
                     )
                     is_heavy_ml_dep = (not is_rescue_priority) and (build_eco_tier >= 3)
-                    is_fast_proven_accepted = (
-                        not is_heavy
-                        and not is_heavy_ml_dep
-                        and repo_name.casefold() in eval_accepted_repos
-                    )
-                    is_clean_fast_sprint = (
-                        os.environ.get("CWCI_CLEAN_FAST_HARD_FIRST", "1").strip().lower() not in ("0", "false", "no")
-                        and not is_heavy
-                        and not is_heavy_ml_dep
-                        and not has_svc
-                        and not is_repo_eval_cooldown
-                        and build_eco_tier <= 1
-                        and 2 <= nt_files <= 14
-                        and 35 <= nt_lines <= 450
-                        and item[3] <= 2
-                    )
                     is_light_000_front = (
                         not is_heavy
                         and not is_repo_eval_cooldown
                         and not is_heavy_ml_dep
                         and build_eco_tier <= 1
-                        and (is_clean_fast_sprint or is_fast_proven_accepted or priority_000_ladder <= 3 or is_pure_000 or is_proven_zero or is_fast_000_gene)
+                        and (priority_000_ladder <= 3 or is_pure_000 or is_proven_zero or is_fast_000_gene)
                     )
                     return (
                         active_repos.get(repo_name, 0) >= repo_cap,
-                        not is_rescue_priority and not is_fast_proven_accepted and not is_clean_fast_sprint,
-                        (eff_kickoff if is_rescue_priority else (-100 if is_fast_proven_accepted else (-80 if (is_clean_fast_sprint and build_eco_tier == 0) else -50))) if (is_rescue_priority or is_fast_proven_accepted or is_clean_fast_sprint) else 0,
+                        not is_rescue_priority,
+                        eff_kickoff if is_rescue_priority else 0,
                         is_repo_eval_cooldown,
                         is_heavy_ml_dep,
-                        not in_own_shard and not is_rescue_priority and not is_fast_proven_accepted and not is_clean_fast_sprint,
+                        not in_own_shard and not is_rescue_priority,
                         bool(item[5]),
                         not is_rescue_priority and not is_light_000_front,
-                        build_eco_tier if is_clean_fast_sprint else 0,
-                        min(item[3], 4) if is_clean_fast_sprint else 0,
                         priority_000_ladder if is_light_000_front else 99,
                         build_eco_tier,
                         bool(is_heavy) if (small_build_prio and (has_fast_pending or is_rescue_priority)) else False,
@@ -5562,7 +5539,7 @@ def run_eval_queue(cli, follow, workers=6):
                             task_priorities.get(_c[2], 1000) >= 0
                             and _rcf not in accepted_repos
                             and _rcf not in _pzero_eval
-                            and failed_repo_counts.get(_rcf, 0) >= 3
+                            and failed_repo_counts.get(_rcf, 0) >= 1
                         ):
                             _lk = read(_tdir / "environment.lock.json") if (_tdir / "environment.lock.json").is_file() else {}
                             save(_jdir / "admission.json", dict(
@@ -5580,7 +5557,7 @@ def run_eval_queue(cli, follow, workers=6):
                     not _sibling_started(item),
                     task_priorities.get(item[2], 1000) > -500,
                     task_priorities.get(item[2], 1000) if task_priorities.get(item[2], 1000) <= -500 else 0,
-                    failed_repo_counts.get(item[0].casefold(), 0) >= 3 and item[0].casefold() not in accepted_repos and item[0].casefold() not in proven_zero_set,
+                    failed_repo_counts.get(item[0].casefold(), 0) >= 2 and item[0].casefold() not in accepted_repos and item[0].casefold() not in proven_zero_set,
                     _eval_eco_tier(Path(item[4])) >= 3,
                     _small_000_eval_rank(Path(item[4])) if small_first else 0,
                     _eval_eco_tier(Path(item[4])),
