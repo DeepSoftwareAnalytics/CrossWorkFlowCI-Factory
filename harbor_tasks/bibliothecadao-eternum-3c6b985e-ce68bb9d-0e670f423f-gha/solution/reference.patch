@@ -1,0 +1,267 @@
+diff --git a/apps/game/src/shell/account.tsx b/apps/game/src/shell/account.tsx
+index aabc8f03..7981afad 100644
+--- a/apps/game/src/shell/account.tsx
++++ b/apps/game/src/shell/account.tsx
+@@ -87,16 +87,38 @@ const SignInMethods = ({ session }: { session: Session }) => {
+ const WalletRow = ({ session, refresh }: { session: Session; refresh: () => void }) => {
+   const [choosing, setChoosing] = useState(false);
+   const [unlinking, setUnlinking] = useState(false);
++  const [code, setCode] = useState("");
++  const [sendingCode, setSendingCode] = useState(false);
++  const [codeSent, setCodeSent] = useState(false);
+   const [error, setError] = useState<string | null>(null);
+   const address = session.user.address ?? null;
+   // A linked or changed wallet closes the connectors.
+-  useEffect(() => setChoosing(false), [address]);
++  useEffect(() => {
++    setChoosing(false);
++    setCode("");
++  }, [address]);
++
++  const sendCode = async () => {
++    setSendingCode(true);
++    setError(null);
++    try {
++      await identityClient.sendSignInCode(session.user.email);
++      setCode("");
++      setCodeSent(true);
++    } catch (cause) {
++      setError(failureSentence("send-code", cause));
++    } finally {
++      setSendingCode(false);
++    }
++  };
+ 
+   const unlink = async () => {
++    if (!/^\d{6}$/.test(code)) return;
+     setUnlinking(true);
+     setError(null);
+     try {
+-      await identityClient.unlinkWallet();
++      await identityClient.unlinkWallet(code);
++      setCode("");
+       refresh();
+     } catch (cause) {
+       setError(failureSentence("unlink", cause));
+@@ -113,7 +135,7 @@ const WalletRow = ({ session, refresh }: { session: Session; refresh: () => void
+           <div className="flex flex-wrap items-center gap-2">
+             <b className="font-mono text-[12px]">{shortAddress(address)}</b>
+             <GhostButton onClick={() => setChoosing((open) => !open)}>Change wallet</GhostButton>
+-            <GhostButton disabled={unlinking} onClick={() => void unlink()}>
++            <GhostButton disabled={unlinking || !/^\d{6}$/.test(code)} onClick={() => void unlink()}>
+               {unlinking ? "Unlinking…" : "Unlink"}
+             </GhostButton>
+           </div>
+@@ -121,6 +143,26 @@ const WalletRow = ({ session, refresh }: { session: Session; refresh: () => void
+           <GhostButton onClick={() => setChoosing((open) => !open)}>Link a wallet</GhostButton>
+         )}
+       </div>
++      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-gold/20 bg-black/40 px-3 py-2.5">
++        <GhostButton disabled={sendingCode || unlinking} onClick={() => void sendCode()}>
++          {sendingCode ? "Sending…" : "Send email code"}
++        </GhostButton>
++        <input
++          aria-label="Email code"
++          inputMode="numeric"
++          autoComplete="one-time-code"
++          maxLength={6}
++          value={code}
++          onChange={(event) => setCode(event.target.value.replace(/\D/g, "").slice(0, 6))}
++          placeholder="6-digit code"
++          className="w-32 rounded border border-gold/30 bg-black/40 px-2 py-2 font-mono text-sm"
++        />
++        <span className="w-full text-xs text-gold/60">
++          {codeSent
++            ? `Code sent to ${session.user.email}.`
++            : "Linking, changing and unlinking a wallet need a code from your email."}
++        </span>
++      </div>
+       {choosing ? (
+         <div className="rounded-lg border border-gold/20 bg-black/40 px-3 py-2.5">
+           <p className="mb-2 text-[12.5px] text-gold/60">
+@@ -129,7 +171,7 @@ const WalletRow = ({ session, refresh }: { session: Session; refresh: () => void
+               : "A linked wallet claims prizes and shows your cosmetics."}
+           </p>
+           <Suspense fallback={<Loading />}>
+-            <WalletLink />
++            <WalletLink code={code} />
+           </Suspense>
+         </div>
+       ) : null}
+diff --git a/apps/game/src/shell/wallet-code.test.tsx b/apps/game/src/shell/wallet-code.test.tsx
+new file mode 100644
+index 00000000..81ba9483
+--- /dev/null
++++ b/apps/game/src/shell/wallet-code.test.tsx
+@@ -0,0 +1,109 @@
++import { act } from "react";
++import { createRoot } from "react-dom/client";
++import { beforeEach, expect, it, vi } from "vitest";
++import { constants } from "starknet";
++
++const calls = vi.hoisted(() => ({ link: vi.fn(), unlink: vi.fn(), send: vi.fn(), refresh: vi.fn() }));
++const session = {
++  user: {
++    id: "user",
++    realmsId: "0x2",
++    name: "Player",
++    email: "player@realms.test",
++    emailVerified: true,
++    address: "0x123",
++    image: null,
++  },
++};
++vi.mock("@/hooks/context/identity-session", () => ({
++  identityClient: {
++    linkWallet: calls.link,
++    unlinkWallet: calls.unlink,
++    sendSignInCode: calls.send,
++    listSignInProviders: async () => ["discord"],
++  },
++  useIdentitySession: () => ({ status: "signed-in", session }),
++  useIdentitySessionStore: (select: (state: { refresh: typeof calls.refresh }) => unknown) =>
++    select({ refresh: calls.refresh }),
++  identityUsername: () => "Player",
++  signOutIdentitySession: vi.fn(),
++}));
++vi.mock("@/audio/hooks/useUISound", () => ({ useUISound: () => () => undefined }));
++vi.mock("@/hooks/context/starknet-provider", () => ({
++  StarknetProvider: ({ children }: { children: React.ReactNode }) => children,
++}));
++vi.mock("@starknet-react/core", () => ({
++  useProvider: () => ({ provider: { getClassHashAt: async () => "0x456" } }),
++  useDisconnect: () => ({ disconnectAsync: vi.fn() }),
++  useConnect: () => ({
++    connectAsync: vi.fn(),
++    connectors: [
++      {
++        id: "test",
++        name: "Test wallet",
++        chainId: async () => BigInt(constants.StarknetChainId.SN_MAIN),
++        account: async () => ({ address: "0x123", signMessage: async () => ["0x1", "0x2"] }),
++      },
++    ],
++  }),
++}));
++vi.mock("@/hooks/store/use-account-store", () => ({
++  useAccountStore: (select: (state: { account: undefined }) => unknown) => select({ account: undefined }),
++}));
++vi.mock("@/ui/modules/settings/notification-settings", () => ({ NotificationSettings: () => null }));
++vi.mock("@/services/identity/player-portrait", () => ({
++  playerPortraitUrl: () => "/portrait",
++  portraitUrl: () => "/portrait",
++}));
++vi.mock("./devices", () => ({ DevicesPanel: () => null }));
++vi.mock("./account-state", () => ({ AccountStatePrompt: () => null }));
++vi.mock("./name-claim", () => ({ NameClaim: () => null }));
++vi.mock("./sign-in/sign-in-route", () => ({ useRequestSignIn: () => vi.fn() }));
++import { AccountPage } from "./account";
++import { WalletLink } from "@/ui/modules/identity/wallet-actions";
++
++beforeEach(() => {
++  vi.clearAllMocks();
++  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
++  calls.send.mockResolvedValue({ success: true });
++  calls.link.mockResolvedValue("0x123");
++  calls.unlink.mockResolvedValue(undefined);
++});
++it("passes the entered email code with the wallet's SIWS proof", async () => {
++  const container = document.createElement("div");
++  const root = createRoot(container);
++  try {
++    await act(async () => root.render(<WalletLink code="123456" />));
++    await act(async () => container.querySelector<HTMLButtonElement>("button")!.click());
++    expect(calls.link).toHaveBeenCalledWith(
++      expect.objectContaining({ code: "123456", chainId: "SN_MAIN", signTypedData: expect.any(Function) }),
++    );
++  } finally {
++    await act(async () => root.unmount());
++  }
++});
++it("sends the code to the signed-in email and cannot unlink before six digits are entered", async () => {
++  const container = document.createElement("div");
++  const root = createRoot(container);
++  try {
++    await act(async () => root.render(<AccountPage />));
++    const buttons = () => [...container.querySelectorAll<HTMLButtonElement>("button")];
++    const unlink = buttons().find((button) => button.textContent === "Unlink")!;
++    expect(unlink.disabled).toBe(true);
++    await act(async () =>
++      buttons()
++        .find((button) => button.textContent === "Send email code")!
++        .click(),
++    );
++    expect(calls.send).toHaveBeenCalledWith(session.user.email);
++    const input = container.querySelector<HTMLInputElement>('input[aria-label="Email code"]')!;
++    await act(async () => {
++      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "654321");
++      input.dispatchEvent(new Event("input", { bubbles: true }));
++    });
++    await act(async () => unlink.click());
++    expect(calls.unlink).toHaveBeenCalledWith("654321");
++  } finally {
++    await act(async () => root.unmount());
++  }
++});
+diff --git a/apps/game/src/ui/features/world/latest-features.ts b/apps/game/src/ui/features/world/latest-features.ts
+index 75d0bb45..46e357d9 100644
+--- a/apps/game/src/ui/features/world/latest-features.ts
++++ b/apps/game/src/ui/features/world/latest-features.ts
+@@ -33,6 +33,12 @@ const buildLatestFeaturesFeed = (features: LatestFeature[]) =>
+ // are collapsed into single player-facing items; only the latest MAX_LATEST_FEATURES
+ // are surfaced in the What's New popup.
+ const allLatestFeatures: LatestFeature[] = [
++  {
++    date: "2026-10-09",
++    title: "Email codes protect wallet changes",
++    description: "Link, replace or unlink your payout wallet with a six-digit code sent to your verified email.",
++    type: "fix",
++  },
+   {
+     date: "2026-10-07",
+     title: "Site rewards before attacking",
+diff --git a/apps/game/src/ui/modules/identity/wallet-actions.tsx b/apps/game/src/ui/modules/identity/wallet-actions.tsx
+index c86fe3b6..b53db2d5 100644
+--- a/apps/game/src/ui/modules/identity/wallet-actions.tsx
++++ b/apps/game/src/ui/modules/identity/wallet-actions.tsx
+@@ -13,13 +13,13 @@ import { failureSentence, WrongNetworkError } from "./identity-failures";
+  * The only surface with wallet connectors, loaded as its own chunk when a signed-in player links a wallet on the
+  * account page. Nothing else loads a wallet, so signing in never starts one.
+  */
+-export const WalletLink = () => (
++export const WalletLink = ({ code }: { code: string }) => (
+   <StarknetProvider>
+-    <WalletConnectors />
++    <WalletConnectors code={code} />
+   </StarknetProvider>
+ );
+ 
+-const WalletConnectors = () => {
++const WalletConnectors = ({ code }: { code: string }) => {
+   const refresh = useIdentitySessionStore((state) => state.refresh);
+   const { connectAsync, connectors, connector: connectedConnector } = useConnect();
+   const { disconnectAsync } = useDisconnect();
+@@ -49,12 +49,12 @@ const WalletConnectors = () => {
+   );
+ 
+   const linkWallet = async (connector: Connector) => {
+-    if (running.current) return;
++    if (running.current || !/^\d{6}$/.test(code)) return;
+     running.current = true;
+     setPending(connector.id);
+     setError(null);
+     try {
+-      await identityClient.linkWallet(await walletProof(connector));
++      await identityClient.linkWallet({ ...(await walletProof(connector)), code });
+       await refresh();
+     } catch (cause) {
+       setError(failureSentence("link", cause));
+@@ -70,7 +70,7 @@ const WalletConnectors = () => {
+         <Button
+           key={connector.id}
+           className="w-full !whitespace-normal px-4 py-2 leading-tight"
+-          disabled={pending !== null}
++          disabled={pending !== null || !/^\d{6}$/.test(code)}
+           isLoading={pending === connector.id}
+           onClick={() => void linkWallet(connector)}
+         >
