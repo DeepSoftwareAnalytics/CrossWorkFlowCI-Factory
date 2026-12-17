@@ -1,0 +1,341 @@
+diff --git a/api/data/repository/storage.go b/api/data/repository/storage.go
+index 1b9a267..4fedb8c 100644
+--- a/api/data/repository/storage.go
++++ b/api/data/repository/storage.go
+@@ -3,9 +3,29 @@ package repository
+ import "context"
+ 
+ type DataStorageRepo[S any] interface {
+-	FindAll(ctx context.Context) ([]S, error)
+ 	FindByID(ctx context.Context, id string) (*S, error)
+-	FindByOwnerID(ctx context.Context, userID string) ([]S, error)
+-	Save(ctx context.Context, s *S) error
+-	Delete(ctx context.Context, s *S) error
++}
++
++// StorageLookup finds a storage by ID when the storage type is only known at run
++// time. The result is the typed storage pointer (for example *model.SCPDataStorage),
++// or nil with an error when there is none.
++type StorageLookup interface {
++	FindByID(ctx context.Context, id string) (any, error)
++}
++
++// LookupOf adapts a typed FindByID, such as a repository's method value, to a
++// StorageLookup.
++func LookupOf[S any](find func(ctx context.Context, id string) (*S, error)) StorageLookup {
++	return storageLookup[S](find)
++}
++
++type storageLookup[S any] func(ctx context.Context, id string) (*S, error)
++
++func (f storageLookup[S]) FindByID(ctx context.Context, id string) (any, error) {
++	s, err := f(ctx, id)
++	if err != nil || s == nil {
++		// A nil *S in an interface would not compare equal to nil.
++		return nil, err
++	}
++	return s, nil
+ }
+diff --git a/api/data/service/transfer.go b/api/data/service/transfer.go
+index 919ff3b..56dd36b 100644
+--- a/api/data/service/transfer.go
++++ b/api/data/service/transfer.go
+@@ -70,8 +70,8 @@ type DataTransferService struct {
+ 	productAccess
+ 	db           *gorm.DB
+ 	clusters     *computerepo.SlurmClusterConfigRepository // TODO: Consider making this a map like storageRepos and transports for consistency
+-	storageRepos *map[model.DataStorageType]repository.DataStorageRepo[any]
+-	transports   *map[model.DataStorageType]transport.Transport[any]
++	storageRepos map[model.DataStorageType]repository.StorageLookup
++	transports   map[model.DataStorageType]transport.Transport[any]
+ }
+ 
+ // NewDataTransferService returns a transfer service moving bytes through transport.
+@@ -79,10 +79,10 @@ func NewDataTransferService(
+ 	db *gorm.DB,
+ 	products *repository.DataProductRepository,
+ 	sharing *sharingrepo.Repository,
+-	storageRepos *map[model.DataStorageType]repository.DataStorageRepo[any],
++	storageRepos map[model.DataStorageType]repository.StorageLookup,
+ 	clusters *computerepo.SlurmClusterConfigRepository,
+ 	members *iamrepo.GroupMemberRepository,
+-	transports *map[model.DataStorageType]transport.Transport[any],
++	transports map[model.DataStorageType]transport.Transport[any],
+ ) *DataTransferService {
+ 	return &DataTransferService{
+ 		productAccess: productAccess{
+@@ -119,9 +119,10 @@ func (s *DataTransferService) Download(ctx context.Context, id string) (*Downloa
+ 	// itself: nothing else knows about it yet.
+ 	staged := filepath.Join(dir, "content")
+ 
+-	if err := transport.Download(ctx, config, remotePath, staged); err != nil {
++	remotePath := *product.Path
++	if err := transport.Download(ctx, storage, remotePath, staged); err != nil {
+ 		os.RemoveAll(dir)
+-		return nil, upstream(err, "Could not read data product %s from %s", product.ID, ep.Host)
++		return nil, upstream(err, "Could not read data product %s from storage %s", product.ID, *product.DataStorageID)
+ 	}
+ 
+ 	file, err := os.Open(staged)
+@@ -154,7 +155,7 @@ func (s *DataTransferService) Upload(ctx context.Context, id string, content io.
+ 		return nil, err
+ 	}
+ 
+-	remotePath, config, err := s.locateTransferConfig(ctx, product)
++	transport, storage, err := s.locateTransferConfig(ctx, product)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -168,13 +169,14 @@ func (s *DataTransferService) Upload(ctx context.Context, id string, content io.
+ 	// The parent directory is created first for the same reason a staging task creates
+ 	// it: a product may name a path under a directory that no run has made yet, and
+ 	// scp will not make it.
++	remotePath := *product.Path
+ 	if remoteDir := path.Dir(remotePath); remoteDir != "." && remoteDir != "/" {
+-		if err := (*s.transports)[product.DataStorageType].MakeDirectory(ctx, ep, remoteDir); err != nil {
+-			return nil, upstream(err, "Could not create %s on %s for data product %s", remoteDir, ep.Host, product.ID)
++		if err := transport.MakeDirectory(ctx, storage, remoteDir); err != nil {
++			return nil, upstream(err, "Could not create %s on storage %s for data product %s", remoteDir, *product.DataStorageID, product.ID)
+ 		}
+ 	}
+-	if err := (*s.transports)[product.DataStorageType].Upload(ctx, ep, staged, remotePath); err != nil {
+-		return nil, upstream(err, "Could not write data product %s to %s", product.ID, ep.Host)
++	if err := transport.Upload(ctx, storage, staged, remotePath); err != nil {
++		return nil, upstream(err, "Could not write data product %s to storage %s", product.ID, *product.DataStorageID)
+ 	}
+ 
+ 	return s.markProvisioned(ctx, product, held)
+@@ -238,31 +240,33 @@ func (s *DataTransferService) locateTransferConfig(ctx context.Context, product
+ 		return nil, nil, httpx.Conflict("Data product %s names no storage to transfer through", product.ID)
+ 	}
+ 
++	transport, ok := s.transports[product.DataStorageType]
++	if !ok || transport == nil {
++		return nil, nil, httpx.Conflict("No transport registered for data storage type %s", product.DataStorageType)
++	}
++
+ 	// Handle special case for HPC storage
+ 	if product.DataStorageType == model.DataStorageTypeHPC {
+ 		config, err := s.clusters.FindByID(ctx, *product.DataStorageID)
+ 		if err != nil {
+ 			return nil, nil, notFoundAs(err, "Slurm cluster config not found: %s", *product.DataStorageID)
+ 		}
+-		transport := (*s.transports)[product.DataStorageType]
+ 		return transport, config, nil
+ 	}
+ 
+ 	// For other storage types, locate the repository and storage configuration
+-	repository := (*s.storageRepos)[product.DataStorageType]
+-	if repository == nil {
++	repository, ok := s.storageRepos[product.DataStorageType]
++	if !ok || repository == nil {
+ 		return nil, nil, httpx.Conflict("No repository found for data storage type %s", product.DataStorageType)
+ 	}
+ 	storage, err := repository.FindByID(ctx, *product.DataStorageID)
+ 	if err != nil {
+ 		return nil, nil, notFoundAs(err, "Data storage not found: %s with type %s", *product.DataStorageID, product.DataStorageType)
+ 	}
+-
+ 	if storage == nil {
+ 		return nil, nil, httpx.Conflict("Data storage %s with type %s is not properly configured", *product.DataStorageID, product.DataStorageType)
+ 	}
+ 
+-	transport := (*s.transports)[product.DataStorageType]
+ 	return transport, storage, nil
+ }
+ 
+diff --git a/internal/app/app.go b/internal/app/app.go
+index e0ad756..67522cc 100644
+--- a/internal/app/app.go
++++ b/internal/app/app.go
+@@ -37,10 +37,12 @@ import (
+ 	applicationsvc "github.com/apache/airavata/api/application/service"
+ 	auditrepo "github.com/apache/airavata/api/audit/repository"
+ 	auditsvc "github.com/apache/airavata/api/audit/service"
++	computemodel "github.com/apache/airavata/api/compute/model"
+ 	computerepo "github.com/apache/airavata/api/compute/repository"
+ 	computesvc "github.com/apache/airavata/api/compute/service"
+ 	credentialsrepo "github.com/apache/airavata/api/credentials/repository"
+ 	credentialssvc "github.com/apache/airavata/api/credentials/service"
++	datamodel "github.com/apache/airavata/api/data/model"
+ 	datarepo "github.com/apache/airavata/api/data/repository"
+ 	datasvc "github.com/apache/airavata/api/data/service"
+ 	iamrepo "github.com/apache/airavata/api/iam/repository"
+@@ -52,6 +54,7 @@ import (
+ 	linkspan "github.com/apache/airavata/extensions/linkspan"
+ 	orchestration "github.com/apache/airavata/internal/orchestration"
+ 	"github.com/apache/airavata/internal/ssh"
++	"github.com/apache/airavata/internal/transport"
+ 	"github.com/cschleiden/go-workflows/backend"
+ )
+ 
+@@ -243,7 +246,16 @@ func NewServices(cfg config.Config, db *gorm.DB, repos *Repositories, workflowBa
+ 
+ 	sshContext := ssh.NewGlobalSSHContext()
+ 
+-	dataTransferSvc := datasvc.NewDataTransferService(db, products, shares, storages, repos.AiravataDataStorages, clusterConfigs, groupMembers, datasvc.NewSCPTransport(sshContext))
++	storageLookups := map[datamodel.DataStorageType]datarepo.StorageLookup{
++		datamodel.DataStorageTypeSCP:      datarepo.LookupOf(storages.FindByID),
++		datamodel.DataStorageTypeAiravata: datarepo.LookupOf(repos.AiravataDataStorages.FindByID),
++	}
++	transports := map[datamodel.DataStorageType]transport.Transport[any]{
++		datamodel.DataStorageTypeSCP:      transport.Erase[datamodel.SCPDataStorage](transport.NewSCPTransport(sshContext)),
++		datamodel.DataStorageTypeHPC:      transport.Erase[computemodel.SlurmClusterConfig](transport.NewHPCTransport(sshContext)),
++		datamodel.DataStorageTypeAiravata: transport.Erase[datamodel.AiravataDataStorage](&transport.AiravataTransport{}),
++	}
++	dataTransferSvc := datasvc.NewDataTransferService(db, products, shares, storageLookups, clusterConfigs, groupMembers, transports)
+ 	virtualDataDirectorySvc := datasvc.NewVirtualDataDirectoryService(db, virtualDirs, virtualFiles, shares, products, users, groupMembers)
+ 	virtualDataFileSvc := datasvc.NewVirtualDataFileService(db, virtualDirs, virtualFiles, shares, products, groupMembers)
+ 	virtualDataDirectorySharingSvc := datasvc.NewVirtualDataDirectorySharingService(db, virtualDirs, shares, groups, users, groupMembers)
+diff --git a/internal/server/transfer_test.go b/internal/server/transfer_test.go
+index 6e66705..d80b1da 100644
+--- a/internal/server/transfer_test.go
++++ b/internal/server/transfer_test.go
+@@ -33,8 +33,11 @@ import (
+ 	"testing"
+ 
+ 	datactl "github.com/apache/airavata/api/data/controller"
++	datamodel "github.com/apache/airavata/api/data/model"
++	datarepo "github.com/apache/airavata/api/data/repository"
+ 	datasvc "github.com/apache/airavata/api/data/service"
+ 	"github.com/apache/airavata/internal/app"
++	"github.com/apache/airavata/internal/transport"
+ )
+ 
+ // fakeTransport stands in for SSH. It records what it was asked to move and serves
+@@ -50,7 +53,8 @@ type fakeTransport struct {
+ 	uploads   []string
+ 	dirs      []string
+ 
+-	endpoints []datasvc.Endpoint
++	// storages records the storage each operation was handed.
++	storages []datamodel.SCPDataStorage
+ 
+ 	// err, when set, fails every operation, standing for an unreachable host.
+ 	err error
+@@ -60,9 +64,9 @@ func newFakeTransport() *fakeTransport {
+ 	return &fakeTransport{content: map[string]string{}}
+ }
+ 
+-func (f *fakeTransport) Download(_ context.Context, ep datasvc.Endpoint, remotePath, localPath string) error {
++func (f *fakeTransport) Download(_ context.Context, storage datamodel.SCPDataStorage, remotePath, localPath string) error {
+ 	f.downloads = append(f.downloads, remotePath)
+-	f.endpoints = append(f.endpoints, ep)
++	f.storages = append(f.storages, storage)
+ 	if f.err != nil {
+ 		return f.err
+ 	}
+@@ -73,9 +77,9 @@ func (f *fakeTransport) Download(_ context.Context, ep datasvc.Endpoint, remoteP
+ 	return os.WriteFile(localPath, []byte(body), 0o600)
+ }
+ 
+-func (f *fakeTransport) Upload(_ context.Context, ep datasvc.Endpoint, localPath, remotePath string) error {
++func (f *fakeTransport) Upload(_ context.Context, storage datamodel.SCPDataStorage, localPath, remotePath string) error {
+ 	f.uploads = append(f.uploads, remotePath)
+-	f.endpoints = append(f.endpoints, ep)
++	f.storages = append(f.storages, storage)
+ 	if f.err != nil {
+ 		return f.err
+ 	}
+@@ -87,7 +91,7 @@ func (f *fakeTransport) Upload(_ context.Context, ep datasvc.Endpoint, localPath
+ 	return nil
+ }
+ 
+-func (f *fakeTransport) MakeDirectory(_ context.Context, _ datasvc.Endpoint, remoteDir string) error {
++func (f *fakeTransport) MakeDirectory(_ context.Context, _ datamodel.SCPDataStorage, remoteDir string) error {
+ 	f.dirs = append(f.dirs, remoteDir)
+ 	return f.err
+ }
+@@ -104,7 +108,14 @@ func (h *harness) withFakeTransport() *fakeTransport {
+ 	fake := newFakeTransport()
+ 	repos := app.NewRepositories(h.db)
+ 	h.svcs.DataTransfer = datasvc.NewDataTransferService(
+-		h.db, repos.DataProducts, repos.Shares, repos.SCPDataStorages, repos.AiravataDataStorages, repos.SlurmClusterConfigs, repos.GroupMembers, fake)
++		h.db, repos.DataProducts, repos.Shares,
++		map[datamodel.DataStorageType]datarepo.StorageLookup{
++			datamodel.DataStorageTypeSCP: datarepo.LookupOf(repos.SCPDataStorages.FindByID),
++		},
++		repos.SlurmClusterConfigs, repos.GroupMembers,
++		map[datamodel.DataStorageType]transport.Transport[any]{
++			datamodel.DataStorageTypeSCP: transport.Erase[datamodel.SCPDataStorage](fake),
++		})
+ 	h.rebuild()
+ 	return fake
+ }
+@@ -182,13 +193,9 @@ func TestDataProductContentRoundTrip(t *testing.T) {
+ 	if got := fake.content["/scratch/reads"]; got != "ACGT" {
+ 		t.Errorf("remote content = %q, want ACGT", got)
+ 	}
+-	if len(fake.endpoints) == 0 || fake.endpoints[0].Host != "reads.example.edu" ||
+-		fake.endpoints[0].LoginUser != "runner" {
+-		t.Errorf("transfer endpoint = %+v, want the storage's host and login user", fake.endpoints)
+-	}
+-	// Port 22 is supplied when the storage names none, since a transfer needs one.
+-	if fake.endpoints[0].Port != 22 {
+-		t.Errorf("port = %d, want 22", fake.endpoints[0].Port)
++	if len(fake.storages) == 0 || fake.storages[0].HostName == nil || *fake.storages[0].HostName != "reads.example.edu" ||
++		fake.storages[0].LoginUser == nil || *fake.storages[0].LoginUser != "runner" {
++		t.Errorf("transfer storage = %+v, want the product's storage with its host and login user", fake.storages)
+ 	}
+ 	// The parent directory is made first: a product may name a path no run has created.
+ 	if len(fake.dirs) != 1 || fake.dirs[0] != "/scratch" {
+diff --git a/internal/transport/erase.go b/internal/transport/erase.go
+new file mode 100644
+index 0000000..dac207c
+--- /dev/null
++++ b/internal/transport/erase.go
+@@ -0,0 +1,54 @@
++package transport
++
++import (
++	"context"
++	"fmt"
++)
++
++// Erase adapts a transport typed to one storage to Transport[any], so transports for
++// different storage types can share a map keyed by the type. The storage handed to
++// the adapter may be an S or a *S; anything else is an error rather than a panic.
++func Erase[S any](t Transport[S]) Transport[any] {
++	return erased[S]{inner: t}
++}
++
++type erased[S any] struct {
++	inner Transport[S]
++}
++
++func (e erased[S]) Download(ctx context.Context, storage any, remotePath, localPath string) error {
++	s, err := unwrap[S](storage)
++	if err != nil {
++		return err
++	}
++	return e.inner.Download(ctx, s, remotePath, localPath)
++}
++
++func (e erased[S]) Upload(ctx context.Context, storage any, localPath, remotePath string) error {
++	s, err := unwrap[S](storage)
++	if err != nil {
++		return err
++	}
++	return e.inner.Upload(ctx, s, localPath, remotePath)
++}
++
++func (e erased[S]) MakeDirectory(ctx context.Context, storage any, remoteDir string) error {
++	s, err := unwrap[S](storage)
++	if err != nil {
++		return err
++	}
++	return e.inner.MakeDirectory(ctx, s, remoteDir)
++}
++
++func unwrap[S any](storage any) (S, error) {
++	switch v := storage.(type) {
++	case S:
++		return v, nil
++	case *S:
++		if v != nil {
++			return *v, nil
++		}
++	}
++	var zero S
++	return zero, fmt.Errorf("transport for %T was handed a storage of type %T", zero, storage)
++}

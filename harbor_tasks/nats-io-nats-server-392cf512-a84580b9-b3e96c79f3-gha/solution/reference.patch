@@ -1,0 +1,1444 @@
+diff --git a/server/accounts.go b/server/accounts.go
+index 618aeae..fd5e399 100644
+--- a/server/accounts.go
++++ b/server/accounts.go
+@@ -93,23 +93,24 @@ type Account struct {
+ 	jsLimits     map[string]JetStreamAccountLimits
+ 	nrgAccount   string
+ 	limits
+-	expired        atomic.Bool
+-	incomplete     bool
+-	signingKeys    map[string]jwt.Scope
+-	signingKeyPubs map[string]string
+-	identities     atomic.Pointer[accountIdentities]
+-	extAuth        *jwt.ExternalAuthorization
+-	srv            *Server // server this account is registered with (possibly nil)
+-	lds            string  // loop detection subject for leaf nodes
+-	siReply        []byte  // service reply prefix, will form wildcard subscription.
+-	siReplyOnce    sync.Once
+-	eventIds       *nuid.NUID
+-	eventIdsMu     sync.Mutex
+-	defaultPerms   *Permissions
+-	tags           jwt.TagList
+-	nameTag        string
+-	lastLimErr     int64
+-	routePoolIdx   int
++	expired               atomic.Bool
++	incomplete            bool
++	signingKeys           map[string]jwt.Scope
++	signingKeyPubs        map[string]string
++	identities            atomic.Pointer[accountIdentities]
++	extAuth               *jwt.ExternalAuthorization
++	lastCalloutCompatWarn atomic.Int64 // Unix seconds of last rolled auth-callout compatibility warning
++	srv                   *Server      // server this account is registered with (possibly nil)
++	lds                   string       // loop detection subject for leaf nodes
++	siReply               []byte       // service reply prefix, will form wildcard subscription.
++	siReplyOnce           sync.Once
++	eventIds              *nuid.NUID
++	eventIdsMu            sync.Mutex
++	defaultPerms          *Permissions
++	tags                  jwt.TagList
++	nameTag               string
++	lastLimErr            int64
++	routePoolIdx          int
+ 	// If the trace destination is specified and a message with a traceParentHdr
+ 	// is received, and has the least significant bit of the last token set to 1,
+ 	// then if traceDestSampling is > 0 and < 100, a random value will be selected
+@@ -3678,6 +3679,91 @@ func (a *Account) externalAuthXKey() string {
+ 	return _EMPTY_
+ }
+ 
++// classicalAuthCalloutCompat determines whether an operator-mode auth-callout
++// account should receive classical Ed25519-signed AuthorizationRequestClaims so
++// existing pre-PQ callout services keep working across server upgrades and
++// during the account rollover succession window.
++//
++// Returns:
++//   - classical: true if outgoing callout requests should use Ed25519
++//   - reqSubj:   canonical account ID to place in AuthorizationRequestClaims.Subject
++//   - rolled:    true if this is a rolled-over PQ account in its classical predecessor window
++//   - trustExp:  Unix expiry timestamp of the active classical predecessor (0 if none)
++func (a *Account) classicalAuthCalloutCompat(now int64) (classical bool, reqSubj string, rolled bool, trustExp int64) {
++	if a == nil {
++		return false, _EMPTY_, false, 0
++	}
++	a.mu.RLock()
++	var xkey string
++	var hasClassicalAuthUser bool
++	var hasAnyAuthUser bool
++	if a.extAuth != nil {
++		xkey = a.extAuth.XKey
++		for _, u := range a.extAuth.AuthUsers {
++			hasAnyAuthUser = true
++			if nkeys.Algorithm(u) == nkeys.AlgEd25519 {
++				hasClassicalAuthUser = true
++			}
++		}
++	}
++	a.mu.RUnlock()
++
++	subj := a.currentSubject()
++	// An X-Wing XKey explicitly indicates a PQ-capable callout service.
++	if xkey != _EMPTY_ && nkeys.Algorithm(xkey) == nkeys.AlgXWingMLDSA44 {
++		return false, subj, false, 0
++	}
++	// Classical (non-rolled) account: use classical request signing with no expiry deadline.
++	if nkeys.Algorithm(subj) == nkeys.AlgEd25519 {
++		return true, subj, false, 0
++	}
++	// PQ account where all configured AuthUsers are already PQ: no classical callout user can connect.
++	if hasAnyAuthUser && !hasClassicalAuthUser {
++		return false, subj, false, 0
++	}
++	// Rolled PQ account: stay in classical compatibility mode while an Ed25519
++	// predecessor's succession trust window is still active.
++	if ids := a.identities.Load(); ids != nil && len(ids.predecessors) > 0 {
++		for i := len(ids.predecessors) - 1; i >= 0; i-- {
++			p := ids.predecessors[i]
++			if nkeys.Algorithm(p.account) == nkeys.AlgEd25519 {
++				if p.trustExpires == 0 || now < p.trustExpires {
++					return true, p.account, true, p.trustExpires
++				}
++			}
++		}
++	}
++	return false, subj, false, 0
++}
++
++const authCalloutCompatWarnInterval = int64(time.Hour / time.Second)
++
++// warnAuthCalloutCompat logs a rate-limited warning (at most once per hour per
++// account) advising operators to upgrade their auth-callout service before the
++// predecessor succession token expires.
++func (s *Server) warnAuthCalloutCompat(acc *Account, predID string, trustExpires int64, xkey, reason string) {
++	if s == nil || acc == nil || trustExpires <= 0 {
++		return
++	}
++	now := time.Now().UTC().Unix()
++	for {
++		last := acc.lastCalloutCompatWarn.Load()
++		if last > 0 && now-last < authCalloutCompatWarnInterval {
++			return
++		}
++		if acc.lastCalloutCompatWarn.CompareAndSwap(last, now) {
++			break
++		}
++	}
++	deadline := time.Unix(trustExpires, 0).UTC().Format(time.RFC3339)
++	xkeyNote := _EMPTY_
++	if xkey != _EMPTY_ && nkeys.Algorithm(xkey) == nkeys.AlgX25519 {
++		xkeyNote = " (still using classical X25519 xkey)"
++	}
++	s.Warnf("Auth callout for rolled account %q (predecessor %q) is using classical compatibility mode%s (%s); upgrade auth callout service before %s when predecessor succession expires",
++		acc.currentSubject(), predID, xkeyNote, reason, deadline)
++}
++
+ // isAccountPinned returns true if any identity of a (canonical ID, current subject,
+ // or predecessor) is listed in pinnedAccounts.
+ func isAccountPinned(a *Account, pinnedAccounts map[string]struct{}) bool {
+@@ -4006,6 +4092,21 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
+ 	// Resolving the imports below can update this same account again.
+ 	a.cmu.Unlock()
+ 
++	if ac.HasExternalAuthorization() {
++		classical, predID, rolled, trustExp := a.classicalAuthCalloutCompat(time.Now().UTC().Unix())
++		if classical && rolled {
++			if s.isKeyAlgorithmAllowed(nkeys.AlgEd25519) {
++				s.warnAuthCalloutCompat(a, predID, trustExp, ac.Authorization.XKey, "account rolled over")
++			} else {
++				s.Warnf("Auth callout for rolled account %q (predecessor %q) will use post-quantum requests immediately because %s is disallowed by allowed_algorithms",
++					a.currentSubject(), predID, jwt.AlgorithmNkey)
++			}
++		} else if classical && !rolled && !s.isKeyAlgorithmAllowed(nkeys.AlgEd25519) {
++			s.Warnf("Auth callout for classical account %q requires %s which is disallowed by allowed_algorithms",
++				a.currentSubject(), jwt.AlgorithmNkey)
++		}
++	}
++
+ 	var incompleteImports []*jwt.Import
+ 	for _, i := range ac.Imports {
+ 		acc, err := s.lookupAccount(i.Account)
+@@ -4603,9 +4704,7 @@ type MemAccResolver struct {
+ 	resolverDefaultsOpsImpl
+ }
+ 
+-func (m *MemAccResolver) resolveLatest(name string) string {
+-	m.mu.RLock()
+-	defer m.mu.RUnlock()
++func (m *MemAccResolver) resolveLatestLocked(name string) string {
+ 	cur := name
+ 	for i := 0; i <= jwt.MaxPredecessorChain+1; i++ {
+ 		next, ok := m.bindings[cur]
+@@ -4619,60 +4718,65 @@ func (m *MemAccResolver) resolveLatest(name string) string {
+ 
+ // Fetch will fetch the account jwt claims from the internal sync.Map.
+ func (m *MemAccResolver) Fetch(name string) (string, error) {
+-	lookup := m.resolveLatest(name)
+-	if j, ok := m.sm.Load(lookup); ok {
+-		return j.(string), nil
++	name = normalizeDirStoreKey(name)
++	m.mu.RLock()
++	lookup := m.resolveLatestLocked(name)
++	j, ok := m.sm.Load(lookup)
++	if !ok && lookup != name {
++		j, ok = m.sm.Load(name)
+ 	}
+-	if lookup != name {
+-		if j, ok := m.sm.Load(name); ok {
+-			return j.(string), nil
+-		}
++	m.mu.RUnlock()
++	if ok {
++		return j.(string), nil
+ 	}
+ 	return _EMPTY_, ErrMissingAccount
+ }
+ 
+ // Store will store the account jwt claims in the internal sync.Map.
+ func (m *MemAccResolver) Store(name, claimJWT string) error {
++	name = normalizeDirStoreKey(name)
+ 	storeKey := name
++	var ac *jwt.AccountClaims
+ 	if ut, err := jwt.ParseUnverified(claimJWT); err == nil && ut.Type() == jwt.AccountClaim {
+-		if ac, ok := ut.UnverifiedClaims().(*jwt.AccountClaims); ok {
+-			if len(ac.Predecessors) > 0 {
+-				if _, err := ac.VerifySuccessionChain(); err != nil {
++		if parsed, ok := ut.UnverifiedClaims().(*jwt.AccountClaims); ok {
++			if len(parsed.Predecessors) > 0 {
++				if _, err := parsed.VerifySuccessionChain(); err != nil {
+ 					return fmt.Errorf("invalid account succession chain: %w", err)
+ 				}
+ 			}
+-			m.mu.Lock()
+-			if existing, rolled := m.bindings[ac.Subject]; rolled && existing != _EMPTY_ && existing != ac.Subject {
+-				m.mu.Unlock()
+-				return fmt.Errorf("account %q already rolled over to %q, cannot revert", ac.Subject, existing)
+-			}
+-			if len(ac.Predecessors) > 0 {
+-				for i, p := range ac.Predecessors {
+-					nextID := ac.Subject
+-					if i+1 < len(ac.Predecessors) {
+-						nextID = ac.Predecessors[i+1].Account
+-					}
+-					if existing, exists := m.bindings[p.Account]; exists && existing != nextID {
+-						m.mu.Unlock()
+-						return fmt.Errorf("predecessor account %q already bound to %q, cannot rebind to %q", p.Account, existing, nextID)
+-					}
+-				}
+-				if m.bindings == nil {
+-					m.bindings = make(map[string]string)
++			ac = parsed
++		}
++	}
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	if ac != nil {
++		if existing, rolled := m.bindings[ac.Subject]; rolled && existing != _EMPTY_ && existing != ac.Subject {
++			return fmt.Errorf("account %q already rolled over to %q, cannot revert", ac.Subject, existing)
++		}
++		if len(ac.Predecessors) > 0 {
++			for i, p := range ac.Predecessors {
++				nextID := ac.Subject
++				if i+1 < len(ac.Predecessors) {
++					nextID = ac.Predecessors[i+1].Account
+ 				}
+-				for i, p := range ac.Predecessors {
+-					nextID := ac.Subject
+-					if i+1 < len(ac.Predecessors) {
+-						nextID = ac.Predecessors[i+1].Account
+-					}
+-					m.bindings[p.Account] = nextID
++				if existing, exists := m.bindings[p.Account]; exists && existing != nextID {
++					return fmt.Errorf("predecessor account %q already bound to %q, cannot rebind to %q", p.Account, existing, nextID)
+ 				}
+ 			}
+-			m.mu.Unlock()
+-			if ac.Subject != _EMPTY_ && ac.HasAccountID(name) {
+-				storeKey = ac.Subject
++			if m.bindings == nil {
++				m.bindings = make(map[string]string)
++			}
++			for i, p := range ac.Predecessors {
++				nextID := ac.Subject
++				if i+1 < len(ac.Predecessors) {
++					nextID = ac.Predecessors[i+1].Account
++				}
++				m.bindings[p.Account] = nextID
+ 			}
+ 		}
++		if ac.Subject != _EMPTY_ && ac.HasAccountID(name) {
++			storeKey = ac.Subject
++		}
+ 	}
+ 	m.sm.Store(storeKey, claimJWT)
+ 	return nil
+diff --git a/server/auth.go b/server/auth.go
+index 072820f..d76691a 100644
+--- a/server/auth.go
++++ b/server/auth.go
+@@ -1280,6 +1280,9 @@ func (s *Server) processClientOrLeafAuthentication(c *client, opts *Options) (au
+ 				c.Debugf("Signature not verified")
+ 				return false
+ 			}
++			c.mu.Lock()
++			c.pubKey = canonicalKeyID(c.opts.Nkey)
++			c.mu.Unlock()
+ 		}
+ 		if regErr = c.RegisterNkeyUser(nkey); regErr != nil {
+ 			return false
+@@ -1709,6 +1712,9 @@ func (s *Server) isLeafNodeAuthorized(c *client) bool {
+ 			c.Debugf("Signature not verified")
+ 			return false
+ 		}
++		c.mu.Lock()
++		c.pubKey = canonicalKeyID(c.opts.Nkey)
++		c.mu.Unlock()
+ 		return s.registerLeafWithAccount(c, opts.LeafNode.Account)
+ 	} else if len(opts.LeafNode.Users) > 0 {
+ 		if opts.LeafNode.TLSMap {
+diff --git a/server/auth_callout.go b/server/auth_callout.go
+index 02927b0..4656f96 100644
+--- a/server/auth_callout.go
++++ b/server/auth_callout.go
+@@ -89,6 +89,36 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
+ 		}
+ 	}
+ 
++	// Determine request signing mode (classical Ed25519 compatibility vs PQ) and
++	// target request subject before subscribing so response verification binds
++	// strictly to the exact server ID sent in this request.
++	nowUnix := time.Now().UTC().Unix()
++	var useClassical bool
++	var jwtSub string
++	var rolledCompat bool
++	var compatTrustExp int64
++	if !isOperatorMode && opts.AuthCallout != nil {
++		jwtSub = canonicalKeyID(opts.AuthCallout.Issuer)
++		useClassical = nkeys.Algorithm(pubAccXKey) != nkeys.AlgXWingMLDSA44 &&
++			nkeys.Algorithm(opts.AuthCallout.Issuer) == nkeys.AlgEd25519
++	} else {
++		useClassical, jwtSub, rolledCompat, compatTrustExp = acc.classicalAuthCalloutCompat(nowUnix)
++		// If the account rolled over to PQ and allowed_algorithms disallows Ed25519,
++		// cut over immediately to PQ mode rather than failing a rolled PQ account.
++		if useClassical && rolledCompat && !s.isKeyAlgorithmAllowed(nkeys.AlgEd25519) {
++			useClassical = false
++			jwtSub = acc.currentSubject()
++			rolledCompat = false
++			compatTrustExp = 0
++		}
++	}
++	reqKP, reqServerID, err := s.authCalloutSigner(useClassical)
++	if err != nil {
++		errStr = fmt.Sprintf("Auth callout not available for account %q: %v", acc.Name, err)
++		s.Warnf(errStr)
++		return false, errStr
++	}
++
+ 	// Create a one-time classical Ed25519 keypair for the user. We will expect its
+ 	// canonical ID in the signed response to prevent replay attacks while staying
+ 	// compact and compatible with both classical and post-quantum callout services.
+@@ -167,10 +197,14 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
+ 			return nil, 0, _EMPTY_, errors.New("auth callout violation: auth callout response is not for expected user")
+ 		}
+ 
+-		// check the audience to be the server ID
+-		if cr.Audience != s.info.ID {
++		// check the audience to match the exact server ID sent in this request
++		if cr.Audience != reqServerID {
+ 			return nil, 0, _EMPTY_, errors.New("auth callout violation: auth callout response is not for server")
+ 		}
++		// Reject outstanding classical-compatibility replies if predecessor trust expired in flight.
++		if rolledCompat && compatTrustExp > 0 && time.Now().UTC().Unix() >= compatTrustExp {
++			return nil, 0, _EMPTY_, errors.New("auth callout signing key predecessor trust has expired")
++		}
+ 
+ 		var respPredExp int64
+ 		// Always verify response issuer authorization (even when encrypted).
+@@ -180,6 +214,7 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
+ 					return nil, 0, _EMPTY_, errors.New("auth callout signing key predecessor trust has expired")
+ 				}
+ 				respPredExp = predExp
++				s.warnAuthCalloutCompat(acc, cr.Issuer, predExp, pubAccXKey, "callout service signed response with predecessor key")
+ 			}
+ 			// The asserted issuer account, if any, must be the callout account (or a predecessor).
+ 			if cr.IssuerAccount != _EMPTY_ && !acc.hasAccountID(cr.IssuerAccount) {
+@@ -466,12 +501,7 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
+ 	}
+ 	defer acc.unsubscribeInternal(sub)
+ 
+-	// Build our request claims - jwt subject should be canonical account ID
+-	jwtSub := acc.currentSubject()
+-	if opts.AuthCallout != nil {
+-		jwtSub = canonicalKeyID(opts.AuthCallout.Issuer)
+-	}
+-
++	// Build our request claims - jwtSub was resolved for classical compat vs PQ mode above.
+ 	// The public key of the server, if set is available on Varz.Key
+ 	// This means that when a service connects, it can now peer
+ 	// authenticate if it wants to - but that also means that it needs to be
+@@ -485,7 +515,7 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
+ 	claim.Server = jwt.ServerID{
+ 		Name:    s.info.Name,
+ 		Host:    s.info.Host,
+-		ID:      s.info.ID,
++		ID:      reqServerID,
+ 		Version: s.info.Version,
+ 		Cluster: s.info.Cluster,
+ 	}
+@@ -502,7 +532,11 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
+ 	}
+ 
+ 	authTimeout := secondsToDuration(s.getOpts().AuthTimeout)
+-	claim.Expires = time.Now().Add(time.Duration(authTimeout)).UTC().Unix()
++	reqExp := time.Now().Add(time.Duration(authTimeout)).UTC().Unix()
++	if rolledCompat && compatTrustExp > 0 && reqExp > compatTrustExp {
++		reqExp = compatTrustExp
++	}
++	claim.Expires = reqExp
+ 
+ 	// Grab client info for the request.
+ 	c.mu.Lock()
+@@ -546,7 +580,7 @@ func (s *Server) processClientOrLeafCallout(c *client, opts *Options, proxyRequi
+ 	}
+ 	c.mu.Unlock()
+ 
+-	b, err := claim.Encode(s.kp)
++	b, err := claim.Encode(reqKP)
+ 	if err != nil {
+ 		errStr = fmt.Sprintf("Error encoding auth request claim on account %q: %v", acc.Name, err)
+ 		s.Warnf(errStr)
+diff --git a/server/auth_callout_test.go b/server/auth_callout_test.go
+index 28dde7b..17f788c 100644
+--- a/server/auth_callout_test.go
++++ b/server/auth_callout_test.go
+@@ -5468,3 +5468,362 @@ func TestAuthCalloutPQDualXKeyAndPredecessorExpiry(t *testing.T) {
+ 		t.Fatalf("expected predecessor-signed auth callout session to expire at SuccessionClaims.Expires")
+ 	}
+ }
++
++func TestAuthCalloutPQClassicalCompatAndRolloverCutover(t *testing.T) {
++	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
++	require_NoError(t, err)
++	opPQPub, _ := opPQ.PublicKey()
++	opPQID, _ := opPQ.ID()
++	opEd, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgEd25519)
++	require_NoError(t, err)
++	opEdPub, _ := opEd.PublicKey()
++
++	sysKP, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
++	require_NoError(t, err)
++	sysPub, _ := sysKP.PublicKey()
++	sysID, _ := sysKP.ID()
++
++	oc := jwt.NewOperatorClaims(opPQPub)
++	oc.Name = "OP-CALLOUT-COMPAT"
++	oc.SigningKeys.Add(opEdPub)
++	oc.SystemAccount = sysID
++	_, err = oc.Encode(opPQ)
++	require_NoError(t, err)
++
++	sysJWT, err := jwt.NewAccountClaims(sysPub).Encode(opPQ)
++	require_NoError(t, err)
++
++	// Classical Ed25519 callout account + classical auth service user + classical X25519 xkey.
++	accOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
++	accOldPub, _ := accOld.PublicKey()
++	svcOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
++	svcOldPub, _ := svcOld.PublicKey()
++	svcOldSeed, _ := svcOld.Seed()
++	xkpOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteCurve, nkeys.AlgX25519)
++	xpubOld, _ := xkpOld.PublicKey()
++
++	acOld := jwt.NewAccountClaims(accOldPub)
++	acOld.Name = "CALLOUT-COMPAT"
++	acOld.EnableExternalAuthorization(svcOldPub)
++	acOld.Authorization.XKey = xpubOld
++	accOldJWT, err := acOld.Encode(opEd)
++	require_NoError(t, err)
++
++	svcOldJWT, err := jwt.NewUserClaims(svcOldPub).Encode(accOld)
++	require_NoError(t, err)
++	svcOldCredsBytes, err := jwt.FormatUserConfig(svcOldJWT, svcOldSeed)
++	require_NoError(t, err)
++	svcOldCreds := filepath.Join(t.TempDir(), "svc-old.creds")
++	require_NoError(t, os.WriteFile(svcOldCreds, svcOldCredsBytes, 0600))
++
++	sentOldKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
++	sentOldPub, _ := sentOldKP.PublicKey()
++	sentOldUC := jwt.NewUserClaims(sentOldPub)
++	sentOldUC.BearerToken = true
++	sentOldJWT, err := sentOldUC.Encode(accOld)
++	require_NoError(t, err)
++
++	mr := &MemAccResolver{}
++	require_NoError(t, mr.Store(sysID, sysJWT))
++	require_NoError(t, mr.Store(accOldPub, accOldJWT))
++
++	opts := DefaultOptions()
++	opts.Port = -1
++	opts.TrustedOperators = []*jwt.OperatorClaims{oc}
++	opts.AccountResolver = mr
++	s := RunServer(opts)
++	defer s.Shutdown()
++
++	// Default server identity must still be PQ (ML-DSA-44).
++	require_Equal(t, nkeys.Algorithm(s.ID()), nkeys.AlgMLDSA44)
++
++	warnLog := &captureWarnLogger{warn: make(chan string, 32)}
++	s.SetLogger(warnLog, false, false)
++
++	type observedReq struct {
++		alg      string
++		issuer   string
++		serverID string
++		subject  string
++		expires  int64
++	}
++	reqCh := make(chan observedReq, 16)
++	var useWrongAudience atomic.Bool
++	var respSigner atomic.Pointer[nkeys.KeyPair]
++	var kpOld nkeys.KeyPair = accOld
++	respSigner.Store(&kpOld)
++
++	svcNC, err := nats.Connect(s.ClientURL(), nats.UserCredentials(svcOldCreds))
++	require_NoError(t, err)
++	defer svcNC.Close()
++	_, err = svcNC.Subscribe(AuthCalloutSubject, func(m *nats.Msg) {
++		srvXKey := m.Header.Get(AuthRequestXKeyHeader)
++		plain, err := xkpOld.Open(m.Data, srvXKey)
++		if err != nil {
++			t.Errorf("open failed: %v", err)
++			return
++		}
++		ut, err := jwt.ParseUnverified(string(plain))
++		if err != nil {
++			t.Errorf("parse unverified failed: %v", err)
++			return
++		}
++		req, err := jwt.DecodeAuthorizationRequestClaims(string(plain))
++		if err != nil {
++			t.Errorf("decode auth request failed: %v", err)
++			return
++		}
++		reqCh <- observedReq{
++			alg:      ut.Algorithm(),
++			issuer:   req.Issuer,
++			serverID: req.Server.ID,
++			subject:  req.Subject,
++			expires:  req.Expires,
++		}
++		signer := *respSigner.Load()
++		uc := jwt.NewUserClaims(req.UserNkey)
++		uc.Name = "compat-user"
++		ujwt, err := uc.Encode(signer)
++		if err != nil {
++			t.Errorf("encode user jwt failed: %v", err)
++			return
++		}
++		rc := jwt.NewAuthorizationResponseClaims(req.UserNkey)
++		if useWrongAudience.Load() {
++			// Attempt cross-key replay using primary PQ server ID instead of req.Server.ID.
++			rc.Audience = s.ID()
++		} else {
++			rc.Audience = req.Server.ID
++		}
++		rc.Jwt = ujwt
++		rjwt, err := rc.Encode(signer)
++		if err != nil {
++			t.Errorf("encode response jwt failed: %v", err)
++			return
++		}
++		sealed, err := xkpOld.Seal([]byte(rjwt), req.Server.XKey)
++		if err != nil {
++			t.Errorf("seal failed: %v", err)
++			return
++		}
++		m.Respond(sealed)
++	})
++	require_NoError(t, err)
++	require_NoError(t, svcNC.Flush())
++
++	noopSig := func(nonce []byte) ([]byte, error) { return nil, nil }
++
++	// 1. Server-only upgrade on classical non-rolled account: classical Ed25519 request, no compat WRN.
++	c1, err := nats.Connect(s.ClientURL(), nats.UserJWT(func() (string, error) { return sentOldJWT, nil }, noopSig))
++	require_NoError(t, err)
++	c1.Close()
++	obs1 := <-reqCh
++	require_Equal(t, obs1.alg, jwt.AlgorithmNkey)
++	require_Equal(t, obs1.issuer, obs1.serverID)
++	require_Equal(t, nkeys.Algorithm(obs1.serverID), nkeys.AlgEd25519)
++	require_NotEqual(t, obs1.serverID, s.ID())
++	require_Equal(t, obs1.subject, accOldPub)
++	require_Equal(t, len(warnLog.warn), 0)
++
++	// 2. Roll account A -> PQ N (2s succession window), keeping classical AuthUsers + X25519 XKey.
++	accNew, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
++	accNewPub, _ := accNew.PublicKey()
++	accNewID, _ := accNew.ID()
++	now := time.Now().UTC()
++	trustExp := now.Add(2 * time.Second).Unix()
++	sc := jwt.NewSuccessionClaims(accNewPub)
++	sc.Audience = opPQID
++	sc.NotBefore = now.Add(-time.Minute).Unix()
++	sc.Expires = trustExp
++	scTok, err := sc.Encode(accOld)
++	require_NoError(t, err)
++
++	acRolled := jwt.NewAccountClaims(accNewPub)
++	acRolled.Name = "CALLOUT-COMPAT"
++	acRolled.SigningKeys.Add(accOldPub)
++	acRolled.EnableExternalAuthorization(svcOldPub)
++	acRolled.Authorization.XKey = xpubOld
++	acRolled.Predecessors = []jwt.AccountPredecessor{
++		{Account: accOldPub, Token: scTok, LinkedAt: now.Unix()},
++	}
++	accRolledJWT, err := acRolled.Encode(opPQ)
++	require_NoError(t, err)
++	require_NoError(t, mr.Store(accNewID, accRolledJWT))
++	acc, err := s.LookupAccount(accOldPub)
++	require_NoError(t, err)
++	require_NoError(t, s.updateAccountWithClaimJWT(acc, accRolledJWT))
++
++	// Rolling the callout account must log one WRN with predecessor, successor, X25519, and RFC3339 deadline.
++	select {
++	case w := <-warnLog.warn:
++		require_Contains(t, w, "classical compatibility mode")
++		require_Contains(t, w, "X25519")
++		require_Contains(t, w, accOldPub)
++		require_Contains(t, w, accNewID)
++		require_Contains(t, w, time.Unix(trustExp, 0).UTC().Format(time.RFC3339))
++	case <-time.After(time.Second):
++		t.Fatalf("expected classical compatibility warning on rolled auth-callout account update")
++	}
++
++	// Cross-key audience replay (using s.ID() instead of classical req.Server.ID) must be rejected.
++	useWrongAudience.Store(true)
++	_, err = nats.Connect(s.ClientURL(), nats.UserJWT(func() (string, error) { return sentOldJWT, nil }, noopSig))
++	require_Error(t, err)
++	<-reqCh
++	// Drain audience rejection warning.
++	select {
++	case <-warnLog.warn:
++	case <-time.After(time.Second):
++	}
++	useWrongAudience.Store(false)
++
++	// Un-upgraded classical callout service continues working during the succession window.
++	c2, err := nats.Connect(s.ClientURL(), nats.UserJWT(func() (string, error) { return sentOldJWT, nil }, noopSig))
++	require_NoError(t, err)
++	c2.Close()
++	obs2 := <-reqCh
++	require_Equal(t, obs2.alg, jwt.AlgorithmNkey)
++	require_Equal(t, obs2.issuer, obs2.serverID)
++	require_Equal(t, obs2.subject, accOldPub)
++	require_True(t, obs2.expires <= trustExp)
++	// Rate-limiting: second call within the hour must not spam another compat WRN.
++	require_Equal(t, len(warnLog.warn), 0)
++
++	// 3. Once succession expires, outgoing requests automatically cut over to ML-DSA-44 / Subject=accNewID.
++	sentNewKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
++	sentNewPub, _ := sentNewKP.PublicKey()
++	sentNewUC := jwt.NewUserClaims(sentNewPub)
++	sentNewUC.BearerToken = true
++	sentNewJWT, err := sentNewUC.Encode(accNew)
++	require_NoError(t, err)
++
++	svcNewKP, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgMLDSA44)
++	svcNewPub, _ := svcNewKP.PublicKey()
++	svcNewID, _ := svcNewKP.ID()
++	svcNewSeed, _ := svcNewKP.Seed()
++	acRolled2 := jwt.NewAccountClaims(accNewPub)
++	acRolled2.Name = "CALLOUT-COMPAT"
++	acRolled2.SigningKeys.Add(accOldPub)
++	acRolled2.EnableExternalAuthorization(svcOldPub, svcNewID)
++	acRolled2.Authorization.XKey = xpubOld
++	acRolled2.Predecessors = []jwt.AccountPredecessor{
++		{Account: accOldPub, Token: scTok, LinkedAt: now.Unix()},
++	}
++	accRolledJWT2, err := acRolled2.Encode(opPQ)
++	require_NoError(t, err)
++	require_NoError(t, mr.Store(accNewID, accRolledJWT2))
++	require_NoError(t, s.updateAccountWithClaimJWT(acc, accRolledJWT2))
++
++	svcNewJWT, err := jwt.NewUserClaims(svcNewPub).Encode(accNew)
++	require_NoError(t, err)
++	svcNewCredsBytes, err := jwt.FormatUserConfigWithKey(svcNewJWT, svcNewSeed, accNewPub)
++	require_NoError(t, err)
++	svcNewCreds := filepath.Join(t.TempDir(), "svc-new.creds")
++	require_NoError(t, os.WriteFile(svcNewCreds, svcNewCredsBytes, 0600))
++
++	// Wait for predecessor succession to expire.
++	time.Sleep(time.Until(time.Unix(trustExp, 0).Add(200 * time.Millisecond)))
++
++	// Reconnect callout service with PQ auth user; now replies signed by accNew succeed and request is ML-DSA-44.
++	svcNC.Close()
++	var kpNew nkeys.KeyPair = accNew
++	respSigner.Store(&kpNew)
++	svcNC2, err := nats.Connect(s.ClientURL(), nats.UserCredentials(svcNewCreds))
++	require_NoError(t, err)
++	defer svcNC2.Close()
++	_, err = svcNC2.Subscribe(AuthCalloutSubject, func(m *nats.Msg) {
++		srvXKey := m.Header.Get(AuthRequestXKeyHeader)
++		plain, err := xkpOld.Open(m.Data, srvXKey)
++		if err != nil {
++			t.Errorf("open failed: %v", err)
++			return
++		}
++		ut, _ := jwt.ParseUnverified(string(plain))
++		req, err := jwt.DecodeAuthorizationRequestClaims(string(plain))
++		if err != nil {
++			t.Errorf("decode auth request failed: %v", err)
++			return
++		}
++		reqCh <- observedReq{
++			alg:      ut.Algorithm(),
++			issuer:   req.Issuer,
++			serverID: req.Server.ID,
++			subject:  req.Subject,
++			expires:  req.Expires,
++		}
++		uc := jwt.NewUserClaims(req.UserNkey)
++		uc.Name = "pq-user"
++		ujwt, err := uc.Encode(accNew)
++		if err != nil {
++			t.Errorf("encode user failed: %v", err)
++			return
++		}
++		rc := jwt.NewAuthorizationResponseClaims(req.UserNkey)
++		rc.Audience = req.Server.ID
++		rc.Jwt = ujwt
++		rjwt, err := rc.Encode(accNew)
++		if err != nil {
++			t.Errorf("encode response failed: %v", err)
++			return
++		}
++		sealed, err := xkpOld.Seal([]byte(rjwt), req.Server.XKey)
++		if err != nil {
++			t.Errorf("seal failed: %v", err)
++			return
++		}
++		m.Respond(sealed)
++	})
++	require_NoError(t, err)
++	require_NoError(t, svcNC2.Flush())
++
++	c3, err := nats.Connect(s.ClientURL(), nats.UserJWT(func() (string, error) { return sentNewJWT, nil }, noopSig))
++	require_NoError(t, err)
++	c3.Close()
++	obs3 := <-reqCh
++	require_Equal(t, obs3.alg, jwt.AlgorithmMLDSA44)
++	require_Equal(t, obs3.issuer, s.ID())
++	require_Equal(t, obs3.serverID, s.ID())
++	require_Equal(t, obs3.subject, accNewID)
++
++	// 4. Early PQ opt-in via X-Wing XKey on a rolled account with an active classical predecessor.
++	accEarlyOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
++	accEarlyOldPub, _ := accEarlyOld.PublicKey()
++	accEarlyNew, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
++	accEarlyNewPub, _ := accEarlyNew.PublicKey()
++	accEarlyNewID, _ := accEarlyNew.ID()
++	scEarly := jwt.NewSuccessionClaims(accEarlyNewPub)
++	scEarly.Audience = opPQID
++	scEarly.NotBefore = time.Now().UTC().Add(-time.Minute).Unix()
++	scEarly.Expires = time.Now().UTC().Add(time.Hour).Unix()
++	scEarlyTok, err := scEarly.Encode(accEarlyOld)
++	require_NoError(t, err)
++	xkpXW, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteCurve, nkeys.AlgXWingMLDSA44)
++	xpubXW, _ := xkpXW.PublicKey()
++	acEarly := jwt.NewAccountClaims(accEarlyNewPub)
++	acEarly.EnableExternalAuthorization(svcOldPub)
++	acEarly.Authorization.XKey = xpubXW
++	acEarly.Predecessors = []jwt.AccountPredecessor{
++		{Account: accEarlyOldPub, Token: scEarlyTok, LinkedAt: time.Now().UTC().Unix()},
++	}
++	acEarlyJWT, err := acEarly.Encode(opPQ)
++	require_NoError(t, err)
++	require_NoError(t, mr.Store(accEarlyNewID, acEarlyJWT))
++	accEarly, err := s.LookupAccount(accEarlyNewID)
++	require_NoError(t, err)
++	classicalEarly, subjEarly, rolledEarly, _ := accEarly.classicalAuthCalloutCompat(time.Now().UTC().Unix())
++	require_False(t, classicalEarly)
++	require_False(t, rolledEarly)
++	require_Equal(t, subjEarly, accEarlyNewID)
++
++	// 5. allowed_algorithms = ["ML-DSA-44"] fails closed for classical-only account
++	//    and cuts over rolled accounts to PQ immediately.
++	s.mu.Lock()
++	s.setAllowedAlgorithmsLocked([]string{jwt.AlgorithmMLDSA44})
++	s.mu.Unlock()
++	_, _, err = s.authCalloutSigner(true)
++	require_Error(t, err)
++	kpPQ, idPQ, err := s.authCalloutSigner(false)
++	require_NoError(t, err)
++	require_NotNil(t, kpPQ)
++	require_Equal(t, idPQ, s.ID())
++}
+diff --git a/server/client_test.go b/server/client_test.go
+index 91630c2..6bccecc 100644
+--- a/server/client_test.go
++++ b/server/client_test.go
+@@ -3124,6 +3124,7 @@ func TestClientApplyAccountLimitsSigningKeysRace(t *testing.T) {
+ 	require_NoError(t, err)
+ 
+ 	// The scope stored in the account's signing keys map.
++	sid, _ := skp.ID()
+ 	scope := jwt.NewUserScope()
+ 	scope.Key = spub
+ 	scope.Template.Limits.Payload = jwt.NoLimit
+@@ -3132,7 +3133,7 @@ func TestClientApplyAccountLimitsSigningKeysRace(t *testing.T) {
+ 	acc := &Account{Name: apub, Issuer: apub}
+ 	acc.mpay = jwt.NoLimit
+ 	acc.msubs = jwt.NoLimit
+-	acc.signingKeys = map[string]jwt.Scope{spub: scope}
++	acc.signingKeys = map[string]jwt.Scope{sid: scope}
+ 
+ 	srv := &Server{opts: &Options{}}
+ 	c := &client{srv: srv, acc: acc, kind: CLIENT}
+@@ -3156,7 +3157,7 @@ func TestClientApplyAccountLimitsSigningKeysRace(t *testing.T) {
+ 		for range iters {
+ 			acc.mu.Lock()
+ 			acc.signingKeys = make(map[string]jwt.Scope)
+-			acc.signingKeys[spub] = scope
++			acc.signingKeys[sid] = scope
+ 			acc.signingKeys[acc.Name] = nil
+ 			acc.mu.Unlock()
+ 		}
+diff --git a/server/dirstore.go b/server/dirstore.go
+index 7ceaa6f..cf3fe89 100644
+--- a/server/dirstore.go
++++ b/server/dirstore.go
+@@ -317,8 +317,8 @@ func (store *DirJWTStore) packWalk(maxJWTs int, tombstones bool, cb func(partial
+ 					return nil // only include indexed files
+ 				}
+ 			}
+-			store.Unlock()
+ 			jwtBytes, err := os.ReadFile(path)
++			store.Unlock()
+ 			if err != nil {
+ 				return err
+ 			}
+@@ -398,16 +398,17 @@ func (store *DirJWTStore) Reload() error {
+ 	idx := exp.idx
+ 	changed := store.changed
+ 	isCache := store.expiration.evictOnLimit
++	// Reload persisted rollover bindings before resetting the live index so a
++	// corrupt or unreadable binding file never clears a healthy index.
++	if err := store.loadRolloverBindingsLocked(); err != nil {
++		store.Unlock()
++		return err
++	}
+ 	// clear out indexing data structures
+ 	exp.heap = make([]*jwtItem, 0, len(exp.heap))
+ 	exp.idx = make(map[string]*list.Element)
+ 	exp.lru = list.New()
+ 	exp.hash = [sha256.Size]byte{}
+-	// Reload persisted rollover bindings from disk as well.
+-	if err := store.loadRolloverBindingsLocked(); err != nil {
+-		store.Unlock()
+-		return err
+-	}
+ 	store.Unlock()
+ 	return filepath.Walk(store.directory, func(path string, info os.FileInfo, err error) error {
+ 		if strings.HasSuffix(path, fileExtension) {
+@@ -851,6 +852,8 @@ func (store *DirJWTStore) verifyAndNormalizeKey(publicKey, theJWT string) (strin
+ func (store *DirJWTStore) writeAndRecordRolloverLocked(path, publicKey, theJWT string, links []rolloverLink) (bool, []string, error) {
+ 	var prevData []byte
+ 	var prevExists bool
++	var evictedKey, evictedPath string
++	var evictedData []byte
+ 	if len(links) > 0 {
+ 		if data, rerr := os.ReadFile(path); rerr == nil {
+ 			prevData = data
+@@ -858,6 +861,21 @@ func (store *DirJWTStore) writeAndRecordRolloverLocked(path, publicKey, theJWT s
+ 		} else if !os.IsNotExist(rerr) {
+ 			return false, nil, rerr
+ 		}
++		// If store.write will evict an LRU victim on add, snapshot it so we can
++		// restore it if binding persistence fails.
++		if store.expiration != nil && store.expiration.evictOnLimit {
++			if _, ok := store.expiration.idx[publicKey]; !ok && int64(store.expiration.Len()) >= store.expiration.limit {
++				if front := store.expiration.lru.Front(); front != nil {
++					victim := front.Value.(*jwtItem)
++					vp := store.pathForKey(victim.publicKey)
++					if vp != _EMPTY_ {
++						if vd, verr := os.ReadFile(vp); verr == nil {
++							evictedKey, evictedPath, evictedData = victim.publicKey, vp, vd
++						}
++					}
++				}
++			}
++		}
+ 	}
+ 	changed, err := store.write(path, publicKey, theJWT)
+ 	if err != nil {
+@@ -880,6 +898,12 @@ func (store *DirJWTStore) writeAndRecordRolloverLocked(path, publicKey, theJWT s
+ 				store.expiration.unTrack(publicKey)
+ 			}
+ 		}
++		if evictedKey != _EMPTY_ {
++			if os.WriteFile(evictedPath, evictedData, defaultFilePerms) == nil && store.expiration != nil {
++				h := sha256.Sum256(evictedData)
++				store.expiration.track(evictedKey, &h, string(evictedData))
++			}
++		}
+ 		return false, nil, err
+ 	}
+ 	return changed, preds, nil
+diff --git a/server/dirstore_test.go b/server/dirstore_test.go
+index 44d1108..3b39627 100644
+--- a/server/dirstore_test.go
++++ b/server/dirstore_test.go
+@@ -41,25 +41,25 @@ func init() {
+ 
+ 	nkone, _ := nkeys.CreateAccount()
+ 	pub, _ := nkone.PublicKey()
+-	one = pub
++	one, _ = nkone.ID()
+ 	ac := jwt.NewAccountClaims(pub)
+ 	jwt1, _ = ac.Encode(op)
+ 
+ 	nktwo, _ := nkeys.CreateAccount()
+ 	pub, _ = nktwo.PublicKey()
+-	two = pub
++	two, _ = nktwo.ID()
+ 	ac = jwt.NewAccountClaims(pub)
+ 	jwt2, _ = ac.Encode(op)
+ 
+ 	nkthree, _ := nkeys.CreateAccount()
+ 	pub, _ = nkthree.PublicKey()
+-	three = pub
++	three, _ = nkthree.ID()
+ 	ac = jwt.NewAccountClaims(pub)
+ 	jwt3, _ = ac.Encode(op)
+ 
+ 	nkfour, _ := nkeys.CreateAccount()
+ 	pub, _ = nkfour.PublicKey()
+-	four = pub
++	four, _ = nkfour.ID()
+ 	ac = jwt.NewAccountClaims(pub)
+ 	jwt4, _ = ac.Encode(op)
+ }
+@@ -550,8 +550,8 @@ func TestLimit(t *testing.T) {
+ 		require_NotEqual(t, h, nh)
+ 		h = nh
+ 	}
+-	// first account should be gone now accountKey.PublicKey()
+-	key, _ := accountKey.PublicKey()
++	// first account should be gone now
++	key, _ := accountKey.ID()
+ 	_, err = os.Stat(fmt.Sprintf("%s/%s.jwt", dir, key))
+ 	require_True(t, os.IsNotExist(err))
+ 
+@@ -572,13 +572,13 @@ func TestLimitNoEvict(t *testing.T) {
+ 
+ 	accountKey1, err := nkeys.CreateAccount()
+ 	require_NoError(t, err)
+-	pKey1, err := accountKey1.PublicKey()
++	pKey1, err := accountKey1.ID()
+ 	require_NoError(t, err)
+ 	accountKey2, err := nkeys.CreateAccount()
+ 	require_NoError(t, err)
+ 	accountKey3, err := nkeys.CreateAccount()
+ 	require_NoError(t, err)
+-	pKey3, err := accountKey3.PublicKey()
++	pKey3, err := accountKey3.ID()
+ 	require_NoError(t, err)
+ 
+ 	createTestAccount(t, dirStore, 100, accountKey1)
+@@ -623,13 +623,13 @@ func TestLruLoad(t *testing.T) {
+ 
+ 	accountKey1, err := nkeys.CreateAccount()
+ 	require_NoError(t, err)
+-	pKey1, err := accountKey1.PublicKey()
++	pKey1, err := accountKey1.ID()
+ 	require_NoError(t, err)
+ 	accountKey2, err := nkeys.CreateAccount()
+ 	require_NoError(t, err)
+ 	accountKey3, err := nkeys.CreateAccount()
+ 	require_NoError(t, err)
+-	pKey3, err := accountKey3.PublicKey()
++	pKey3, err := accountKey3.ID()
+ 	require_NoError(t, err)
+ 
+ 	createTestAccount(t, dirStore, 10, accountKey1)
+@@ -658,14 +658,14 @@ func TestLruVolume(t *testing.T) {
+ 
+ 	key, err := nkeys.CreateAccount()
+ 	require_NoError(t, err)
+-	keys[0], err = key.PublicKey()
++	keys[0], err = key.ID()
+ 	require_NoError(t, err)
+ 	createTestAccount(t, dirStore, 10000, key) // not intended to expire
+ 	assertStoreSize(t, dirStore, 1)
+ 
+ 	key, err = nkeys.CreateAccount()
+ 	require_NoError(t, err)
+-	keys[1], err = key.PublicKey()
++	keys[1], err = key.ID()
+ 	require_NoError(t, err)
+ 	createTestAccount(t, dirStore, 10000, key)
+ 	assertStoreSize(t, dirStore, 2)
+@@ -673,7 +673,7 @@ func TestLruVolume(t *testing.T) {
+ 	for i := 2; i < replaceCnt; i++ {
+ 		k, err := nkeys.CreateAccount()
+ 		require_NoError(t, err)
+-		keys[i], err = k.PublicKey()
++		keys[i], err = k.ID()
+ 		require_NoError(t, err)
+ 
+ 		createTestAccount(t, dirStore, 10000+rand.IntN(10000), k) // not intended to expire
+@@ -698,13 +698,13 @@ func TestLru(t *testing.T) {
+ 
+ 	accountKey1, err := nkeys.CreateAccount()
+ 	require_NoError(t, err)
+-	pKey1, err := accountKey1.PublicKey()
++	pKey1, err := accountKey1.ID()
+ 	require_NoError(t, err)
+ 	accountKey2, err := nkeys.CreateAccount()
+ 	require_NoError(t, err)
+ 	accountKey3, err := nkeys.CreateAccount()
+ 	require_NoError(t, err)
+-	pKey3, err := accountKey3.PublicKey()
++	pKey3, err := accountKey3.ID()
+ 	require_NoError(t, err)
+ 
+ 	createTestAccount(t, dirStore, 1000, accountKey1)
+@@ -939,13 +939,15 @@ func TestRemove(t *testing.T) {
+ 			require_NoError(t, err)
+ 			pubKey, err := accountKey.PublicKey()
+ 			require_NoError(t, err)
++			accID, err := accountKey.ID()
++			require_NoError(t, err)
+ 			createTestAccount(t, dirStore, 0, accountKey)
+ 			require_OneJWT()
+ 			dirStore.delete(pubKey, time.Now().Unix(), nil)
+ 			if deleteType == NoDelete {
+ 				require_True(t, delPubKey == "")
+ 			} else {
+-				require_True(t, delPubKey == pubKey)
++				require_Equal(t, delPubKey, accID)
+ 			}
+ 			f, err := filepath.Glob(dir + string(os.PathSeparator) + "/*.jwt")
+ 			require_NoError(t, err)
+@@ -986,8 +988,8 @@ func TestNotificationOnPack(t *testing.T) {
+ 	}
+ 	msg, err := packStore.Pack(-1)
+ 	require_NoError(t, err)
+-	packStore.Close()
+ 	hash := packStore.Hash()
++	packStore.Close()
+ 	for _, shard := range []bool{true, false, true, false} {
+ 		dirMerge := t.TempDir()
+ 		mergeStore, err := NewExpiringDirJWTStore(dirMerge, shard, false, NoDelete, infDur, 0, true, 0, notification)
+@@ -996,7 +998,7 @@ func TestNotificationOnPack(t *testing.T) {
+ 		err = mergeStore.Merge(msg)
+ 		require_NoError(t, err)
+ 		assertStoreSize(t, mergeStore, len(jwts))
+-		hash1 := packStore.Hash()
++		hash1 := mergeStore.Hash()
+ 		require_True(t, bytes.Equal(hash[:], hash1[:]))
+ 		for i := 0; i < len(jwts); i++ {
+ 			<-notificationChan
+@@ -1005,7 +1007,7 @@ func TestNotificationOnPack(t *testing.T) {
+ 		err = mergeStore.Merge(msg)
+ 		require_NoError(t, err)
+ 		assertStoreSize(t, mergeStore, len(jwts))
+-		hash2 := packStore.Hash()
++		hash2 := mergeStore.Hash()
+ 		require_True(t, bytes.Equal(hash1[:], hash2[:]))
+ 
+ 		hash = hash1
+diff --git a/server/events.go b/server/events.go
+index 478e815..c7508dc 100644
+--- a/server/events.go
++++ b/server/events.go
+@@ -937,9 +937,8 @@ func (s *Server) sendStatsz(subj string) {
+ 		// If we are here we have no clustering or gateways and are not a leafnode hub.
+ 		// Check for leafnode remotes that connect the system account.
+ 		if len(opts.LeafNode.Remotes) > 0 {
+-			sysAcc := s.sys.account.GetName()
+ 			for _, r := range opts.LeafNode.Remotes {
+-				if r.LocalAccount == sysAcc {
++				if s.sys.account.hasAccountID(r.LocalAccount) {
+ 					return false
+ 				}
+ 			}
+diff --git a/server/gateway_test.go b/server/gateway_test.go
+index dc5c593..e71b3b4 100644
+--- a/server/gateway_test.go
++++ b/server/gateway_test.go
+@@ -7988,7 +7988,7 @@ func TestGatewayProcessRSubNoBlockingAccountFetch(t *testing.T) {
+ 	createAccountPubKey := func() string {
+ 		kp, err := nkeys.CreateAccount()
+ 		require_NoError(t, err)
+-		pubkey, err := kp.PublicKey()
++		pubkey, err := kp.ID()
+ 		require_NoError(t, err)
+ 		return pubkey
+ 	}
+diff --git a/server/jetstream.go b/server/jetstream.go
+index 0fc0759..74afd24 100644
+--- a/server/jetstream.go
++++ b/server/jetstream.go
+@@ -589,9 +589,12 @@ const jsWillExtend = "will_extend"
+ // and extension is not manually disabled
+ func (s *Server) canExtendOtherDomain() bool {
+ 	opts := s.getOpts()
+-	sysAcc := s.SystemAccount().GetName()
++	sysAcc := s.SystemAccount()
++	if sysAcc == nil {
++		return false
++	}
+ 	for _, r := range opts.LeafNode.Remotes {
+-		if r.LocalAccount == sysAcc {
++		if sysAcc.hasAccountID(r.LocalAccount) {
+ 			for _, denySub := range r.DenyImports {
+ 				if subjectIsSubsetMatch(denySub, raftAllSubj) {
+ 					return false
+diff --git a/server/jetstream_cluster.go b/server/jetstream_cluster.go
+index efed6b9..e6ad61e 100644
+--- a/server/jetstream_cluster.go
++++ b/server/jetstream_cluster.go
+@@ -1303,12 +1303,13 @@ func (s *Server) JetStreamIsStreamCurrent(account, stream string) bool {
+ 		// Non-clustered mode
+ 		return true
+ 	}
+-	acc, err := s.LookupAccount(account)
+-	if err != nil {
+-		return false
++	accName := account
++	acc, _ := s.loadAccount(account)
++	if acc != nil {
++		accName = acc.Name
+ 	}
+ 	js.mu.RLock()
+-	node, needsNode, ok := cc.streamGroupNode(acc.Name, stream)
++	node, needsNode, ok := cc.streamGroupNode(accName, stream)
+ 	js.mu.RUnlock()
+ 	if !ok || (needsNode && node == nil) {
+ 		return false
+@@ -1317,6 +1318,13 @@ func (s *Server) JetStreamIsStreamCurrent(account, stream string) bool {
+ 		return false
+ 	}
+ 
++	if acc == nil {
++		var err error
++		acc, err = s.LookupAccount(account)
++		if err != nil {
++			return false
++		}
++	}
+ 	mset, err := acc.lookupStream(stream)
+ 	if err != nil {
+ 		return false
+diff --git a/server/jetstream_jwt_test.go b/server/jetstream_jwt_test.go
+index 80ab2f2..6d5196e 100644
+--- a/server/jetstream_jwt_test.go
++++ b/server/jetstream_jwt_test.go
+@@ -2299,7 +2299,7 @@ func TestJetStreamAccountResolverNoFetchIfNotMember(t *testing.T) {
+ 	sysClaim.Name = "SYS"
+ 	sysJwt := encodeClaim(t, sysClaim, spub)
+ 	kp, _ := nkeys.CreateAccount()
+-	aPub, _ := kp.PublicKey()
++	aPub, _ := kp.ID()
+ 
+ 	templ := `
+ 	listen: 127.0.0.1:-1
+@@ -2987,10 +2987,14 @@ func TestJetStreamJWTPQSystemAccountNoAutoMigrateAndManualMove(t *testing.T) {
+ 
+ 	storeDirs := []string{t.TempDir(), t.TempDir(), t.TempDir()}
+ 	routePorts := make([]int, 3)
++	listeners := make([]net.Listener, 3)
+ 	for i := range 3 {
+ 		l, err := net.Listen("tcp", "127.0.0.1:0")
+ 		require_NoError(t, err)
++		listeners[i] = l
+ 		routePorts[i] = l.Addr().(*net.TCPAddr).Port
++	}
++	for _, l := range listeners {
+ 		l.Close()
+ 	}
+ 	routes := fmt.Sprintf("nats://127.0.0.1:%d, nats://127.0.0.1:%d, nats://127.0.0.1:%d",
+@@ -3020,7 +3024,9 @@ func TestJetStreamJWTPQSystemAccountNoAutoMigrateAndManualMove(t *testing.T) {
+ 				}
+ 			`, i+1, opJWT, sysID, preload, routePorts[i], routes, storeDirs[i], migrate)))
+ 			t.Cleanup(func() { removeFile(t, conf) })
+-			servers[i] = RunServer(LoadConfig(conf))
++			srv := RunServer(LoadConfig(conf))
++			t.Cleanup(srv.Shutdown)
++			servers[i] = srv
+ 		}
+ 		checkClusterFormed(t, servers...)
+ 		checkFor(t, 10*time.Second, 100*time.Millisecond, func() error {
+@@ -3059,13 +3065,57 @@ func TestJetStreamJWTPQSystemAccountNoAutoMigrateAndManualMove(t *testing.T) {
+ 		})
+ 	}
+ 
++	waitForAccountJS := func(servers []*Server, accName string) {
++		t.Helper()
++		checkFor(t, 10*time.Second, 50*time.Millisecond, func() error {
++			for _, srv := range servers {
++				acc, err := srv.LookupAccount(accName)
++				if err != nil {
++					return err
++				}
++				if !acc.JetStreamEnabled() {
++					return errors.New("waiting for JetStream enabled on account")
++				}
++			}
++			return nil
++		})
++	}
++
++	waitForStreamSynced := func(servers []*Server, accName, stream string, expectedMsgs uint64) {
++		t.Helper()
++		checkFor(t, 10*time.Second, 50*time.Millisecond, func() error {
++			for _, srv := range servers {
++				if !srv.JetStreamIsStreamCurrent(accName, stream) {
++					return errors.New("waiting for stream replica to be current")
++				}
++				acc, err := srv.LookupAccount(accName)
++				if err != nil {
++					return err
++				}
++				mset, err := acc.lookupStream(stream)
++				if err != nil {
++					return err
++				}
++				if state := mset.state(); state.Msgs < expectedMsgs {
++					return fmt.Errorf("server %s has %d msgs, want %d", srv.Name(), state.Msgs, expectedMsgs)
++				}
++			}
++			return nil
++		})
++	}
++
+ 	// Phase 1: Boot cluster with classical system & user accounts and create a replicated stream.
+ 	preloadOld := fmt.Sprintf("%s: %s\n%s: %s", sysOldPub, sysJWTOld, accOldPub, accJWTOld)
+ 	servers := startCluster(opJWTOld, sysOldPub, preloadOld, false)
++	waitForAccountJS(servers, accOldPub)
+ 	ncOld, err := nats.Connect(servers[0].ClientURL(), nats.UserCredentials(uOldFile))
+ 	require_NoError(t, err)
+ 	jsOld, err := ncOld.JetStream()
+ 	require_NoError(t, err)
++	checkFor(t, 10*time.Second, 50*time.Millisecond, func() error {
++		_, err := jsOld.AccountInfo()
++		return err
++	})
+ 	_, err = jsOld.AddStream(&nats.StreamConfig{
+ 		Name:     "SYSROLL",
+ 		Subjects: []string{"sysroll.>"},
+@@ -3075,6 +3125,7 @@ func TestJetStreamJWTPQSystemAccountNoAutoMigrateAndManualMove(t *testing.T) {
+ 	require_NoError(t, err)
+ 	_, err = jsOld.Publish("sysroll.1", []byte("before-sys-rollover"))
+ 	require_NoError(t, err)
++	waitForStreamSynced(servers, accOldPub, "SYSROLL", 1)
+ 	ncOld.Close()
+ 	stopCluster(servers)
+ 
+@@ -3082,7 +3133,9 @@ func TestJetStreamJWTPQSystemAccountNoAutoMigrateAndManualMove(t *testing.T) {
+ 	// Regular account must migrate to jetstream/<accNewID>, while system account MUST NOT auto-migrate.
+ 	preloadNew := fmt.Sprintf("%s: %s\n%s: %s", sysNewID, sysJWTNew, accNewID, accJWTNew)
+ 	servers = startCluster(opJWTNew, sysNewID, preloadNew, true)
++	waitForAccountJS(servers, accNewID)
+ 	waitForStreamLeader(servers, accNewID, "SYSROLL")
++	waitForStreamSynced(servers, accNewID, "SYSROLL", 1)
+ 	ncNew, err := nats.Connect(servers[0].ClientURL(), nats.UserCredentials(uNewFile))
+ 	require_NoError(t, err)
+ 	jsNew, err := ncNew.JetStream()
+@@ -3116,6 +3169,7 @@ func TestJetStreamJWTPQSystemAccountNoAutoMigrateAndManualMove(t *testing.T) {
+ 	}
+ 	servers = startCluster(opJWTNew, sysNewID, preloadNew, false)
+ 	defer stopCluster(servers)
++	waitForAccountJS(servers, accNewID)
+ 	waitForStreamLeader(servers, accNewID, "SYSROLL")
+ 
+ 	ncMoved, err := nats.Connect(servers[0].ClientURL(), nats.UserCredentials(uNewFile))
+diff --git a/server/jwt_test.go b/server/jwt_test.go
+index 3fd0336..5482930 100644
+--- a/server/jwt_test.go
++++ b/server/jwt_test.go
+@@ -2288,6 +2288,7 @@ func TestJWTAccountURLResolverReturnDifferentOperator(t *testing.T) {
+ 	// Create Account, this account is the one returned by the resolver
+ 	akp, _ := nkeys.CreateAccount()
+ 	apub, _ := akp.PublicKey()
++	aid, _ := akp.ID()
+ 	nac := jwt.NewAccountClaims(apub)
+ 	ajwt, err := nac.Encode(op)
+ 	if err != nil {
+@@ -2332,7 +2333,7 @@ func TestJWTAccountURLResolverReturnDifferentOperator(t *testing.T) {
+ 		t.Fatal("Expected connect to fail")
+ 	}
+ 	// Test if the server has the account in memory. (shouldn't)
+-	if v, ok := sA.accounts.Load(apub); ok {
++	if v, ok := sA.accounts.Load(aid); ok {
+ 		t.Fatalf("Expected account to NOT be in memory: %v", v.(*Account))
+ 	}
+ }
+diff --git a/server/leafnode.go b/server/leafnode.go
+index 1c6311b..f10176b 100644
+--- a/server/leafnode.go
++++ b/server/leafnode.go
+@@ -823,7 +823,7 @@ func connectToRemoteLeafNode(s *Server, remote *leafNodeCfg, firstConnect bool)
+ 	dialer := s.leafNodeOpts.dialer
+ 	var isSysAcc bool
+ 	if s.eventsEnabled() {
+-		isSysAcc = remote.LocalAccount == s.sys.account.Name
++		isSysAcc = s.sys.account.hasAccountID(remote.LocalAccount)
+ 	}
+ 	jetstreamMigrateDelay := remote.JetStreamClusterMigrateDelay
+ 	s.mu.RUnlock()
+diff --git a/server/opts_test.go b/server/opts_test.go
+index 88bd527..092265d 100644
+--- a/server/opts_test.go
++++ b/server/opts_test.go
+@@ -60,6 +60,7 @@ func TestDefaultOptions(t *testing.T) {
+ 		TLSTimeout:          float64(TLS_TIMEOUT) / float64(time.Second),
+ 		AuthTimeout:         float64(AUTH_TIMEOUT) / float64(time.Second),
+ 		MaxControlLine:      MAX_CONTROL_LINE_SIZE,
++		MaxConnectLine:      MAX_CONNECT_LINE_SIZE,
+ 		MaxPayload:          MAX_PAYLOAD_SIZE,
+ 		MaxPending:          MAX_PENDING_SIZE,
+ 		WriteDeadline:       DEFAULT_FLUSH_DEADLINE,
+diff --git a/server/parser.go b/server/parser.go
+index 05ad904..57fcb0e 100644
+--- a/server/parser.go
++++ b/server/parser.go
+@@ -1315,7 +1315,7 @@ func (c *client) overMaxConnectLineLimit(arg []byte, mcl, mccl int32) error {
+ 	}
+ 	if int64(len(arg)) > effective {
+ 		err := NewErrorCtx(ErrMaxControlLine, "State %d, max_connect_line %d, Buffer len %d (snip: %s...)",
+-			c.state, int(effective), len(c.argBuf), protoSnippet(0, MAX_CONTROL_LINE_SNIPPET_SIZE, arg))
++			c.state, effective, len(arg), protoSnippet(0, MAX_CONTROL_LINE_SNIPPET_SIZE, arg))
+ 		c.sendErr(err.Error())
+ 		c.closeConnection(MaxControlLineExceeded)
+ 		return err
+diff --git a/server/reload_test.go b/server/reload_test.go
+index a8a6527..e638251 100644
+--- a/server/reload_test.go
++++ b/server/reload_test.go
+@@ -8394,11 +8394,14 @@ func TestReloadPQAllowedAlgorithmsAndMaxConnectLine(t *testing.T) {
+ 	require_NoError(t, s.Reload())
+ 	require_Equal(t, s.getOpts().MaxConnectLine, int32(131072))
+ 
+-	// Live Ed25519 connection must be evicted by reload.
++	// Live Ed25519 connection must be evicted by reload (not a read timeout).
+ 	cLiveEd.SetReadDeadline(time.Now().Add(2 * time.Second))
+ 	buf := make([]byte, 128)
+ 	_, readErr := cLiveEd.Read(buf)
+ 	require_Error(t, readErr)
++	if ne, ok := readErr.(net.Error); ok && ne.Timeout() {
++		t.Fatalf("expected live Ed25519 connection to be closed on reload, got read timeout: %v", readErr)
++	}
+ 
+ 	// Cached account signed by now-disallowed Ed25519 operator key is no longer trusted.
+ 	require_False(t, s.isTrustedIssuer(opEdPub))
+diff --git a/server/server.go b/server/server.go
+index 3a438b0..f443c2e 100644
+--- a/server/server.go
++++ b/server/server.go
+@@ -178,6 +178,8 @@ type Server struct {
+ 	mu                  sync.RWMutex
+ 	reloadMu            sync.RWMutex // Write-locked when a config reload is taking place ONLY
+ 	kp                  nkeys.KeyPair
++	legacyKP            nkeys.KeyPair // Classical Ed25519 keypair for auth-callout compatibility
++	legacyPub           string        // Canonical ID (N...) of legacyKP
+ 	xkp                 nkeys.KeyPair
+ 	xpub                string
+ 	pqxkp               nkeys.KeyPair
+@@ -764,6 +766,15 @@ func NewServer(opts *Options) (*Server, error) {
+ 	kp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteServer, serverKeyAlgForAllowed(opts.AllowedAlgorithms))
+ 	pub, _ := kp.ID()
+ 
++	// Maintain a classical Ed25519 server keypair strictly for backwards-compatible
++	// auth-callout request signing (existing classical accounts and rolled accounts
++	// with an active classical predecessor).
++	legacyKP, legacyPub := kp, pub
++	if kp.Algorithm() != nkeys.AlgEd25519 {
++		legacyKP, _ = nkeys.CreatePairWithAlg(nkeys.PrefixByteServer, nkeys.AlgEd25519)
++		legacyPub, _ = legacyKP.ID()
++	}
++
+ 	// Create xkeys (classical X25519 and post-quantum X-Wing) for encrypting
+ 	// messages from this server so both xkv1 and xkv2 callouts work simultaneously.
+ 	var xkp, pqxkp nkeys.KeyPair
+@@ -811,6 +822,8 @@ func NewServer(opts *Options) (*Server, error) {
+ 
+ 	s := &Server{
+ 		kp:                 kp,
++		legacyKP:           legacyKP,
++		legacyPub:          legacyPub,
+ 		xkp:                xkp,
+ 		xpub:               xpub,
+ 		pqxkp:              pqxkp,
+@@ -1625,6 +1638,10 @@ func (s *Server) configureResolver() error {
+ 				}
+ 				ac, _ := ut.UnverifiedClaims().(*jwt.AccountClaims)
+ 				if _, err := ut.Verify(s.resolveOperatorKey, s.verifyOptions()...); err != nil {
++					if errors.Is(err, jwt.ErrAlgorithmNotAllowed) {
++						s.Warnf("Preloaded account [%s] rejected by allowed_algorithms: %v", k, err)
++						continue
++					}
+ 					if !errors.Is(err, jwt.ErrUnknownIssuer) || (ac != nil && len(ac.Predecessors) > 0) {
+ 						return fmt.Errorf("preload account error for %q: %v", k, err)
+ 					}
+@@ -1805,6 +1822,21 @@ func (s *Server) serverXKeyFor(remotePubXKey string) (nkeys.KeyPair, string) {
+ 	return s.xkp, s.xpub
+ }
+ 
++// authCalloutSigner returns the signing keypair and server ID for an outgoing
++// auth-callout request, enforcing the server's active allowed_algorithms policy.
++func (s *Server) authCalloutSigner(classical bool) (nkeys.KeyPair, string, error) {
++	if classical {
++		if !s.isKeyAlgorithmAllowed(nkeys.AlgEd25519) {
++			return nil, _EMPTY_, fmt.Errorf("classical auth callout requires %s, which is disallowed by allowed_algorithms", jwt.AlgorithmNkey)
++		}
++		return s.legacyKP, s.legacyPub, nil
++	}
++	if !s.isKeyAlgorithmAllowed(s.kp.Algorithm()) {
++		return nil, _EMPTY_, fmt.Errorf("server signing key algorithm %s is disallowed by allowed_algorithms", s.kp.Algorithm())
++	}
++	return s.kp, s.info.ID, nil
++}
++
+ func (s *Server) resolveOperatorKeyLocked(issuerID string) (string, bool) {
+ 	if issuerID == _EMPTY_ {
+ 		return _EMPTY_, false
+diff --git a/test/operator_test.go b/test/operator_test.go
+index bf5a3c1..907a045 100644
+--- a/test/operator_test.go
++++ b/test/operator_test.go
+@@ -150,7 +150,7 @@ func runOperatorServer(t *testing.T) (*server.Server, *server.Options) {
+ 
+ func publicKeyFromKeyPair(t *testing.T, pair nkeys.KeyPair) (pkey string) {
+ 	var err error
+-	if pkey, err = pair.PublicKey(); err != nil {
++	if pkey, err = pair.ID(); err != nil {
+ 		t.Fatalf("Expected no error %v", err)
+ 	}
+ 	return
+@@ -161,9 +161,10 @@ func createAccountForOperatorKey(t *testing.T, s *server.Server, seed []byte) nk
+ 	okp, _ := nkeys.FromSeed(seed)
+ 	akp, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, okp.Algorithm())
+ 	pub, _ := akp.PublicKey()
++	id, _ := akp.ID()
+ 	nac := jwt.NewAccountClaims(pub)
+ 	jwt, _ := nac.Encode(okp)
+-	if err := s.AccountResolver().Store(pub, jwt); err != nil {
++	if err := s.AccountResolver().Store(id, jwt); err != nil {
+ 		t.Fatalf("Account Resolver returned an error: %v", err)
+ 	}
+ 	return akp
+@@ -172,9 +173,9 @@ func createAccountForOperatorKey(t *testing.T, s *server.Server, seed []byte) nk
+ func createAccount(t *testing.T, s *server.Server) (acc *server.Account, akp nkeys.KeyPair) {
+ 	t.Helper()
+ 	akp = createAccountForOperatorKey(t, s, oSeed)
+-	if pub, err := akp.PublicKey(); err != nil {
++	if id, err := akp.ID(); err != nil {
+ 		t.Fatalf("Expected this to pass, got %v", err)
+-	} else if acc, err = s.LookupAccount(pub); err != nil {
++	} else if acc, err = s.LookupAccount(id); err != nil {
+ 		t.Fatalf("Error looking up account: %v", err)
+ 	}
+ 	return acc, akp
