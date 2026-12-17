@@ -3168,14 +3168,15 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                         and repo_name.casefold() in eval_accepted_repos
                     )
                     is_clean_fast_sprint = (
-                        bool(hard_policy.get("accept_all_difficulties"))
+                        os.environ.get("CWCI_CLEAN_FAST_HARD_FIRST", "1").strip().lower() not in ("0", "false", "no")
                         and not is_heavy
                         and not is_heavy_ml_dep
+                        and not has_svc
                         and not is_repo_eval_cooldown
                         and build_eco_tier <= 1
-                        and 1 <= nt_files <= 6
-                        and 6 <= nt_lines <= 220
-                        and item[3] <= 3
+                        and 2 <= nt_files <= 14
+                        and 35 <= nt_lines <= 450
+                        and item[3] <= 2
                     )
                     is_light_000_front = (
                         not is_heavy
@@ -3187,12 +3188,14 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                     return (
                         active_repos.get(repo_name, 0) >= repo_cap,
                         not is_rescue_priority and not is_fast_proven_accepted and not is_clean_fast_sprint,
-                        (eff_kickoff if is_rescue_priority else (-100 if is_fast_proven_accepted else -50)) if (is_rescue_priority or is_fast_proven_accepted or is_clean_fast_sprint) else 0,
+                        (eff_kickoff if is_rescue_priority else (-100 if is_fast_proven_accepted else (-80 if (is_clean_fast_sprint and build_eco_tier == 0) else -50))) if (is_rescue_priority or is_fast_proven_accepted or is_clean_fast_sprint) else 0,
                         is_repo_eval_cooldown,
                         is_heavy_ml_dep,
-                        not in_own_shard and not is_rescue_priority and not is_fast_proven_accepted,
+                        not in_own_shard and not is_rescue_priority and not is_fast_proven_accepted and not is_clean_fast_sprint,
                         bool(item[5]),
                         not is_rescue_priority and not is_light_000_front,
+                        build_eco_tier if is_clean_fast_sprint else 0,
+                        min(item[3], 4) if is_clean_fast_sprint else 0,
                         priority_000_ladder if is_light_000_front else 99,
                         build_eco_tier,
                         bool(is_heavy) if (small_build_prio and (has_fast_pending or is_rescue_priority)) else False,
