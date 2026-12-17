@@ -158,7 +158,7 @@ def _ensure_blobless_mirror(repo: str) -> Path | None:
                     ["git", "-C", str(mdir), "fetch", "--filter=blob:none", "--no-tags", "--quiet", "origin"],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    timeout=90,
+                    timeout=15,
                     check=True,
                 )
                 stamp.write_text(str(int(now)))
@@ -176,7 +176,7 @@ def _ensure_blobless_mirror(repo: str) -> Path | None:
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=120,
+                timeout=20,
                 check=True,
             )
             tmp.rename(mdir)
@@ -1464,10 +1464,14 @@ def inspect_pair(repo, w, bad, good, fetch=api, meta=None):
         else:
             compare, reason = github_range(repo, a, b, fetch, max_commits=max_commits, head_repo=head_repo)
             if reason == "wrong commit is not an ancestor" and same_pr_amend_ok:
-                amend_checked = True
-                amend_cmp = _blobless_git_range(
-                    repo, a, b, max_commits=max_commits, head_repo=head_repo, allow_same_base_amend=True
-                )
+                _md_sz = int((read(CACHE / (hashlib.sha256(repo.encode()).hexdigest() + ".json"), {}) or {}).get("size") or 0)
+                if _md_sz <= 150000:
+                    amend_checked = True
+                    amend_cmp = _blobless_git_range(
+                        repo, a, b, max_commits=max_commits, head_repo=head_repo, allow_same_base_amend=True
+                    )
+                else:
+                    amend_cmp = None
                 if amend_cmp is not None:
                     compare_am, reason_am = amend_cmp
                     if not reason_am:
@@ -2001,15 +2005,18 @@ def fast_repo_scan(repo, *, chunk=None, chunk_days=15, include_fix_prs=False, in
             return 1
     mining_cfg = MINING_CONFIG.get("mining") or {}
     prefer_first = bool(mining_cfg.get("prefer_first_fail_on_streak", True))
-    max_inspect = int(mining_cfg.get("max_pairs_to_inspect_per_repo", 16) or 16)
+    repo_stars_cnt = int(md.get("stargazers_count", 0) or 0)
+    base_max_inspect = int(mining_cfg.get("max_pairs_to_inspect_per_repo", 16) or 16)
+    max_inspect = max(base_max_inspect, 32) if repo_stars_cnt >= 100 else base_max_inspect
     events = list(mining_cfg.get("events") or ["pull_request"])
     want_push = mining_cfg.get("include_non_default_branch_push", True) if include_push is None else bool(include_push)
     if want_push and "push" not in events:
         events.append("push")
 
+    default_pr_pages = 10 if repo_stars_cnt >= 100 else max(5, int(mining_cfg.get("pages_per_event", 3) or 3))
     max_pr_pages = max(
         1,
-        int(pages_per_event if pages_per_event is not None else (mining_cfg.get("pages_per_event", 3) or 3)),
+        int(pages_per_event if pages_per_event is not None else default_pr_pages),
     )
     groups = defaultdict(dict)
     by_branch = defaultdict(lambda: defaultdict(dict))
@@ -2942,6 +2949,11 @@ def _skip_repo_for_fast_scan(repo: str, lang: str = "") -> bool:
     return False
 
 
+_RANK_MD_MEM_CACHE: dict[str, dict | None] = {}
+_COV_WF0_MEM_SET: set[str] = set()
+_COV_WF_POS_MEM_SET: set[str] = set()
+
+
 def _rank_discovered_repos(repos_list):
     """Prioritize fast-buildable 0/0/0-lookalike Go/Python/TS repos & skip heavy compile / GUI traps (0 API calls)."""
     now_dt = datetime.now(timezone.utc)
@@ -2955,55 +2967,59 @@ def _rank_discovered_repos(repos_list):
             continue
         if _skip_repo_for_fast_scan(repo):
             continue
-        md_path = CACHE / (hashlib.sha256(repo.encode()).hexdigest() + ".json")
-        if md_path.is_file():
-            try:
-                md = json.loads(md_path.read_bytes())
-                if isinstance(md, dict):
-                    if md.get("archived") or md.get("fork"):
-                        continue
-                    lang = str(md.get("language") or "").strip().casefold()
-                    if lang in _SKIP_DISCOVERED_LANGUAGES or _skip_repo_for_fast_scan(repo, lang):
-                        continue
-                    meta_blob = " ".join([
-                        repo,
-                        str(md.get("description") or ""),
-                        " ".join(str(t) for t in (md.get("topics") or ()) if t),
-                    ])
-                    if _GUI_OR_HEAVY_TRAP_META_RE.search(meta_blob):
-                        continue
-                    pushed = str(md.get("pushed_at") or "")[:10]
-                    if pushed and pushed < cutoff_120d:
-                        continue
-                    stars = int(md.get("stargazers_count") or 0)
-                    if stars < effective_min_stars(repo):
-                        continue
-                    has_000_gene = bool(_CLEAN_000_LOOKALIKE_META_RE.search(meta_blob))
-                    if fast_only:
-                        if lang in fast_core_langs and has_000_gene:
-                            tier = -2
-                        elif lang in fast_core_langs:
-                            tier = -1
-                        elif lang == "rust" and has_000_gene and int(md.get("size") or 0) <= 35000:
-                            tier = 0
-                        elif lang in LOW_CONVERT_LANGUAGES or lang == "rust":
-                            tier = 2
-                        else:
-                            tier = 1
-                    else:
-                        if lang in CLEAN_000_CORE_LANGUAGES or (lang in HIGH_CONVERT_LANGUAGES and has_000_gene):
-                            tier = -1
-                        elif lang in HIGH_CONVERT_LANGUAGES:
-                            tier = 0
-                        elif lang in LOW_CONVERT_LANGUAGES:
-                            tier = 2
-                        else:
-                            tier = 1
-                    recent_30d = 0 if (pushed and pushed >= cutoff_30d) else 1
-                    ranked.append((tier, 0 if has_000_gene else 1, recent_30d, -stars, idx, repo))
-                    continue
-            except Exception:
-                pass
+        md = _RANK_MD_MEM_CACHE.get(repo)
+        if md is None and repo not in _RANK_MD_MEM_CACHE:
+            md_path = CACHE / (hashlib.sha256(repo.encode()).hexdigest() + ".json")
+            if md_path.is_file():
+                try:
+                    _parsed = json.loads(md_path.read_bytes())
+                    md = _parsed if isinstance(_parsed, dict) else None
+                except Exception:
+                    md = None
+                _RANK_MD_MEM_CACHE[repo] = md
+        if isinstance(md, dict):
+            if md.get("archived") or md.get("fork"):
+                continue
+            lang = str(md.get("language") or "").strip().casefold()
+            if lang in _SKIP_DISCOVERED_LANGUAGES or _skip_repo_for_fast_scan(repo, lang):
+                continue
+            meta_blob = " ".join([
+                repo,
+                str(md.get("description") or ""),
+                " ".join(str(t) for t in (md.get("topics") or ()) if t),
+            ])
+            if _GUI_OR_HEAVY_TRAP_META_RE.search(meta_blob):
+                continue
+            pushed = str(md.get("pushed_at") or "")[:10]
+            if pushed and pushed < cutoff_120d:
+                continue
+            stars = int(md.get("stargazers_count") or 0)
+            if stars < effective_min_stars(repo):
+                continue
+            has_000_gene = bool(_CLEAN_000_LOOKALIKE_META_RE.search(meta_blob))
+            if fast_only:
+                if lang in fast_core_langs and has_000_gene:
+                    tier = -2
+                elif lang in fast_core_langs:
+                    tier = -1
+                elif lang == "rust" and has_000_gene and int(md.get("size") or 0) <= 35000:
+                    tier = 0
+                elif lang in LOW_CONVERT_LANGUAGES or lang == "rust":
+                    tier = 2
+                else:
+                    tier = 1
+            else:
+                if lang in CLEAN_000_CORE_LANGUAGES or (lang in HIGH_CONVERT_LANGUAGES and has_000_gene):
+                    tier = -1
+                elif lang in HIGH_CONVERT_LANGUAGES:
+                    tier = 0
+                elif lang in LOW_CONVERT_LANGUAGES:
+                    tier = 2
+                else:
+                    tier = 1
+            recent_30d = 0 if (pushed and pushed >= cutoff_30d) else 1
+            ranked.append((tier, 0 if has_000_gene else 1, recent_30d, -stars, idx, repo))
+            continue
         if _GUI_OR_HEAVY_TRAP_META_RE.search(repo):
             continue
         ranked.append((2 if fast_only else 1, 1, 1, 0, idx, repo))
@@ -3104,12 +3120,27 @@ def schedule(progress, now, polling):
                         continue
                     tag = f"fast15-{chunk_idx}"
                     eff_refresh = refresh_sec if offset == 0 else max(refresh_sec, 7 * 86400)
-                    cov_path = HARVEST_STORE / "coverage" / (repo.replace("/", "__", 1) + ".json")
-                    cov = read(cov_path, {})
-                    if cov.get("policy") == COVERAGE_POLICY and cov.get("workflows") == 0:
-                        continue
                     slug = repo.replace("/", "__", 1)
+                    if slug in _COV_WF0_MEM_SET:
+                        continue
+                    if slug not in _COV_WF_POS_MEM_SET:
+                        cov_path = HARVEST_STORE / "coverage" / (slug + ".json")
+                        if cov_path.is_file():
+                            cov = read(cov_path, {})
+                            if cov.get("policy") == COVERAGE_POLICY and cov.get("workflows") == 0:
+                                _COV_WF0_MEM_SET.add(slug)
+                                continue
+                            elif cov.get("workflows", 0):
+                                _COV_WF_POS_MEM_SET.add(slug)
                     mark_path = HARVEST_STORE / "windows" / (slug + f"-{tag}.json")
+                    if not mark_path.is_file():
+                        prioritized_jobs.append(("window", repo, tag))
+                        queued_repos.add(rcf)
+                        if len(prioritized_jobs) >= WORKERS * 10:
+                            return
+                        continue
+                    if not allow_refresh:
+                        continue
                     mark = read(mark_path, {})
                     if mark.get("retry", 0) > now:
                         continue
@@ -3118,7 +3149,7 @@ def schedule(progress, now, polling):
                     if needs_first_scan or needs_refresh:
                         prioritized_jobs.append(("window", repo, tag))
                         queued_repos.add(rcf)
-                    if len(prioritized_jobs) >= WORKERS * 6:
+                    if len(prioritized_jobs) >= WORKERS * 10:
                         return
 
     def _repo_cached_lang(rname: str) -> str:
@@ -3192,7 +3223,7 @@ def run_scanner():
                 if backoff > 0:
                     time.sleep(min(30, backoff))
                     continue
-                if now >= refresh_at or (len(queue) < WORKERS and now >= refresh_at - 25):
+                if now >= refresh_at or (len(queue) < WORKERS * 2 and now >= refresh_at - 12):
                     if _tokens_only_mode():
                         _load_token_pool()
                     else:
@@ -3207,7 +3238,7 @@ def run_scanner():
                     heads, queue = schedule(progress, now, polling)
                     active_jobs = set(outstanding.values())
                     queue = deque(job for job in queue if job not in active_jobs)
-                    refresh_at = now + 30
+                    refresh_at = now + 15
                 cutoff = (datetime.now(timezone.utc) - timedelta(days=90)).date().isoformat()
                 for future in [f for f in outstanding if f.done()]:
                     kind, repo, item = outstanding.pop(future)

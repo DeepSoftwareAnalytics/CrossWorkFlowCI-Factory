@@ -12003,7 +12003,7 @@ def build_gha_image(
     # historical log reports >3000 tests convert ~3x worse (92% of such evaluations end in oracle_unexpected_reward /
     # nop_offline_env_error / nop_unexpected_reward) because a handful of environment-coupled tests in a huge suite
     # can never all go green offline. Reject them BEFORE docker build (v2-consistent: select, never cherry-pick tests).
-    _ts_cap = int(_early_policy.get("max_historical_test_count", os.environ.get("CWCI_MAX_HISTORICAL_TEST_COUNT", "6000")) or 0)
+    _ts_cap = int(_early_policy.get("max_historical_test_count", os.environ.get("CWCI_MAX_HISTORICAL_TEST_COUNT", "15000")) or 0)
     _ts_fast_floor = int(_early_policy.get("fast_only_above_test_count", os.environ.get("CWCI_FAST_ONLY_ABOVE_TEST_COUNT", "3000")) or 3000)
     _ts_fast_max_sec = int(_early_policy.get("large_test_suite_max_ci_sec", os.environ.get("CWCI_LARGE_TEST_SUITE_MAX_CI_SEC", "480")) or 480)
     if _ts_cap > 0 and not _has_local_image_repair:

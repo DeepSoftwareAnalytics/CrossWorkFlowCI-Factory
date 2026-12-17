@@ -2901,7 +2901,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                         _kp >= 0
                         and _rcf not in eval_accepted_repos
                         and _rcf not in _pzero_build
-                        and eval_fail_repo_counts.get(_rcf, 0) >= 1
+                        and eval_fail_repo_counts.get(_rcf, 0) >= 3
                     ):
                         seen[_it[1]] = _it[2]
                         continue
@@ -3154,7 +3154,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                         not is_rescue_priority
                         and not is_proven_zero
                         and repo_name.casefold() not in eval_accepted_repos
-                        and eval_fail_repo_counts.get(repo_name.casefold(), 0) >= 1
+                        and eval_fail_repo_counts.get(repo_name.casefold(), 0) >= 3
                     )
                     is_heavy_ml_dep = (not is_rescue_priority) and (build_eco_tier >= 3)
                     is_light_000_front = (
@@ -5490,7 +5490,7 @@ def run_eval_queue(cli, follow, workers=6):
                             task_priorities.get(_c[2], 1000) >= 0
                             and _rcf not in accepted_repos
                             and _rcf not in _pzero_eval
-                            and failed_repo_counts.get(_rcf, 0) >= 1
+                            and failed_repo_counts.get(_rcf, 0) >= 3
                         ):
                             _lk = read(_tdir / "environment.lock.json") if (_tdir / "environment.lock.json").is_file() else {}
                             save(_jdir / "admission.json", dict(
@@ -5508,7 +5508,7 @@ def run_eval_queue(cli, follow, workers=6):
                     not _sibling_started(item),
                     task_priorities.get(item[2], 1000) > -500,
                     task_priorities.get(item[2], 1000) if task_priorities.get(item[2], 1000) <= -500 else 0,
-                    failed_repo_counts.get(item[0].casefold(), 0) >= 2 and item[0].casefold() not in accepted_repos and item[0].casefold() not in proven_zero_set,
+                    failed_repo_counts.get(item[0].casefold(), 0) >= 3 and item[0].casefold() not in accepted_repos and item[0].casefold() not in proven_zero_set,
                     _eval_eco_tier(Path(item[4])) >= 3,
                     _small_000_eval_rank(Path(item[4])) if small_first else 0,
                     _eval_eco_tier(Path(item[4])),

@@ -1802,7 +1802,7 @@ def evaluate_flaky_repos(root: Path | None = None) -> dict[str, str]:
             if status in OFFLINE_BROKEN_EVAL_STATUSES:
                 offline_fails[repo] += 1
 
-    offline_strikes = max(1, int(os.environ.get("CWCI_OFFLINE_REPO_BREAKER_STRIKES", "1") or 1))
+    offline_strikes = max(1, int(os.environ.get("CWCI_OFFLINE_REPO_BREAKER_STRIKES", "3") or 3))
     tripped: dict[str, str] = {}
     for rkey in sorted(manual_block):
         if rkey not in manual_allow:
@@ -1821,7 +1821,7 @@ def evaluate_flaky_repos(root: Path | None = None) -> dict[str, str]:
             tripped[rkey] = f"flaky_semantic_ratio(outside_scope={outside},hard={hard})"
         elif ofails >= offline_strikes:
             tripped[rkey] = f"offline_eval_circuit_breaker(offline_fails={ofails},accepted=0)"
-        elif efails >= 2:
+        elif efails >= 3:
             tripped[rkey] = f"repeated_eval_failures(failed_pairs={efails},accepted=0)"
 
     if hi.is_dir():

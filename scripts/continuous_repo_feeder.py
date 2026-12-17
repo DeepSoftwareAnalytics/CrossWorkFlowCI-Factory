@@ -65,6 +65,7 @@ ALLOWED_FAST_CI_LANGS = {
     "ReScript", "Elm", "PureScript", "Nim", "V", "Odin",
     "GraphQL", "Jinja", "Liquid", "Handlebars", "EJS", "Pug",
     "Cython", "Racket", "Rego", "Dhall", "Haxe",
+    "CMake", "Haskell",
 }
 
 
@@ -587,6 +588,21 @@ def _ge50_199_deep_orthogonal_queries(pushed_cutoff: str) -> list[tuple[str, str
             for st in wave_p_stars:
                 queries.append((f'language:"{lg}" stars:{st} size:102..6000000 fork:false archived:false is:public pushed:>={t_dec_floor}', "updated", od, pg))
 
+    # Wave V (EXTENDED UNTOUCHED FAST LANGUAGES Jupyter/Dart/Zig/Nix/Makefile/CMake/Dockerfile/R/Julia/Scala/Haskell/Perl/Groovy + >=100* 10-PAGE DEEP PR UNLOCK!):
+    ext_fast_langs = (
+        "Jupyter Notebook", "Dart", "Zig", "Nix", "Makefile", "CMake", "Dockerfile",
+        "R", "Julia", "Scala", "Haskell", "Perl", "Groovy",
+    )
+    for pg, od in ((1, "desc"), (2, "desc"), (3, "desc"), (4, "desc"), (5, "desc"), (1, "asc"), (2, "asc")):
+        for lg in ext_fast_langs:
+            for st in ("200..699", "700..350000", "100..199", "68..99", "50..67"):
+                queries.append((f'language:"{lg}" stars:{st} size:100..4000000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", od, pg))
+    v2_ge100_stars = ["2000..350000", "700..1999", "350..699", "200..349", "140..199", "100..139"]
+    for pg, od in ((1, "desc"), (2, "desc"), (3, "desc"), (4, "desc"), (5, "desc"), (1, "asc"), (2, "asc")):
+        for lg in ("Python", "TypeScript", "Go", "JavaScript", "PHP", "Ruby", "C", "Vue", "Svelte", "Elixir"):
+            for st in v2_ge100_stars:
+                queries.append((f'language:"{lg}" stars:{st} size:103..6000000 fork:false archived:false is:public pushed:>={pushed_cutoff}', "updated", od, pg))
+
     # Wave J2 (BACKFALL RUST 50..199* PAGES 2..3 & UPDATED-ASC <=220MB, strictly behind fast languages):
     for lo in range(50, 200, 2):
         hi = min(199, lo + 1)
@@ -926,7 +942,8 @@ def run_cycle(*, force: bool = False) -> None:
             is_wave_t1 = "size:101..6000000" in q_tuple[0] and "pushed:>=" in q_tuple[0]
             is_wave_t2 = "size:101..6000000" in q_tuple[0] and "pushed:2026-" in q_tuple[0] and ".." in q_tuple[0]
             is_wave_u2 = "size:102..6000000" in q_tuple[0] and "pushed:>=" in q_tuple[0]
-            is_live_delta_q = (f"pushed:>={recent_28h}" in q_tuple[0]) or (("pushed:2026-12-" in q_tuple[0] or "pushed:2026-11-" in q_tuple[0]) and "size:100..6000000" in q_tuple[0]) or is_wave_t1 or is_wave_t2 or is_wave_u2
+            is_wave_v2 = "size:103..6000000" in q_tuple[0] and "pushed:>=" in q_tuple[0]
+            is_live_delta_q = (f"pushed:>={recent_28h}" in q_tuple[0]) or (("pushed:2026-12-" in q_tuple[0] or "pushed:2026-11-" in q_tuple[0]) and "size:100..6000000" in q_tuple[0]) or is_wave_t1 or is_wave_t2 or is_wave_u2 or is_wave_v2
             is_nov_delta_q = "pushed:2026-11-" in q_tuple[0] and "size:100..6000000" in q_tuple[0]
             if ok:
                 ok_cnt += 1
@@ -957,7 +974,7 @@ def run_cycle(*, force: bool = False) -> None:
                     "default_branch": it.get("default_branch") or "main",
                     "_live_delta": is_live_delta_q,
                     "_nov_delta": is_nov_delta_q,
-                    "_t_mode": 1 if is_wave_t1 else (2 if is_wave_t2 else (3 if is_wave_u2 else 0)),
+                    "_t_mode": 1 if is_wave_t1 else (2 if is_wave_t2 else (3 if is_wave_u2 else (4 if is_wave_v2 else 0))),
                 }
                 if core.repo_in_shard(fn):
                     cp205 = STATE_205 / "harvest" / "coverage" / (fn.replace("/", "__") + ".json")
@@ -980,10 +997,10 @@ def run_cycle(*, force: bool = False) -> None:
             t_mode = int(md.pop("_t_mode", 0) or 0)
             write_upstream_md(up205, fn, md, force_update=is_ld)
             if is_ld:
-                _w_targets = (1, 2, 3) if t_mode == 1 else ((3, 4, 5) if t_mode == 2 else ((4, 5) if t_mode == 3 else ((0, 1, 2) if is_nd else (0,))))
+                _w_targets = (1, 2, 3) if t_mode == 1 else ((3, 4, 5) if t_mode == 2 else ((4, 5) if t_mode == 3 else ((0, 1, 2, 3) if t_mode == 4 else ((0, 1, 2) if is_nd else (0,)))))
                 for _w_idx in _w_targets:
                     f0_p = STATE_205 / "harvest" / "windows" / (fn.strip().replace("/", "__") + f"-fast15-{_w_idx}.json")
-                    if f0_p.is_file() and (now_205 - f0_p.stat().st_mtime >= 3 * 3600):
+                    if f0_p.is_file() and (now_205 - f0_p.stat().st_mtime >= (900 if t_mode == 4 else 3 * 3600)):
                         f0_p.unlink(missing_ok=True)
         p205 = STATE_205 / "harvest" / "repositories.json"
         d205 = json.loads(p205.read_text(encoding="utf-8"))
@@ -1048,10 +1065,10 @@ for fn, md in items:
     t.write_text(json.dumps(md))
     os.replace(t, mp)
     if is_ld:
-        _w_targets = (1, 2, 3) if t_mode == 1 else ((3, 4, 5) if t_mode == 2 else ((4, 5) if t_mode == 3 else ((0, 1, 2) if is_nd else (0,))))
+        _w_targets = (1, 2, 3) if t_mode == 1 else ((3, 4, 5) if t_mode == 2 else ((4, 5) if t_mode == 3 else ((0, 1, 2, 3) if t_mode == 4 else ((0, 1, 2) if is_nd else (0,)))))
         for _w_idx in _w_targets:
             f0_p = wdir / (fn.strip().replace("/", "__") + f"-fast15-{_w_idx}.json")
-            if f0_p.is_file() and (now_236 - f0_p.stat().st_mtime >= 3 * 3600):
+            if f0_p.is_file() and (now_236 - f0_p.stat().st_mtime >= (900 if t_mode == 4 else 3 * 3600)):
                 f0_p.unlink(missing_ok=True)
 p = st / "harvest" / "repositories.json"
 d = json.loads(p.read_text())
