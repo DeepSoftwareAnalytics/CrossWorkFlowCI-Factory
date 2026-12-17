@@ -1,0 +1,571 @@
+diff --git a/apps/web/src/components/admin/settings/who-answers-page.tsx b/apps/web/src/components/admin/settings/who-answers-page.tsx
+index 7868fb99..ea3dd8d9 100644
+--- a/apps/web/src/components/admin/settings/who-answers-page.tsx
++++ b/apps/web/src/components/admin/settings/who-answers-page.tsx
+@@ -1,10 +1,10 @@
+ import { useQuery } from '@tanstack/react-query'
++import { lazy, Suspense } from 'react'
+ import { useIntl } from 'react-intl'
+ import {
+   AgentPauseControl,
+   useAgentStatusLine,
+ } from '@/components/admin/automation/assistant-deployment-card'
+-import { AnsweringModeCard } from './agents/answering-mode-card'
+ import { WhoRepliesFirstCard } from '@/components/admin/automation/who-replies-first-card'
+ import { ConversationRoutingCard } from '@/components/admin/settings/conversation-routing-card'
+ import { SettingRow, SettingRows } from '@/components/admin/settings/setting-row'
+@@ -16,6 +16,10 @@ import { settingsQueries } from '@/lib/client/queries/settings'
+ import { PERMISSIONS } from '@/lib/shared/permissions'
+ import type { FeatureFlags } from '@/lib/shared/types'
+ 
++const AnsweringModeCard = lazy(() =>
++  import('./agents/answering-mode-card').then((module) => ({ default: module.AnsweringModeCard }))
++)
++
+ /**
+  * Who replies to a new conversation: whether Quackback AI answers customers,
+  * the order replies are tried in, and whether teammates are assigned
+@@ -39,7 +43,11 @@ export function WhoAnswersPage() {
+ 
+   return (
+     <SettingsPage page="/admin/settings/who-answers">
+-      {canRoute && flags?.ownAgent && <AnsweringModeCard />}
++      {canRoute && flags?.ownAgent && (
++        <Suspense fallback={null}>
++          <AnsweringModeCard />
++        </Suspense>
++      )}
+       {canAi && (
+         <SettingsCard>
+           <SettingRows>
+diff --git a/apps/web/src/lib/server/audit/api-write.ts b/apps/web/src/lib/server/audit/api-write.ts
+index e5d9a5a6..9d16abed 100644
+--- a/apps/web/src/lib/server/audit/api-write.ts
++++ b/apps/web/src/lib/server/audit/api-write.ts
+@@ -43,6 +43,7 @@ export const API_ROUTE_SEGMENTS: ReadonlySet<string> = new Set([
+   'accept',
+   'activity',
+   'admin',
++  'agent',
+   'api',
+   'approvals',
+   'approve',
+@@ -63,6 +64,7 @@ export const API_ROUTE_SEGMENTS: ReadonlySet<string> = new Set([
+   'feedback',
+   'files',
+   'help-center',
++  'handoff',
+   'identify',
+   'incidents',
+   'json',
+@@ -84,6 +86,7 @@ export const API_ROUTE_SEGMENTS: ReadonlySet<string> = new Set([
+   'receipts',
+   'reject',
+   'reply',
++  'resolve',
+   'restore',
+   'roadmaps',
+   'rotate',
+@@ -93,6 +96,7 @@ export const API_ROUTE_SEGMENTS: ReadonlySet<string> = new Set([
+   'settings',
+   'setup',
+   'status',
++  'stream',
+   'statuses',
+   'suggest',
+   'suggestions',
+@@ -100,6 +104,7 @@ export const API_ROUTE_SEGMENTS: ReadonlySet<string> = new Set([
+   'tags',
+   'ticket-statuses',
+   'tickets',
++  'turns',
+   'undo',
+   'unlink',
+   'updates',
+diff --git a/apps/web/src/lib/server/domains/principals/principal-repoint.ts b/apps/web/src/lib/server/domains/principals/principal-repoint.ts
+index c5c31daa..64dc81b2 100644
+--- a/apps/web/src/lib/server/domains/principals/principal-repoint.ts
++++ b/apps/web/src/lib/server/domains/principals/principal-repoint.ts
+@@ -462,6 +462,8 @@ export const REPOINT_STEPS: RepointStep[] = [
+  * merge source.
+  */
+ export const REPOINT_EXEMPTIONS: Record<string, string> = {
++  'support_agents.principal_id':
++    'Support agents own generated service principals; anonymous-to-identified user merges cannot own these identities.',
+   'workspace_assistant_threads.owner_principal_id':
+     'Private Copilot threads belong to authenticated team users with copilot.use; anonymous visitor merges cannot own them.',
+   'integration_sync_actions.principal_id':
+diff --git a/apps/web/src/lib/server/domains/settings/cloud/cloud.types.ts b/apps/web/src/lib/server/domains/settings/cloud/cloud.types.ts
+index ea21ec9f..ba6e81d9 100644
+--- a/apps/web/src/lib/server/domains/settings/cloud/cloud.types.ts
++++ b/apps/web/src/lib/server/domains/settings/cloud/cloud.types.ts
+@@ -84,17 +84,31 @@ export interface PlanDefinition {
+  * include it". A call site may use either or both; both refuse with a 402,
+  * only the entitlement one can name a plan.
+  */
++/** Labels used by the browser; server gate paths stay in the full catalogue. */
++export const ENTITLEMENT_DISPLAY = {
++  customDomain: { friendly: 'Custom domains', plural: true },
++  sso: { friendly: 'Single sign-on', plural: false },
++  aiAssistant: { friendly: 'The AI assistant', plural: false },
++  ownAgent: { friendly: 'Your AI agent', plural: false },
++  aiInsights: { friendly: 'AI insights', plural: true },
++  aiDrafts: { friendly: 'AI drafts', plural: true },
++  workflows: { friendly: 'Workflows', plural: true },
++  apiAccess: { friendly: 'API access', plural: false },
++  mcpServer: { friendly: 'The MCP server', plural: false },
++  webhooks: { friendly: 'Webhooks', plural: true },
++  auditLog: { friendly: 'The audit log', plural: false },
++  hideBranding: { friendly: 'Branding removal', plural: false },
++} as const
++
+ export const ENTITLEMENTS = {
+   customDomain: {
+-    friendly: 'Custom domains',
+-    plural: true,
++    ...ENTITLEMENT_DISPLAY.customDomain,
+     tierFeature: 'customDomain',
+     chokepoint:
+       'lib/server/functions/cloud-identity.ts (mutateCloudCustomDomainFn); lib/server/domains/help-center/help-center-domain.service.ts (setHelpCenterDomain)',
+   },
+   sso: {
+-    friendly: 'Single sign-on',
+-    plural: false,
++    ...ENTITLEMENT_DISPLAY.sso,
+     tierFeature: 'customOidcProvider',
+     chokepoint: 'lib/server/functions/sso.ts (upsertIdentityProviderFn)',
+   },
+@@ -103,15 +117,13 @@ export const ENTITLEMENTS = {
+    * {@link ENTITLEMENTS.aiDrafts}; this key only gates the orchestrator.
+    */
+   aiAssistant: {
+-    friendly: 'The AI assistant',
+-    plural: false,
++    ...ENTITLEMENT_DISPLAY.aiAssistant,
+     tierFeature: null,
+     chokepoint:
+       'lib/server/domains/assistant/assistant.orchestrator.ts (previewAssistantTurnForConversation, runAssistantTurnForConversation)',
+   },
+   ownAgent: {
+-    friendly: 'Your AI agent',
+-    plural: false,
++    ...ENTITLEMENT_DISPLAY.ownAgent,
+     tierFeature: null,
+     chokepoint: 'lib/server/domains/support-agents/availability.ts (assertOwnAgentAvailable)',
+   },
+@@ -121,8 +133,7 @@ export const ENTITLEMENTS = {
+    * tier earlier, so one key could not have covered both.
+    */
+   aiInsights: {
+-    friendly: 'AI insights',
+-    plural: true,
++    ...ENTITLEMENT_DISPLAY.aiInsights,
+     tierFeature: null,
+     chokepoint:
+       'lib/server/domains/summary/summary.service.ts (generateAndSavePostSummary), lib/server/domains/sentiment/sentiment.service.ts (analyzeSentiment)',
+@@ -132,15 +143,13 @@ export const ENTITLEMENTS = {
+    * those drafts insert from.
+    */
+   aiDrafts: {
+-    friendly: 'AI drafts',
+-    plural: true,
++    ...ENTITLEMENT_DISPLAY.aiDrafts,
+     tierFeature: null,
+     chokepoint:
+       'lib/server/domains/assistant/copilot-gate.ts (gateCopilotAguiRequest, the shared gate for the drafting routes), lib/server/domains/macros/macro.service.ts (listMacros, createMacro)',
+   },
+   workflows: {
+-    friendly: 'Workflows',
+-    plural: true,
++    ...ENTITLEMENT_DISPLAY.workflows,
+     tierFeature: null,
+     chokepoint: 'lib/server/domains/workflows/workflow.service.ts (createWorkflow)',
+   },
+@@ -154,27 +163,23 @@ export const ENTITLEMENTS = {
+    * a per-request memo, neither of which this key should introduce on its own.
+    */
+   apiAccess: {
+-    friendly: 'API access',
+-    plural: false,
++    ...ENTITLEMENT_DISPLAY.apiAccess,
+     tierFeature: null,
+     chokepoint: 'not wired: lib/server/domains/api/auth.ts (withApiKeyAuth)',
+   },
+   mcpServer: {
+-    friendly: 'The MCP server',
+-    plural: false,
++    ...ENTITLEMENT_DISPLAY.mcpServer,
+     tierFeature: 'mcpServer',
+     chokepoint:
+       'lib/server/mcp/handler.ts (handleMcpRequest, after auth), lib/server/domains/settings/settings.service.ts (updateDeveloperConfig when enabling)',
+   },
+   webhooks: {
+-    friendly: 'Webhooks',
+-    plural: true,
++    ...ENTITLEMENT_DISPLAY.webhooks,
+     tierFeature: 'webhooks',
+     chokepoint: 'lib/server/domains/webhooks/webhook.service.ts (createWebhook)',
+   },
+   auditLog: {
+-    friendly: 'The audit log',
+-    plural: false,
++    ...ENTITLEMENT_DISPLAY.auditLog,
+     tierFeature: null,
+     chokepoint: 'lib/server/functions/audit-log.ts (listAuditEventsFn)',
+   },
+@@ -184,8 +189,7 @@ export const ENTITLEMENTS = {
+    * function is true when cloud is off.
+    */
+   hideBranding: {
+-    friendly: 'Branding removal',
+-    plural: false,
++    ...ENTITLEMENT_DISPLAY.hideBranding,
+     tierFeature: null,
+     chokepoint:
+       'not wired: display-only via shouldShowPoweredBy; lib/server/domains/settings/cloud/powered-by.ts',
+@@ -217,10 +221,10 @@ export interface EntitlementDefinition {
+ 
+ export type EntitlementKey = keyof typeof ENTITLEMENTS
+ 
+-export const ENTITLEMENT_KEYS = Object.keys(ENTITLEMENTS) as EntitlementKey[]
++export const ENTITLEMENT_KEYS = Object.keys(ENTITLEMENT_DISPLAY) as EntitlementKey[]
+ 
+ export function isEntitlementKey(value: string): value is EntitlementKey {
+-  return Object.prototype.hasOwnProperty.call(ENTITLEMENTS, value)
++  return Object.prototype.hasOwnProperty.call(ENTITLEMENT_DISPLAY, value)
+ }
+ 
+ // ---------------------------------------------------------------------------
+diff --git a/apps/web/src/lib/server/domains/settings/index.ts b/apps/web/src/lib/server/domains/settings/index.ts
+index f1278796..3821d7a2 100644
+--- a/apps/web/src/lib/server/domains/settings/index.ts
++++ b/apps/web/src/lib/server/domains/settings/index.ts
+@@ -85,6 +85,7 @@ export {
+   PLAN_CATALOGUE,
+   PLAN_DEFINITIONS,
+   ENTITLEMENTS,
++  ENTITLEMENT_DISPLAY,
+   ENTITLEMENT_KEYS,
+   DISABLED_CLOUD_CONFIG,
+   minimumPlanFor,
+diff --git a/apps/web/src/lib/server/domains/support-agents/deadline-queue.ts b/apps/web/src/lib/server/domains/support-agents/deadline-queue.ts
+index f6ed1dda..013f73ab 100644
+--- a/apps/web/src/lib/server/domains/support-agents/deadline-queue.ts
++++ b/apps/web/src/lib/server/domains/support-agents/deadline-queue.ts
+@@ -6,16 +6,16 @@
+  */
+ import type { SupportAgentTurnId } from '@quackback/ids'
+ import type { ClaimedJob } from '@/lib/server/jobs/job-queue'
+-import { expireTurn } from './turns.service'
++import { expireTurn, getTurn } from './turns.service'
++import { db, supportAgentTurns, conversations, eq, desc } from '@/lib/server/db'
++import { runAssistantTurnForConversation } from '@/lib/server/domains/assistant/assistant.orchestrator'
+ 
+ export async function runTurnDeadline(job: ClaimedJob): Promise<void> {
+   const turnId = (job.payload as { turnId?: string }).turnId
+   if (!turnId) return
+   if ((job.payload as { builtin?: boolean }).builtin) {
+-    const { getTurn } = await import('./turns.service')
+     const turn = await getTurn(turnId as SupportAgentTurnId)
+     if (!turn || turn.status !== 'expired' || !turn.fallbackAppliedAt) return
+-    const { db, supportAgentTurns, conversations, eq, desc } = await import('@/lib/server/db')
+     const [latest] = await db
+       .select({ id: supportAgentTurns.id })
+       .from(supportAgentTurns)
+@@ -30,11 +30,9 @@ export async function runTurnDeadline(job: ClaimedJob): Promise<void> {
+       latest?.id !== turn.id ||
+       !conversation ||
+       conversation.controllerAgentId ||
+-      conversation.status === 'closed'
++      conversation.status !== 'open'
+     )
+       return
+-    const { runAssistantTurnForConversation } =
+-      await import('@/lib/server/domains/assistant/assistant.orchestrator')
+     await runAssistantTurnForConversation(turn.conversationId)
+     return
+   }
+diff --git a/apps/web/src/lib/server/domains/tickets/__tests__/pair-thread.service.test.ts b/apps/web/src/lib/server/domains/tickets/__tests__/pair-thread.service.test.ts
+index 043d4629..2d7fae69 100644
+--- a/apps/web/src/lib/server/domains/tickets/__tests__/pair-thread.service.test.ts
++++ b/apps/web/src/lib/server/domains/tickets/__tests__/pair-thread.service.test.ts
+@@ -40,6 +40,7 @@ vi.mock('@/lib/server/config', () => ({
+ const assistantState = vi.hoisted(() => ({ id: null as string | null }))
+ vi.mock('@/lib/server/messages/assistant-principal', () => ({
+   assistantPrincipalIdOnce: vi.fn(async () => assistantState.id),
++  aiPrincipalIdsOnce: vi.fn(async () => new Set(assistantState.id ? [assistantState.id] : [])),
+ }))
+ 
+ import { createDbTestFixture, testDb } from '@/lib/server/__tests__/db-test-fixture'
+diff --git a/apps/web/src/lib/server/fleet/__tests__/migrator-gate.test.ts b/apps/web/src/lib/server/fleet/__tests__/migrator-gate.test.ts
+index 8a6757f9..4678bae1 100644
+--- a/apps/web/src/lib/server/fleet/__tests__/migrator-gate.test.ts
++++ b/apps/web/src/lib/server/fleet/__tests__/migrator-gate.test.ts
+@@ -379,6 +379,7 @@ describe('replayGateVerdict', () => {
+       '0302_approvals_foundation',
+       '0303_ai_permission_split',
+       '0304_device_authorization',
++      '0305_support_agents',
+     ])
+     const verdict = replayGateVerdict(before, verdictsFor(replaySetFor(before)), false)
+     expect(verdict.ok).toBe(false)
+diff --git a/apps/web/src/lib/server/jobs/JOBS.md b/apps/web/src/lib/server/jobs/JOBS.md
+index 4876288b..84a0736d 100644
+--- a/apps/web/src/lib/server/jobs/JOBS.md
++++ b/apps/web/src/lib/server/jobs/JOBS.md
+@@ -427,8 +427,8 @@ went stale the moment a queue moved.
+ | `integration-sync-retention`    | `45 2 * * *`   | 1           | 3        | 60s   |
+ | `event-dispatch`                | —              | 5           | 10       | 60s   |
+ | `event-reactions`               | —              | 1           | 3        | 60s   |
+-| `event-summaries`               | —              | 2           | 3        | 60s   |
+ | `agent-turn-deadline`           | —              | 2           | 3        | 60s   |
++| `event-summaries`               | —              | 2           | 3        | 60s   |
+ | `segment-evaluation`            | dynamic        | 2           | 3        | 60s   |
+ | `file-preview`                  | —              | 2           | 2        | 120s  |
+ | `file-retention`                | `40 4 * * *`   | 1           | 3        | 60s   |
+diff --git a/apps/web/src/lib/server/policy/authz-matrix/MATRIX.md b/apps/web/src/lib/server/policy/authz-matrix/MATRIX.md
+index a3b8879d..46292374 100644
+--- a/apps/web/src/lib/server/policy/authz-matrix/MATRIX.md
++++ b/apps/web/src/lib/server/policy/authz-matrix/MATRIX.md
+@@ -1004,7 +1004,7 @@ Profiles: **Owner** = admin class + an admin-owned full API key (scoped keys hol
+ | `routes/api/v1/webhooks/index.ts`::GET | webhook.view |
+ | `routes/api/v1/webhooks/index.ts`::POST | webhook.manage |
+ 
+-### Own AI agent API (`withAgentAuth`, live controller required) — 6 surfaces
++### Own AI agent API (`withAgentAuth`, live controller required) — 7 surfaces
+ 
+ | Surface | Enforces |
+ | --- | --- |
+@@ -1014,6 +1014,7 @@ Profiles: **Owner** = admin class + an admin-owned full API key (scoped keys hol
+ | `routes/api/v1/agent/conversations/$conversationId.resolve.ts`::POST | OWN AGENT (live controller only) |
+ | `routes/api/v1/agent/conversations/$conversationId.stream.ts`::POST | OWN AGENT (live controller only) |
+ | `routes/api/v1/agent/conversations/$conversationId.ts`::GET | OWN AGENT (live controller only) |
++| `routes/api/v1/agent/turns.ts`::GET | OWN AGENT (live controller only) |
+ 
+ ### Session-authenticated routes (`requireAuth`) — 2 surfaces
+ 
+@@ -1099,7 +1100,7 @@ Key scopes are enforced: an API key holds exactly its stored scopes (owner permi
+ 
+ ## 4. Entry points without a requireAuth/key gate
+ 
+-228 of 1110 entry points hold no `requireAuth` / `withApiKeyAuth` / `requireTeamAuth` gate.
++228 of 1111 entry points hold no `requireAuth` / `withApiKeyAuth` / `requireTeamAuth` gate.
+ Each is expected to be intentionally public, a pre-auth flow, a signature-verified webhook, or a handler that delegates auth (e.g. the MCP route).
+ **Adding a row here is an access-control change** — confirm the new entry point is meant to be reachable without a gate.
+ 
+diff --git a/apps/web/src/lib/shared/__tests__/ask-destinations.test.ts b/apps/web/src/lib/shared/__tests__/ask-destinations.test.ts
+index a5e15642..cad76890 100644
+--- a/apps/web/src/lib/shared/__tests__/ask-destinations.test.ts
++++ b/apps/web/src/lib/shared/__tests__/ask-destinations.test.ts
+@@ -16,6 +16,7 @@ const options = {
+     helpCenter: true,
+     statusPage: true,
+     changelog: true,
++    ownAgent: true,
+   },
+   billingEnabled: true,
+   domainsEnabled: true,
+diff --git a/apps/web/src/lib/shared/ask-destinations.ts b/apps/web/src/lib/shared/ask-destinations.ts
+index 397fe4a8..4b39f1bd 100644
+--- a/apps/web/src/lib/shared/ask-destinations.ts
++++ b/apps/web/src/lib/shared/ask-destinations.ts
+@@ -213,6 +213,7 @@ export const ASK_CATALOGUE_MESSAGES = Object.fromEntries([
+       helpCenter: true,
+       statusPage: true,
+       changelog: true,
++      ownAgent: true,
+     },
+     billingEnabled: true,
+     domainsEnabled: true,
+diff --git a/apps/web/src/lib/shared/describe-upgrade.ts b/apps/web/src/lib/shared/describe-upgrade.ts
+index 58b2c122..964175e5 100644
+--- a/apps/web/src/lib/shared/describe-upgrade.ts
++++ b/apps/web/src/lib/shared/describe-upgrade.ts
+@@ -1,5 +1,5 @@
+ import {
+-  ENTITLEMENTS,
++  ENTITLEMENT_DISPLAY,
+   PLAN_CATALOGUE,
+   canonicalPlanId,
+   minimumPlanFor,
+@@ -21,7 +21,7 @@ export type UpgradeDescription = {
+ 
+ /** Catalogue-backed copy for an entitlement. Plan names come from PLAN_CATALOGUE. */
+ export function describeEntitlementUpgrade(key: EntitlementKey): UpgradeDescription {
+-  const definition = ENTITLEMENTS[key]
++  const definition = ENTITLEMENT_DISPLAY[key]
+   const plan = minimumPlanFor(key)
+   const verb = definition.plural ? 'are' : 'is'
+   if (!plan) {
+diff --git a/apps/web/src/locales/ar.json b/apps/web/src/locales/ar.json
+index 6024a2f2..fb364617 100644
+--- a/apps/web/src/locales/ar.json
++++ b/apps/web/src/locales/ar.json
+@@ -2236,5 +2236,7 @@
+   "ownAgent.active": "نشط",
+   "ownAgent.paused": "متوقف مؤقتًا",
+   "ownAgent.loading": "جارٍ التحميل…",
+-  "ownAgent.localHint": "للوكيل المحلي، اترك العنوان فارغًا واستعلم من /api/v1/agent/turns باستخدام بيانات اعتماده."
++  "ownAgent.localHint": "للوكيل المحلي، اترك العنوان فارغًا واستعلم من /api/v1/agent/turns باستخدام بيانات اعتماده.",
++  "admin.auditLog.via.agent": "عبر وكيل الذكاء الاصطناعي",
++  "ask.destination.settings_agents_your-ai": "ذكاؤك الاصطناعي"
+ }
+diff --git a/apps/web/src/locales/de.json b/apps/web/src/locales/de.json
+index df6e0ff8..5de32937 100644
+--- a/apps/web/src/locales/de.json
++++ b/apps/web/src/locales/de.json
+@@ -2236,5 +2236,7 @@
+   "ownAgent.active": "Aktiv",
+   "ownAgent.paused": "Pausiert",
+   "ownAgent.loading": "Wird geladen…",
+-  "ownAgent.localHint": "Lass für einen lokalen Agenten die URL leer und frage /api/v1/agent/turns mit seinem Zugangsschlüssel ab."
++  "ownAgent.localHint": "Lass für einen lokalen Agenten die URL leer und frage /api/v1/agent/turns mit seinem Zugangsschlüssel ab.",
++  "admin.auditLog.via.agent": "über KI-Agent",
++  "ask.destination.settings_agents_your-ai": "Deine KI"
+ }
+diff --git a/apps/web/src/locales/en.json b/apps/web/src/locales/en.json
+index 9cf0ac0e..6f0c0be4 100644
+--- a/apps/web/src/locales/en.json
++++ b/apps/web/src/locales/en.json
+@@ -2236,5 +2236,7 @@
+   "ownAgent.active": "Active",
+   "ownAgent.paused": "Paused",
+   "ownAgent.loading": "Loading…",
+-  "ownAgent.localHint": "For a local agent, leave the URL empty and poll /api/v1/agent/turns with its credential."
++  "ownAgent.localHint": "For a local agent, leave the URL empty and poll /api/v1/agent/turns with its credential.",
++  "admin.auditLog.via.agent": "via AI agent",
++  "ask.destination.settings_agents_your-ai": "Your AI"
+ }
+diff --git a/apps/web/src/locales/es.json b/apps/web/src/locales/es.json
+index 2b10abc3..f243f6c4 100644
+--- a/apps/web/src/locales/es.json
++++ b/apps/web/src/locales/es.json
+@@ -2236,5 +2236,7 @@
+   "ownAgent.active": "Activo",
+   "ownAgent.paused": "En pausa",
+   "ownAgent.loading": "Cargando…",
+-  "ownAgent.localHint": "Para un agente local, deja la URL vacía y consulta /api/v1/agent/turns con su credencial."
++  "ownAgent.localHint": "Para un agente local, deja la URL vacía y consulta /api/v1/agent/turns con su credencial.",
++  "admin.auditLog.via.agent": "mediante agente de IA",
++  "ask.destination.settings_agents_your-ai": "Tu IA"
+ }
+diff --git a/apps/web/src/locales/fr.json b/apps/web/src/locales/fr.json
+index f550d1c2..e82a6a00 100644
+--- a/apps/web/src/locales/fr.json
++++ b/apps/web/src/locales/fr.json
+@@ -2236,5 +2236,7 @@
+   "ownAgent.active": "Actif",
+   "ownAgent.paused": "En pause",
+   "ownAgent.loading": "Chargement…",
+-  "ownAgent.localHint": "Pour un agent local, laissez l’URL vide et interrogez /api/v1/agent/turns avec son identifiant."
++  "ownAgent.localHint": "Pour un agent local, laissez l’URL vide et interrogez /api/v1/agent/turns avec son identifiant.",
++  "admin.auditLog.via.agent": "via un agent IA",
++  "ask.destination.settings_agents_your-ai": "Votre IA"
+ }
+diff --git a/apps/web/src/locales/nl.json b/apps/web/src/locales/nl.json
+index 27a951ce..fe78f048 100644
+--- a/apps/web/src/locales/nl.json
++++ b/apps/web/src/locales/nl.json
+@@ -2236,5 +2236,7 @@
+   "ownAgent.active": "Actief",
+   "ownAgent.paused": "Gepauzeerd",
+   "ownAgent.loading": "Laden…",
+-  "ownAgent.localHint": "Laat voor een lokale agent de URL leeg en vraag /api/v1/agent/turns op met zijn toegangssleutel."
++  "ownAgent.localHint": "Laat voor een lokale agent de URL leeg en vraag /api/v1/agent/turns op met zijn toegangssleutel.",
++  "admin.auditLog.via.agent": "via AI-agent",
++  "ask.destination.settings_agents_your-ai": "Je AI"
+ }
+diff --git a/apps/web/src/locales/pl.json b/apps/web/src/locales/pl.json
+index 3e95fcd7..04f3e03c 100644
+--- a/apps/web/src/locales/pl.json
++++ b/apps/web/src/locales/pl.json
+@@ -2236,5 +2236,7 @@
+   "ownAgent.active": "Aktywny",
+   "ownAgent.paused": "Wstrzymany",
+   "ownAgent.loading": "Ładowanie…",
+-  "ownAgent.localHint": "Dla lokalnego agenta pozostaw pusty URL i odpytuj /api/v1/agent/turns jego kluczem dostępu."
++  "ownAgent.localHint": "Dla lokalnego agenta pozostaw pusty URL i odpytuj /api/v1/agent/turns jego kluczem dostępu.",
++  "admin.auditLog.via.agent": "przez agenta AI",
++  "ask.destination.settings_agents_your-ai": "Twoja AI"
+ }
+diff --git a/apps/web/src/locales/pt-br.json b/apps/web/src/locales/pt-br.json
+index cdfc380c..7e03c0c1 100644
+--- a/apps/web/src/locales/pt-br.json
++++ b/apps/web/src/locales/pt-br.json
+@@ -2236,5 +2236,7 @@
+   "ownAgent.active": "Ativo",
+   "ownAgent.paused": "Pausado",
+   "ownAgent.loading": "Carregando…",
+-  "ownAgent.localHint": "Para um agente local, deixe a URL vazia e consulte /api/v1/agent/turns com sua credencial."
++  "ownAgent.localHint": "Para um agente local, deixe a URL vazia e consulte /api/v1/agent/turns com sua credencial.",
++  "admin.auditLog.via.agent": "via agente de IA",
++  "ask.destination.settings_agents_your-ai": "Sua IA"
+ }
+diff --git a/apps/web/src/locales/ru.json b/apps/web/src/locales/ru.json
+index 1bb8b53e..943f6e23 100644
+--- a/apps/web/src/locales/ru.json
++++ b/apps/web/src/locales/ru.json
+@@ -2236,5 +2236,7 @@
+   "ownAgent.active": "Активен",
+   "ownAgent.paused": "Приостановлен",
+   "ownAgent.loading": "Загрузка…",
+-  "ownAgent.localHint": "Для локального агента оставьте URL пустым и опрашивайте /api/v1/agent/turns с его ключом доступа."
++  "ownAgent.localHint": "Для локального агента оставьте URL пустым и опрашивайте /api/v1/agent/turns с его ключом доступа.",
++  "admin.auditLog.via.agent": "через ИИ-агента",
++  "ask.destination.settings_agents_your-ai": "Ваш ИИ"
+ }
+diff --git a/apps/web/src/locales/th.json b/apps/web/src/locales/th.json
+index 8ceb0bf6..10ce2c7c 100644
+--- a/apps/web/src/locales/th.json
++++ b/apps/web/src/locales/th.json
+@@ -2236,5 +2236,7 @@
+   "ownAgent.active": "ทำงานอยู่",
+   "ownAgent.paused": "หยุดชั่วคราว",
+   "ownAgent.loading": "กำลังโหลด…",
+-  "ownAgent.localHint": "สำหรับเอเจนต์ภายในเครื่อง ให้เว้น URL ว่างและใช้ข้อมูลรับรองเรียก /api/v1/agent/turns เป็นระยะ"
++  "ownAgent.localHint": "สำหรับเอเจนต์ภายในเครื่อง ให้เว้น URL ว่างและใช้ข้อมูลรับรองเรียก /api/v1/agent/turns เป็นระยะ",
++  "admin.auditLog.via.agent": "ผ่านเอเจนต์ AI",
++  "ask.destination.settings_agents_your-ai": "AI ของคุณ"
+ }
+diff --git a/apps/web/src/locales/zh-cn.json b/apps/web/src/locales/zh-cn.json
+index 7b27165c..87bff46c 100644
+--- a/apps/web/src/locales/zh-cn.json
++++ b/apps/web/src/locales/zh-cn.json
+@@ -2236,5 +2236,7 @@
+   "ownAgent.active": "运行中",
+   "ownAgent.paused": "已暂停",
+   "ownAgent.loading": "加载中…",
+-  "ownAgent.localHint": "本地智能体可以将地址留空，并使用其凭据轮询 /api/v1/agent/turns。"
++  "ownAgent.localHint": "本地智能体可以将地址留空，并使用其凭据轮询 /api/v1/agent/turns。",
++  "admin.auditLog.via.agent": "通过 AI 智能体",
++  "ask.destination.settings_agents_your-ai": "你的 AI"
+ }
+diff --git a/apps/web/src/locales/zh-tw.json b/apps/web/src/locales/zh-tw.json
+index 6d332351..05f2f2a6 100644
+--- a/apps/web/src/locales/zh-tw.json
++++ b/apps/web/src/locales/zh-tw.json
+@@ -2236,5 +2236,7 @@
+   "ownAgent.active": "執行中",
+   "ownAgent.paused": "已暫停",
+   "ownAgent.loading": "載入中…",
+-  "ownAgent.localHint": "本地智慧代理可將網址留空，並使用其憑證輪詢 /api/v1/agent/turns。"
++  "ownAgent.localHint": "本地智慧代理可將網址留空，並使用其憑證輪詢 /api/v1/agent/turns。",
++  "admin.auditLog.via.agent": "透過 AI 智慧代理",
++  "ask.destination.settings_agents_your-ai": "你的 AI"
+ }
+diff --git a/packages/db/src/side-effect-ledger.ts b/packages/db/src/side-effect-ledger.ts
+index 745dc1c4..b8e4b703 100644
+--- a/packages/db/src/side-effect-ledger.ts
++++ b/packages/db/src/side-effect-ledger.ts
+@@ -264,6 +264,11 @@ export const SIDE_EFFECT_LEDGER: readonly LedgerRegistration[] = [
+  * change gets reclassified instead of quietly inheriting the exemption.
+  */
+ export const SIDE_EFFECT_LEDGER_EXEMPTIONS: readonly LedgerExemption[] = [
++  {
++    column: schema.supportAgents.lastDeliveredAt,
++    reason:
++      'Delivery health telemetry shown in agent configuration. No dispatcher, retry, deadline, or cooldown reads it. Reclassify if delivery eligibility ever depends on this stamp; a rewind would then admit an already completed external delivery.',
++  },
+   {
+     column: schema.assistantInvolvements.escalationOfferedAt,
+     reason:
