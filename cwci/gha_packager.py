@@ -4762,6 +4762,8 @@ def _net_flags(kind: str) -> list[str]:
         cfg = json.loads(pool_file.read_text(encoding="utf-8")) if pool_file.is_file() else {}
     except Exception:
         cfg = {}
+    if not isinstance(cfg, dict):
+        cfg = {}
     net = str(cfg.get(f"{kind}_network") or "").strip()
     if not net or not re.fullmatch(r"[A-Za-z0-9_.-]+", net):
         return []
