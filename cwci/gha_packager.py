@@ -6067,15 +6067,44 @@ if find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*
   export CWCI_PNPM_ALREADY_WARMED=1
 fi
 if find /_rec/repo -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
+  _need_npm_meta=0
+  grep -rqE 'npm[[:space:]]+(install|i)([[:space:]]|$)|npx[[:space:]]' /_rec/repo/.github/workflows /_rec/norm_wf 2>/dev/null && _need_npm_meta=1 || true
   for ndir in $(find /_rec/repo -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 16); do
     (cd "$ndir" && {{
       cp -pf package-lock.json package-lock.json.cwci_bak 2>/dev/null || true
       sed -i 's|https://registry.npmjs.org/|https://registry.npmmirror.com/|g' package-lock.json 2>/dev/null || true
-      env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 240 npm ci --ignore-scripts --maxsockets=8 --cache /opt/npm-cache --registry=https://registry.npmmirror.com --prefer-online || true
+      env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 240 npm ci --ignore-scripts --include=optional --maxsockets=8 --cache /opt/npm-cache --registry=https://registry.npmmirror.com --prefer-online || true
+      if [ "$_need_npm_meta" = "1" ] || grep -qE '"optionalDependencies"|"@cloudflare/workerd|"@esbuild/|"@rollup/|"@swc/' package-lock.json 2>/dev/null; then
+        env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 180 npm install --no-save --package-lock=false --ignore-scripts --include=optional --maxsockets=8 --cache /opt/npm-cache --registry=https://registry.npmmirror.com --prefer-online || true
+      fi
       [ -f package-lock.json.cwci_bak ] && mv -f package-lock.json.cwci_bak package-lock.json || true
     }})
   done
   export CWCI_NPM_ALREADY_WARMED=1
+fi
+if find /_rec/repo -maxdepth 5 \\( -name bun.lock -o -name bun.lockb \\) -not -path '*/node_modules/*' 2>/dev/null | grep -q . || grep -rqE '(^|[[:space:]])bun[[:space:]]+(install|i|test|run|x|build)([[:space:]]|$)|oven-sh/setup-bun|(^|[[:space:]])bunx[[:space:]]' /_rec/repo/.github/workflows /_rec/norm_wf 2>/dev/null; then
+  mkdir -p /opt/npm-cache/bun /opt/eco-cache/bun
+  export BUN_INSTALL_CACHE_DIR=/opt/npm-cache/bun PATH="/opt/eco-cache/bun:$PATH"
+  printf '[install]\\nregistry = "https://registry.npmmirror.com"\\n' > /root/.bunfig.toml
+  if [ ! -x /opt/eco-cache/bun/bun ] && ! command -v bun >/dev/null 2>&1; then
+    (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy NPM_CONFIG_OFFLINE=false npm_config_offline=false timeout 90 npm install -g --prefix /opt/eco-cache/bun-global --registry=https://registry.npmmirror.com bun && ln -sfn /opt/eco-cache/bun-global/bin/bun /opt/eco-cache/bun/bun && ln -sfn /opt/eco-cache/bun/bun /usr/local/bin/bun) \\
+      || (NPM_CONFIG_OFFLINE=false npm_config_offline=false timeout 120 npm install -g --prefix /opt/eco-cache/bun-global bun && ln -sfn /opt/eco-cache/bun-global/bin/bun /opt/eco-cache/bun/bun && ln -sfn /opt/eco-cache/bun/bun /usr/local/bin/bun) \\
+      || (timeout 120 curl -fsSL https://bun.sh/install | BUN_INSTALL=/opt/eco-cache/bun-root bash && ln -sfn /opt/eco-cache/bun-root/bin/bun /opt/eco-cache/bun/bun && ln -sfn /opt/eco-cache/bun/bun /usr/local/bin/bun) || true
+  fi
+  if command -v bun >/dev/null 2>&1; then
+    for _bl in $(find /_rec/repo -maxdepth 5 \\( -name bun.lock -o -name bun.lockb \\) -not -path '*/node_modules/*' -not -path '*/.git/*' 2>/dev/null | sort | head -n 12); do
+      _bdir=$(dirname "$_bl")
+      (cd "$_bdir" && (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy BUN_CONFIG_REGISTRY=https://registry.npmmirror.com NPM_CONFIG_REGISTRY=https://registry.npmmirror.com timeout 180 bun install --registry=https://registry.npmmirror.com --frozen-lockfile || env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy BUN_CONFIG_REGISTRY=https://registry.npmmirror.com NPM_CONFIG_REGISTRY=https://registry.npmmirror.com timeout 180 bun install --registry=https://registry.npmmirror.com || true))
+    done
+  fi
+fi
+if find /_rec/repo -maxdepth 5 -name yarn.lock -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
+  mkdir -p /opt/npm-cache/yarn /opt/eco-cache/corepack
+  command -v corepack >/dev/null 2>&1 && (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy COREPACK_NPM_REGISTRY=https://registry.npmmirror.com corepack enable >/dev/null 2>&1 || true)
+  for _yl in $(find /_rec/repo -maxdepth 5 -name yarn.lock -not -path '*/node_modules/*' -not -path '*/.git/*' 2>/dev/null | sort | head -n 12); do
+    _ydir=$(dirname "$_yl")
+    (cd "$_ydir" && (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy COREPACK_NPM_REGISTRY=https://registry.npmmirror.com YARN_ENABLE_NETWORK=true YARN_CACHE_FOLDER=/opt/npm-cache/yarn YARN_GLOBAL_FOLDER=/opt/npm-cache/yarn YARN_REGISTRY=https://registry.npmmirror.com YARN_NPM_REGISTRY_SERVER=https://registry.npmmirror.com npm_config_registry=https://registry.npmmirror.com timeout 210 yarn install --ignore-scripts || YARN_ENABLE_NETWORK=true YARN_CACHE_FOLDER=/opt/npm-cache/yarn YARN_GLOBAL_FOLDER=/opt/npm-cache/yarn timeout 210 yarn install --ignore-scripts || true))
+  done
 fi
 if [ -f /_rec/repo/composer.json ] && command -v composer >/dev/null 2>&1; then
   (cd /_rec/repo && (timeout 180 composer install --no-interaction --no-scripts --no-progress --prefer-dist || timeout 180 composer install --no-interaction --no-scripts --no-progress --prefer-dist || true))
@@ -6637,14 +6666,26 @@ if [ -f /_rec/repo/uv.lock ] && command -v uv >/dev/null; then
   grep -hoE 'uv tool install [^\\n;&|]+' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null | sort -u | head -n 3 | while IFS= read -r _utcmd; do
     (UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 90 sh -c "$_utcmd" || true)
   done
-  find /opt/pip-cache /root/.cache/pip -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec cp -n {{}} /opt/wheels/ \\; 2>/dev/null || true
+  find /opt/pip-cache /root/.cache/pip /opt/eco-cache/uv -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec cp -n {{}} /opt/wheels/ \\; 2>/dev/null || true
   if grep -rq 'lowest-direct' .github 2>/dev/null && [ -x /opt/venv/bin/python ]; then
     UV_OFFLINE=0 timeout 300 uv sync --python /opt/venv/bin/python --resolution lowest-direct || true
   fi
   if [ -x /opt/venv/bin/python ] && ! /opt/venv/bin/python -m pip --version >/dev/null 2>&1; then
     (UV_OFFLINE=0 uv pip install --python /opt/venv/bin/python --find-links /opt/wheels pip setuptools wheel || /opt/venv/bin/python -m ensurepip --upgrade || true)
   fi
-elif [ -f /_rec/repo/pyproject.toml ] && command -v python3 >/dev/null; then
+fi
+if ( [ -f /_rec/repo/pyproject.toml ] || [ -f /_rec/repo/setup.py ] || find /_rec/repo -maxdepth 3 -name 'requirements*.txt' 2>/dev/null | grep -q . ) && command -v python3 >/dev/null; then
+  mkdir -p /opt/wheels
+  if ! ls /opt/wheels/setuptools_scm*.whl >/dev/null 2>&1 || ! ls /opt/wheels/hatchling*.whl >/dev/null 2>&1; then
+    env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 120 python3 -m pip download --find-links /opt/wheels -d /opt/wheels -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com setuptools setuptools-scm wheel build packaging hatchling hatch-vcs flit-core poetry-core editables pathspec pluggy trove-classifiers typing-extensions pytest pytest-asyncio >/dev/null 2>&1 \\
+      || timeout 120 python3 -m pip download --find-links /opt/wheels -d /opt/wheels setuptools setuptools-scm wheel build packaging hatchling hatch-vcs flit-core poetry-core editables pathspec pluggy trove-classifiers typing-extensions pytest pytest-asyncio >/dev/null 2>&1 || true
+  fi
+  for _rq in $(find /_rec/repo -maxdepth 3 \\( -name 'requirements*.txt' -o -path '*/requirements/*.txt' \\) -not -path '*/.git/*' 2>/dev/null | head -n 8); do
+    env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 180 python3 -m pip download --find-links /opt/wheels -d /opt/wheels -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com -r "$_rq" >/dev/null 2>&1 \\
+      || timeout 180 python3 -m pip download --find-links /opt/wheels -d /opt/wheels -r "$_rq" >/dev/null 2>&1 || true
+  done
+fi
+if [ -f /_rec/repo/pyproject.toml ] && command -v python3 >/dev/null; then
   mkdir -p /opt/wheels
   _py_extras=$(python3 - <<'PY_EXTRAS' 2>/dev/null || true
 import tomllib
@@ -6657,13 +6698,15 @@ PY_EXTRAS
 )
   for _ex in $_py_extras ".[dev]" ".[development]" ".[test]" ".[tests]" ".[ci]" "."; do
     (cd /_rec/repo && {{
-      timeout 300 python3 -m pip download --find-links /opt/wheels -d /opt/wheels --no-build-isolation "$_ex" >/dev/null 2>&1
+      env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 240 python3 -m pip download --find-links /opt/wheels -d /opt/wheels -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com --no-build-isolation "$_ex" >/dev/null 2>&1 \\
+        || timeout 240 python3 -m pip download --find-links /opt/wheels -d /opt/wheels --no-build-isolation "$_ex" >/dev/null 2>&1
       [ "$?" -eq 124 ] && exit 124
       if [ -x /opt/venv/bin/python ] && command -v uv >/dev/null 2>&1; then
-        timeout 300 uv pip install --python /opt/venv/bin/python --no-deps --find-links /opt/wheels "$_ex" >/dev/null 2>&1 || timeout 300 uv pip install --python /opt/venv/bin/python "$_ex" >/dev/null 2>&1 || true
+        timeout 240 uv pip install --python /opt/venv/bin/python --no-deps --find-links /opt/wheels "$_ex" >/dev/null 2>&1 || timeout 240 uv pip install --python /opt/venv/bin/python "$_ex" >/dev/null 2>&1 || true
       fi
     }}) || {{ [ "$?" -eq 124 ] && exit 124 || true; }}
   done
+  find /opt/pip-cache /root/.cache/pip /opt/eco-cache/uv -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec cp -n {{}} /opt/wheels/ \\; 2>/dev/null || true
 fi
 if find /_rec/repo -maxdepth 5 -name schema.prisma -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
   mkdir -p /root/.cache/prisma
@@ -7925,7 +7968,7 @@ for _ps_src in /_rec/xdg/pnpm/store /root/.local/share/pnpm/store; do
     cp -an "$_ps_src/." /opt/npm-cache/pnpm-store/ 2>/dev/null || true
   fi
 done
-for _pip_src in /opt/pip-cache /root/.cache/pip /_rec/xdg/pip; do
+for _pip_src in /opt/pip-cache /root/.cache/pip /_rec/xdg/pip /opt/eco-cache/uv; do
   [ -d "$_pip_src" ] && find "$_pip_src" -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec cp -n {{}} /opt/wheels/ \\; 2>/dev/null || true
 done
 python3 - <<'PY_HARVEST_HTTPV2_WHEELS' 2>/dev/null || true
@@ -7957,31 +8000,50 @@ for root_d in ('/opt/pip-cache', '/root/.cache/pip', '/_rec/xdg/pip'):
             pass
 PY_HARVEST_HTTPV2_WHEELS
 python3 - <<'PY_DUAL_CACACHE_NPMMIRROR' 2>/dev/null || true
-import glob, hashlib, json, os, time
+import glob, hashlib, json, os, re, time
 roots = [r for r in ('/opt/npm-cache', '/root/.npm') if os.path.isdir(r + '/_cacache')]
-def put_idx(r, url, integ, sz):
+def put_idx(r, url, integ, sz, ctype='application/octet-stream'):
     key = f'make-fetch-happen:request-cache:{{url}}'
     kh = hashlib.sha256(key.encode()).hexdigest()
     ip = f'{{r}}/_cacache/index-v5/{{kh[:2]}}/{{kh[2:4]}}/{{kh[4:]}}'
     if os.path.exists(ip): return
     os.makedirs(os.path.dirname(ip), exist_ok=True)
     now = int(time.time() * 1000)
-    body = json.dumps({{'key': key, 'integrity': integ, 'time': now, 'size': sz, 'metadata': {{'time': now, 'url': url, 'reqHeaders': {{}}, 'resHeaders': {{'content-type': 'application/octet-stream'}}, 'status': 200}}}}, separators=(',', ':')).encode()
+    body = json.dumps({{'key': key, 'integrity': integ, 'time': now, 'size': sz, 'metadata': {{'time': now, 'url': url, 'reqHeaders': {{}}, 'resHeaders': {{'content-type': ctype}}, 'status': 200}}}}, separators=(',', ':')).encode()
     open(ip, 'ab').write(b'\\n' + hashlib.sha1(body).hexdigest().encode() + b'\\t' + body)
+cdn_re = re.compile(r'^https://cdn\\.npmmirror\\.com/packages/(@[^/]+/[^/]+|[^/]+)/[^/]+/([^/]+\\.tgz)$')
 for r in roots:
     for p in glob.glob(r + '/_cacache/index-v5/*/*/*'):
         for ln in open(p, 'rb').read().splitlines():
-            if b'\\t' not in ln or b'registry.npmmirror.com/' not in ln: continue
+            if b'\\t' not in ln or (b'npmmirror.com/' not in ln): continue
             try:
                 d = json.loads(ln.split(b'\\t', 1)[1])
                 u = d.get('metadata', {{}}).get('url', '') or d.get('key', '').split('request-cache:')[-1]
+                ct = (d.get('metadata', {{}}).get('resHeaders') or {{}}).get('content-type', 'application/octet-stream')
+                targets = set()
                 if 'registry.npmmirror.com/' in u:
                     nu = u.replace('registry.npmmirror.com/', 'registry.npmjs.org/')
-                    for rr in roots: put_idx(rr, nu, d['integrity'], d['size'])
+                    targets.add(nu)
+                    if '/@' in nu and '/-/' not in nu:
+                        sc = nu.split('registry.npmjs.org/', 1)[1]
+                        if '/' in sc and not sc.endswith('.tgz'):
+                            targets.add('https://registry.npmjs.org/' + sc.replace('/', '%2f', 1))
+                            targets.add('https://registry.npmjs.org/' + sc.replace('/', '%2F', 1))
+                    elif '%2f' in nu.lower() and '/-/' not in nu:
+                        sc = nu.split('registry.npmjs.org/', 1)[1]
+                        raw_sc = re.sub(r'%2[fF]', '/', sc, count=1)
+                        targets.add('https://registry.npmjs.org/' + raw_sc)
+                        targets.add('https://registry.npmjs.org/' + raw_sc.replace('/', '%2f', 1))
+                        targets.add('https://registry.npmjs.org/' + raw_sc.replace('/', '%2F', 1))
+                m = cdn_re.match(u)
+                if m:
+                    targets.add(f'https://registry.npmjs.org/{{m.group(1)}}/-/{{m.group(2)}}')
+                for nu in targets:
+                    for rr in roots: put_idx(rr, nu, d['integrity'], d['size'], ct)
             except Exception:
                 pass
 PY_DUAL_CACACHE_NPMMIRROR
-rm -f /root/.npmrc /etc/npmrc 2>/dev/null || true
+rm -f /root/.npmrc /etc/npmrc /root/.bunfig.toml 2>/dev/null || true
 [ -f /root/.config/pnpm/rc ] && sed -i '/^registry=/d' /root/.config/pnpm/rc 2>/dev/null || true
 rm -rf /app /_rec/* /_rec/.[!.]* /_rec/..?* /_rec /_work /github /tmp/* /tmp/.[!.]* /var/tmp/* /root/.bash_history /root/.gitconfig /root/.aspnet /var/cache/apt/archives/* 2>/dev/null || true
 rm -rf /opt/cargo-target/llvm-cov-target /opt/cargo-target/*/incremental /opt/cargo-target/*/*/incremental /opt/cargo-target/debug/examples /opt/cargo-target/release/examples 2>/dev/null || true
