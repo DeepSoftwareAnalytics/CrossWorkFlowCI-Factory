@@ -67,7 +67,7 @@ CrossWorkFlowCI-Factory/
 │   └── eval_agent_allowlist.sh      # Live agent evaluation wrapper (allowlist + verifier no-network)
 ├── templates/harbor/                # Jinja2 zero-spoiler Harbor instruction templates
 ├── tests/                           # 7 domain test suites (151 unit tests)
-├── harbor_tasks/                    # 338 QA-verified pure real-CI offline Harbor 1.4 tasks
+├── harbor_tasks/                    # 339 QA-verified pure real-CI offline Harbor 1.4 tasks
 ├── docs/
 │   ├── MINING_CRITERIA.md           # Acquisition rules, hard categories & anti-flake gates
 │   ├── HARBOR_PACKAGING_AND_EVAL.md # Multi-workflow compiler, anti-cheat, egress & 3-control spec
@@ -124,7 +124,7 @@ bash scripts/verify_harbor_tasks.sh <task-slug>
 
 ## Benchmark Tasks Overview (338 Real CI Tasks Across 264 Repositories)
 
-- **Real Upstream GitHub Actions CI Failures (`new_upstream_actions`)**: `338` tasks (all synthetic/constructed Tier-2 backport tasks removed; collection continues strictly on real CI episodes)
+- **Real Upstream GitHub Actions CI Failures (`new_upstream_actions`)**: `339` tasks (all synthetic/constructed Tier-2 backport tasks removed; collection continues strictly on real CI episodes)
 
 See [`docs/BENCHMARK_CATALOG.md`](docs/BENCHMARK_CATALOG.md) for the full catalog:
 

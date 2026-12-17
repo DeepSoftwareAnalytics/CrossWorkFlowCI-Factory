@@ -1,0 +1,542 @@
+diff --git a/evalscope/web/src/components/tasks/ActiveTasksPanel.test.tsx b/evalscope/web/src/components/tasks/ActiveTasksPanel.test.tsx
+index 5bb6115..16b402d 100644
+--- a/evalscope/web/src/components/tasks/ActiveTasksPanel.test.tsx
++++ b/evalscope/web/src/components/tasks/ActiveTasksPanel.test.tsx
+@@ -86,7 +86,7 @@ describe('ActiveTasksPanel', () => {
+     render(<LocaleProvider><ActiveTasksPanel selectedTaskId="perf_1" onAdopt={vi.fn()} /></LocaleProvider>)
+     openPanel()
+     await settle()
+-    expect(screen.getByRole('button', { name: 'View monitor: server-A' })).toHaveAttribute('aria-pressed', 'true')
++    expect(screen.getByRole('button', { name: 'Viewing: server-A #perf_1' })).toHaveAttribute('aria-pressed', 'true')
+     expect(screen.getByText('Running')).toBeInTheDocument()
+     expect(screen.queryByText('0%')).not.toBeInTheDocument()
+   })
+@@ -107,17 +107,22 @@ describe('ActiveTasksPanel', () => {
+     await settle()
+ 
+     expect(screen.getByText('server-A')).toBeInTheDocument()
+-    expect(screen.getByText('10.0.0.2:8000 · perf_1')).toBeInTheDocument()
++    expect(screen.getByText('10.0.0.2:8000')).toBeInTheDocument()
+     expect(screen.getByText('Running 42%')).toBeInTheDocument()
+   })
+ 
+-  it('hands the task over to its runner panel on Monitor', async () => {
+-    vi.mocked(listActiveTasks).mockResolvedValue(RUNNING)
++  it('distinguishes simultaneous runs of the same model by their visible and accessible IDs', async () => {
++    const tasks = ['111111', '222222'].map((suffix) => ({
++      ...RUNNING.tasks[0], task_id: `perf_1797314997845_995133574_${suffix}`,
++    }))
++    vi.mocked(listActiveTasks).mockResolvedValue({ tasks, total: 2 })
+     const onAdopt = renderPanel()
+     await settle()
+ 
+-    fireEvent.click(screen.getByRole('button', { name: 'View monitor: server-A' }))
+-    expect(onAdopt).toHaveBeenCalledWith('perf', 'perf_1')
++    expect(screen.getByText('#111111')).toBeVisible()
++    expect(screen.getByText('#222222')).toBeVisible()
++    fireEvent.click(screen.getByRole('button', { name: 'View monitor: server-A #222222' }))
++    expect(onAdopt).toHaveBeenCalledWith('perf', tasks[1].task_id)
+   })
+ 
+   it('opens a failed task from the recent service list', async () => {
+@@ -128,7 +133,7 @@ describe('ActiveTasksPanel', () => {
+     const onAdopt = renderPanel()
+     await settle()
+     expect(screen.getByText('Failed')).toBeInTheDocument()
+-    fireEvent.click(screen.getByRole('button', { name: 'View monitor: Failed run' }))
++    fireEvent.click(screen.getByRole('button', { name: 'View monitor: Failed run #failed' }))
+     expect(onAdopt).toHaveBeenCalledWith('perf', 'perf_failed')
+   })
+ 
+diff --git a/evalscope/web/src/components/tasks/ActiveTasksPanel.tsx b/evalscope/web/src/components/tasks/ActiveTasksPanel.tsx
+index abc3ffc..6f3411d 100644
+--- a/evalscope/web/src/components/tasks/ActiveTasksPanel.tsx
++++ b/evalscope/web/src/components/tasks/ActiveTasksPanel.tsx
+@@ -4,7 +4,7 @@ import { listActiveTasks, listRecentTasks } from '@/api/tasks'
+ import type { ActiveTaskInfo } from '@/api/types'
+ import { useLocale } from '@/contexts/LocaleContext'
+ import { usePolling } from '@/hooks/usePolling'
+-import { formatTimestamp } from '@/utils/formatUtils'
++import { formatTaskId, formatTimestamp } from '@/utils/formatUtils'
+ import DismissibleDetails from '@/components/ui/DismissibleDetails'
+ 
+ interface ActiveTasksPanelProps {
+@@ -24,6 +24,8 @@ function ActiveTaskRow({ task, onAdopt, selected }: ActiveTaskRowProps) {
+   const { t } = useLocale()
+   const kindLabel = task.kind === 'perf' ? t('tasks.activeKindPerf') : t('tasks.activeKindEval')
+   const name = task.alias || task.model || task.task_id
++  const shortId = formatTaskId(task.task_id)
++  const action = t(selected ? 'tasks.selected' : 'tasks.activeAdopt')
+   let percent: number | null = null
+   if (typeof task.percent === 'number' && Number.isFinite(task.percent)) {
+     percent = Math.max(0, Math.min(100, task.percent))
+@@ -39,25 +41,26 @@ function ActiveTaskRow({ task, onAdopt, selected }: ActiveTaskRowProps) {
+         <span className="type-body-sm truncate font-semibold text-[var(--text)]" title={name}>
+           {name}
+         </span>
+-        <span className="type-caption-mono truncate text-[var(--text-muted)]">
+-          {[task.endpoint, task.task_id].filter(Boolean).join(' · ')}
++        <span className="type-caption-mono flex gap-2 text-[var(--text-muted)]">
++          <span className="shrink-0" title={task.task_id}>{shortId}</span>
++          <span className="truncate" title={task.endpoint ?? undefined}>{task.endpoint}</span>
+         </span>
+       </div>
+-      <span className="shrink-0 text-xs text-[var(--text-muted)]">
++      <div className="shrink-0 text-xs text-[var(--text-muted)]">
+         <span className="sm:hidden">{kindLabel} · </span>
+         {t(`tasks.state.${task.status}`)}{running && percent !== null && ` ${Math.round(percent)}%`}
+-      </span>
+-      <span className="type-caption-mono hidden shrink-0 text-[var(--text-muted)] sm:block">
+-        {formatTimestamp(task.started_at, 'seconds')}
+-      </span>
++        <time dateTime={task.started_at} className="type-caption-mono hidden sm:block">
++          {formatTimestamp(task.started_at, 'seconds')}
++        </time>
++      </div>
+       <button
+         type="button"
+         aria-pressed={selected}
+-        aria-label={`${t('tasks.activeAdopt')}: ${name}`}
++        aria-label={`${action}: ${name} ${shortId}`}
+         onClick={() => onAdopt(task.kind === 'perf' ? 'perf' : 'eval', task.task_id)}
+         className="col-start-2 row-span-2 row-start-1 shrink-0 cursor-pointer rounded-[var(--radius-sm)] border border-[var(--border-md)] px-3 py-1.5 text-sm text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-card2)] hover:text-[var(--text)]"
+       >
+-        {t(selected ? 'tasks.selected' : 'tasks.activeAdopt')}
++        {action}
+       </button>
+     </div>
+   )
+diff --git a/evalscope/web/src/components/tasks/TaskRunMonitor.tsx b/evalscope/web/src/components/tasks/TaskRunMonitor.tsx
+index db85328..b6688b6 100644
+--- a/evalscope/web/src/components/tasks/TaskRunMonitor.tsx
++++ b/evalscope/web/src/components/tasks/TaskRunMonitor.tsx
+@@ -7,16 +7,14 @@ import { isDomainError } from '@/api/errors'
+ import { usePolling } from '@/hooks/usePolling'
+ import { useCopy } from '@/hooks/useCopy'
+ import { useLocale } from '@/contexts/LocaleContext'
+-import { formatTimestamp } from '@/utils/formatUtils'
++import { formatTaskId, formatTimestamp } from '@/utils/formatUtils'
+ import TaskMonitor from '@/components/eval/TaskMonitor'
+ import LogViewer from '@/components/ui/LogViewer'
+ import { CONNECTION_APIS, isConnectionApi } from './taskConfig'
+ 
+ interface Props {
+   taskId: string
+-  pending?: boolean
+-  submissionError?: string
+-  submissionRejected?: boolean
++  submission?: 'pending' | 'unconfirmed'
+   stopTask: (taskId: string) => Promise<unknown>
+   getLog: (taskId: string, tailLine: number) => Promise<LogResponse>
+ }
+@@ -42,8 +40,9 @@ const CONFIG_LABELS: Record<keyof TaskConfigSummary, string> = {
+   min_prompt_length: 'perf.task.minPromptLen',
+ }
+ 
+-export default function TaskRunMonitor({ taskId, stopTask, getLog, pending, submissionError, submissionRejected = false }: Props) {
++export default function TaskRunMonitor({ taskId, stopTask, getLog, submission }: Props) {
+   const { t } = useLocale()
++  const pending = submission === 'pending'
+   const endpointCopy = useCopy()
+   const taskIdCopy = useCopy()
+   const title = useRef<HTMLHeadingElement>(null)
+@@ -64,7 +63,6 @@ export default function TaskRunMonitor({ taskId, stopTask, getLog, pending, subm
+   }, [])
+ 
+   let status: ActiveTaskInfo['status'] = snapshot?.status ?? 'preparing'
+-  if (submissionRejected) status = 'error'
+   if (stopRequest === 'confirmed') status = 'stopped'
+   const terminal = ['completed', 'stopped', 'error'].includes(status)
+   const task = usePolling({
+@@ -78,7 +76,7 @@ export default function TaskRunMonitor({ taskId, stopTask, getLog, pending, subm
+   })
+   usePolling({
+     fn: () => getLog(taskId, logLine),
+-    enabled: !submissionRejected && (!terminal || !logsComplete),
++    enabled: !terminal || !logsComplete,
+     onData: (data) => {
+       if (data.text) setLogText((previous) => previous + data.text)
+       setLogLine(data.tail_line)
+@@ -98,7 +96,7 @@ export default function TaskRunMonitor({ taskId, stopTask, getLog, pending, subm
+   let verdict: EvalInvokeResponse | null = null
+   if (status === 'completed' || status === 'stopped' || status === 'error') {
+     verdict = { status, task_id: taskId }
+-    if (status === 'error') verdict.error = submissionRejected ? submissionError : t('tasks.failedWithLogHint')
++    if (status === 'error') verdict.error = t('tasks.failedWithLogHint')
+   }
+ 
+   let progress: number | null = null
+@@ -115,7 +113,10 @@ export default function TaskRunMonitor({ taskId, stopTask, getLog, pending, subm
+   return (
+     <div className="min-w-0 space-y-4">
+       <div className="space-y-3 rounded-lg border border-[var(--border)] bg-[var(--bg-card)] p-5">
+-        <h2 ref={title} tabIndex={-1} className="break-words text-lg font-semibold">{displayName}</h2>
++        <div className="flex flex-wrap items-baseline gap-x-2">
++          <h2 ref={title} tabIndex={-1} className="min-w-0 break-words text-lg font-semibold">{displayName}</h2>
++          {displayName !== taskId && <span className="type-caption-mono text-[var(--text-muted)]">{formatTaskId(taskId)}</span>}
++        </div>
+         <div className="text-sm text-[var(--text-muted)]">
+           <p className="flex flex-wrap items-center gap-2 break-all">
+             {t('perf.archive.endpoint')}: {endpoint || '—'}
+@@ -127,10 +128,10 @@ export default function TaskRunMonitor({ taskId, stopTask, getLog, pending, subm
+         {status === 'unknown' && (
+           <p role="status">{t(`tasks.state.${status}`)}</p>
+         )}
+-        {submissionError && !terminal && (
+-          <p role="alert">{submissionError}</p>
++        {submission === 'unconfirmed' && !terminal && (
++          <p role="alert">{t('tasks.submitUnconfirmed')}</p>
+         )}
+-        {task.error && !submissionRejected && !(pending && taskNotFound) && (
++        {task.error && !(pending && taskNotFound) && (
+           <div role="alert" className="text-[var(--danger)]">
+             {t(taskNotFound ? 'tasks.notFound' : 'tasks.connectionError')}
+             <button type="button" onClick={() => task.refresh()}>{t('common.retry')}</button>
+@@ -140,7 +141,7 @@ export default function TaskRunMonitor({ taskId, stopTask, getLog, pending, subm
+           <p role="alert" className="text-[var(--danger)]">{t('tasks.stopUnconfirmed')}</p>
+         )}
+         <TaskMonitor
+-          running={!terminal && status !== 'unknown' && (!taskNotFound || Boolean(pending))}
++          running={!terminal && status !== 'unknown' && (!taskNotFound || pending)}
+           progress={progress}
+           result={verdict}
+           statusLabel={t(`tasks.state.${status}`)}
+@@ -164,46 +165,42 @@ export default function TaskRunMonitor({ taskId, stopTask, getLog, pending, subm
+           </a>
+         )}
+       </div>
+-      {!submissionRejected && (
+-        <>
+-          <details className="rounded border border-[var(--border)] p-3">
+-            <summary className="cursor-pointer">{t('tasks.logs')}</summary>
+-            {logText ? <LogViewer content={logText} /> : <p className="mt-2 text-sm text-[var(--text-muted)]">{t('tasks.noLogs')}</p>}
+-          </details>
+-          <details className="rounded border border-[var(--border)] p-3">
+-            <summary className="cursor-pointer">{t('tasks.actualConfig')}</summary>
+-            <div className="mt-2 space-y-2 text-sm text-[var(--text-muted)]">
+-              {snapshot?.model && <p className="break-all">{t('eval.modelName')}: {snapshot.model}</p>}
+-              <p className="flex flex-wrap items-center gap-2 break-all">
+-                ID: {taskId}
+-                <button type="button" className="rounded px-2 py-1 text-xs text-[var(--accent)]" aria-label={`${t('tasks.copy')}: ${taskId}`} onClick={() => taskIdCopy.copy(taskId)}>{t(taskIdCopy.copied ? 'tasks.copied' : 'tasks.copy')}</button>
+-              </p>
+-              {snapshot?.started_at && (
+-                <p>{t('tasks.startedAt')}: <time dateTime={snapshot.started_at}>{formatTimestamp(snapshot.started_at, 'seconds')}</time></p>
+-              )}
+-              {config ? (
+-                <dl className="grid max-w-3xl gap-2 sm:grid-cols-2">
+-                  {(Object.keys(CONFIG_LABELS) as (keyof TaskConfigSummary)[]).map((key) => {
+-                    const value = config[key]
+-                    if (value === null || value === undefined) return null
+-                    const label = key === 'api' && typeof value === 'string' && isConnectionApi(value)
+-                      ? CONNECTION_APIS[value] : String(value)
+-                    return (
+-                      <div key={key} className="min-w-0 rounded bg-[var(--bg-card2)] px-3 py-2">
+-                        <dt className="text-xs">{t(CONFIG_LABELS[key])}</dt>
+-                        <dd className="break-words text-[var(--text)]">{Array.isArray(value) ? value.join(', ') : label}</dd>
+-                      </div>
+-                    )
+-                  })}
+-                </dl>
+-              ) : <p>{t('tasks.configUnavailable')}</p>}
+-              {snapshot?.report_url && snapshot.html_report_url && (
+-                <a className="text-[var(--accent)]" href={snapshot.html_report_url} target="_blank" rel="noreferrer">{t('tasks.htmlReport')}</a>
+-              )}
+-            </div>
+-          </details>
+-        </>
+-      )}
++      <details className="rounded border border-[var(--border)] p-3">
++        <summary className="cursor-pointer">{t('tasks.logs')}</summary>
++        {logText ? <LogViewer content={logText} /> : <p className="mt-2 text-sm text-[var(--text-muted)]">{t('tasks.noLogs')}</p>}
++      </details>
++      <details className="rounded border border-[var(--border)] p-3">
++        <summary className="cursor-pointer">{t('tasks.actualConfig')}</summary>
++        <div className="mt-2 space-y-2 text-sm text-[var(--text-muted)]">
++          {snapshot?.model && <p className="break-all">{t('eval.modelName')}: {snapshot.model}</p>}
++          <p className="flex flex-wrap items-center gap-2 break-all">
++            ID: {taskId}
++            <button type="button" className="rounded px-2 py-1 text-xs text-[var(--accent)]" aria-label={`${t('tasks.copy')}: ${taskId}`} onClick={() => taskIdCopy.copy(taskId)}>{t(taskIdCopy.copied ? 'tasks.copied' : 'tasks.copy')}</button>
++          </p>
++          {snapshot?.started_at && (
++            <p>{t('tasks.startedAt')}: <time dateTime={snapshot.started_at}>{formatTimestamp(snapshot.started_at, 'seconds')}</time></p>
++          )}
++          {config ? (
++            <dl className="grid max-w-3xl gap-2 sm:grid-cols-2">
++              {(Object.keys(CONFIG_LABELS) as (keyof TaskConfigSummary)[]).map((key) => {
++                const value = config[key]
++                if (value === null || value === undefined) return null
++                const label = key === 'api' && typeof value === 'string' && isConnectionApi(value)
++                  ? CONNECTION_APIS[value] : String(value)
++                return (
++                  <div key={key} className="min-w-0 rounded bg-[var(--bg-card2)] px-3 py-2">
++                    <dt className="text-xs">{t(CONFIG_LABELS[key])}</dt>
++                    <dd className="break-words text-[var(--text)]">{Array.isArray(value) ? value.join(', ') : label}</dd>
++                  </div>
++                )
++              })}
++            </dl>
++          ) : <p>{t('tasks.configUnavailable')}</p>}
++          {snapshot?.report_url && snapshot.html_report_url && (
++            <a className="text-[var(--accent)]" href={snapshot.html_report_url} target="_blank" rel="noreferrer">{t('tasks.htmlReport')}</a>
++          )}
++        </div>
++      </details>
+     </div>
+   )
+ }
+diff --git a/evalscope/web/src/components/tasks/TaskRunnerShell.test.tsx b/evalscope/web/src/components/tasks/TaskRunnerShell.test.tsx
+index 8fbdea3..161d0fa 100644
+--- a/evalscope/web/src/components/tasks/TaskRunnerShell.test.tsx
++++ b/evalscope/web/src/components/tasks/TaskRunnerShell.test.tsx
+@@ -144,18 +144,8 @@ describe('selected task monitor', () => {
+   })
+ })
+ 
+-it('shows a rejected submission as failed with the server validation reason', async () => {
+-  vi.mocked(getTask).mockRejectedValue(new DomainError('http-4xx', 'Task not found', 404))
+-  render(<Runner selectedTaskId="eval_A" submissionRejected submissionError="Dataset is not registered" />)
+-  expect(screen.getByText('Dataset is not registered')).toBeInTheDocument()
+-  expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument()
+-  const calls = vi.mocked(getTask).mock.calls.length
+-  await act(async () => { await vi.advanceTimersByTimeAsync(10000) })
+-  expect(getTask).toHaveBeenCalledTimes(calls)
+-})
+-
+ it('keeps monitoring when the submit transport outcome is uncertain', async () => {
+-  render(<Runner selectedTaskId="eval_A" submissionError="Submission could not be confirmed" />)
++  render(<Runner selectedTaskId="eval_A" submission="unconfirmed" />)
+   await act(async () => {})
+   expect(screen.getByText(/Submission could not be confirmed/)).toBeInTheDocument()
+   expect(screen.getByRole('button', { name: 'Stop' })).toBeInTheDocument()
+diff --git a/evalscope/web/src/i18n/translations/tasks.ts b/evalscope/web/src/i18n/translations/tasks.ts
+index ffc5221..2b12c03 100644
+--- a/evalscope/web/src/i18n/translations/tasks.ts
++++ b/evalscope/web/src/i18n/translations/tasks.ts
+@@ -44,7 +44,6 @@ export const en: Dict = {
+   logs: 'Logs',
+   noLogs: 'No logs yet.',
+   backToCreate: 'Back to create',
+-  editDraft: 'Back to edit draft',
+   activeAdopt: 'View monitor',
+   selected: 'Viewing',
+   newTask: 'New task',
+@@ -117,7 +116,6 @@ export const zh: Dict = {
+   logs: '日志',
+   noLogs: '暂无日志。',
+   backToCreate: '返回创建',
+-  editDraft: '返回修改草稿',
+   activeAdopt: '查看监控',
+   selected: '正在查看',
+   newTask: '新建任务',
+diff --git a/evalscope/web/src/pages/TasksPage.test.tsx b/evalscope/web/src/pages/TasksPage.test.tsx
+index 42e9d79..251a2ec 100644
+--- a/evalscope/web/src/pages/TasksPage.test.tsx
++++ b/evalscope/web/src/pages/TasksPage.test.tsx
+@@ -26,8 +26,8 @@ vi.mock('@/components/tasks/ActiveTasksPanel', () => ({
+   ),
+ }))
+ vi.mock('@/components/tasks/TaskRunMonitor', () => ({
+-  default: ({ taskId, submissionError }: { taskId: string; submissionError?: string }) => (
+-    <div data-testid="monitor">{taskId} {submissionError}</div>
++  default: ({ taskId, submission }: { taskId: string; submission?: string }) => (
++    <div data-testid="monitor">{taskId} {submission}</div>
+   ),
+ }))
+ 
+@@ -99,13 +99,37 @@ describe('TasksPage', () => {
+     expect(screen.getByTestId('monitor')).toHaveTextContent(second)
+   })
+ 
+-  it('shows a rejected submission and restores the draft for editing', async () => {
+-    submitEvalTask.mockRejectedValue(new DomainError('http-4xx', 'Unknown dataset', 400))
++  it.each([400, 422])('returns to the editable draft on HTTP %i without leaving a phantom task URL', async (status) => {
++    submitEvalTask.mockRejectedValue(new DomainError('http-4xx', 'Unknown dataset', status))
+     renderAt()
+-    fireEvent.change(screen.getByLabelText('Eval draft'), { target: { value: 'draft' } })
++    const draft = () => screen.getByLabelText('Eval draft')
++    fireEvent.change(draft(), { target: { value: 'draft' } })
+     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Start' })) })
+-    expect(screen.getByTestId('monitor')).toHaveTextContent('Unknown dataset')
+-    fireEvent.click(screen.getByRole('button', { name: 'Back to edit draft' }))
+-    expect(screen.getByLabelText('Eval draft')).toHaveValue('draft')
++    expect(screen.getByText('Unknown dataset')).toHaveAttribute('role', 'alert')
++    expect(screen.getByTestId('address')).toHaveTextContent(/^\?tab=eval$/)
++    expect(screen.queryByTestId('monitor')).not.toBeInTheDocument()
++    expect(draft()).toHaveValue('draft')
++    fireEvent.change(draft(), { target: { value: 'gsm8k' } })
++    expect(screen.queryByText('Unknown dataset')).not.toBeInTheDocument()
++    expect(draft()).toHaveValue('gsm8k')
++  })
++
++  it('keeps the selected task when a previous submission is rejected late', async () => {
++    let rejectFirst!: (error: Error) => void
++    submitEvalTask.mockImplementationOnce(() => new Promise((_, reject) => { rejectFirst = reject }))
++    renderAt()
++    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
++    fireEvent.click(screen.getByTestId('adopt-perf'))
++    await act(async () => { rejectFirst(new DomainError('http-4xx', 'Unknown dataset', 400)) })
++    expect(screen.getByTestId('monitor')).toHaveTextContent('perf_1')
++    expect(screen.queryByText('Unknown dataset')).not.toBeInTheDocument()
++  })
++
++  it('keeps the run ID for reconciliation after a network error', async () => {
++    submitEvalTask.mockRejectedValue(new DomainError('network', 'Disconnected'))
++    renderAt()
++    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Start' })) })
++    expect(screen.getByTestId('address')).toHaveTextContent(`task=${submitEvalTask.mock.calls[0][1]}`)
++    expect(screen.getByTestId('monitor')).toHaveTextContent('unconfirmed')
+   })
+ })
+diff --git a/evalscope/web/src/pages/TasksPage.tsx b/evalscope/web/src/pages/TasksPage.tsx
+index ab0681c..46149f4 100644
+--- a/evalscope/web/src/pages/TasksPage.tsx
++++ b/evalscope/web/src/pages/TasksPage.tsx
+@@ -1,4 +1,5 @@
+ import { useId, useLayoutEffect, useRef, useState } from 'react'
++import { Navigate, useLocation, useNavigate } from 'react-router-dom'
+ import { useLocale } from '@/contexts/LocaleContext'
+ import { useQueryParams } from '@/hooks/useQueryParams'
+ import Tabs from '@/components/ui/Tabs'
+@@ -28,6 +29,8 @@ import {
+   type ModelConnection,
+ } from '@/components/tasks/taskConfig'
+ 
++type Submission = 'pending' | 'unconfirmed' | { rejection: string }
++
+ /**
+  * Keeps drafts and outstanding submissions alive across the creation and
+  * task detail views. Only the task ID and type are stored in the detail URL.
+@@ -35,13 +38,17 @@ import {
+ export default function TasksPage() {
+   const { t } = useLocale()
+   const { get, set } = useQueryParams()
++  const location = useLocation()
++  const navigate = useNavigate()
++  const rejection = location.state?.rejection
+   const tab = get('tab') === 'perf' ? 'perf' : 'eval'
+   const taskId = get('task')
+   const headerMenuGroup = useId()
+   const taskFormId = useId()
+   const heading = useRef<HTMLHeadingElement>(null)
+   const previousTaskId = useRef(taskId)
+-  const [submissions, setSubmissions] = useState<Record<string, { pending?: boolean; error?: string; rejected?: boolean }>>({})
++  const [submissions, setSubmissions] = useState<Record<string, Submission>>({})
++  const submission = taskId ? submissions[taskId] : undefined
+   const { workspace, setWorkspace, message, setMessage, commit, clear } = useTaskWorkspace(get('model'), get('dataset'))
+   const [connectionErrors, setConnectionErrors] = useState<FieldErrors>({})
+   useLayoutEffect(() => {
+@@ -216,7 +223,7 @@ export default function TasksPage() {
+     const suffix = crypto.getRandomValues(new Uint32Array(2)).join('_')
+     const id = `${tab}_${Date.now()}_${suffix}`
+     const invoke = tab === 'perf' ? submitPerfTask : submitEvalTask
+-    setSubmissions((previous) => ({ ...previous, [id]: { pending: true } }))
++    setSubmissions((previous) => ({ ...previous, [id]: 'pending' }))
+     openTask(tab, id)
+     try {
+       await invoke({ ...payload, ...connectionPayload(workspace.connection, tab) }, id)
+@@ -229,18 +236,26 @@ export default function TasksPage() {
+       const rejected = isDomainError(error) && (error.status === 400 || error.status === 422)
+       setSubmissions((previous) => ({
+         ...previous,
+-        [id]: { rejected, error: rejected ? error.message : t('tasks.submitUnconfirmed') },
++        [id]: rejected ? { rejection: error.message } : 'unconfirmed',
+       }))
+     }
+   }
+ 
++  // Only redirect the rejected run if it is still selected. Another launch may already be in view.
++  if (typeof submission === 'object') {
++    return <Navigate replace to={`?tab=${tab}`} state={submission} />
++  }
++
+   const tabs = [
+     { key: 'eval', label: t('tasks.evalTab'), panelId: 'tasks-eval-panel' },
+     { key: 'perf', label: t('tasks.perfTab'), panelId: 'tasks-perf-panel' },
+   ]
+ 
+   return (
+-    <div className="page-enter flex min-w-0 flex-col gap-4">
++    <div
++      className="page-enter flex min-w-0 flex-col gap-4"
++      onChangeCapture={rejection ? () => navigate(location.search, { replace: true }) : undefined}
++    >
+       <div className="relative flex flex-wrap items-start justify-between gap-3">
+         <div>
+           <h1 ref={heading} tabIndex={-1} className="text-xl font-semibold">
+@@ -263,20 +278,19 @@ export default function TasksPage() {
+       {taskId ? (
+         <>
+           <button type="button" className="self-start text-sm text-[var(--accent)] hover:underline" onClick={() => set('task', undefined)}>
+-            {t(submissions[taskId]?.rejected ? 'tasks.editDraft' : 'tasks.backToCreate')}
++            {t('tasks.backToCreate')}
+           </button>
+           <TaskRunMonitor
+             key={taskId}
+             taskId={taskId}
+-            pending={submissions[taskId]?.pending}
+-            submissionError={submissions[taskId]?.error}
+-            submissionRejected={submissions[taskId]?.rejected}
++            submission={submission}
+             stopTask={tab === 'perf' ? stopPerfTask : stopEvalTask}
+             getLog={tab === 'perf' ? getPerfLog : getEvalLog}
+           />
+         </>
+       ) : (
+         <>
++          {rejection && <p role="alert" className="break-words text-sm text-[var(--danger)]">{rejection}</p>}
+           {message && (
+             <p
+               role={message === 'storageFailed' || message === 'invalidStorage' ? 'alert' : 'status'}
+diff --git a/evalscope/web/src/utils/formatUtils.ts b/evalscope/web/src/utils/formatUtils.ts
+index 2548ac0..9ee8e8a 100644
+--- a/evalscope/web/src/utils/formatUtils.ts
++++ b/evalscope/web/src/utils/formatUtils.ts
+@@ -26,3 +26,8 @@ export function formatTimestamp(
+   if (!ts) return ''
+   return ts.replace('T', ' ').slice(0, precision === 'seconds' ? 19 : 16)
+ }
++
++/** Keep the random suffix visible when task IDs share a timestamp prefix. */
++export function formatTaskId(id: string): string {
++  return `#${id.slice(-6)}`
++}
+diff --git a/tests/service/test_api_contracts.py b/tests/service/test_api_contracts.py
+index c44953c..944dd3e 100644
+--- a/tests/service/test_api_contracts.py
++++ b/tests/service/test_api_contracts.py
+@@ -27,6 +27,7 @@ from evalscope.service.api_models import (
+     EvalInvokeResponse,
+     ListActiveTasksResponse,
+     ListPerfRunsResponse,
++    ListRecentTasksResponse,
+     ListReportsGroupedResponse,
+     ListReportsResponse,
+     LoadReportResponse,
+@@ -52,11 +53,9 @@ CONTRACT_REGISTRY = (
+     ('ConfigResponse', 'evalscope/web/src/contexts/ReportsContext.tsx', 'evalscope/service/app.py'),
+     ('BenchmarksResponse', 'evalscope/web/src/api/eval.ts', 'evalscope/service/blueprints/eval.py'),
+     ('EvalInvokeResponse', 'evalscope/web/src/api/task.ts', 'evalscope/service/blueprints/eval.py'),
+-    ('ProgressResponse', 'evalscope/web/src/api/task.ts', 'evalscope/service/blueprints/eval.py'),
+     ('LogResponse', 'evalscope/web/src/api/task.ts', 'evalscope/service/blueprints/eval.py'),
+     ('TaskStatusResponse', 'evalscope/web/src/api/task.ts', 'evalscope/service/blueprints/eval.py'),
+     ('EvalInvokeResponse', 'evalscope/web/src/api/task.ts', 'evalscope/service/blueprints/perf.py'),
+-    ('ProgressResponse', 'evalscope/web/src/api/task.ts', 'evalscope/service/blueprints/perf.py'),
+     ('LogResponse', 'evalscope/web/src/api/task.ts', 'evalscope/service/blueprints/perf.py'),
+     ('TaskStatusResponse', 'evalscope/web/src/api/task.ts', 'evalscope/service/blueprints/perf.py'),
+     ('ListReportsResponse', 'evalscope/web/src/api/reports.ts', 'evalscope/service/blueprints/reports.py'),
+@@ -74,6 +73,7 @@ CONTRACT_REGISTRY = (
+     ('PerfRunsListResponse', 'evalscope/web/src/api/perf.ts', 'evalscope/service/blueprints/perf.py'),
+     ('PerfRequestsResponse', 'evalscope/web/src/api/perf.ts', 'evalscope/service/blueprints/perf.py'),
+     ('ListActiveTasksResponse', 'evalscope/web/src/api/tasks.ts', 'evalscope/service/blueprints/tasks.py'),
++    ('ListRecentTasksResponse', 'evalscope/web/src/api/tasks.ts', 'evalscope/service/blueprints/tasks.py'),
+     ('ActiveTaskInfo', 'evalscope/web/src/api/tasks.ts', 'evalscope/service/blueprints/tasks.py'),
+ )
+ 
+@@ -115,6 +115,7 @@ RESPONSE_MODELS = (
+     PerfRunsListResponse,
+     PerfRequestsResponse,
+     ListActiveTasksResponse,
++    ListRecentTasksResponse,
+     ActiveTaskInfo,
+ )
+ 
