@@ -2644,10 +2644,10 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                 manual_cap = 0
                 effective_workers = 0
             else:
-                manual_cap = max(1, min(workers, raw_manual_cap))
+                manual_cap = max(1, raw_manual_cap if cap_key in throttle else min(workers, raw_manual_cap))
                 default_floor = 1 if boost else max(4, (manual_cap * 3) // 5)
                 min_w = max(1, min(manual_cap, int(throttle.get("min_build_workers", default_floor))))
-                effective_workers = min(manual_cap, _adaptive_worker_cap(workers, iowait_pct, lpc, min_workers=min_w))
+                effective_workers = min(manual_cap, _adaptive_worker_cap(max(workers, manual_cap), iowait_pct, lpc, min_workers=min_w))
             if effective_workers != last_cap:
                 print(
                     f"[io-throttle] image-build workers {last_cap} -> {effective_workers} "
