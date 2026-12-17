@@ -1,0 +1,701 @@
+diff --git a/packages/core/src/agent-manager.ts b/packages/core/src/agent-manager.ts
+index ed1fbcb..c795518 100644
+--- a/packages/core/src/agent-manager.ts
++++ b/packages/core/src/agent-manager.ts
+@@ -448,6 +448,18 @@ export function wireAgentEventForwarding(
+   }
+ }
+ 
++/**
++ * C9-A：从一段文本里取第一个 `tsk_…` 主体 id。
++ *
++ * 纯正则、无推断：`tsk_` 前缀是平台自己的结构记号，用户点了名才命中；命中就注入那个 task
++ * 的事实，没点名就什么都不做（聊天回合默认不注入任何 facts）。
++ */
++function firstTaskIdIn(text: string | undefined): string | undefined {
++  if (!text) return undefined;
++  const m = text.match(/\btsk_[a-z0-9]{6,}/i);
++  return m ? m[0] : undefined;
++}
++
+ export class AgentManager {
+   private agents = new Map<string, Agent>();
+   private eventBus: EventBus;
+@@ -1846,30 +1858,7 @@ export class AgentManager {
+     // 未接线（没注入 FactService）时**不注册**：与 work_status 的「恒在但诚实地回
+     // unavailable」不同，facts 是能力而不是自省 —— 一个不存在的事实层不应向模型
+     // 暴露一个永远拒绝的工具（那是把部署限制伪装成模型错）。
+-    if (this.factService && isFactsEnabled()) {
+-      const facts = this.factService;
+-      for (const tool of createFactTools({
+-        agentId: id,
+-        facts,
+-        // C8 身份链：本回合的 ref 从内存读，**不重新解析、不查库**。
+-        turnWorkUnitRef: () => agent.turnWorkUnitRef(),
+-      })) {
+-        agent.registerTool(tool);
+-      }
+-      // `[FACTS:<subject>]` —— 只注入**当前 subject**（本回合正在做的那个 task）。
+-      // 没有 task 的回合（chat / 心跳）不注入任何 facts：没有终态就不该有事实。
+-      agent.getContextEngine().setFactsProvider(() => {
+-        const taskId = agent.getCurrentTaskId();
+-        if (!taskId) return null;
+-        const active = facts.queryActive({ subjectKind: 'task', subjectId: taskId, activeOnly: true, limit: 20 });
+-        const ctx: FactsPromptContext = {
+-          subjectKind: 'task',
+-          subjectId: taskId,
+-          facts: active.map(toFactView),
+-        };
+-        return ctx;
+-      });
+-    }
++    this.applyFactsCapability(agent);
+ 
+     // 邮箱地址自助工具（第六刀 C1）：未接线时 helper 内部直接返回，不注册空能力。
+     this.registerAddressTools(agent, id);
+@@ -3772,7 +3761,53 @@ export class AgentManager {
+    * `FACTS_ENABLED=0`（`isFactsEnabled()` 在 service 内部读，一处判定）。
+    */
+   private applyFactService(agent: Agent): void {
+-    if (this.factService) agent.setFactService(this.factService);
++    if (!this.factService) return;
++    agent.setFactService(this.factService);
++    // 写者与入口必须同行：补装只给 service、不给工具时，已存在的 agent 有写者却
++    // 没有任何调用入口，而终态钩子仍在要求它先断言事实 —— 任务流转会死锁
++    // （2026-11-15 真机事故：重启后全体存量 agent 没有任何 fact 工具）。
++    this.applyFactsCapability(agent);
++  }
++
++  /**
++   * C9-A/C9-E：facts 能力的**唯一**装配点（工具 + `[FACTS:…]` 注入 + 写者句柄）。
++   *
++   * 两条建 agent 的路径（`createAgent` / `restoreAgent`）与运行期补装
++   * （`setFactService` 对已存在 agent 的 re-apply）**都必须**走这里。
++   * 曾经的写法是在 `createAgent` 里内联装配、补装只 `setFactService`：结果重启后
++   * 所有存量 agent（全走 `restoreAgent`）都没有 fact 工具，而 `task_submit_review`
++   * 强制要求 `task.completion_evidence` 事实 —— 等于要求模型调用一个它不具备的工具。
++   *
++   * `Agent.registerTool` 是 `Map.set`，重复装配幂等（同名覆盖）。
++   */
++  private applyFactsCapability(agent: Agent): void {
++    const facts = this.factService;
++    if (!facts || !isFactsEnabled()) return;
++    for (const tool of createFactTools({
++      agentId: agent.id,
++      facts,
++      // C8 身份链：本回合的 ref 从内存读，**不重新解析、不查库**。
++      turnWorkUnitRef: () => agent.turnWorkUnitRef(),
++    })) {
++      agent.registerTool(tool);
++    }
++    // `[FACTS:<subject>]` —— 只注入**当前 subject**（本回合正在做的那个 task）。
++    // 没有 task 的回合（chat / 心跳）不注入任何 facts：没有终态就不该有事实。
++    agent.getContextEngine().setFactsProvider(() => {
++      // 任务会话：认这一回合正在做的 task。
++      // 聊天回合没有 `currentTaskId` —— 但人可以点名一个 task（`tsk_…` 是稳定结构记号，
++      // 不是从自然语言里推断出来的），那就注入**那个 task** 的事实。否则"聊天里问某张卡
++      // 现在什么状态"只能靠模型自己想起来去 fact_query，注入层等于不存在。
++      const taskId = agent.getCurrentTaskId() ?? firstTaskIdIn(agent.getLastUserMessageText());
++      if (!taskId) return null;
++      const active = facts.queryActive({ subjectKind: 'task', subjectId: taskId, activeOnly: true, limit: 20 });
++      const ctx: FactsPromptContext = {
++        subjectKind: 'task',
++        subjectId: taskId,
++        facts: active.map(toFactView),
++      };
++      return ctx;
++    });
+   }
+ 
+   /**
+diff --git a/packages/core/src/agent.ts b/packages/core/src/agent.ts
+index 1e2ced7..eda7d0b 100644
+--- a/packages/core/src/agent.ts
++++ b/packages/core/src/agent.ts
+@@ -3970,6 +3970,24 @@ export class Agent {
+     return taskAsyncContext.getStore()?.taskId ?? this.currentTaskId;
+   }
+ 
++  /**
++   * C9-A：本会话最近一条 user 消息的纯文本。
++   *
++   * 只给「用户点名了哪个主体」这类**结构化**用途（如识别 `tsk_…`），不参与任何语义推断。
++   * 聊天回合没有 `currentTaskId`，若不看这条消息，facts 注入在聊天里就永远为空 ——
++   * 而人恰恰会在聊天里问"那张卡现在什么状态"。
++   */
++  getLastUserMessageText(): string | undefined {
++    const sid = this.currentSessionId;
++    if (!sid) return undefined;
++    const messages = this.memory.getSession(sid)?.messages ?? [];
++    for (let i = messages.length - 1; i >= 0; i--) {
++      const m = messages[i]!;
++      if (m.role === 'user' && typeof m.content === 'string') return m.content;
++    }
++    return undefined;
++  }
++
+   private getCurrentRequirementId(): string | undefined {
+     return taskAsyncContext.getStore()?.requirementId;
+   }
+diff --git a/packages/core/test/action-turn-termination.test.ts b/packages/core/test/action-turn-termination.test.ts
+index 9e53ffb..ab0f72d 100644
+--- a/packages/core/test/action-turn-termination.test.ts
++++ b/packages/core/test/action-turn-termination.test.ts
+@@ -19,6 +19,9 @@ import { describe, it, expect } from 'vitest';
+ import { readFileSync } from 'node:fs';
+ import { dirname, resolve } from 'node:path';
+ import { fileURLToPath } from 'node:url';
++// C8-D 之后这个集合搬到了 capability-packs（单一写者）。断言改成**导入真身**而不是
++// 正则爬源码：源码文本断言一重命名就失效（2026-11-15 实测：常量搬家后此测试静默变红）。
++import { REQUIREMENT_ACTION_EVIDENCE_TOOLS } from '../src/capability-packs.js';
+ 
+ const here = dirname(fileURLToPath(import.meta.url));
+ const src = (file: string) => readFileSync(resolve(here, '../src', file), 'utf8');
+@@ -28,9 +31,8 @@ describe('an action turn has a lawful way to end', () => {
+   const engine = src('context-engine.ts');
+ 
+   it('end_turn is a legal action (not only a mutation tool)', () => {
+-    const reqActionTools = agent.match(/REQ_ACTION_TOOLS = \[([^\]]+)\]/)?.[1] ?? '';
+-    expect(reqActionTools).toContain("'end_turn'");
+-    expect(reqActionTools).toContain("'requirement_comment'");
++    expect(REQUIREMENT_ACTION_EVIDENCE_TOOLS).toContain('end_turn');
++    expect(REQUIREMENT_ACTION_EVIDENCE_TOOLS).toContain('requirement_comment');
+   });
+ 
+   it('the reminder names end_turn as an exit without inventing a count limit', () => {
+diff --git a/packages/core/test/agent-manager-facts-wiring.test.ts b/packages/core/test/agent-manager-facts-wiring.test.ts
+new file mode 100644
+index 0000000..73a28af
+--- /dev/null
++++ b/packages/core/test/agent-manager-facts-wiring.test.ts
+@@ -0,0 +1,126 @@
++/**
++ * C9-A/C9-E · facts 能力装配的**唯一执行点**。
++ *
++ * 2026-11-15 真机事故：`createAgent` 里内联注册了四个 fact 工具，而 `applyFactService`
++ * （补装路径，`restoreAgent` 与 `setFactService` 都走它）只 `agent.setFactService()`。
++ * 重启后所有存量 agent 都走 `restoreAgent` —— 于是**全体没有 fact 工具**，而
++ * `task_submit_review` 仍强制要求 `task.completion_evidence` 事实：模型被要求调用一个
++ * 它不具备的工具，任务流转直接死锁。
++ *
++ * 这组测试锁的是「写者与入口必须同行」：只要补装只给 service 不给工具，第二条断言就红。
++ */
++import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
++import { mkdirSync, writeFileSync, rmSync, mkdtempSync } from 'node:fs';
++import { join } from 'node:path';
++import { tmpdir } from 'node:os';
++import { EventBus } from '../src/events.js';
++import { RoleLoader } from '../src/role-loader.js';
++import { AgentManager } from '../src/agent-manager.js';
++import type { LLMRouter } from '../src/llm/router.js';
++
++const FACT_TOOLS = ['fact_assert', 'fact_supersede', 'fact_query', 'fact_verify'];
++
++let dataDir: string;
++let rolesDir: string;
++let roleLoader: RoleLoader;
++
++function makeMockRouter(): LLMRouter {
++  return {
++    defaultProviderName: 'anthropic',
++    chat: vi.fn(async () => ({ content: 'ok', finishReason: 'end_turn', usage: { inputTokens: 1, outputTokens: 1 } })),
++    chatStream: vi.fn(async function* () {
++      yield { type: 'done', content: 'ok', finishReason: 'end_turn', usage: { inputTokens: 1, outputTokens: 1 } };
++    }),
++    resolveModalityCandidates: vi.fn(() => []),
++    listProviders: vi.fn(() => ['anthropic']),
++    getProvider: vi.fn(),
++    getDefaultProvider: vi.fn(() => 'anthropic'),
++    getActiveModelName: vi.fn(() => 'claude-test'),
++    getActiveModelContextWindow: vi.fn(() => 200000),
++    getActiveModelMaxOutput: vi.fn(() => 8000),
++    getModelContextWindow: vi.fn(() => 200000),
++    getModelMaxOutput: vi.fn(() => 8000),
++    getModelCost: vi.fn(),
++    isCompactionSupported: vi.fn(() => true),
++    modelSupportsVision: vi.fn(() => false),
++  } as unknown as LLMRouter;
++}
++
++function createManager() {
++  return new AgentManager({
++    llmRouter: makeMockRouter(),
++    roleLoader,
++    dataDir,
++    eventBus: new EventBus(),
++  });
++}
++
++/** 只满足装配与查询所需的最小写者；事实的 SQL 语义另由 fact-service 自己的测试覆盖。 */
++function fakeFactService() {
++  return {
++    queryActive: vi.fn(() => []),
++    assertFact: vi.fn(() => ({ status: 'ok' })),
++    supersede: vi.fn(() => ({ status: 'ok' })),
++    query: vi.fn(() => []),
++    verify: vi.fn(() => ({ status: 'ok' })),
++  };
++}
++
++beforeEach(() => {
++  delete process.env['FACTS_ENABLED'];
++  dataDir = mkdtempSync(join(tmpdir(), 'markus-facts-wiring-'));
++  rolesDir = mkdtempSync(join(tmpdir(), 'markus-facts-wiring-roles-'));
++  roleLoader = new RoleLoader([rolesDir]);
++  const roleDir = join(rolesDir, 'developer');
++  mkdirSync(roleDir, { recursive: true });
++  writeFileSync(join(roleDir, 'ROLE.md'), '# Developer\nWrites code.');
++});
++
++afterEach(() => {
++  rmSync(dataDir, { recursive: true, force: true });
++  rmSync(rolesDir, { recursive: true, force: true });
++});
++
++describe('facts 能力装配（C9-A/C9-E）', () => {
++  it('未接写者时不注册任何 fact 工具（能力不存在就不该暴露）', async () => {
++    const manager = createManager();
++    const agent = await manager.createAgent({ name: 'Worker', roleName: 'developer', orgId: 'org_x', tools: [] });
++
++    for (const name of FACT_TOOLS) {
++      expect(agent.getTools().has(name), `${name} 不该在未接 facts 时存在`).toBe(false);
++    }
++  });
++
++  it('运行期补装写者时，已存在的 agent 立刻拿到四个 fact 工具', async () => {
++    const manager = createManager();
++    const agent = await manager.createAgent({ name: 'Worker', roleName: 'developer', orgId: 'org_x', tools: [] });
++
++    manager.setFactService(fakeFactService() as never);
++
++    for (const name of FACT_TOOLS) {
++      expect(agent.getTools().has(name), `补装后 ${name} 必须可用（写者与入口同行）`).toBe(true);
++    }
++  });
++
++  it('建 agent 时就接了写者：四个 fact 工具在装配当场注册', async () => {
++    const manager = createManager();
++    manager.setFactService(fakeFactService() as never);
++
++    const agent = await manager.createAgent({ name: 'Worker', roleName: 'developer', orgId: 'org_x', tools: [] });
++
++    for (const name of FACT_TOOLS) {
++      expect(agent.getTools().has(name), `${name} 必须在建 agent 时就注册`).toBe(true);
++    }
++  });
++
++  it('FACTS_ENABLED=0 是唯一回滚通道：写者还在，但工具一个都不注册', async () => {
++    process.env['FACTS_ENABLED'] = '0';
++    const manager = createManager();
++    const agent = await manager.createAgent({ name: 'Worker', roleName: 'developer', orgId: 'org_x', tools: [] });
++    manager.setFactService(fakeFactService() as never);
++
++    for (const name of FACT_TOOLS) {
++      expect(agent.getTools().has(name), `${name} 必须随 FACTS_ENABLED=0 消失`).toBe(false);
++    }
++  });
++});
+diff --git a/packages/web-ui/src/locales/en/common.json b/packages/web-ui/src/locales/en/common.json
+index e9c15fa..40dfaa9 100644
+--- a/packages/web-ui/src/locales/en/common.json
++++ b/packages/web-ui/src/locales/en/common.json
+@@ -713,6 +713,9 @@
+     "colAsserted": "Asserted by / when / turn",
+     "colVerification": "Verification",
+     "colChain": "Supersede chain",
+-    "colValue": "Value"
++    "colValue": "Value",
++    "countLabel": "records",
++    "reset": "Reset",
++    "superseded": "Superseded"
+   }
+ }
+diff --git a/packages/web-ui/src/locales/es/common.json b/packages/web-ui/src/locales/es/common.json
+index e349fd3..d4773f7 100644
+--- a/packages/web-ui/src/locales/es/common.json
++++ b/packages/web-ui/src/locales/es/common.json
+@@ -712,6 +712,9 @@
+     "colAsserted": "Afirmado por / cuándo / turno",
+     "colVerification": "Verificación",
+     "colChain": "Cadena de reemplazo",
+-    "colValue": "Valor"
++    "colValue": "Valor",
++    "countLabel": "registros",
++    "reset": "Restablecer",
++    "superseded": "Reemplazado"
+   }
+ }
+diff --git a/packages/web-ui/src/locales/zh-CN/common.json b/packages/web-ui/src/locales/zh-CN/common.json
+index 9f9ccf8..fead431 100644
+--- a/packages/web-ui/src/locales/zh-CN/common.json
++++ b/packages/web-ui/src/locales/zh-CN/common.json
+@@ -713,6 +713,9 @@
+     "colAsserted": "断言者 / 时间 / 回合",
+     "colVerification": "验证",
+     "colChain": "取代链",
+-    "colValue": "值"
++    "colValue": "值",
++    "countLabel": "条记录",
++    "reset": "重置",
++    "superseded": "已被取代"
+   }
+ }
+diff --git a/packages/web-ui/src/pages/AuditFacts.tsx b/packages/web-ui/src/pages/AuditFacts.tsx
+index 8eae6ac..a9fe1d0 100644
+--- a/packages/web-ui/src/pages/AuditFacts.tsx
++++ b/packages/web-ui/src/pages/AuditFacts.tsx
+@@ -14,6 +14,11 @@
+  *    tools so the audit page can never become a second writer.
+  *  · **"disabled" is not "empty".** `FACTS_ENABLED=0` renders an explicit notice; an empty table
+  *    would read as "no facts exist", which is a different (and false) statement.
++ *
++ * Layout intent (2026-11-15, Owner: "很丑"): the audit trail is *read by a person under pressure*,
++ * so the hierarchy must answer three questions top-down — 谁的结论（谓词 + 主体）→ 凭什么（证据 /
++ * 验证）→ 具体值是什么（折叠，默认不展开）。Filters are one compact row; the value blob never
++ * competes with the headline. Everything below is presentation only: no query semantics live here.
+  */
+ import { useCallback, useEffect, useMemo, useState } from 'react';
+ import { useTranslation } from 'react-i18next';
+@@ -38,6 +43,19 @@ export function canViewFactsAudit(role: string | undefined | null): boolean {
+   return role === 'owner' || role === 'admin';
+ }
+ 
++const FIELD =
++  'mt-1 w-full rounded-md border border-line bg-surface-primary px-2.5 py-1.5 text-sm text-fg-primary ' +
++  'outline-none transition-colors focus:border-fg-tertiary/50';
++const LABEL = 'block text-[11px] font-medium uppercase tracking-wide text-fg-tertiary';
++
++/** `2026-11-15T04:40:22.066Z` → `11-15 12:40` (local), with the full stamp kept in `title`. */
++function shortTime(iso: string): string {
++  const d = new Date(iso);
++  if (Number.isNaN(d.getTime())) return iso;
++  const p = (n: number) => String(n).padStart(2, '0');
++  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
++}
++
+ export default function AuditFacts({ role, authUser }: AuditFactsProps) {
+   const { t } = useTranslation('common');
+   const allowed = canViewFactsAudit(role ?? authUser?.role);
+@@ -76,6 +94,15 @@ export default function AuditFacts({ role, authUser }: AuditFactsProps) {
+ 
+   const byId = useMemo(() => indexFacts(rows), [rows]);
+ 
++  const reset = () => {
++    setSubjectKind('');
++    setSubjectId('');
++    setPredicate('');
++    setSince('');
++    setUntil('');
++    setIncludeSuperseded(false);
++  };
++
+   if (!allowed) {
+     // Deliberately not an error page: an unauthorized deep link must not confirm that this page
+     // (or a fact) exists. It simply is not this user's page.
+@@ -83,152 +110,172 @@ export default function AuditFacts({ role, authUser }: AuditFactsProps) {
+   }
+ 
+   return (
+-    <div className="p-6 space-y-4" data-testid="audit-facts">
+-      <header className="space-y-1">
+-        <h1 className="text-lg font-semibold text-fg-primary">{t('factsAudit.title')}</h1>
+-        <p className="text-sm text-fg-tertiary">{t('factsAudit.subtitle')}</p>
+-      </header>
+-
+-      <section className="grid grid-cols-1 gap-3 md:grid-cols-3" data-testid="audit-facts-filters">
+-        <label className="text-xs text-fg-tertiary">
+-          {t('factsAudit.subjectKind')}
+-          <select
+-            className="mt-1 w-full rounded border border-line bg-surface-primary px-2 py-1 text-sm text-fg-primary"
+-            value={subjectKind}
+-            onChange={e => setSubjectKind(e.target.value)}
+-          >
+-            <option value="">{t('factsAudit.any')}</option>
+-            {FACT_SUBJECT_KINDS.map(k => (
+-              <option key={k} value={k}>{k}</option>
+-            ))}
+-          </select>
+-        </label>
+-        <label className="text-xs text-fg-tertiary">
+-          {t('factsAudit.subjectId')}
+-          <input
+-            className="mt-1 w-full rounded border border-line bg-surface-primary px-2 py-1 text-sm text-fg-primary"
+-            value={subjectId}
+-            onChange={e => setSubjectId(e.target.value)}
+-            placeholder="tsk_… / agt_…"
+-          />
+-        </label>
+-        <label className="text-xs text-fg-tertiary">
+-          {t('factsAudit.predicate')}
+-          <input
+-            className="mt-1 w-full rounded border border-line bg-surface-primary px-2 py-1 text-sm text-fg-primary"
+-            value={predicate}
+-            onChange={e => setPredicate(e.target.value)}
+-            placeholder="task.completion_evidence"
+-          />
+-        </label>
+-        <label className="text-xs text-fg-tertiary">
+-          {t('factsAudit.since')}
+-          <input
+-            type="datetime-local"
+-            className="mt-1 w-full rounded border border-line bg-surface-primary px-2 py-1 text-sm text-fg-primary"
+-            value={since}
+-            onChange={e => setSince(e.target.value)}
+-          />
+-        </label>
+-        <label className="text-xs text-fg-tertiary">
+-          {t('factsAudit.until')}
+-          <input
+-            type="datetime-local"
+-            className="mt-1 w-full rounded border border-line bg-surface-primary px-2 py-1 text-sm text-fg-primary"
+-            value={until}
+-            onChange={e => setUntil(e.target.value)}
+-          />
+-        </label>
+-        <label className="flex items-center gap-2 text-xs text-fg-tertiary md:col-span-3">
+-          <input
+-            type="checkbox"
+-            checked={includeSuperseded}
+-            onChange={e => setIncludeSuperseded(e.target.checked)}
+-          />
+-          {t('factsAudit.includeSuperseded')}
+-        </label>
+-      </section>
+-
+-      {disabled && (
+-        <div className="rounded border border-amber-500/40 bg-amber-500/10 p-3 text-sm" data-testid="audit-facts-disabled">
+-          {t('factsAudit.disabled')}
+-        </div>
+-      )}
+-      {error && (
+-        <div className="rounded border border-red-500/40 bg-red-500/10 p-3 text-sm" data-testid="audit-facts-error">
+-          {error}
+-        </div>
+-      )}
+-      {loading && <div className="text-sm text-fg-tertiary">{t('loading')}</div>}
+-      {truncated && !loading && (
+-        <div className="text-xs text-fg-tertiary" data-testid="audit-facts-truncated">
+-          {t('factsAudit.truncated')}
+-        </div>
+-      )}
+-
+-      {!disabled && !loading && rows.length === 0 && !error && (
+-        <div className="text-sm text-fg-tertiary" data-testid="audit-facts-empty">
+-          {t('factsAudit.empty')}
+-        </div>
+-      )}
+-
+-      {rows.length > 0 && (
+-        <table className="w-full text-left text-sm" data-testid="audit-facts-table">
+-          <thead className="text-xs uppercase text-fg-tertiary">
+-            <tr>
+-              <th className="py-1">{t('factsAudit.colPredicate')}</th>
+-              <th className="py-1">{t('factsAudit.colSubject')}</th>
+-              <th className="py-1">{t('factsAudit.colAsserted')}</th>
+-              <th className="py-1">{t('factsAudit.colVerification')}</th>
+-              <th className="py-1">{t('factsAudit.colChain')}</th>
+-              <th className="py-1">{t('factsAudit.colValue')}</th>
+-            </tr>
+-          </thead>
+-          <tbody>
++    <div className="h-full overflow-y-auto" data-testid="audit-facts">
++      <div className="mx-auto max-w-5xl px-6 py-6 space-y-5">
++        <header className="flex items-start justify-between gap-4 border-b border-line pb-4">
++          <div className="space-y-1">
++            <h1 className="text-xl font-semibold tracking-tight text-fg-primary">{t('factsAudit.title')}</h1>
++            <p className="max-w-2xl text-sm leading-relaxed text-fg-tertiary">{t('factsAudit.subtitle')}</p>
++          </div>
++          <div className="shrink-0 text-right">
++            <div className="text-2xl font-semibold tabular-nums text-fg-primary">{rows.length}</div>
++            <div className="text-[11px] uppercase tracking-wide text-fg-tertiary">{t('factsAudit.countLabel')}</div>
++          </div>
++        </header>
++
++        <section className="rounded-xl border border-line bg-surface-secondary/40 p-3" data-testid="audit-facts-filters">
++          <div className="grid grid-cols-2 gap-3 md:grid-cols-6">
++            <label className={LABEL}>
++              {t('factsAudit.subjectKind')}
++              <select className={FIELD} value={subjectKind} onChange={e => setSubjectKind(e.target.value)}>
++                <option value="">{t('factsAudit.any')}</option>
++                {FACT_SUBJECT_KINDS.map(k => (
++                  <option key={k} value={k}>{k}</option>
++                ))}
++              </select>
++            </label>
++            <label className={`${LABEL} col-span-2`}>
++              {t('factsAudit.subjectId')}
++              <input
++                className={`${FIELD} font-mono text-xs`}
++                value={subjectId}
++                onChange={e => setSubjectId(e.target.value)}
++                placeholder="tsk_… / agt_…"
++              />
++            </label>
++            <label className={`${LABEL} col-span-2`}>
++              {t('factsAudit.predicate')}
++              <input
++                className={`${FIELD} font-mono text-xs`}
++                value={predicate}
++                onChange={e => setPredicate(e.target.value)}
++                placeholder="task.completion_evidence"
++              />
++            </label>
++            <div className="flex items-end">
++              <button
++                type="button"
++                onClick={reset}
++                className="w-full rounded-md border border-line px-2.5 py-1.5 text-sm text-fg-secondary transition-colors hover:bg-surface-secondary hover:text-fg-primary"
++              >
++                {t('factsAudit.reset')}
++              </button>
++            </div>
++            <label className={LABEL}>
++              {t('factsAudit.since')}
++              <input type="datetime-local" className={FIELD} value={since} onChange={e => setSince(e.target.value)} />
++            </label>
++            <label className={LABEL}>
++              {t('factsAudit.until')}
++              <input type="datetime-local" className={FIELD} value={until} onChange={e => setUntil(e.target.value)} />
++            </label>
++            <label className="col-span-2 flex items-center gap-2 self-end text-xs text-fg-secondary md:col-span-4">
++              <input
++                type="checkbox"
++                className="accent-current"
++                checked={includeSuperseded}
++                onChange={e => setIncludeSuperseded(e.target.checked)}
++              />
++              {t('factsAudit.includeSuperseded')}
++            </label>
++          </div>
++        </section>
++
++        {disabled && (
++          <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-fg-primary" data-testid="audit-facts-disabled">
++            {t('factsAudit.disabled')}
++          </div>
++        )}
++        {error && (
++          <div className="rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-fg-primary" data-testid="audit-facts-error">
++            {error}
++          </div>
++        )}
++        {loading && <div className="text-sm text-fg-tertiary">{t('loading')}</div>}
++        {truncated && !loading && (
++          <div className="text-xs text-fg-tertiary" data-testid="audit-facts-truncated">{t('factsAudit.truncated')}</div>
++        )}
++
++        {!disabled && !loading && rows.length === 0 && !error && (
++          <div className="rounded-xl border border-dashed border-line px-4 py-10 text-center text-sm text-fg-tertiary" data-testid="audit-facts-empty">
++            {t('factsAudit.empty')}
++          </div>
++        )}
++
++        {rows.length > 0 && (
++          <div className="space-y-2.5" data-testid="audit-facts-table">
+             {rows.map(row => {
+               const chain = describeSupersedeChain(row, byId);
++              const superseded = Boolean(row.supersededBy);
++              const verified = isIndependentlyVerified(row);
+               return (
+-                <tr key={row.id} className="border-t border-line align-top" data-testid="audit-facts-row" id={`fact-${row.id}`}>
+-                  <td className="py-2 pr-2 font-mono text-xs">{row.predicate}</td>
+-                  <td className="py-2 pr-2 font-mono text-xs">{row.subjectKind}:{row.subjectId}</td>
+-                  <td className="py-2 pr-2 text-xs">
+-                    <div>{row.assertedBy}</div>
+-                    <div className="text-fg-tertiary">{row.createdAt}</div>
+-                    <div className="font-mono text-[10px] text-fg-tertiary">{row.workUnitRef}</div>
+-                    {row.sourceRefs?.length > 0 && (
+-                      <div className="mt-1 flex flex-wrap gap-1">
+-                        {row.sourceRefs.map(ref => (
+-                          <span key={ref} className="rounded bg-surface-secondary px-1 text-[10px]">{ref}</span>
+-                        ))}
+-                      </div>
+-                    )}
+-                  </td>
+-                  <td className="py-2 pr-2 text-xs">
++                <article
++                  key={row.id}
++                  id={`fact-${row.id}`}
++                  className="rounded-xl border border-line bg-surface-primary p-3.5 transition-colors hover:bg-surface-secondary/30"
++                  data-testid="audit-facts-row"
++                >
++                  <div className="flex flex-wrap items-center gap-2">
++                    <span className="rounded-md bg-surface-secondary px-2 py-0.5 font-mono text-xs font-medium text-fg-primary">
++                      {row.predicate}
++                    </span>
+                     {row.verification ? (
+-                      <span className={isIndependentlyVerified(row) ? 'text-emerald-500' : 'text-amber-500'}>
++                      <span
++                        className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
++                          verified
++                            ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
++                            : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
++                        }`}
++                      >
+                         {row.verification.result} · {row.verification.verifiedBy}
+-                        {row.verification.verifiedAt ? ` · ${row.verification.verifiedAt}` : ''}
++                        {row.verification.verifiedAt ? ` · ${shortTime(row.verification.verifiedAt)}` : ''}
+                       </span>
+                     ) : (
+-                      <span className="text-fg-tertiary">{t('factsAudit.unverified')}</span>
++                      <span className="rounded-full bg-surface-secondary px-2 py-0.5 text-[11px] text-fg-tertiary">
++                        {t('factsAudit.unverified')}
++                      </span>
++                    )}
++                    {superseded && (
++                      <span className="rounded-full bg-surface-secondary px-2 py-0.5 text-[11px] text-fg-tertiary">
++                        {t('factsAudit.superseded')}
++                      </span>
+                     )}
+-                  </td>
+-                  <td className="py-2 pr-2 text-xs">
+-                    {chain.outgoing && <div data-testid="audit-facts-chain-out">{chain.outgoing}</div>}
+-                    {chain.incoming && <div className="text-fg-tertiary" data-testid="audit-facts-chain-in">{chain.incoming}</div>}
+-                    {!chain.outgoing && !chain.incoming && <span className="text-fg-tertiary">—</span>}
+-                  </td>
+-                  <td className="py-2 text-xs">
+-                    <pre className="max-w-md overflow-x-auto whitespace-pre-wrap font-mono text-[10px]">
++                    <span className="ml-auto font-mono text-[11px] text-fg-tertiary">{row.subjectKind}:{row.subjectId}</span>
++                  </div>
++
++                  <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-fg-tertiary">
++                    <span title={row.createdAt}>{shortTime(row.createdAt)}</span>
++                    <span className="font-mono">{row.assertedBy}</span>
++                    {row.workUnitRef && <span className="font-mono opacity-70">{row.workUnitRef}</span>}
++                    <span className="tabular-nums">{Math.round((row.confidence ?? 0) * 100)}%</span>
++                    {chain.outgoing && <span data-testid="audit-facts-chain-out">{chain.outgoing}</span>}
++                    {chain.incoming && <span data-testid="audit-facts-chain-in">{chain.incoming}</span>}
++                  </div>
++
++                  {row.sourceRefs?.length > 0 && (
++                    <div className="mt-2 flex flex-wrap gap-1">
++                      {row.sourceRefs.map(ref => (
++                        <span key={ref} className="rounded bg-surface-secondary px-1.5 py-0.5 font-mono text-[10px] text-fg-secondary">
++                          {ref}
++                        </span>
++                      ))}
++                    </div>
++                  )}
++
++                  <details className="group mt-2">
++                    <summary className="cursor-pointer select-none text-[11px] text-fg-tertiary hover:text-fg-secondary">
++                      {t('factsAudit.colValue')}
++                    </summary>
++                    <pre className="mt-1.5 max-h-64 overflow-auto rounded-lg bg-surface-secondary/60 p-2.5 font-mono text-[11px] leading-relaxed text-fg-secondary">
+ {JSON.stringify(row.value, null, 2)}
+                     </pre>
+-                  </td>
+-                </tr>
++                  </details>
++                </article>
+               );
+             })}
+-          </tbody>
+-        </table>
+-      )}
++          </div>
++        )}
++      </div>
+     </div>
+   );
+ }
