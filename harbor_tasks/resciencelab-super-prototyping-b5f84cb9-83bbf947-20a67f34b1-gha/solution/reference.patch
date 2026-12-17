@@ -1,0 +1,1745 @@
+diff --git a/canvas/community.html b/canvas/community.html
+new file mode 100644
+index 0000000..64ff25c
+--- /dev/null
++++ b/canvas/community.html
+@@ -0,0 +1,18 @@
++<!doctype html>
++<html lang="en">
++  <head>
++    <meta charset="UTF-8" />
++    <meta name="viewport" content="width=device-width, initial-scale=1" />
++    <link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48" />
++    <link rel="icon" type="image/png" href="/favicon-32.png" sizes="32x32" />
++    <title>Community — Super Prototyping</title>
++    <meta
++      name="description"
++      content="Community-made app clones, device mockups and editable boards, made with Super Prototyping."
++    />
++  </head>
++  <body>
++    <div id="root"></div>
++    <script type="module" src="/src/communitySite.tsx"></script>
++  </body>
++</html>
+diff --git a/canvas/server/sp.test.ts b/canvas/server/sp.test.ts
+index 783ab5b..2576003 100644
+--- a/canvas/server/sp.test.ts
++++ b/canvas/server/sp.test.ts
+@@ -469,7 +469,7 @@ async function serve(options: Parameters<typeof createSpServer>[0]) {
+     const answered = new Promise<{
+       status: number;
+       text: string;
+-      csp?: string;
++      csp?: string | string[];
+     }>((done) => {
+       req = http.request(
+         { port, path: url, method: body ? "POST" : "GET" },
+diff --git a/canvas/src/AppShell.tsx b/canvas/src/AppShell.tsx
+index 849e82b..dc92082 100644
+--- a/canvas/src/AppShell.tsx
++++ b/canvas/src/AppShell.tsx
+@@ -6,6 +6,7 @@ import {
+   readOpenTabs,
+   tabFor,
+   tabKey,
++  tabOfExample,
+   tabUrl,
+   withTab,
+   writeOpenTabs,
+@@ -21,6 +22,7 @@ import {
+   type CanvasAttachDetail,
+   type Working,
+ } from "./ChatPanel";
++import { CommunityPage } from "./Community";
+ import { HomePage } from "./HomePage";
+ import { NewProjectDialog, type NewProjectStart } from "./NewProjectDialog";
+ import { Onboarding } from "./Onboarding";
+@@ -83,7 +85,16 @@ const onboarding = new URLSearchParams(location.search).get("onboarding");
+  */
+ export function AppShell() {
+   const chat = useChat();
+-  const [home, setHome] = useState(opened === null);
++  /** What is over the frame, if anything: home, or the community (Community.tsx). */
++  const [page, setPage] = useState<"home" | "community" | null>(
++    opened === null ? "home" : null,
++  );
++  /** Whether the frame is behind a page, so no project's canvas is in front. */
++  const home = page !== null;
++  const setHome = (on: boolean) => setPage(on ? "home" : null);
++  /** Whether the community has its chip on the bar. */
++  // ponytail: not among the tabs kept for the next visit; keep it in writeOpenTabs if missed.
++  const [community, setCommunity] = useState(false);
+   /** What the canvas last said it has in front, and its address; null before one has loaded. */
+   const [shown, setShown] = useState(opened);
+   /**
+@@ -289,10 +300,25 @@ export function AppShell() {
+         active={home ? null : (shown?.tab ?? null)}
+         working={working}
+         onHome={() => setHome(true)}
++        community={
++          community
++            ? {
++                active: page === "community",
++                open: () => setPage("community"),
++                // Closing it in front goes home, where it was opened from.
++                close: () => {
++                  setCommunity(false);
++                  if (page === "community") setHome(true);
++                },
++              }
++            : undefined
++        }
+         goTo={goTo}
+         closeTabs={closeTabs}
+         reload={() =>
+-          home ? listProjects() : frame.current!.contentWindow!.location.reload()
++          page === "home"
++            ? listProjects()
++            : page === null && frame.current!.contentWindow!.location.reload()
+         }
+         newProject={served ? newProject : undefined}
+       >
+@@ -322,8 +348,17 @@ export function AppShell() {
+             src={opened?.href}
+             style={home ? { visibility: "hidden" } : undefined}
+           />
+-          {home && (
++          {page === "community" && (
++            <CommunityPage
++              openExample={(slug) => goTo(tabOfExample(slug, tabs))}
++            />
++          )}
++          {page === "home" && (
+             <HomePage
++              openCommunity={() => {
++                setCommunity(true);
++                setPage("community");
++              }}
+               projects={projects}
+               tabs={tabs}
+               goTo={goTo}
+diff --git a/canvas/src/CanvasTabBar.tsx b/canvas/src/CanvasTabBar.tsx
+index 8a53abf..6484662 100644
+--- a/canvas/src/CanvasTabBar.tsx
++++ b/canvas/src/CanvasTabBar.tsx
+@@ -17,7 +17,7 @@ import {
+ import type { CanvasTab } from "./canvasUrl";
+ import type { Working } from "./ChatPanel";
+ import { askServer, openMenu, REVEAL } from "./contextMenu";
+-import { Cross, Home, Plus } from "./geistIcons";
++import { Cross, Home, Plus, Users } from "./geistIcons";
+ 
+ /**
+  * The bar across the top of the window: the agent's button, which AppShell.tsx hands in as
+@@ -103,6 +103,8 @@ export function CanvasTabBar(props: {
+   /** What the agent is writing to: a project behind the one in front has a sheen cross its name while it is. */
+   working: Working;
+   onHome: () => void;
++  /** The community's chip, while it is open: opened from the home page, and never a project's. */
++  community?: { active: boolean; open: () => void; close: () => void };
+   goTo: (tab: ProjectTab) => void;
+   /** Takes these off the bar, landing on a neighbour when the one in front goes. */
+   closeTabs: (tabs: ProjectTab[]) => void;
+@@ -127,13 +129,37 @@ export function CanvasTabBar(props: {
+         onContextMenu={(event) =>
+           openMenu(event, menu, () => setTarget("home"))
+         }
+-        aria-current={active ? undefined : "page"}
++        aria-current={active || props.community?.active ? undefined : "page"}
+         title="Home"
+         onClick={props.onHome}
+       >
+         <Home />
+       </button>
+       <div className="sp-topbar-tabs">
++        {props.community && (
++          <span
++            className="sp-tabchip"
++            data-active={props.community.active || undefined}
++          >
++            <button
++              type="button"
++              className="sp-tabchip-open"
++              aria-current={props.community.active ? "page" : undefined}
++              onClick={props.community.open}
++            >
++              <Users />
++              <span className="sp-tabchip-name">Community</span>
++            </button>
++            <button
++              type="button"
++              className="sp-tabchip-close"
++              title="Close Community"
++              onClick={props.community.close}
++            >
++              <Cross />
++            </button>
++          </span>
++        )}
+         {tabs.map((tab) => (
+           <TabChip
+             key={tabKey(tab)}
+diff --git a/canvas/src/Community.tsx b/canvas/src/Community.tsx
+new file mode 100644
+index 0000000..cceb8bd
+--- /dev/null
++++ b/canvas/src/Community.tsx
+@@ -0,0 +1,565 @@
++import {
++  useEffect,
++  useRef,
++  useState,
++  type ComponentType,
++} from "react";
++import "./community.css";
++import { canvasIndex } from "./canvasIndex";
++import { canvasIconUrl, shortName } from "./canvasLibrary";
++import { openInTab } from "./canvasTabs";
++import { canvasPageUrl } from "./canvasUrl";
++import {
++  CANVAS_FILE_DEFAULT_SIZE,
++  fitCover,
++  projectCover,
++  type Cover,
++} from "./cover";
++import {
++  ArrowRight,
++  Box,
++  Cross,
++  DesktopDevice,
++  DeviceAlternate,
++  Globe,
++  GridSquare,
++  Link,
++  LogoDiscord,
++  MagnifyingGlass,
++  PhoneDevice,
++  Window,
++} from "./geistIcons";
++import { CoverPicture, useWidth } from "./HomePage";
++
++/**
++ * The community: projects people made, to browse and open. The same page is a tab in the app
++ * (AppShell.tsx), where a project opens as a tab of its own, and a page of the hosted build,
++ * community.html (communitySite.tsx), which the site serves at superproto.dev/community and
++ * where a project opens as the demo canvas. Drawn after the `web/community` page of the Super
++ * Prototyping Site project.
++ *
++ * What it lists, until the community repo has its index (docs/2026-09-25-project-package.md,
++ * Phase 3), is this app's examples: the ones that clone an app, which are the ones with its icon.
++ * They are this repo's, so their author is its organisation, and every one is an iPhone app.
++ */
++
++/** Where the examples are public, for a link worth sending: the app's own address is localhost. */
++const DEMO = "https://superproto.dev/demo/";
++/** Who made the examples. A project in the community repo names its own (project.json). */
++const EXAMPLES_BY = "ReScienceLab";
++const DISCORD = "https://discord.gg/2DEZFFKx7k";
++const ISSUES = "https://github.com/ReScienceLab/super-prototyping/issues/new";
++
++type Family = "iphone" | "android" | "mac" | "windows" | "hardware" | "web";
++const FAMILIES: [Family | "all", string, ComponentType][] = [
++  ["all", "All", GridSquare],
++  ["iphone", "iPhone", PhoneDevice],
++  ["android", "Android", DeviceAlternate],
++  ["mac", "Mac", DesktopDevice],
++  ["windows", "Windows", Window],
++  ["hardware", "Wearables & hardware", Box],
++  ["web", "Web", Globe],
++];
++const familyName = (f: string) => FAMILIES.find(([k]) => k === f)![1];
++
++/** Picked by hand. A slug this build does not have is left out. */
++const COLLECTIONS = [
++  {
++    id: "ai",
++    title: "AI assistants",
++    desc: "Chat, ask, get things done.",
++    slugs: ["claude-ios", "chatgpt-ios", "perplexity-ios", "grok-ios"],
++  },
++  {
++    id: "social",
++    title: "Social feeds",
++    desc: "Scroll, post, connect.",
++    slugs: ["instagram-ios", "x-ios", "tiktok-ios", "substack-ios"],
++  },
++  {
++    id: "apple",
++    title: "Apple's own",
++    desc: "The apps the phone comes with.",
++    slugs: [
++      "apple-wallet",
++      "apple-photos",
++      "apple-calendar",
++      "apple-settings",
++      "apple-app-store",
++      "apple-home-lock",
++    ],
++  },
++  {
++    id: "work",
++    title: "Tools",
++    desc: "Notes, launchers, events.",
++    slugs: ["notion-ios", "raycast-ios", "snapaction-ios", "luma-ios"],
++  },
++];
++
++interface Entry {
++  slug: string;
++  name: string;
++  boards: number;
++  family: Family;
++  cover: Cover;
++  updated: number;
++  author: string;
++  /** What the thumbnail sits on: the layout's `ground`, else the canvas's. */
++  ground: string;
++}
++
++function entries(): Entry[] {
++  return canvasIndex()
++    .boards.filter((b) => b.example && b.icon)
++    .map((b) => {
++      const cover = projectCover([b])!;
++      return {
++        slug: b.slug,
++        name: shortName(b.slug),
++        boards: b.html.length,
++        // The phone artboard every clone draws on; anything wider is a page.
++        family:
++          cover.w === CANVAS_FILE_DEFAULT_SIZE.w &&
++          cover.h === CANVAS_FILE_DEFAULT_SIZE.h
++            ? "iphone"
++            : "web",
++        cover,
++        updated: b.updated,
++        author: EXAMPLES_BY,
++        ground: /^#[0-9a-f]{6}$/i.test(String(b.layout?.ground))
++          ? String(b.layout!.ground)
++          : "#2b2b2b",
++      };
++    });
++}
++
++const plural = (n: number) => `${n} board${n === 1 ? "" : "s"}`;
++const avatar = (login: string) => `https://github.com/${login}.png?size=64`;
++
++/**
++ * A project's thumbnail, as `sp pack` draws the package's thumbnail.png (tools/sp_canvas.py):
++ * its cover whole, centred on the canvas's ground in a 16:10 frame. Drawn here from the cover
++ * until the community repo's packages carry the file.
++ */
++function Thumb({ entry }: { entry: Entry }) {
++  const [frame, width] = useWidth();
++  const { cover } = entry;
++  const [, , w, h] = cover.box;
++  const pad = width * 0.05;
++  const scale = Math.min(
++    (width - 2 * pad) / w,
++    (width * 0.625 - 2 * pad) / h,
++  );
++  const fit = fitCover(cover.box, w * scale, h * scale);
++  return (
++    <div className="cm-thumb" ref={frame} style={{ background: entry.ground }}>
++      {width > 0 && (
++        <div
++          className="cm-cover"
++          style={{ width: w * scale, height: h * scale }}
++        >
++          <CoverPicture
++            cover={cover}
++            base={import.meta.env.BASE_URL}
++            updated={entry.updated}
++            title={entry.name}
++            scale={fit.scale}
++            place={{ left: fit.left, top: fit.top }}
++          />
++        </div>
++      )}
++    </div>
++  );
++}
++
++function Card({ entry, onOpen }: { entry: Entry; onOpen: () => void }) {
++  return (
++    <li>
++      <button type="button" className="cm-card" onClick={onOpen}>
++        <div className="cm-shot">
++          <Thumb entry={entry} />
++        </div>
++        <div className="cm-cap">
++          <img className="cm-appicon" src={canvasIconUrl(entry.slug)} alt="" />
++          <span className="cm-capname">
++            <b>{entry.name}</b>
++            <span className="cm-mono">{plural(entry.boards)}</span>
++          </span>
++          <img
++            className="cm-avatar"
++            src={avatar(entry.author)}
++            alt=""
++            title={entry.author}
++          />
++        </div>
++      </button>
++    </li>
++  );
++}
++
++/**
++ * @param openExample The app's: opens a project as its tab. Without it, as on the site, Open is
++ * a link to the demo canvas.
++ */
++export function CommunityPage({
++  openExample,
++}: {
++  openExample?: (slug: string) => void;
++}) {
++  const [all] = useState(entries);
++  const [family, setFamily] = useState<Family | "all">("all");
++  const [collection, setCollection] = useState<string | null>(null);
++  const [q, setQ] = useState("");
++  const [open, setOpen] = useState<Entry | null>(null);
++  /** Which project's link was copied, so another one opened says Copy again. */
++  const [copied, setCopied] = useState<string | null>(null);
++  const search = useRef<HTMLInputElement>(null);
++  const tabs = useRef<HTMLDivElement>(null);
++  const dialog = useRef<HTMLDialogElement>(null);
++
++  const collections = COLLECTIONS.map((c) => ({
++    ...c,
++    entries: c.slugs
++      .map((s) => all.find((e) => e.slug === s))
++      .filter((e) => e !== undefined),
++  })).filter((c) => c.entries.length > 0);
++  const col = collections.find((c) => c.id === collection);
++  const needle = q.trim().toLowerCase();
++  const shown = all.filter(
++    (e) =>
++      (family === "all" || e.family === family) &&
++      (!col || col.slugs.includes(e.slug)) &&
++      (!needle ||
++        [
++          e.name,
++          e.author,
++          familyName(e.family),
++          ...collections
++            .filter((c) => c.slugs.includes(e.slug))
++            .map((c) => c.title),
++        ].some((t) => t.toLowerCase().includes(needle))),
++  );
++
++  // "/" is search, as on the site this was drawn after, unless something is being typed into.
++  useEffect(() => {
++    const onKey = (event: KeyboardEvent) => {
++      const typing = (event.target as Element).closest?.(
++        "input, textarea, [contenteditable], dialog",
++      );
++      if (event.key === "/" && !typing) {
++        event.preventDefault();
++        search.current?.focus();
++      }
++    };
++    addEventListener("keydown", onKey);
++    return () => removeEventListener("keydown", onKey);
++  }, []);
++
++  useEffect(() => {
++    if (open && !dialog.current!.open) dialog.current!.showModal();
++    if (!open && dialog.current!.open) dialog.current!.close();
++  }, [open]);
++
++  const pickCollection = (id: string) => {
++    const same = collection === id;
++    setCollection(same ? null : id);
++    setFamily("all");
++    setOpen(null);
++    if (!same)
++      tabs.current!.scrollIntoView({ block: "start", behavior: "smooth" });
++  };
++
++  return (
++    <div className="cm-wrap">
++      <section className="cm-hero">
++        <h1>
++          Discover community-made <span className="cm-g">real app clones,</span>
++          <br />
++          <span className="cm-g">device mockups</span> and{" "}
++          <span className="cm-b">editable boards</span>
++        </h1>
++        <form
++          className="cm-search"
++          role="search"
++          onSubmit={(event) => {
++            event.preventDefault();
++            tabs.current!.scrollIntoView({
++              block: "start",
++              behavior: "smooth",
++            });
++          }}
++        >
++          <MagnifyingGlass />
++          <input
++            ref={search}
++            type="search"
++            aria-label="Search projects"
++            placeholder="Search for an app, a device or a maker…"
++            autoComplete="off"
++            spellCheck={false}
++            value={q}
++            maxLength={60}
++            onChange={(event) => setQ(event.target.value)}
++            onKeyDown={(event) => event.key === "Escape" && setQ("")}
++          />
++          {q ? (
++            <button
++              type="button"
++              aria-label="Clear search"
++              onClick={() => setQ("")}
++            >
++              <Cross />
++            </button>
++          ) : (
++            <kbd aria-hidden>/</kbd>
++          )}
++        </form>
++      </section>
++
++      <div className="cm-tabs" role="tablist" aria-label="Device" ref={tabs}>
++        {FAMILIES.map(([key, label, Icon]) => {
++          const n =
++            key === "all"
++              ? all.length
++              : all.filter((e) => e.family === key).length;
++          return (
++            <button
++              key={key}
++              type="button"
++              role="tab"
++              className="cm-tab"
++              data-empty={n === 0 || undefined}
++              aria-selected={family === key}
++              onClick={() => setFamily(key)}
++            >
++              <Icon />
++              <span>{label}</span>
++              <i>{n}</i>
++            </button>
++          );
++        })}
++      </div>
++      {col && (
++        <div className="cm-filter">
++          <span className="cm-mono">Collection</span>
++          <span className="cm-chip">
++            {col.title}
++            <button
++              type="button"
++              aria-label="Clear collection"
++              onClick={() => setCollection(null)}
++            >
++              <Cross />
++            </button>
++          </span>
++        </div>
++      )}
++      <ul className="cm-grid" role="tabpanel" aria-live="polite">
++        {shown.map((e) => (
++          <Card key={e.slug} entry={e} onOpen={() => setOpen(e)} />
++        ))}
++        {shown.length === 0 && (
++          <li className="cm-empty">
++            {needle ? (
++              <>
++                <MagnifyingGlass />
++                <h3>Nothing matches “{q.trim()}”</h3>
++                <p>Try another name, or clone it yourself and share it.</p>
++                <button
++                  type="button"
++                  className="cm-btn cm-btn--ghost cm-btn--md"
++                  onClick={() => setQ("")}
++                >
++                  Clear search
++                </button>
++              </>
++            ) : (
++              <>
++                <h3>No {familyName(family)} projects yet</h3>
++                <p>
++                  {col
++                    ? `Nothing in “${col.title}” for ${familyName(family)}.`
++                    : "Be the first to clone one and share it."}
++                </p>
++                <a
++                  className="cm-btn cm-btn--solid cm-btn--md"
++                  href={DISCORD}
++                  target="_blank"
++                  rel="noopener noreferrer"
++                >
++                  Share the first one <ArrowRight />
++                </a>
++              </>
++            )}
++          </li>
++        )}
++      </ul>
++
++      <section className="cm-section" aria-labelledby="cm-themes">
++        <div className="cm-mono">Curated collections</div>
++        <h2 id="cm-themes">Explore by theme</h2>
++        <div className="cm-crow">
++          {collections.map((c) => (
++            <button
++              key={c.id}
++              type="button"
++              className="cm-ccard"
++              aria-pressed={collection === c.id}
++              onClick={() => pickCollection(c.id)}
++            >
++              <div className="cm-shot" aria-hidden>
++                <Thumb entry={c.entries[0]} />
++              </div>
++              <h3>{c.title}</h3>
++              <p>{c.desc}</p>
++              <div className="cm-cmeta cm-mono">
++                <span>
++                  {plural(c.entries.reduce((n, e) => n + e.boards, 0))}
++                </span>
++                <ArrowRight />
++              </div>
++            </button>
++          ))}
++        </div>
++      </section>
++
++      <section className="cm-submit">
++        <div className="cm-subl">
++          <div className="cm-subicon">
++            <LogoDiscord />
++          </div>
++          <div>
++            <b>Share what you made</b>
++            <span>
++              Post your project in Discord; sharing it here by pull request
++              comes next.
++            </span>
++          </div>
++        </div>
++        <a
++          className="cm-btn cm-btn--solid cm-btn--md"
++          href={DISCORD}
++          target="_blank"
++          rel="noopener noreferrer"
++        >
++          Join Discord <ArrowRight />
++        </a>
++      </section>
++
++      <footer className="cm-footer">
++        <span>
++          Not affiliated with the companies whose apps are shown here. To have
++          one removed,{" "}
++          <a href={ISSUES} target="_blank" rel="noopener noreferrer">
++            open an issue
++          </a>
++          .
++        </span>
++        <span className="cm-mono">
++          {all.length} {all.length === 1 ? "project" : "projects"}
++        </span>
++      </footer>
++
++      <dialog
++        ref={dialog}
++        className="cm-dialog"
++        aria-labelledby="cm-dlg-title"
++        onCancel={(event) => {
++          event.preventDefault();
++          setOpen(null);
++        }}
++        onClick={(event) => event.target === dialog.current && setOpen(null)}
++      >
++        {open && (
++          <div className="cm-dlg">
++            <div className="cm-shot cm-stage">
++              <Thumb entry={open} />
++            </div>
++            <div className="cm-info">
++              <div className="cm-head">
++                <img src={canvasIconUrl(open.slug)} alt="" />
++                <div>
++                  <h3 id="cm-dlg-title">{open.name}</h3>
++                  <a
++                    className="cm-by"
++                    href={`https://github.com/${open.author}`}
++                    target="_blank"
++                    rel="noopener noreferrer"
++                  >
++                    <img src={avatar(open.author)} alt="" />
++                    {open.author}
++                  </a>
++                </div>
++              </div>
++              <div className="cm-stats">
++                <div>
++                  <span className="cm-mono">Boards</span>
++                  <b>{open.boards}</b>
++                </div>
++                <div>
++                  <span className="cm-mono">Device</span>
++                  <b>{familyName(open.family)}</b>
++                </div>
++              </div>
++              {collections.some((c) => c.slugs.includes(open.slug)) && (
++                <>
++                  <div className="cm-mono">In collections</div>
++                  <div className="cm-tags">
++                    {collections
++                      .filter((c) => c.slugs.includes(open.slug))
++                      .map((c) => (
++                        <button
++                          key={c.id}
++                          type="button"
++                          onClick={() => pickCollection(c.id)}
++                        >
++                          {c.title}
++                        </button>
++                      ))}
++                  </div>
++                </>
++              )}
++              <div className="cm-actions">
++                <a
++                  className="cm-btn cm-btn--solid cm-btn--md"
++                  href={canvasPageUrl(open.slug)}
++                  onClick={
++                    openExample &&
++                    openInTab((slug: string) => {
++                      setOpen(null);
++                      openExample(slug);
++                    }, open.slug)
++                  }
++                >
++                  Open <ArrowRight />
++                </a>
++                <button
++                  type="button"
++                  className="cm-btn cm-btn--ghost cm-btn--md"
++                  onClick={() =>
++                    navigator.clipboard
++                      .writeText(
++                        `${DEMO}?canvas=${encodeURIComponent(open.slug)}`,
++                      )
++                      .then(() => setCopied(open.slug))
++                  }
++                >
++                  <Link /> {copied === open.slug ? "Copied" : "Copy link"}
++                </button>
++              </div>
++            </div>
++            <button
++              type="button"
++              className="cm-btn cm-btn--ghost cm-btn--icon cm-close"
++              aria-label="Close"
++              onClick={() => setOpen(null)}
++            >
++              <Cross />
++            </button>
++          </div>
++        )}
++      </dialog>
++    </div>
++  );
++}
+diff --git a/canvas/src/HomePage.tsx b/canvas/src/HomePage.tsx
+index dffe96f..32adf86 100644
+--- a/canvas/src/HomePage.tsx
++++ b/canvas/src/HomePage.tsx
+@@ -26,7 +26,7 @@ import {
+   setProjectCover,
+   TRASH,
+ } from "./contextMenu";
+-import { FolderPlus, LogoDiscord, LogoGithub, Plus } from "./geistIcons";
++import { FolderPlus, LogoDiscord, LogoGithub, Plus, Users } from "./geistIcons";
+ 
+ type Sort = "edited" | "name" | "boards";
+ /** A card's right-click: the address it links to, the tab it opens, and its project if it is one. */
+@@ -62,14 +62,76 @@ function ago(ms: number) {
+   return "just now";
+ }
+ 
++/**
++ * A cover at `scale`, placed at `place` in its stage. A board is a picture of it, `/__sp/shoot`'s,
++ * which the server draws once per edit, so a page of forty cards is forty images rather than forty
++ * documents. Where there is nothing to draw it, a build with no server or a machine without refkit,
++ * it is the board itself in a frame, sandboxed because a thumbnail has nothing to run. An image is
++ * the file itself.
++ */
++export function CoverPicture(props: {
++  cover: Cover;
++  /** The address its files are under: the project's, or this page's for an example. */
++  base: string;
++  /** When it was last edited, so a board written since is shot again. */
++  updated: number;
++  title: string;
++  scale: number;
++  place: { left: number; top: number };
++}) {
++  const { cover, base, scale, place } = props;
++  const [live, setLive] = useState(!canvasIndex().served);
++  const file = `${base}board/${encodeURI(cover.path)}`;
++  const board = cover.path.endsWith(".html");
++  return board && live ? (
++    <iframe
++      src={file}
++      title={props.title}
++      loading="lazy"
++      sandbox=""
++      tabIndex={-1}
++      aria-hidden
++      style={{
++        ...place,
++        width: cover.w,
++        height: cover.h,
++        transform: `scale(${scale})`,
++      }}
++    />
++  ) : (
++    <img
++      src={
++        board
++          ? `${base}__sp/shoot?path=${encodeURIComponent(cover.path)}` +
++            `&w=${cover.w}&h=${cover.h}&v=${props.updated}`
++          : file
++      }
++      alt=""
++      loading="lazy"
++      onError={board ? () => setLive(true) : undefined}
++      style={{ ...place, width: cover.w * scale, height: cover.h * scale }}
++    />
++  );
++}
++
++/** A stage's width, which a grid's stretching columns set and only layout knows. */
++// oxlint-disable-next-line react/only-export-components
++export function useWidth() {
++  const ref = useRef<HTMLDivElement>(null);
++  const [width, setWidth] = useState(0);
++  useLayoutEffect(() => {
++    const observer = new ResizeObserver(([entry]) =>
++      setWidth(entry.contentRect.width),
++    );
++    observer.observe(ref.current!);
++    return () => observer.disconnect();
++  }, []);
++  return [ref, width] as const;
++}
++
+ /**
+  * A file card as Figma draws one: its cover on a grey stage. A link to its tab's address, which a
+  * plain click opens as the tab instead.
+- *
+- * The cover is a picture of the board, `/__sp/shoot`'s, which the server draws once per edit, so
+- * a page of forty cards is forty images rather than forty documents. Where there is nothing to
+- * draw it, a build with no server or a machine without refkit, it is the board itself in a frame,
+- * sandboxed because a thumbnail has nothing to run.
+  */
+ function Card(props: {
+   href: string;
+@@ -85,18 +147,8 @@ function Card(props: {
+   sub: string;
+   count: string;
+ }) {
+-  const { cover, base } = props;
+-  const stage = useRef<HTMLDivElement>(null);
+-  const [stageW, setStageW] = useState(0);
+-  const [live, setLive] = useState(!canvasIndex().served);
+-  // The grid's columns stretch, so the stage's width is the card's and only known once laid out.
+-  useLayoutEffect(() => {
+-    const observer = new ResizeObserver(([entry]) =>
+-      setStageW(entry.contentRect.width),
+-    );
+-    observer.observe(stage.current!);
+-    return () => observer.disconnect();
+-  }, []);
++  const { cover } = props;
++  const [stage, stageW] = useWidth();
+   // The cover fills the stage: an element chosen as cover centred in it, a whole board from its
+   // top, the way a page is read. Clamped so the board is under every pixel of the stage.
+   const fit = cover && stageW > 0 && fitCover(cover.box, stageW, STAGE_H);
+@@ -108,8 +160,6 @@ function Card(props: {
+       ? Math.min(0, Math.max(fit.top, STAGE_H - cover.h * fit.scale))
+       : 0,
+   };
+-  const file = cover && `${base}board/${encodeURI(cover.path)}`;
+-  const board = cover?.path.endsWith(".html");
+   return (
+     <a
+       className="home-file"
+@@ -118,42 +168,16 @@ function Card(props: {
+       onContextMenu={props.onContextMenu}
+     >
+       <div className="home-file__thumb" ref={stage}>
+-        {cover &&
+-          fit &&
+-          place &&
+-          (board && live ? (
+-            <iframe
+-              src={file}
+-              title={props.name}
+-              loading="lazy"
+-              sandbox=""
+-              tabIndex={-1}
+-              aria-hidden
+-              style={{
+-                ...place,
+-                width: cover.w,
+-                height: cover.h,
+-                transform: `scale(${fit.scale})`,
+-              }}
+-            />
+-          ) : (
+-            <img
+-              src={
+-                board
+-                  ? `${base}__sp/shoot?path=${encodeURIComponent(cover.path)}` +
+-                    `&w=${cover.w}&h=${cover.h}&v=${props.updated}`
+-                  : file
+-              }
+-              alt=""
+-              loading="lazy"
+-              onError={board ? () => setLive(true) : undefined}
+-              style={{
+-                ...place,
+-                width: cover.w * fit.scale,
+-                height: cover.h * fit.scale,
+-              }}
+-            />
+-          ))}
++        {cover && fit && place && (
++          <CoverPicture
++            cover={cover}
++            base={props.base}
++            updated={props.updated}
++            title={props.name}
++            scale={fit.scale}
++            place={place}
++          />
++        )}
+       </div>
+       <div className="home-file__foot">
+         {props.icon && <img src={props.icon} alt="" />}
+@@ -184,6 +208,8 @@ export function HomePage(props: {
+   newProject?: () => void;
+   /** Lists the projects again, after one is deleted or its cover reset. */
+   reload: () => void;
++  /** Brings the Community tab forward (Community.tsx). */
++  openCommunity: () => void;
+ }) {
+   const { projects, tabs } = props;
+   const [sort, setSort] = useState<Sort>("edited");
+@@ -226,6 +252,17 @@ export function HomePage(props: {
+             <small>A folder of canvases for your next app</small>
+           </button>
+         )}
++        <button
++          className="home-tile home-tile--community"
++          type="button"
++          onClick={props.openCommunity}
++        >
++          <i>
++            <Users />
++          </i>
++          <span>Community</span>
++          <small>Browse app clones people made, and open one</small>
++        </button>
+         <a
+           className="home-tile"
+           href="https://discord.gg/2DEZFFKx7k"
+diff --git a/canvas/src/community.css b/canvas/src/community.css
+new file mode 100644
+index 0000000..5507433
+--- /dev/null
++++ b/canvas/src/community.css
+@@ -0,0 +1,561 @@
++/* The community page (Community.tsx), on home.css's tokens and base. Drawn after the Super
++   Prototyping Site project's web/community page; every class is cm-, so neither page's leaks. */
++.cm-wrap {
++  max-width: 1320px;
++  margin: 0 auto;
++  padding: 0 32px;
++}
++.cm-mono {
++  font: 500 12px/16px var(--sp-mono);
++  color: var(--ds-gray-900);
++  text-transform: uppercase;
++  letter-spacing: 0.02em;
++}
++
++.cm-hero {
++  padding: 72px 0 40px;
++  text-align: center;
++}
++.cm-hero h1 {
++  margin: 0 auto;
++  max-width: 900px;
++  font-size: clamp(30px, 4.4vw, 48px);
++  line-height: 1.12;
++  font-weight: 600;
++  letter-spacing: -0.035em;
++  text-wrap: balance;
++}
++.cm-g {
++  color: var(--ds-gray-900);
++}
++.cm-b {
++  color: var(--ds-blue-700);
++}
++.cm-search {
++  display: flex;
++  align-items: center;
++  gap: 10px;
++  max-width: 560px;
++  height: 48px;
++  margin: 32px auto 0;
++  padding: 0 8px 0 18px;
++  border: 1px solid var(--ds-gray-alpha-400);
++  border-radius: 999px;
++  background: var(--ds-background-100);
++  color: var(--ds-gray-900);
++}
++.cm-search:focus-within {
++  border-color: var(--ds-gray-500);
++  box-shadow: 0 0 0 4px var(--ds-gray-alpha-300);
++}
++.cm-search input {
++  flex: 1;
++  min-width: 0;
++  border: 0;
++  outline: 0;
++  background: none;
++  color: var(--ds-gray-1000);
++  font: 15px var(--sp-sans);
++}
++.cm-search input::-webkit-search-cancel-button {
++  display: none;
++}
++.cm-search kbd,
++.cm-search button {
++  display: grid;
++  place-items: center;
++  min-width: 26px;
++  height: 26px;
++  border: 1px solid var(--ds-gray-alpha-400);
++  border-radius: 6px;
++  background: var(--ds-gray-100);
++  color: var(--ds-gray-900);
++  font: 12px var(--sp-mono);
++}
++.cm-search button {
++  border-radius: 999px;
++  cursor: pointer;
++}
++
++.cm-tabs {
++  display: flex;
++  gap: 4px;
++  overflow-x: auto;
++  scroll-margin-top: 16px;
++  padding-bottom: 12px;
++  border-bottom: 1px solid var(--ds-gray-alpha-400);
++  scrollbar-width: none;
++}
++.cm-tab {
++  display: flex;
++  flex: none;
++  align-items: center;
++  gap: 8px;
++  height: 36px;
++  padding: 0 12px;
++  border: 0;
++  border-radius: 999px;
++  background: none;
++  color: var(--ds-gray-900);
++  font: 500 14px var(--sp-sans);
++  cursor: pointer;
++}
++.cm-tab:hover {
++  color: var(--ds-gray-1000);
++  background: var(--ds-gray-100);
++}
++.cm-tab[aria-selected="true"] {
++  color: var(--ds-gray-1000);
++  background: var(--ds-gray-200);
++}
++.cm-tab[data-empty] {
++  opacity: 0.6;
++}
++.cm-tab i {
++  font: normal 12px var(--sp-mono);
++  color: var(--ds-gray-900);
++}
++.cm-filter {
++  display: flex;
++  align-items: center;
++  gap: 10px;
++  padding-top: 16px;
++}
++.cm-chip {
++  display: inline-flex;
++  align-items: center;
++  gap: 6px;
++  height: 28px;
++  padding: 0 4px 0 12px;
++  border: 1px solid var(--ds-gray-alpha-400);
++  border-radius: 999px;
++  font-size: 13px;
++}
++.cm-chip button {
++  display: grid;
++  place-items: center;
++  width: 20px;
++  height: 20px;
++  border: 0;
++  border-radius: 999px;
++  background: none;
++  color: var(--ds-gray-900);
++  cursor: pointer;
++}
++
++.cm-grid {
++  display: grid;
++  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
++  gap: 32px 20px;
++  margin: 0;
++  padding: 28px 0 0;
++  list-style: none;
++}
++.cm-card {
++  display: block;
++  width: 100%;
++  padding: 0;
++  border: 0;
++  background: none;
++  color: inherit;
++  font: inherit;
++  text-align: left;
++  cursor: pointer;
++}
++.cm-shot {
++  overflow: hidden;
++  border-radius: 12px;
++  box-shadow: inset 0 0 0 1px var(--ds-gray-alpha-400);
++}
++.cm-thumb {
++  display: grid;
++  place-items: center;
++  aspect-ratio: 16 / 10;
++  transition: filter 0.2s;
++}
++.cm-card:hover .cm-thumb {
++  filter: brightness(1.15);
++}
++.cm-card:focus-visible {
++  outline: 2px solid var(--ds-focus, var(--ds-blue-700));
++  outline-offset: 4px;
++  border-radius: 12px;
++}
++.cm-cover {
++  position: relative;
++  overflow: hidden;
++}
++.cm-cover iframe {
++  position: absolute;
++  border: 0;
++  transform-origin: 0 0;
++  pointer-events: none;
++}
++.cm-cover img {
++  position: absolute;
++  max-width: none;
++}
++.cm-cap {
++  display: flex;
++  align-items: center;
++  gap: 8px;
++  padding: 12px 2px 0;
++  min-width: 0;
++}
++.cm-capname {
++  display: grid;
++  min-width: 0;
++}
++.cm-capname b {
++  overflow: hidden;
++  font-weight: 500;
++  white-space: nowrap;
++  text-overflow: ellipsis;
++}
++.cm-capname .cm-mono {
++  text-transform: none;
++}
++.cm-appicon {
++  flex: none;
++  width: 32px;
++  height: 32px;
++  border-radius: 8px;
++  box-shadow: 0 0 0 1px var(--ds-gray-alpha-400);
++}
++.cm-avatar {
++  flex: none;
++  width: 20px;
++  height: 20px;
++  margin-left: auto;
++  border-radius: 999px;
++  background: var(--ds-gray-200);
++}
++.cm-empty {
++  grid-column: 1 / -1;
++  display: grid;
++  justify-items: center;
++  gap: 8px;
++  padding: 64px 0;
++  color: var(--ds-gray-900);
++  text-align: center;
++}
++.cm-empty h3 {
++  margin: 8px 0 0;
++  color: var(--ds-gray-1000);
++  font-size: 16px;
++  font-weight: 600;
++}
++.cm-empty p {
++  margin: 0 0 8px;
++}
++
++.cm-btn {
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  gap: 6px;
++  border: 0;
++  border-radius: 8px;
++  font: 500 14px var(--sp-sans);
++  cursor: pointer;
++  white-space: nowrap;
++}
++.cm-btn--md {
++  height: 40px;
++  padding: 0 14px;
++}
++.cm-btn--icon {
++  width: 32px;
++  height: 32px;
++}
++.cm-btn--solid {
++  background: var(--ds-gray-1000);
++  color: var(--ds-background-100);
++}
++.cm-btn--solid:hover {
++  opacity: 0.9;
++}
++.cm-btn--ghost {
++  background: var(--ds-background-100);
++  color: var(--ds-gray-1000);
++  box-shadow: inset 0 0 0 1px var(--ds-gray-alpha-400);
++}
++.cm-btn--ghost:hover {
++  background: var(--ds-gray-100);
++}
++
++.cm-section {
++  padding: 96px 0 0;
++}
++.cm-section h2 {
++  margin: 8px 0 24px;
++  font-size: 28px;
++  font-weight: 600;
++  letter-spacing: -0.03em;
++}
++.cm-crow {
++  display: grid;
++  grid-template-columns: repeat(4, minmax(0, 1fr));
++  gap: 16px;
++}
++.cm-ccard {
++  padding: 20px;
++  border: 1px solid var(--ds-gray-alpha-400);
++  border-radius: 16px;
++  background: var(--ds-background-100);
++  color: inherit;
++  font: inherit;
++  text-align: left;
++  cursor: pointer;
++}
++.cm-ccard:hover,
++.cm-ccard[aria-pressed="true"] {
++  border-color: var(--ds-gray-500);
++  background: var(--ds-gray-100);
++}
++.cm-ccard .cm-shot {
++  margin-bottom: 16px;
++}
++.cm-ccard h3 {
++  margin: 0;
++  font-size: 16px;
++  font-weight: 600;
++}
++.cm-ccard p {
++  margin: 4px 0 12px;
++  color: var(--ds-gray-900);
++}
++.cm-cmeta {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  text-transform: none;
++}
++
++.cm-submit {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 16px;
++  margin-top: 64px;
++  padding: 20px 24px;
++  border: 1px solid var(--ds-gray-alpha-400);
++  border-radius: 16px;
++  background: var(--ds-background-200);
++}
++.cm-subl {
++  display: flex;
++  align-items: center;
++  gap: 14px;
++}
++.cm-subl b,
++.cm-subl span {
++  display: block;
++}
++.cm-subl b {
++  font-weight: 600;
++}
++.cm-subl span {
++  color: var(--ds-gray-900);
++}
++.cm-subicon {
++  display: grid;
++  flex: none;
++  place-items: center;
++  width: 40px;
++  height: 40px;
++  border-radius: 10px;
++  background: #5865f2;
++  color: #fff;
++}
++.cm-subicon path {
++  fill: currentColor;
++}
++.cm-footer {
++  display: flex;
++  justify-content: space-between;
++  gap: 16px;
++  margin-top: 32px;
++  padding: 24px 0 40px;
++  border-top: 1px solid var(--ds-gray-alpha-400);
++  color: var(--ds-gray-900);
++  font-size: 13px;
++}
++.cm-footer a {
++  text-decoration: underline;
++}
++
++.cm-dialog {
++  width: min(760px, calc(100vw - 32px));
++  margin: auto;
++  padding: 0;
++  border: 1px solid var(--ds-gray-alpha-400);
++  border-radius: 16px;
++  background: var(--ds-background-100);
++  color: var(--ds-gray-1000);
++  box-shadow: var(--ds-shadow-menu);
++}
++.cm-dialog::backdrop {
++  background: rgb(0 0 0 / 0.5);
++}
++.cm-dlg {
++  position: relative;
++}
++.cm-info {
++  display: flex;
++  flex-direction: column;
++  gap: 12px;
++  padding: 28px;
++}
++.cm-head {
++  display: flex;
++  align-items: center;
++  gap: 12px;
++}
++.cm-head > img {
++  width: 48px;
++  height: 48px;
++  border-radius: 12px;
++  box-shadow: 0 0 0 1px var(--ds-gray-alpha-400);
++}
++.cm-head h3 {
++  margin: 0;
++  font-size: 20px;
++  font-weight: 600;
++}
++.cm-by {
++  display: inline-flex;
++  align-items: center;
++  gap: 6px;
++  margin-top: 2px;
++  color: var(--ds-gray-900);
++}
++.cm-by:hover {
++  color: var(--ds-gray-1000);
++}
++.cm-by img {
++  width: 18px;
++  height: 18px;
++  border-radius: 999px;
++}
++.cm-stats {
++  display: grid;
++  grid-template-columns: 1fr 1fr;
++  margin: 8px 0;
++  border: 1px solid var(--ds-gray-alpha-400);
++  border-radius: 12px;
++}
++.cm-stats div {
++  display: grid;
++  gap: 4px;
++  padding: 12px 14px;
++}
++.cm-stats div + div {
++  border-left: 1px solid var(--ds-gray-alpha-400);
++}
++.cm-stats b {
++  font-weight: 600;
++}
++.cm-tags {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 6px;
++}
++.cm-tags button {
++  height: 28px;
++  padding: 0 12px;
++  border: 1px solid var(--ds-gray-alpha-400);
++  border-radius: 999px;
++  background: none;
++  color: var(--ds-gray-1000);
++  font: 13px var(--sp-sans);
++  cursor: pointer;
++}
++.cm-tags button:hover {
++  background: var(--ds-gray-100);
++}
++.cm-actions {
++  display: flex;
++  gap: 8px;
++  margin-top: auto;
++  padding-top: 12px;
++}
++.cm-close {
++  position: absolute;
++  top: 12px;
++  right: 12px;
++}
++
++@media (max-width: 1180px) {
++  .cm-crow {
++    grid-template-columns: repeat(2, minmax(0, 1fr));
++  }
++}
++@media (max-width: 760px) {
++  .cm-wrap {
++    padding: 0 16px;
++  }
++  .cm-grid {
++    grid-template-columns: repeat(2, minmax(0, 1fr));
++    gap: 24px 12px;
++  }
++  .cm-avatar {
++    display: none;
++  }
++  .cm-crow {
++    grid-template-columns: 1fr;
++  }
++  .cm-submit,
++  .cm-footer {
++    flex-direction: column;
++    align-items: flex-start;
++  }
++}
++
++/* The site's bar, on community.html only (community.tsx). */
++.cm-site {
++  position: sticky;
++  top: 0;
++  z-index: 5;
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  height: 64px;
++  padding: 0 32px;
++  border-bottom: 1px solid var(--ds-gray-alpha-400);
++  background: color-mix(in srgb, var(--ds-background-100) 85%, transparent);
++  backdrop-filter: blur(12px);
++}
++.cm-site-brand {
++  white-space: nowrap;
++  display: flex;
++  align-items: center;
++  gap: 10px;
++  font-weight: 600;
++}
++.cm-site nav {
++  display: flex;
++  align-items: center;
++  gap: 20px;
++  color: var(--ds-gray-900);
++}
++.cm-site nav a:hover {
++  color: var(--ds-gray-1000);
++}
++.cm-site nav .cm-site-dl {
++  height: 32px;
++  padding: 0 12px;
++  color: var(--ds-background-100);
++}
++@media (max-width: 760px) {
++  .cm-site nav {
++    gap: 14px;
++  }
++  .cm-site {
++    padding: 0 16px;
++  }
++}
++.cm-dlg .cm-stage {
++  border-radius: 0;
++  box-shadow: none;
++}
+diff --git a/canvas/src/communitySite.tsx b/canvas/src/communitySite.tsx
+new file mode 100644
+index 0000000..ff98973
+--- /dev/null
++++ b/canvas/src/communitySite.tsx
+@@ -0,0 +1,48 @@
++import { StrictMode } from "react";
++import { createRoot } from "react-dom/client";
++import "@fontsource-variable/geist";
++import "@fontsource-variable/geist-mono";
++import "./home.css";
++import { loadCanvasIndex } from "./canvasIndex";
++import { LogoDiscord, LogoGithub } from "./geistIcons";
++
++// The community as a page of the site, which serves this build's community.html at
++// superproto.dev/community (the landing repo's Worker). The app has the same page as a tab
++// (AppShell.tsx); here it has the site's bar over it instead, and Open is a link to the demo.
++//
++// The index first, as main.tsx does: the page reads it at module scope.
++loadCanvasIndex(false)
++  .then(async () => {
++    const { CommunityPage } = await import("./Community");
++    createRoot(document.getElementById("root")!).render(
++      <StrictMode>
++        <div className="home-main">
++          <header className="cm-site">
++            <a className="cm-site-brand" href="/">
++              <img src="favicon-32.png" alt="" width={20} height={20} />
++              Super Prototyping
++            </a>
++            <nav>
++              <a href="./">Demo</a>
++              <a href="https://discord.gg/2DEZFFKx7k" aria-label="Discord">
++                <LogoDiscord />
++              </a>
++              <a
++                href="https://github.com/ReScienceLab/super-prototyping"
++                aria-label="GitHub"
++              >
++                <LogoGithub />
++              </a>
++              <a className="cm-btn cm-btn--solid cm-site-dl" href="/">
++                Download
++              </a>
++            </nav>
++          </header>
++          <CommunityPage />
++        </div>
++      </StrictMode>,
++    );
++  })
++  .catch((error) => {
++    document.getElementById("root")!.textContent = String(error);
++  });
+diff --git a/canvas/src/geistIcons.tsx b/canvas/src/geistIcons.tsx
+index 5ec3537..6b275b1 100644
+--- a/canvas/src/geistIcons.tsx
++++ b/canvas/src/geistIcons.tsx
+@@ -39,6 +39,16 @@ import {
+   SidebarLeft as GSidebarLeft,
+   Sparkles as GSparkles,
+   TextTitle as GTextTitle,
++  ArrowRight as GArrowRight,
++  DesktopDevice as GDesktopDevice,
++  DeviceAlternate as GDeviceAlternate,
++  Globe as GGlobe,
++  GridSquare as GGridSquare,
++  Link as GLink,
++  MagnifyingGlass as GMagnifyingGlass,
++  PhoneDevice as GPhoneDevice,
++  Users as GUsers,
++  Window as GWindow,
+ } from "geist-icons";
+ 
+ type IconProps = ComponentProps<typeof GCheck>;
+@@ -76,3 +86,13 @@ export const RefreshCounterClockwise = at16(GRefreshCounterClockwise);
+ export const SidebarLeft = at16(GSidebarLeft);
+ export const Sparkles = at16(GSparkles);
+ export const TextTitle = at16(GTextTitle);
++export const ArrowRight = at16(GArrowRight);
++export const DesktopDevice = at16(GDesktopDevice);
++export const DeviceAlternate = at16(GDeviceAlternate);
++export const Globe = at16(GGlobe);
++export const GridSquare = at16(GGridSquare);
++export const Link = at16(GLink);
++export const MagnifyingGlass = at16(GMagnifyingGlass);
++export const PhoneDevice = at16(GPhoneDevice);
++export const Users = at16(GUsers);
++export const Window = at16(GWindow);
+diff --git a/canvas/src/home.css b/canvas/src/home.css
+index eaecc8d..d69c372 100644
+--- a/canvas/src/home.css
++++ b/canvas/src/home.css
+@@ -61,7 +61,7 @@ a {
+   color: var(--ds-gray-1000);
+ }
+ /* The one action among the links out, in Geist's primary, the ground and the ink swapped. */
+-button.home-tile i {
++button.home-tile:not(.home-tile--community) i {
+   background: var(--ds-gray-1000);
+   box-shadow: none;
+   color: var(--ds-background-100);
+diff --git a/canvas/vite.config.ts b/canvas/vite.config.ts
+index d68608a..1cc1bf1 100644
+--- a/canvas/vite.config.ts
++++ b/canvas/vite.config.ts
+@@ -171,10 +171,11 @@ export default defineConfig({
+     // is a megabyte on its own and a warning nobody can act on is noise.
+     chunkSizeWarningLimit: 4_000,
+     rollupOptions: {
+-      // Five pages. `index` and `home` are the window (shell.tsx), at a project's address and
++      // Six pages. `index` and `home` are the window (shell.tsx), at a project's address and
+       // at its home page, which lists every project. `canvas` is the canvas in the window's
+       // frame, `sheet` one canvas page's boards at full size, and `brand` the same page's brand
+-      // material. Each is its own entry rather than a route inside the canvas, so reading one
++      // material, and `community` the community page as the site serves it (communitySite.tsx).
++      // Each is its own entry rather than a route inside the canvas, so reading one
+       // as a web page does not download tldraw to do it.
+       input: {
+         index: "index.html",
+@@ -182,6 +183,7 @@ export default defineConfig({
+         canvas: "canvas.html",
+         sheet: "sheet.html",
+         brand: "brand.html",
++        community: "community.html",
+       },
+     },
+   },
+diff --git a/docs/2026-09-25-project-package.md b/docs/2026-09-25-project-package.md
+index 74b54df..3889a2a 100644
+--- a/docs/2026-09-25-project-package.md
++++ b/docs/2026-09-25-project-package.md
+@@ -154,8 +154,9 @@ This stands alone and ships first. It protects local users today.
+     rule from `2026-09-22-agent-workspace.md`.
+   - The id is the project's identity for sharing only. The folder name stays the local
+     address, and routing and the store's keys do not change.
+-- `author`, `license` and a fork's source are not added until the community repo takes its
+-  first real submission. That is the case that shows where they belong.
++- `author` and `contributors` arrive with Phase 3, whose CI is what makes them true.
++  `license` and a fork's source are not added until a real submission shows where they
++  belong.
+ - `layout.md`'s section on `project.json` lists the two fields. That copy ships with the app,
+   and it is the one the agent reads.
+ 
+@@ -231,11 +232,34 @@ The shape comes from excalidraw-libraries. Details wait for the first hand-submi
+ - **A community repo** holds `projects/<id>/`, the output of `sp pack -o`, and an
+   `index.json` with one entry per project.
+ - **CI runs `sp pack --check`** on each changed project and checks that each `id` is either
+-  new or already at that same path. That is continuity of the path, not proof of who the
+-  author is: there are no accounts. A person reviews what passes, for quality. The review is
++  new or already at that same path. A person reviews what passes, for quality. The review is
+   curation and promises nothing about safety; Phase 0 does that.
++- **Every project names its people, and CI holds the names to the PR.** This is the Raycast
++  Store's model, the gallery closest to ours: its `package.json` names `author` and
++  `contributors` by handle, and its CI refuses an author it cannot tie to the submitter's
++  GitHub account. Excalidraw's `libraries.json` and Obsidian's registry name authors too, but
++  as unchecked text. Figma shows the publishing account and the co-creators it invites.
++  - `project.json` gains `author`, a GitHub login, and `contributors`, a list of them. The
++    names travel with the project, so the app can show them offline. Still format 1: they are
++    new keys.
++    ```json
++    { "format": 1, "id": "0b6d3c1e-…", "name": "…", "author": "octocat", "contributors": ["hubot"] }
++    ```
++  - A PR that adds a project must be opened by its `author`. A PR that changes one must be
++    opened by its `author` or a contributor; anyone else is added to `contributors` by the same
++    PR, or CI fails it. That is proof of the GitHub account, which is all the authorship a
++    GitHub repo can prove, and it is enough.
++  - On merge, CI resolves each login to its numeric GitHub user id and writes both into
++    `index.json`. A login can be renamed and the id cannot, so the index finds the person
++    after a rename and corrects the login it shows.
++  - Avatars are `https://github.com/<login>.png`. Nothing is uploaded or stored.
++  - `sp pack -o` fills a missing `author` from `gh api user --jq .login` when `gh` is signed
++    in, and otherwise tells the person to set it. `--check` reports a missing `author` as a
++    problem, like a missing `id`.
++  - Links to a person's site or Twitter, which Excalidraw carries, wait until someone asks.
+ - **The site** (`super-prototyping-landing`) builds `/community` from `index.json`. It shows
+-  covers as images and never frames a board.
++  covers as images and never frames a board. A card shows the author's avatar and login, and
++  the contributors' avatars beside them.
+ 
+ ## Later
+ 
+@@ -282,10 +306,16 @@ packing a single canvas.
+ ## Open questions
+ 
+ 1. **Licence and takedown.** What licence a submission is under, and how something is taken
+-   down, are the product's to decide.
++   down, are the product's to decide. Recommended: one licence for the whole repo, CC BY 4.0
++   for the work and MIT for the code in it such as `gen.py`, so no project needs a `license`
++   key. The PR template has the submitter confirm the work is theirs to share, and says the
++   licence covers only their own work, not the brands a clone copies. Takedown is an issue
++   template and an email, answered within 7 days, beside GitHub's own DMCA process.
+ 
+ 2. **Renaming a project.** Whether renaming a project in the app renames its folder, or only
+-   sets `name`. The `id` makes either safe for sharing.
++   sets `name`. The `id` makes either safe for sharing. Recommended: only `name`. The folder is
++   the address agents, links and git history hold, and in the community repo a moved folder
++   reads as one project deleted and another added.
+ 
+ ## What building it found
+ 
+@@ -322,14 +352,16 @@ packing a single canvas.
+   above: the cap counts bytes actually extracted, so a crafted archive cannot slip past it, and
+   no entry may land outside the new folder.
+ - **Cut until a real case asks for them:**
+-  - `author`, `license` and `forkedFrom`;
++  - `author`, `license` and `forkedFrom` (`author` came back later, with `contributors` and
++    the CI check that ties them to the PR; see Phase 3);
+   - the deterministic zip;
+   - the zip itself;
+   - `<author>/` in the community repo's path, which was the third copy of one fact;
+   - the "imported" marker's exact shape.
+ - **The caps are decided,** not both a check and an open question.
+ - **Two things are said plainly:** the Python rules may drift from `boardIndex`, and the id
+-  check in CI proves path continuity, not authorship.
++  check in CI proves path continuity, not authorship. (Authorship is now checked separately,
++  against the PR's GitHub account.)
+ - **Kept against the reviews:** refusing a newer `format` on every open, including local
+   ones. An older app that opened it would half-understand it and could lose data on its next
+   save.
