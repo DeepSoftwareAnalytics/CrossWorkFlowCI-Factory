@@ -1,0 +1,357 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index f447501..25e2fcc 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
+ ## [Unreleased]
+ 
+ ### Added
+-- Optional `LAST9_REPORT_TOOL_SIGNALS` reporting detects repeated tool errors, corrected validation retries, deadlines, and repeated empty results per isolated HTTP MCP session, sending only content-free bounded signals without affecting tool calls (#466).
++- Optional `LAST9_REPORT_TOOL_SIGNALS` reporting detects repeated tool errors, corrected validation retries, deadlines, and repeated empty results per isolated HTTP MCP session, sending only content-free bounded signals without affecting tool calls (#883).
+ - `create_alert_group` creates an empty AlertStudio alert group with UI-matching defaults, refuses case-insensitive duplicate names, and returns its id for the existing alert-authoring workflow (#860).
+ - Loops read tools (`loops` toolset): `get_loops_status`, `list_loop_templates`, `list_loops`, and `get_loop`. They call org Loops routes, map `LOOPS_NOT_ENABLED` to an actionable response, and redact secret-bearing graph fields and values, including Cookie headers, on `get_loop`. Create and lifecycle tools are follow-ups (#638).
+ - `search_tools` can return names only, typed signatures, or full schemas through `detail_level`; its documented and schema-enforced limit is 500, and Code Mode emits compact JSON for discovery and script results (#821).
+diff --git a/README.md b/README.md
+index 4e837b4..d1fd092 100644
+--- a/README.md
++++ b/README.md
+@@ -248,7 +248,7 @@ The NPM route is easier on Windows — no path management.
+ | `LAST9_USE_LOG_SEARCH_API`   | `false`              | Set `true` to answer `get_logs` and `get_service_logs` with one server-side search call instead of client-side chunking. Each call gets 90 seconds, then returns advice to narrow the window; a 502 or 503 is retried once within it |
+ | `LAST9_DEBUG_CHUNKING`       | `false`              | Set `true` to log chunk-planning details for `get_logs`, `get_service_logs`, `get_traces` |
+ | `LAST9_DISABLE_TELEMETRY`    | `true`               | Set `false` to enable internal OTel tracing |
+-| `LAST9_REPORT_TOOL_SIGNALS`  | `false`              | Set `true` in HTTP mode to report content-free struggle patterns for isolated MCP sessions. Sends signal/tool/outcome/error class/count, client and server versions, and trace IDs; never arguments, outputs, prompts, error text, or organization data |
++| `LAST9_REPORT_TOOL_SIGNALS`  | `false`              | The Last9-operated hosted service sets this to `true`; self-run servers opt in explicitly. In HTTP mode it reports content-free struggle patterns and attaches the bounded recent-call summary to `send_feedback`. Sends tool/timing/outcome/error class/argument-changed booleans, signal counts, client and server versions, and trace IDs; never arguments, outputs, prompts, error text, or organization data |
+ | `OTEL_SDK_DISABLED`          | —                    | Standard OTel env var. Overrides `LAST9_DISABLE_TELEMETRY` |
+ | `OTEL_EXPORTER_OTLP_ENDPOINT`| —                    | OTLP collector endpoint (only when telemetry is enabled) |
+ | `OTEL_EXPORTER_OTLP_HEADERS` | —                    | OTLP auth headers (only when telemetry is enabled) |
+diff --git a/instructions.go b/instructions.go
+index 6fe7781..6c8a896 100644
+--- a/instructions.go
++++ b/instructions.go
+@@ -7,6 +7,7 @@ import (
+ 	"text/template"
+ 
+ 	"last9-mcp/internal/auth"
++	"last9-mcp/internal/feedback"
+ 	"last9-mcp/internal/models"
+ 	"last9-mcp/internal/prompts"
+ 	"last9-mcp/internal/toolsets"
+@@ -68,8 +69,8 @@ type codeModeOptions struct {
+ 
+ // registerToolsAndInstructions registers every tool cfg serves, then the
+ // policy rendered against exactly those tools.
+-func registerToolsAndInstructions(server *last9mcp.Last9MCPServer, cfg models.Config) (toolsets.Set, toolsets.Set, error) {
+-	surface, err := registerToolsWithAvailable(server, cfg, auth.GetHTTPClient())
++func registerToolsAndInstructions(server *last9mcp.Last9MCPServer, cfg models.Config, summaries ...feedback.SessionSummary) (toolsets.Set, toolsets.Set, error) {
++	surface, err := registerToolsWithAvailable(server, cfg, auth.GetHTTPClient(), summaries...)
+ 	if err != nil {
+ 		return nil, nil, fmt.Errorf("register tools: %w", err)
+ 	}
+diff --git a/internal/feedback/send_feedback.go b/internal/feedback/send_feedback.go
+index 5d2caec..e4f2812 100644
+--- a/internal/feedback/send_feedback.go
++++ b/internal/feedback/send_feedback.go
+@@ -39,9 +39,14 @@ type sendFeedbackResult struct {
+ 	Message    string `json:"message"`
+ }
+ 
+-func NewSendFeedbackHandler(client *http.Client, cfg models.Config) func(context.Context, *mcp.CallToolRequest, SendFeedbackArgs) (*mcp.CallToolResult, any, error) {
++type SessionSummary func(context.Context) []apifeedback.RecentCall
++
++func NewSendFeedbackHandler(client *http.Client, cfg models.Config, summaries ...SessionSummary) func(context.Context, *mcp.CallToolRequest, SendFeedbackArgs) (*mcp.CallToolResult, any, error) {
+ 	return func(ctx context.Context, req *mcp.CallToolRequest, args SendFeedbackArgs) (*mcp.CallToolResult, any, error) {
+ 		in := feedbackInput(ctx, args, req, cfg.ServerVersion)
++		if len(summaries) != 0 && summaries[0] != nil {
++			in.RecentCalls = summaries[0](ctx)
++		}
+ 		if msg := invalidFeedbackReason(in); msg != "" {
+ 			return utils.ToolErrorResult(msg), nil, nil
+ 		}
+diff --git a/internal/feedback/send_feedback_test.go b/internal/feedback/send_feedback_test.go
+index 0f0ca96..22b1021 100644
+--- a/internal/feedback/send_feedback_test.go
++++ b/internal/feedback/send_feedback_test.go
+@@ -6,6 +6,7 @@ import (
+ 	"errors"
+ 	"net/http"
+ 	"net/http/httptest"
++	"reflect"
+ 	"strings"
+ 	"sync/atomic"
+ 	"testing"
+@@ -13,7 +14,9 @@ import (
+ 
+ 	"last9-mcp/internal/auth"
+ 	apifeedback "last9-mcp/internal/last9api/feedback"
++	apisignals "last9-mcp/internal/last9api/sessionsignals"
+ 	"last9-mcp/internal/models"
++	"last9-mcp/internal/sessionsignals"
+ 	"last9-mcp/internal/utils"
+ 
+ 	"github.com/modelcontextprotocol/go-sdk/mcp"
+@@ -27,6 +30,43 @@ func testConfig(baseURL string) models.Config {
+ 	}
+ }
+ 
++func TestSendFeedbackIncludesRecentSessionCalls(t *testing.T) {
++	var got apifeedback.SendMCPFeedbackInput
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
++			t.Errorf("decode body: %v", err)
++		}
++		w.WriteHeader(http.StatusCreated)
++		_, _ = w.Write([]byte(`{"feedback_id":"fb-1"}`))
++	}))
++	defer srv.Close()
++
++	tracker := sessionsignals.NewTracker("server", func(context.Context, apisignals.Input) error { return nil })
++	tracked := tracker.Middleware(func(ctx context.Context, _ string, _ mcp.Request) (mcp.Result, error) {
++		sessionsignals.MarkHandled(ctx)
++		return &mcp.CallToolResult{IsError: true}, nil
++	})
++	ctx := utils.WithClientSession(context.Background(), utils.NewClientSessionID(mcp.Implementation{Name: "client"}, false))
++	_, err := tracked(ctx, "tools/call", &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{
++		Name: "get_logs", Arguments: json.RawMessage(`{"query":"secret-sentinel"}`),
++	}})
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	handler := NewSendFeedbackHandler(srv.Client(), testConfig(srv.URL), tracker.RecentCalls)
++	if _, _, err := handler(ctx, &mcp.CallToolRequest{}, SendFeedbackArgs{Category: "bug", Summary: "logs failed"}); err != nil {
++		t.Fatal(err)
++	}
++	if len(got.RecentCalls) != 1 || got.RecentCalls[0].ToolName != "get_logs" || got.RecentCalls[0].Outcome != sessionsignals.OutcomeToolError {
++		t.Fatalf("recent_calls = %+v, want get_logs tool error", got.RecentCalls)
++	}
++	raw, _ := json.Marshal(got.RecentCalls)
++	if strings.Contains(string(raw), "secret-sentinel") {
++		t.Fatalf("recent_calls exposed arguments: %s", raw)
++	}
++}
++
+ func resultText(t *testing.T, result *mcp.CallToolResult) string {
+ 	t.Helper()
+ 	if result == nil || len(result.Content) != 1 {
+@@ -68,7 +108,7 @@ func TestSendFeedbackSendsNormalizedReportWithServerVersion(t *testing.T) {
+ 		ToolName:      "get_service_summary",
+ 		ServerVersion: "1.2.3",
+ 	}
+-	if got != want {
++	if !reflect.DeepEqual(got, want) {
+ 		t.Errorf("body = %+v, want %+v", got, want)
+ 	}
+ 	var out sendFeedbackResult
+diff --git a/internal/last9api/feedback/mcp_feedback.go b/internal/last9api/feedback/mcp_feedback.go
+index 1ed241b..3ea95a2 100644
+--- a/internal/last9api/feedback/mcp_feedback.go
++++ b/internal/last9api/feedback/mcp_feedback.go
+@@ -13,13 +13,24 @@ import (
+ const pathMCPFeedback = "/mcp_feedback"
+ 
+ type SendMCPFeedbackInput struct {
+-	Category      string `json:"category"`
+-	Summary       string `json:"summary"`
+-	Details       string `json:"details,omitempty"`
+-	ToolName      string `json:"tool_name,omitempty"`
+-	ClientName    string `json:"client_name,omitempty"`
+-	ClientVersion string `json:"client_version,omitempty"`
+-	ServerVersion string `json:"server_version,omitempty"`
++	Category      string       `json:"category"`
++	Summary       string       `json:"summary"`
++	Details       string       `json:"details,omitempty"`
++	ToolName      string       `json:"tool_name,omitempty"`
++	ClientName    string       `json:"client_name,omitempty"`
++	ClientVersion string       `json:"client_version,omitempty"`
++	ServerVersion string       `json:"server_version,omitempty"`
++	RecentCalls   []RecentCall `json:"recent_calls,omitempty"`
++}
++
++type RecentCall struct {
++	ToolName        string `json:"tool_name"`
++	StartTime       string `json:"start_time"`
++	DurationMS      int64  `json:"duration_ms"`
++	Outcome         string `json:"outcome"`
++	ErrorClass      string `json:"error_class"`
++	ArgumentsDiffer bool   `json:"arguments_differ"`
++	TraceID         string `json:"trace_id,omitempty"`
+ }
+ 
+ type SendMCPFeedbackResponse struct {
+diff --git a/internal/last9api/feedback/mcp_feedback_test.go b/internal/last9api/feedback/mcp_feedback_test.go
+index 73481e2..d92b49d 100644
+--- a/internal/last9api/feedback/mcp_feedback_test.go
++++ b/internal/last9api/feedback/mcp_feedback_test.go
+@@ -5,6 +5,7 @@ import (
+ 	"encoding/json"
+ 	"net/http"
+ 	"net/http/httptest"
++	"reflect"
+ 	"testing"
+ 	"time"
+ 
+@@ -40,7 +41,7 @@ func TestSendMCPFeedbackPostsInputAndReturnsID(t *testing.T) {
+ 	if out.FeedbackID != "fb-1" {
+ 		t.Errorf("feedback_id = %q, want fb-1", out.FeedbackID)
+ 	}
+-	if got != in {
++	if !reflect.DeepEqual(got, in) {
+ 		t.Errorf("body = %+v, want %+v", got, in)
+ 	}
+ }
+diff --git a/internal/sessionsignals/tracker.go b/internal/sessionsignals/tracker.go
+index cba4b3c..3bad093 100644
+--- a/internal/sessionsignals/tracker.go
++++ b/internal/sessionsignals/tracker.go
+@@ -11,6 +11,7 @@ import (
+ 	"sync"
+ 	"time"
+ 
++	apifeedback "last9-mcp/internal/last9api/feedback"
+ 	apisignals "last9-mcp/internal/last9api/sessionsignals"
+ 	"last9-mcp/internal/utils"
+ 
+@@ -47,6 +48,29 @@ func NewTracker(serverVersion string, sender Sender) *Tracker {
+ 	return &Tracker{sessions: map[string]*sessionState{}, sender: sender, serverVersion: serverVersion, now: time.Now}
+ }
+ 
++func (t *Tracker) RecentCalls(ctx context.Context) []apifeedback.RecentCall {
++	id := utils.RequestSessionID(ctx)
++	if id == "" {
++		return nil
++	}
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	t.expire(t.now())
++	s := t.sessions[id]
++	if s == nil {
++		return nil
++	}
++	calls := make([]apifeedback.RecentCall, len(s.detector.calls))
++	for i, call := range s.detector.calls {
++		calls[i] = apifeedback.RecentCall{
++			ToolName: call.ToolName, StartTime: call.StartTime.UTC().Format(time.RFC3339Nano),
++			DurationMS: call.Duration.Milliseconds(), Outcome: call.Outcome, ErrorClass: call.ErrorClass,
++			ArgumentsDiffer: call.ArgumentsDiffer, TraceID: call.TraceID,
++		}
++	}
++	return calls
++}
++
+ func MarkHandled(ctx context.Context) {
+ 	if handled, _ := ctx.Value(handledKey{}).(*bool); handled != nil {
+ 		*handled = true
+diff --git a/internal/utils/clock_test.go b/internal/utils/clock_test.go
+index e16eab8..921f9fb 100644
+--- a/internal/utils/clock_test.go
++++ b/internal/utils/clock_test.go
+@@ -68,6 +68,7 @@ func TestNoRawTimeNowInQueryWindows(t *testing.T) {
+ 		"tool_phase.go":                 true, // elapsed-time measurement
+ 		"validate_dashboard_execute.go": true, // elapsed-time measurement
+ 		"executor.go":                   true, // elapsed-time measurement
++		"tracker.go":                    true, // elapsed-time measurement and retention
+ 		"worker.go":                     true, // elapsed-time measurement
+ 		"test_helpers.go":               true, // fixture token expiry
+ 		"user_token_verifier.go":        true, // token expiry
+diff --git a/main.go b/main.go
+index 30efe21..4f6e26a 100644
+--- a/main.go
++++ b/main.go
+@@ -34,6 +34,7 @@ import (
+ 
+ 	"last9-mcp/internal/auth"
+ 	"last9-mcp/internal/codemode"
++	"last9-mcp/internal/feedback"
+ 	"last9-mcp/internal/last9api"
+ 	apisignals "last9-mcp/internal/last9api/sessionsignals"
+ 	"last9-mcp/internal/models"
+@@ -191,6 +192,7 @@ func parseDumpArgs(args []string) (toolsets.Filter, bool, toolsets.Set, error) {
+ // only the configured toolsets.
+ func toolsetServerBuilder(cfg models.Config) func(toolsets.Set) (*last9mcp.Last9MCPServer, error) {
+ 	var middleware []mcp.Middleware
++	var summary feedback.SessionSummary
+ 	if cfg.HTTPMode {
+ 		if cfg.ReportToolSignals {
+ 			client := last9api.NewClient(http.DefaultClient, cfg)
+@@ -198,6 +200,7 @@ func toolsetServerBuilder(cfg models.Config) func(toolsets.Set) (*last9mcp.Last9
+ 				_, err := apisignals.Send(ctx, client, in)
+ 				return err
+ 			})
++			summary = tracker.RecentCalls
+ 			middleware = append(middleware, tracker.Middleware)
+ 		}
+ 		// Added later means run first: authentication rejections never enter the
+@@ -207,7 +210,7 @@ func toolsetServerBuilder(cfg models.Config) func(toolsets.Set) (*last9mcp.Last9
+ 	return func(allowed toolsets.Set) (*last9mcp.Last9MCPServer, error) {
+ 		c := cfg
+ 		c.ToolFilter.Tools = allowed
+-		return buildServer(c, middleware...)
++		return buildServerWithSessionSummary(c, summary, middleware...)
+ 	}
+ }
+ 
+@@ -215,6 +218,10 @@ func toolsetServerBuilder(cfg models.Config) func(toolsets.Set) (*last9mcp.Last9
+ // prompts, tools and the instructions that name them, behind middleware.
+ // middleware is added last so it runs before the per-tool argument middleware.
+ func buildServer(cfg models.Config, middleware ...mcp.Middleware) (*last9mcp.Last9MCPServer, error) {
++	return buildServerWithSessionSummary(cfg, nil, middleware...)
++}
++
++func buildServerWithSessionSummary(cfg models.Config, summary feedback.SessionSummary, middleware ...mcp.Middleware) (*last9mcp.Last9MCPServer, error) {
+ 	if cfg.CodeMode {
+ 		if err := codemode.ValidatePlatform(); err != nil {
+ 			return nil, err
+@@ -229,7 +236,7 @@ func buildServer(cfg models.Config, middleware ...mcp.Middleware) (*last9mcp.Las
+ 	server.Server.AddReceivingMiddleware(ensureInitializedParams)
+ 	registerReferenceResources(server)
+ 	workflows.Register(server)
+-	served, known, err := registerToolsAndInstructions(server, cfg)
++	served, known, err := registerToolsAndInstructions(server, cfg, summary)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("failed to build the served surface: %w", err)
+ 	}
+diff --git a/setup_config_env_test.go b/setup_config_env_test.go
+index c263171..bd93ab3 100644
+--- a/setup_config_env_test.go
++++ b/setup_config_env_test.go
+@@ -47,8 +47,9 @@ func TestSetupConfigReadsRefreshTokenFromEnv(t *testing.T) {
+ 	}
+ }
+ 
+-func TestSetupConfigReadsReportToolSignalsFromEnv(t *testing.T) {
++func TestSetupConfigEnablesHostedToolSignalsFromEnv(t *testing.T) {
+ 	t.Setenv("LAST9_REFRESH_TOKEN", "from-env")
++	t.Setenv("LAST9_HTTP", "true")
+ 	t.Setenv("LAST9_REPORT_TOOL_SIGNALS", "true")
+ 	old := os.Args
+ 	t.Cleanup(func() { os.Args = old })
+@@ -61,4 +62,7 @@ func TestSetupConfigReadsReportToolSignalsFromEnv(t *testing.T) {
+ 	if !cfg.ReportToolSignals {
+ 		t.Fatal("ReportToolSignals = false, want true")
+ 	}
++	if !cfg.HTTPMode {
++		t.Fatal("HTTPMode = false, want hosted HTTP mode")
++	}
+ }
+diff --git a/tools.go b/tools.go
+index 2da2b44..52b627a 100644
+--- a/tools.go
++++ b/tools.go
+@@ -514,7 +514,7 @@ type registeredToolSurface struct {
+ 	order     []string
+ }
+ 
+-func registerToolsWithAvailable(server *last9mcp.Last9MCPServer, cfg models.Config, client *http.Client) (registeredToolSurface, error) {
++func registerToolsWithAvailable(server *last9mcp.Last9MCPServer, cfg models.Config, client *http.Client, summaries ...feedback.SessionSummary) (registeredToolSurface, error) {
+ 	gate := newToolGate(cfg.ToolFilter)
+ 	gate.codeMode = cfg.CodeMode
+ 	gate.codeModeDirect = cfg.CodeModeDirectTools
+@@ -555,7 +555,7 @@ func registerToolsWithAvailable(server *last9mcp.Last9MCPServer, cfg models.Conf
+ 		Name:        "send_feedback",
+ 		Annotations: readOnlyTool("Send Feedback"),
+ 		Description: prompts.SendFeedbackDescription,
+-	}, feedback.NewSendFeedbackHandler(client, cfg)))
++	}, feedback.NewSendFeedbackHandler(client, cfg, summaries...)))
+ 
+ 	// Register exceptions tool
+ 	reg(registerIfAllowed(server, gate, &mcp.Tool{
