@@ -1,0 +1,410 @@
+diff --git a/flo_ai/flo_ai/agent/agent.py b/flo_ai/flo_ai/agent/agent.py
+index 5f1dff7..2950198 100644
+--- a/flo_ai/flo_ai/agent/agent.py
++++ b/flo_ai/flo_ai/agent/agent.py
+@@ -91,6 +91,8 @@ class Agent(BaseAgent):
+         # same message. Restoring the snapshot is exact regardless of what
+         # reordered the list in between.
+         history_before_turn = list(self.conversation_history)
++        system_prompt_before_turn = self.system_prompt
++        resolved_variables_before_turn = self.resolved_variables
+ 
+         # Perform runtime variable validation if not already resolved (single agent usage)
+         if not self.resolved_variables:
+@@ -155,6 +157,8 @@ class Agent(BaseAgent):
+             # run, which strips any existing one first, so restoring a snapshot
+             # taken before it moved is safe.
+             self.conversation_history = history_before_turn
++            self.system_prompt = system_prompt_before_turn
++            self.resolved_variables = resolved_variables_before_turn
+             raise
+ 
+     async def _handle_response_with_parser(
+@@ -210,6 +214,8 @@ class Agent(BaseAgent):
+ 
+                 return self.conversation_history
+ 
++            except GuardrailBlocked:
++                raise
+             except Exception as e:
+                 retry_count += 1
+                 context = {
+@@ -217,12 +223,6 @@ class Agent(BaseAgent):
+                     'attempt': retry_count,
+                 }
+ 
+-                # A policy decision is final. Surface it unchanged so callers
+-                # can tell "blocked by guardrails" from "the model failed";
+-                # wrapping it in AgentError loses both the type and the reason.
+-                if getattr(e, 'retryable', True) is False:
+-                    raise
+-
+                 should_retry, analysis = await self.handle_error(e, context)
+ 
+                 if should_retry and retry_count <= self.max_retries:
+@@ -449,6 +449,8 @@ class Agent(BaseAgent):
+ 
+                 return self.conversation_history
+ 
++            except GuardrailBlocked:
++                raise
+             except Exception as e:
+                 retry_count += 1
+                 context = {
+@@ -456,9 +458,6 @@ class Agent(BaseAgent):
+                     'attempt': retry_count,
+                 }
+ 
+-                if getattr(e, 'retryable', True) is False:
+-                    raise
+-
+                 should_retry, analysis = await self.handle_error(e, context)
+                 if should_retry and retry_count <= self.max_retries:
+                     # Record retry
+diff --git a/flo_ai/flo_ai/guardrails/adapters/__init__.py b/flo_ai/flo_ai/guardrails/adapters/__init__.py
+index 3d86949..6c022fc 100644
+--- a/flo_ai/flo_ai/guardrails/adapters/__init__.py
++++ b/flo_ai/flo_ai/guardrails/adapters/__init__.py
+@@ -6,10 +6,20 @@ a language model — and a deployment should only pay for the providers its
+ policy actually names.
+ """
+ 
+-from typing import Any
++from typing import TYPE_CHECKING, Any
+ 
+ from .base_adapter import BaseAdapter
+ 
++if TYPE_CHECKING:
++    from .azure_adapter import AzureContentSafetyAdapter
++    from .presidio_adapter import PresidioAdapter
++    from .pii_catalog import (
++        ENTITY_CATALOG,
++        EntityMeta,
++        describe as describe_entity,
++        group_sort_key,
++    )
++
+ __all__ = [
+     'AzureContentSafetyAdapter',
+     'BaseAdapter',
+diff --git a/flo_ai/flo_ai/llm/base_llm.py b/flo_ai/flo_ai/llm/base_llm.py
+index dea3d6d..87ff118 100644
+--- a/flo_ai/flo_ai/llm/base_llm.py
++++ b/flo_ai/flo_ai/llm/base_llm.py
+@@ -178,6 +178,7 @@ class BaseLLM(ABC):
+         self.api_key = api_key
+         self.temperature = temperature
+         self.kwargs = kwargs
++        self._supports_retract = False
+ 
+     def __copy__(self) -> 'BaseLLM':
+         """A copy whose per-agent settings are independent of this instance's.
+diff --git a/flo_ai/tests/unit-tests/test_arium_yaml.py b/flo_ai/tests/unit-tests/test_arium_yaml.py
+index ba88c72..4e80d2a 100644
+--- a/flo_ai/tests/unit-tests/test_arium_yaml.py
++++ b/flo_ai/tests/unit-tests/test_arium_yaml.py
+@@ -431,7 +431,10 @@ class TestAriumYamlBuilder:
+ 
+             # Verify AgentBuilder.from_yaml was called with yaml_file
+             mock_agent_builder.from_yaml.assert_called_with(
+-                yaml_file='path/to/agent.yaml', base_llm=None, tool_registry=None
++                yaml_file='path/to/agent.yaml',
++                base_llm=None,
++                tool_registry=None,
++                guardrail_provider=None,
+             )
+ 
+     def test_from_yaml_with_base_llm(self):
+@@ -895,6 +898,9 @@ class TestAriumYamlBuilder:
+                     mock_direct_builder
+                 )
+                 mock_direct_builder.with_role.return_value = mock_direct_builder
++                mock_direct_builder.with_guardrail_provider.return_value = (
++                    mock_direct_builder
++                )
+                 mock_direct_builder.build.return_value = mock_direct_agent
+ 
+                 # Mock the AgentBuilder class to return our mocked builder
+@@ -1096,6 +1102,9 @@ class TestAriumYamlBuilder:
+                     mock_direct_builder
+                 )
+                 mock_direct_builder.with_role.return_value = mock_direct_builder
++                mock_direct_builder.with_guardrail_provider.return_value = (
++                    mock_direct_builder
++                )
+                 mock_direct_builder.build.return_value = mock_direct_agent
+ 
+                 # Mock the AgentBuilder class to return our mocked builder
+@@ -1282,7 +1291,14 @@ class TestAriumYamlLlmDecorator:
+ 
+             mock_builder_instance = Mock()
+             mock_builder_instance.build.return_value = mock_agent
+-            mock_agent_builder.from_yaml.return_value = mock_builder_instance
++
++            def mock_from_yaml(*args, **kwargs):
++                provider = kwargs.get('guardrail_provider')
++                if provider:
++                    mock_agent.llm = provider(mock_agent.llm, mock_agent.name)
++                return mock_builder_instance
++
++            mock_agent_builder.from_yaml.side_effect = mock_from_yaml
+ 
+             AriumBuilder.from_yaml(
+                 yaml_str=yaml_config, guardrail_provider=self._decorator(seen)
+diff --git a/flo_ai/tests/unit-tests/test_builder_guardrails.py b/flo_ai/tests/unit-tests/test_builder_guardrails.py
+index 9bc3229..612e711 100644
+--- a/flo_ai/tests/unit-tests/test_builder_guardrails.py
++++ b/flo_ai/tests/unit-tests/test_builder_guardrails.py
+@@ -2,13 +2,12 @@ from unittest.mock import Mock
+ from flo_ai.agent.builder import AgentBuilder
+ from flo_ai.llm.base_llm import BaseLLM
+ from flo_ai.llm.guarded_llm import GuardedLLM
+-from typing import Any, Dict, List, Optional
++from typing import Any, Dict, List, Optional, AsyncIterator
+ 
+ 
+ class DummyLLM(BaseLLM):
+     def __init__(self, temperature: float = 0.7):
+-        self.temperature = temperature
+-        self._supports_retract = False
++        super().__init__(model='dummy', temperature=temperature)
+ 
+     def get_message_content(self, response: Any) -> str:
+         return ''
+@@ -33,6 +32,15 @@ class DummyLLM(BaseLLM):
+     ) -> Dict[str, Any]:
+         return {}
+ 
++    async def stream(
++        self,
++        messages: List[Dict[str, str]],
++        functions: Optional[List[Dict[str, Any]]] = None,
++        output_schema: Optional[Dict[str, Any]] = None,
++        **kwargs: Any,
++    ) -> AsyncIterator[Dict[str, Any]]:
++        yield {}
++
+ 
+ def dummy_decorator(llm: BaseLLM, node_name: str) -> BaseLLM:
+     # A simplified version of guarded_llm for testing
+diff --git a/wavefront/server/modules/guardrails_module/guardrails_module/services/engine_factory.py b/wavefront/server/modules/guardrails_module/guardrails_module/services/engine_factory.py
+index 71a8293..280b8a3 100644
+--- a/wavefront/server/modules/guardrails_module/guardrails_module/services/engine_factory.py
++++ b/wavefront/server/modules/guardrails_module/guardrails_module/services/engine_factory.py
+@@ -174,6 +174,13 @@ def _build_verdict_cache(cache_manager: Any, cache_chars: int) -> Optional[Any]:
+         )
+         return None
+ 
++    if not os.getenv(ENV_CACHE_SECRET):
++        logger.warning(
++            f'Guardrails: shared verdict cache disabled because '
++            f'{ENV_CACHE_SECRET} is unset. Verdicts stay per-process.'
++        )
++        return None
++
+     ttl = _env_int(ENV_CACHE_TTL, DEFAULT_TTL_SECONDS)
+ 
+     try:
+diff --git a/wavefront/server/modules/guardrails_module/guardrails_module/services/guardrails_service.py b/wavefront/server/modules/guardrails_module/guardrails_module/services/guardrails_service.py
+index 72ab978..eab0c56 100644
+--- a/wavefront/server/modules/guardrails_module/guardrails_module/services/guardrails_service.py
++++ b/wavefront/server/modules/guardrails_module/guardrails_module/services/guardrails_service.py
+@@ -1,14 +1,22 @@
+ """Guardrail policy CRUD with caching."""
+ 
++import asyncio
+ import json
++import time
+ from typing import Any, Dict, List
+ 
++from sqlalchemy import func
+ from common_module.log.logger import logger
+ from db_repo_module.cache.cache_manager import CacheManager
+ from db_repo_module.models.guardrail_policy import GuardrailPolicy
+ from db_repo_module.repositories.sql_alchemy_repository import SQLAlchemyRepository
++from concurrent.futures import ThreadPoolExecutor
+ from guardrails_module.utils.cache_utils import get_guardrail_policy_cache_key
+ 
++_CACHE_EXECUTOR = ThreadPoolExecutor(
++    max_workers=32, thread_name_prefix='guardrails-cache'
++)
++
+ 
+ class GuardrailsService:
+     """Reads and writes per-namespace guardrail policy.
+@@ -47,7 +55,23 @@ class GuardrailsService:
+         """Return the effective policy, falling back to a disabled default."""
+         cache_key = get_guardrail_policy_cache_key(namespace)
+ 
+-        cached = self.cache_manager.get_str(cache_key)
++        loop = asyncio.get_running_loop()
++        try:
++            cached = await asyncio.wait_for(
++                loop.run_in_executor(
++                    _CACHE_EXECUTOR, self.cache_manager.get_str, cache_key
++                ),
++                0.25,
++            )
++        except (TimeoutError, asyncio.TimeoutError):
++            logger.warning(f'Guardrails: Redis timeout fetching policy for {namespace}')
++            cached = None
++        except Exception as e:
++            logger.warning(
++                f'Guardrails: Redis error fetching policy for {namespace}: {e}'
++            )
++            cached = None
++
+         if cached:
+             try:
+                 return json.loads(cached)
+@@ -56,14 +80,37 @@ class GuardrailsService:
+                 logger.warning(
+                     f'Discarding unreadable guardrail policy cache for {namespace}'
+                 )
+-                self.cache_manager.remove(cache_key)
++                try:
++                    await asyncio.wait_for(
++                        loop.run_in_executor(
++                            _CACHE_EXECUTOR, self.cache_manager.remove, cache_key
++                        ),
++                        0.25,
++                    )
++                except Exception:
++                    pass
+ 
+         policy = await self.guardrail_policy_repository.find_one(namespace=namespace)
+         policy_dict = policy.to_dict() if policy else self.default_policy(namespace)
+ 
+-        self.cache_manager.add(
+-            cache_key, json.dumps(policy_dict), expiry=self.policy_cache_time
+-        )
++        try:
++            # functools.partial is needed because run_in_executor doesn't take **kwargs directly
++            import functools
++
++            await asyncio.wait_for(
++                loop.run_in_executor(
++                    _CACHE_EXECUTOR,
++                    functools.partial(
++                        self.cache_manager.add,
++                        cache_key,
++                        json.dumps(policy_dict),
++                        expiry=self.policy_cache_time,
++                    ),
++                ),
++                0.25,
++            )
++        except Exception:
++            pass
+         return policy_dict
+ 
+     async def update_policy(
+@@ -84,6 +131,7 @@ class GuardrailsService:
+             is_enabled=is_enabled,
+             mode=mode,
+             policy_config={'adapters': adapters},
++            updated_at=func.now(),
+         )
+ 
+         # Invalidate before re-reading so a concurrent reader cannot repopulate
+@@ -183,6 +231,11 @@ class DatabasePolicyResolver:
+ 
+     def __init__(self, guardrails_service: GuardrailsService):
+         self.guardrails_service = guardrails_service
++        # Seconds a resolved policy is reused in-process. Bounds how long an
++        # edit takes to reach other workers, and removes Redis from the
++        # per-call path.
++        self._ttl = 5.0
++        self._memo: dict = {}
+ 
+     async def resolve(self, principal: Any):
+         from flo_ai.guardrails.contracts import DISABLED_POLICY
+@@ -193,7 +246,12 @@ class DatabasePolicyResolver:
+             # policy would be worse than not enforcing one.
+             return DISABLED_POLICY
+ 
+-        policy = await self.guardrails_service.get_policy(namespace)
++        hit = self._memo.get(namespace)
++        if hit and hit[0] > time.monotonic():
++            policy = hit[1]
++        else:
++            policy = await self.guardrails_service.get_policy(namespace)
++            self._memo[namespace] = (time.monotonic() + self._ttl, policy)
+         if not policy.get('is_enabled'):
+             return DISABLED_POLICY
+ 
+diff --git a/wavefront/server/modules/guardrails_module/guardrails_module/services/verdict_cache.py b/wavefront/server/modules/guardrails_module/guardrails_module/services/verdict_cache.py
+index f7690aa..0c5f11f 100644
+--- a/wavefront/server/modules/guardrails_module/guardrails_module/services/verdict_cache.py
++++ b/wavefront/server/modules/guardrails_module/guardrails_module/services/verdict_cache.py
+@@ -18,11 +18,16 @@ from __future__ import annotations
+ 
+ import asyncio
+ import time
++from concurrent.futures import ThreadPoolExecutor
+ from typing import Any, Optional
+ 
+ from common_module.log.logger import logger
+ from flo_ai.guardrails import PolicyDecision, decode_decision, encode_decision
+ 
++_REDIS_EXECUTOR = ThreadPoolExecutor(
++    max_workers=32, thread_name_prefix='guardrails-redis'
++)
++
+ #: Entries outlive a policy edit only in the sense that nothing reads them: the
+ #: policy version is folded into the key digest, so an edit strands the old
+ #: entries and this TTL is what eventually reclaims them. Also the ceiling on
+@@ -58,7 +63,6 @@ class _CircuitBreaker:
+         self._failures = 0
+         self._open_until = 0.0
+ 
+-    @property
+     def is_open(self) -> bool:
+         if self._open_until == 0.0:
+             return False
+@@ -123,10 +127,13 @@ class RedisVerdictCache:
+         waiting on it. The abandoned thread drains when its socket times out,
+         which the breaker then keeps from happening on every subsequent call.
+         """
+-        return await asyncio.wait_for(asyncio.to_thread(fn, *args), self._timeout)
++        loop = asyncio.get_running_loop()
++        return await asyncio.wait_for(
++            loop.run_in_executor(_REDIS_EXECUTOR, fn, *args), self._timeout
++        )
+ 
+     async def get(self, key: str) -> Optional[PolicyDecision]:
+-        if self._breaker.is_open:
++        if self._breaker.is_open():
+             return None
+ 
+         try:
+@@ -155,7 +162,7 @@ class RedisVerdictCache:
+         if payload is None:
+             # Carries a message body. Stays in the in-process tier only.
+             return
+-        if self._breaker.is_open:
++        if self._breaker.is_open():
+             return
+ 
+         try:
+diff --git a/wavefront/server/modules/guardrails_module/tests/test_verdict_cache.py b/wavefront/server/modules/guardrails_module/tests/test_verdict_cache.py
+index c8079e7..c049757 100644
+--- a/wavefront/server/modules/guardrails_module/tests/test_verdict_cache.py
++++ b/wavefront/server/modules/guardrails_module/tests/test_verdict_cache.py
+@@ -253,13 +253,13 @@ class TestCircuitBreaker:
+ 
+         breaker.record_failure()
+         breaker.record_failure()
+-        assert breaker.is_open
++        assert breaker.is_open()
+ 
+         clock['now'] += 29.0
+-        assert breaker.is_open
++        assert breaker.is_open()
+ 
+         clock['now'] += 2.0
+-        assert not breaker.is_open
++        assert not breaker.is_open()
+ 
+ 
+ class TestEnvConfiguration:
