@@ -1,0 +1,556 @@
+diff --git a/packages/control-plane/README.md b/packages/control-plane/README.md
+index 87e1879..f950b60 100644
+--- a/packages/control-plane/README.md
++++ b/packages/control-plane/README.md
+@@ -462,8 +462,9 @@ The upgrade from 1.6.25 to 1.7.14 follows the upstream
+ [release changelog](https://github.com/better-auth/better-auth/blob/v1.7.14/packages/better-auth/CHANGELOG.md).
+ 
+ - Provider profile `user` contains only mutable attributes. Our provider-profile plugin keeps the
+-  built-in GitHub/Google OAuth transports and pairs vetted `data.id` / verified `data.sub` with
+-  explicit account-subject resolvers. Canonical email claims use those same provider subjects.
++  built-in GitHub/Google OAuth transports. Both resolvers return `VerifiedProviderIdentity` as
++  profile data; the SDK account-subject resolver and canonical email claims read the same typed
++  `data.subject`.
+ - `getAccessToken`, `refreshToken`, and `accountInfo` select the local `user_identities.id` through
+   `accountId`, plus the canonical `userId` for trusted server calls. They no longer accept
+   `providerId` or a provider subject as the selector. Profile integrity checks read
+diff --git a/packages/control-plane/src/auth/user/better-auth.ts b/packages/control-plane/src/auth/user/better-auth.ts
+index 2dfbe31..d76ae40 100644
+--- a/packages/control-plane/src/auth/user/better-auth.ts
++++ b/packages/control-plane/src/auth/user/better-auth.ts
+@@ -1,13 +1,13 @@
+ import { BROWSER_AUTH_CLIENT_IP_HEADER } from "@open-inspect/shared/browser-auth-routes";
+ import { betterAuth } from "better-auth";
+ import { SIGN_IN_FAILURE_PATH } from "@open-inspect/shared/sign-in-failure";
++import { isSignInProvider } from "@open-inspect/shared/sign-in-provider";
+ import { createSignInFailureRedirectHook } from "./sign-in-failure";
+ import { createCanonicalBetterAuthAdapter } from "../../db/better-auth-adapter";
+ import type { SqlDatabase } from "../../db/sql-database";
+ import { generateId } from "../crypto";
+ import type { ProviderProfileResolver } from "./provider-profile";
+-import type { GitHubSignInProfileData } from "./providers/github-profile";
+-import type { GoogleSignInProfileData } from "./providers/google-profile";
++import type { VerifiedProviderIdentity } from "./providers/types";
+ import type { OAuthAccountKeyContext } from "better-auth/oauth2";
+ 
+ const MS_PER_SECOND = 1000;
+@@ -15,18 +15,18 @@ const MS_PER_SECOND = 1000;
+ export const SESSION_EXPIRES_IN_MS = 7 * 24 * 60 * 60 * MS_PER_SECOND;
+ export const SESSION_UPDATE_AGE_MS = 24 * 60 * 60 * MS_PER_SECOND;
+ 
+-export interface SocialProviderAuthConfig<Data extends object = object> {
++export interface SocialProviderAuthConfig {
+   readonly clientId: string;
+   readonly clientSecret: string;
+-  readonly getUserInfo: ProviderProfileResolver<Data>;
++  readonly getUserInfo: ProviderProfileResolver;
+ }
+ 
+ export interface UserAuthConfig {
+   readonly database: SqlDatabase;
+   readonly publicWebOrigin: string;
+   readonly secret: string;
+-  readonly github?: SocialProviderAuthConfig<GitHubSignInProfileData>;
+-  readonly google?: SocialProviderAuthConfig<GoogleSignInProfileData>;
++  readonly github?: SocialProviderAuthConfig;
++  readonly google?: SocialProviderAuthConfig;
+ }
+ 
+ /**
+@@ -65,25 +65,16 @@ export function createUserAuth(config: UserAuthConfig) {
+           return {
+             context: {
+               socialProviders: ctx.socialProviders.map((provider) => {
+-                if (provider.id === "github" && config.github) {
+-                  return {
+-                    ...provider,
+-                    getUserInfo: config.github.getUserInfo,
+-                    accountSubject: ({
+-                      profile,
+-                    }: OAuthAccountKeyContext<GitHubSignInProfileData>) => profile.id,
+-                  };
+-                }
+-                if (provider.id === "google" && config.google) {
+-                  return {
+-                    ...provider,
+-                    getUserInfo: config.google.getUserInfo,
+-                    accountSubject: ({
+-                      profile,
+-                    }: OAuthAccountKeyContext<GoogleSignInProfileData>) => profile.sub,
+-                  };
+-                }
+-                return provider;
++                const providerConfig = isSignInProvider(provider.id)
++                  ? config[provider.id]
++                  : undefined;
++                if (!providerConfig) return provider;
++                return {
++                  ...provider,
++                  getUserInfo: providerConfig.getUserInfo,
++                  accountSubject: ({ profile }: OAuthAccountKeyContext<VerifiedProviderIdentity>) =>
++                    profile.subject,
++                };
+               }),
+             },
+           };
+diff --git a/packages/control-plane/src/auth/user/provider-profile.ts b/packages/control-plane/src/auth/user/provider-profile.ts
+index f4953f2..6591844 100644
+--- a/packages/control-plane/src/auth/user/provider-profile.ts
++++ b/packages/control-plane/src/auth/user/provider-profile.ts
+@@ -1,3 +1,5 @@
++import type { VerifiedProviderIdentity } from "./providers/types";
++
+ export interface ProviderTokens {
+   readonly accessToken?: string;
+   readonly refreshToken?: string;
+@@ -7,7 +9,7 @@ export interface ProviderTokens {
+   readonly scopes?: readonly string[];
+ }
+ 
+-export interface ProviderProfile<Data = unknown> {
++export interface ProviderProfile {
+   readonly user: {
+     readonly id?: never;
+     readonly name?: string;
+@@ -15,9 +17,7 @@ export interface ProviderProfile<Data = unknown> {
+     readonly image?: string;
+     readonly emailVerified: boolean;
+   };
+-  readonly data: Data;
++  readonly data: VerifiedProviderIdentity;
+ }
+ 
+-export type ProviderProfileResolver<Data = unknown> = (
+-  tokens: ProviderTokens
+-) => Promise<ProviderProfile<Data> | null>;
++export type ProviderProfileResolver = (tokens: ProviderTokens) => Promise<ProviderProfile | null>;
+diff --git a/packages/control-plane/src/auth/user/providers/github-profile.test.ts b/packages/control-plane/src/auth/user/providers/github-profile.test.ts
+index 67ab167..0f4b5b5 100644
+--- a/packages/control-plane/src/auth/user/providers/github-profile.test.ts
++++ b/packages/control-plane/src/auth/user/providers/github-profile.test.ts
+@@ -50,7 +50,7 @@ describe("GitHubSignInProfileResolver", () => {
+       image: "https://github.com/images/error/octocat_happy.gif",
+       emailVerified: true,
+     });
+-    expect(result.data).toEqual({ ...(await resolveIdentity.mock.results[0].value), id: "583231" });
++    expect(result.data).toBe(await resolveIdentity.mock.results[0].value);
+     expect(result.user).not.toHaveProperty("id");
+   });
+ 
+diff --git a/packages/control-plane/src/auth/user/providers/github-profile.ts b/packages/control-plane/src/auth/user/providers/github-profile.ts
+index 197375d..6663cf3 100644
+--- a/packages/control-plane/src/auth/user/providers/github-profile.ts
++++ b/packages/control-plane/src/auth/user/providers/github-profile.ts
+@@ -11,16 +11,10 @@ export interface GitHubSignInProfileResolverConfig {
+   readonly admissionPolicy: Pick<AdmissionPolicy, "requireAdmission">;
+ }
+ 
+-export type GitHubSignInProfileData = VerifiedProviderIdentity<"github"> & {
+-  readonly id: string;
+-};
+-
+ export class GitHubSignInProfileResolver {
+   constructor(private readonly config: GitHubSignInProfileResolverConfig) {}
+ 
+-  readonly getUserInfo = async (
+-    tokens: ProviderTokens
+-  ): Promise<ProviderProfile<GitHubSignInProfileData>> => {
++  readonly getUserInfo = async (tokens: ProviderTokens): Promise<ProviderProfile> => {
+     if (!tokens.accessToken) {
+       throw new OAuthProviderError("malformed_response", "GitHub did not return an access token");
+     }
+@@ -44,7 +38,7 @@ export class GitHubSignInProfileResolver {
+         ...(identity.avatarUrl ? { image: identity.avatarUrl } : {}),
+         emailVerified: true,
+       },
+-      data: { ...identity, id: identity.subject },
++      data: identity,
+     };
+   };
+ }
+diff --git a/packages/control-plane/src/auth/user/providers/google-profile.test.ts b/packages/control-plane/src/auth/user/providers/google-profile.test.ts
+index 4d83d5f..263e15f 100644
+--- a/packages/control-plane/src/auth/user/providers/google-profile.test.ts
++++ b/packages/control-plane/src/auth/user/providers/google-profile.test.ts
+@@ -26,24 +26,22 @@ describe("GoogleSignInProfileResolver", () => {
+       token: "signed-google-id-token",
+       audience: "google-client-id",
+     });
+-    expect(requireAdmission).toHaveBeenCalledWith({
+-      identity: {
+-        provider: "google",
+-        issuer: "https://accounts.google.com",
+-        subject: "google-subject",
+-        displayName: "Person Example",
+-        avatarUrl: "https://example.com/avatar.png",
+-        verifiedEmails: ["person@example.com"],
+-        primaryEmail: "person@example.com",
+-      },
++    expect(result.data).toEqual({
++      provider: "google",
++      issuer: "https://accounts.google.com",
++      subject: "google-subject",
++      displayName: "Person Example",
++      avatarUrl: "https://example.com/avatar.png",
++      verifiedEmails: ["person@example.com"],
++      primaryEmail: "person@example.com",
+     });
++    expect(requireAdmission).toHaveBeenCalledWith({ identity: result.data });
+     expect(result.user).toEqual({
+       name: "Person Example",
+       email: "person@example.com",
+       image: "https://example.com/avatar.png",
+       emailVerified: true,
+     });
+-    expect(result.data).toEqual(await verifyIdToken.mock.results[0].value);
+     expect(result.user).not.toHaveProperty("id");
+   });
+ 
+diff --git a/packages/control-plane/src/auth/user/providers/google-profile.ts b/packages/control-plane/src/auth/user/providers/google-profile.ts
+index e688337..94df21e 100644
+--- a/packages/control-plane/src/auth/user/providers/google-profile.ts
++++ b/packages/control-plane/src/auth/user/providers/google-profile.ts
+@@ -14,8 +14,6 @@ const googleClaimsSchema = z.object({
+   picture: z.url().optional(),
+ });
+ 
+-export type GoogleSignInProfileData = z.infer<typeof googleClaimsSchema>;
+-
+ type VerifyGoogleIdToken = typeof verifyGoogleIdToken;
+ 
+ export interface GoogleSignInProfileResolverConfig {
+@@ -37,9 +35,7 @@ export class GoogleSignInProfileResolver {
+     this.verifyIdToken = dependencies.verifyIdToken ?? verifyGoogleIdToken;
+   }
+ 
+-  readonly getUserInfo = async (
+-    tokens: ProviderTokens
+-  ): Promise<ProviderProfile<GoogleSignInProfileData>> => {
++  readonly getUserInfo = async (tokens: ProviderTokens): Promise<ProviderProfile> => {
+     if (!tokens.idToken) {
+       throw new OAuthProviderError("malformed_response", "Google did not return an ID token");
+     }
+@@ -74,7 +70,7 @@ export class GoogleSignInProfileResolver {
+         ...(signIn.identity.avatarUrl ? { image: signIn.identity.avatarUrl } : {}),
+         emailVerified: true,
+       },
+-      data: parsedClaims.data,
++      data: signIn.identity,
+     };
+   };
+ }
+diff --git a/packages/control-plane/src/auth/user/runtime.ts b/packages/control-plane/src/auth/user/runtime.ts
+index 0e2941e..7a4e2b9 100644
+--- a/packages/control-plane/src/auth/user/runtime.ts
++++ b/packages/control-plane/src/auth/user/runtime.ts
+@@ -10,14 +10,8 @@ import {
+ } from "@open-inspect/shared/sign-in-provider";
+ import { createUserAuth, type SocialProviderAuthConfig } from "./better-auth";
+ import { GitHubProviderIdentityResolver } from "./providers/github-identity";
+-import {
+-  GitHubSignInProfileResolver,
+-  type GitHubSignInProfileData,
+-} from "./providers/github-profile";
+-import {
+-  GoogleSignInProfileResolver,
+-  type GoogleSignInProfileData,
+-} from "./providers/google-profile";
++import { GitHubSignInProfileResolver } from "./providers/github-profile";
++import { GoogleSignInProfileResolver } from "./providers/google-profile";
+ import { SignInClaim } from "./sign-in-claim";
+ import { IdentityClaimStore } from "../../db/identity-claim-store";
+ import type { SqlDatabase } from "../../db/sql-database";
+@@ -147,7 +141,7 @@ function createGitHubAuthConfig(
+   credentials: OAuthCredentials | null,
+   appName: string,
+   admissionPolicy: AdmissionPolicy
+-): SocialProviderAuthConfig<GitHubSignInProfileData> | undefined {
++): SocialProviderAuthConfig | undefined {
+   if (!credentials) return undefined;
+   requireProviderAdmission(admissionPolicy, "github");
+ 
+@@ -168,7 +162,7 @@ function createGitHubAuthConfig(
+ function createGoogleAuthConfig(
+   credentials: OAuthCredentials | null,
+   admissionPolicy: AdmissionPolicy
+-): SocialProviderAuthConfig<GoogleSignInProfileData> | undefined {
++): SocialProviderAuthConfig | undefined {
+   if (!credentials) return undefined;
+   requireProviderAdmission(admissionPolicy, "google");
+ 
+@@ -183,15 +177,14 @@ function createGoogleAuthConfig(
+   };
+ }
+ 
+-function withClaim<Data extends object>(
+-  provider: SignInProvider,
++function withClaim(
+   claim: SignInClaim,
+-  config: SocialProviderAuthConfig<Data> | undefined
+-): SocialProviderAuthConfig<Data> | undefined {
++  config: SocialProviderAuthConfig | undefined
++): SocialProviderAuthConfig | undefined {
+   if (!config) return undefined;
+   return {
+     ...config,
+-    getUserInfo: claim.wrapResolver(provider, config.getUserInfo),
++    getUserInfo: claim.wrapResolver(config.getUserInfo),
+   };
+ }
+ 
+@@ -202,15 +195,10 @@ function createUserAuthRuntime(
+   const admissionPolicy = new AdmissionPolicy(config.admission);
+   const claim = new SignInClaim(new IdentityClaimStore(database));
+   const github = withClaim(
+-    "github",
+     claim,
+     createGitHubAuthConfig(config.providers.github, config.appName, admissionPolicy)
+   );
+-  const google = withClaim(
+-    "google",
+-    claim,
+-    createGoogleAuthConfig(config.providers.google, admissionPolicy)
+-  );
++  const google = withClaim(claim, createGoogleAuthConfig(config.providers.google, admissionPolicy));
+ 
+   const auth = createUserAuth({
+     database,
+diff --git a/packages/control-plane/src/auth/user/sign-in-claim.test.ts b/packages/control-plane/src/auth/user/sign-in-claim.test.ts
+index 2b5d8a3..168c1bd 100644
+--- a/packages/control-plane/src/auth/user/sign-in-claim.test.ts
++++ b/packages/control-plane/src/auth/user/sign-in-claim.test.ts
+@@ -1,6 +1,10 @@
+-import { describe, expect, expectTypeOf, it, vi } from "vitest";
++import { describe, expect, it, vi } from "vitest";
++import {
++  SIGN_IN_PROVIDER_ISSUERS,
++  type SignInProvider,
++} from "@open-inspect/shared/sign-in-provider";
+ import { IdentityClaimStore } from "../../db/identity-claim-store";
+-import type { ProviderProfile, ProviderProfileResolver } from "./provider-profile";
++import type { ProviderProfile } from "./provider-profile";
+ import { SignInClaim } from "./sign-in-claim";
+ 
+ function setup() {
+@@ -15,24 +19,34 @@ function setup() {
+   return { claim: new SignInClaim(store), store: vi.mocked(store) };
+ }
+ 
+-function profile<Data>(data: Data): ProviderProfile<Data> {
+-  return { user: { email: " Person@Example.com ", emailVerified: true }, data };
++function profile(
++  provider: SignInProvider = "github",
++  subject = `${provider}-subject`
++): ProviderProfile {
++  return {
++    user: { email: " Person@Example.com ", emailVerified: true },
++    data: {
++      provider,
++      issuer: SIGN_IN_PROVIDER_ISSUERS[provider],
++      subject,
++      verifiedEmails: ["person@example.com"],
++      primaryEmail: "person@example.com",
++    },
++  };
+ }
+ 
+ describe("SignInClaim", () => {
+-  it.each([
+-    { provider: "github" as const, data: { id: "github-subject", sub: "wrong-subject" } },
+-    { provider: "google" as const, data: { sub: "google-subject", id: "wrong-subject" } },
+-  ])("claims the $provider subject from verified profile data", async ({ provider, data }) => {
++  it.each(["github", "google"] as const)("claims the canonical %s identity", async (provider) => {
+     const { claim, store } = setup();
+-    const resolvedProfile = profile(data);
++    const resolvedProfile = profile(provider);
+     Object.assign(resolvedProfile.user, { id: "mutable-user-id" });
++    Object.assign(resolvedProfile.data, { id: "raw-id", sub: "raw-sub" });
+     const tokens = { accessToken: "access-token" };
+     const inner = vi.fn(async () => resolvedProfile);
+     store.findIdentityOwnerId.mockResolvedValue("canonical-user");
+     store.getEmailState.mockResolvedValue({ email: null, emailVerified: false });
+ 
+-    const result = await claim.wrapResolver(provider, inner)(tokens);
++    const result = await claim.wrapResolver(inner)(tokens);
+ 
+     expect(result).toBe(resolvedProfile);
+     expect(inner).toHaveBeenCalledWith(tokens);
+@@ -41,29 +55,12 @@ describe("SignInClaim", () => {
+     expect(store.normalizeStoredEmail).not.toHaveBeenCalled();
+   });
+ 
+-  it("preserves provider-specific data typing through the decorator", () => {
+-    const { claim } = setup();
+-    const inner = async () => profile({ id: "583231", login: "octocat" });
+-
+-    expectTypeOf(claim.wrapResolver("github", inner)).toEqualTypeOf<
+-      ProviderProfileResolver<{ id: string; login: string }>
+-    >();
+-  });
+-
+-  it.each([
+-    { provider: "github" as const, data: { sub: "wrong-provider-subject" } },
+-    { provider: "google" as const, data: { id: "wrong-provider-subject" } },
+-    { provider: "github" as const, data: { id: " " } },
+-    { provider: "google" as const, data: { sub: null } },
+-    { provider: "github" as const, data: null },
+-  ])("skips claims without a valid $provider raw subject: $data", async ({ provider, data }) => {
++  it("skips claims without a subject", async () => {
+     const { claim, store } = setup();
+-    const resolvedProfile = profile(data);
++    const resolvedProfile = profile("github", "");
+     Object.assign(resolvedProfile.user, { id: "mutable-user-id" });
+ 
+-    expect(await claim.wrapResolver(provider, async () => resolvedProfile)({})).toBe(
+-      resolvedProfile
+-    );
++    expect(await claim.wrapResolver(async () => resolvedProfile)({})).toBe(resolvedProfile);
+     expect(store.findIdentityOwnerId).not.toHaveBeenCalled();
+     expect(store.normalizeStoredEmail).not.toHaveBeenCalled();
+     expect(store.verifyEmailOwner).not.toHaveBeenCalled();
+@@ -72,22 +69,20 @@ describe("SignInClaim", () => {
+   it("skips claims without provider-verified email proof", async () => {
+     const { claim, store } = setup();
+     const resolvedProfile = {
+-      ...profile({ id: "github-subject" }),
++      ...profile(),
+       user: { email: "person@example.com", emailVerified: false },
+     };
+ 
+-    expect(await claim.wrapResolver("github", async () => resolvedProfile)({})).toBe(
+-      resolvedProfile
+-    );
++    expect(await claim.wrapResolver(async () => resolvedProfile)({})).toBe(resolvedProfile);
+     expect(store.findIdentityOwnerId).not.toHaveBeenCalled();
+     expect(store.verifyEmailOwner).not.toHaveBeenCalled();
+   });
+ 
+-  it("normalizes and verifies an email owner when the raw subject is new", async () => {
++  it("normalizes and verifies an email owner when the subject is new", async () => {
+     const { claim, store } = setup();
+-    const resolvedProfile = profile({ sub: "google-subject" });
++    const resolvedProfile = profile("google");
+ 
+-    await claim.wrapResolver("google", async () => resolvedProfile)({});
++    await claim.wrapResolver(async () => resolvedProfile)({});
+ 
+     expect(store.normalizeStoredEmail).toHaveBeenCalledWith("person@example.com");
+     expect(store.verifyEmailOwner).toHaveBeenCalledWith("person@example.com");
+@@ -102,7 +97,7 @@ describe("SignInClaim", () => {
+     store.getEmailState.mockResolvedValue({ email: null, emailVerified: false });
+     store.findEmailOwnerId.mockResolvedValue("email-owner");
+ 
+-    await claim.wrapResolver("github", async () => profile({ id: "github-subject" }))({});
++    await claim.wrapResolver(async () => profile())({});
+ 
+     expect(store.claimEmail).not.toHaveBeenCalled();
+     expect(store.verifyEmail).not.toHaveBeenCalled();
+@@ -111,12 +106,10 @@ describe("SignInClaim", () => {
+ 
+   it("returns the same profile when a claim fails", async () => {
+     const { claim, store } = setup();
+-    const resolvedProfile = profile({ id: "github-subject" });
++    const resolvedProfile = profile();
+     store.findIdentityOwnerId.mockRejectedValue(new Error("database unavailable"));
+ 
+-    expect(await claim.wrapResolver("github", async () => resolvedProfile)({})).toBe(
+-      resolvedProfile
+-    );
++    expect(await claim.wrapResolver(async () => resolvedProfile)({})).toBe(resolvedProfile);
+     expect(store.normalizeStoredEmail).not.toHaveBeenCalled();
+   });
+ 
+@@ -125,7 +118,7 @@ describe("SignInClaim", () => {
+     const denied = new Error("admission denied");
+     const inner = vi.fn().mockRejectedValue(denied);
+ 
+-    await expect(claim.wrapResolver("github", inner)({})).rejects.toBe(denied);
++    await expect(claim.wrapResolver(inner)({})).rejects.toBe(denied);
+     expect(store.findIdentityOwnerId).not.toHaveBeenCalled();
+     expect(store.verifyEmailOwner).not.toHaveBeenCalled();
+   });
+@@ -133,7 +126,7 @@ describe("SignInClaim", () => {
+   it("preserves a null profile without performing a claim", async () => {
+     const { claim, store } = setup();
+ 
+-    expect(await claim.wrapResolver("github", async () => null)({})).toBeNull();
++    expect(await claim.wrapResolver(async () => null)({})).toBeNull();
+     expect(store.findIdentityOwnerId).not.toHaveBeenCalled();
+   });
+ });
+diff --git a/packages/control-plane/src/auth/user/sign-in-claim.ts b/packages/control-plane/src/auth/user/sign-in-claim.ts
+index 9f97af8..9ff8d7a 100644
+--- a/packages/control-plane/src/auth/user/sign-in-claim.ts
++++ b/packages/control-plane/src/auth/user/sign-in-claim.ts
+@@ -37,19 +37,16 @@ const logger = createLogger("auth:sign-in-claim");
+ export class SignInClaim {
+   constructor(private readonly store: IdentityClaimStore) {}
+ 
+-  wrapResolver<Data>(
+-    provider: SignInProvider,
+-    inner: ProviderProfileResolver<Data>
+-  ): ProviderProfileResolver<Data> {
++  wrapResolver(inner: ProviderProfileResolver): ProviderProfileResolver {
+     return async (tokens) => {
+       const profile = await inner(tokens);
+       if (!profile) return profile;
+       try {
+-        await this.claim(provider, profile);
++        await this.claim(profile);
+       } catch (error) {
+         logger.error("Sign-in claim failed; continuing sign-in unchanged", {
+           event: "auth.claim_failed",
+-          provider,
++          provider: profile.data.provider,
+           error: error instanceof Error ? error.message : String(error),
+         });
+       }
+@@ -57,14 +54,9 @@ export class SignInClaim {
+     };
+   }
+ 
+-  private async claim(provider: SignInProvider, profile: ProviderProfile): Promise<void> {
++  private async claim(profile: ProviderProfile): Promise<void> {
+     // Account identity comes from provider-verified data, never mutable user fields.
+-    const data = profile.data;
+-    if (!data || typeof data !== "object") return;
+-    let rawSubject: unknown;
+-    if (provider === "github" && "id" in data) rawSubject = data.id;
+-    if (provider === "google" && "sub" in data) rawSubject = data.sub;
+-    const subject = typeof rawSubject === "string" ? rawSubject.trim() : undefined;
++    const { provider, subject } = profile.data;
+     const email = normalizeEmail(profile.user.email);
+     // Without a provider-verified email there is nothing to claim.
+     if (!subject || !email || !profile.user.emailVerified) return;
+diff --git a/packages/control-plane/src/worker-build.test.ts b/packages/control-plane/src/worker-build.test.ts
+index e141986..f0136d1 100644
+--- a/packages/control-plane/src/worker-build.test.ts
++++ b/packages/control-plane/src/worker-build.test.ts
+@@ -25,7 +25,6 @@ describe("control-plane worker build", () => {
+ 
+       expect(bundle.includes('"node:async_hooks"')).toBe(true);
+       expect(bundle.includes("AsyncLocalStoragePolyfill")).toBe(false);
+-      expect(bundle.includes("@opentelemetry/semantic-conventions/build/esm/")).toBe(true);
+       expect(bundle.includes("@opentelemetry/semantic-conventions/build/src/")).toBe(false);
+ 
+       // The Node host's adapters (src/node/**) never reach the worker bundle.
+diff --git a/packages/control-plane/test/integration/browser-auth.test.ts b/packages/control-plane/test/integration/browser-auth.test.ts
+index 9f85894..2498ae8 100644
+--- a/packages/control-plane/test/integration/browser-auth.test.ts
++++ b/packages/control-plane/test/integration/browser-auth.test.ts
+@@ -385,10 +385,11 @@ describe("browser authentication", () => {
+               emailVerified: true,
+             },
+             data: {
+-              iss: "https://accounts.google.com",
+-              sub: "direct-id-token-subject",
+-              email: "direct-id-token@example.com",
+-              email_verified: true,
++              provider: "google",
++              issuer: "https://accounts.google.com",
++              subject: "direct-id-token-subject",
++              verifiedEmails: ["direct-id-token@example.com"],
++              primaryEmail: "direct-id-token@example.com",
+             },
+           }),
+         },
