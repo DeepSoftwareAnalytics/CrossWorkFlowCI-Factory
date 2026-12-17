@@ -1148,28 +1148,39 @@ def _try_agent_live_container_rescue(
             if pln.startswith("diff --git a/"):
                 patch_files.append(pln.partition(" b/")[2].strip())
 
-    prompt = (
-        "You are the Live Container Rescue Engineer for an airgapped Linux GitHub Actions build container (`cwci-rec`).\n"
-        f"Repository: {row.get('repository')} (right_sha={str(row.get('right') or '')[:8]} — MUST PASS all required CI jobs offline!)\n"
-        f"Changed files in developer.patch: {patch_files[:20]}\n"
-        f"Target workflows/jobs: prim_wfs={prim_wfs}, jobs_map={jobs_map}\n\n"
-        "Phase 1 online dependency pre-warm already ran, then Phase 2 airgapped `Runner.Client` (proxies set to 127.0.0.1:9) failed on `right_sha`.\n"
-        "=== Focused Error Lines from /_rec/rc_out.log ===\n" + "\n".join(err_focus) + "\n\n"
-        "=== Last 90 Lines of /_rec/rc_out.log ===\n" + "\n".join(tail_90) + "\n\n"
-        + "\n".join(wf_blobs) + "\n\n"
-        "Decide:\n"
-        "- verdict='infeasible': if the test suite itself genuinely requires live external internet/public APIs (e.g. api.github.com, registry.terraform.io), cloud secrets, nested Docker/GUI, OR right_sha's own business assertions fail upstream.\n"
-        "- verdict='transient_network': ONLY if a local action server / runner infra glitch occurred.\n"
-        "- verdict='repairable': if the failure is caused by 1-4 missing Ubuntu 24.04 apt packages, missing Python wheels/packages, missing global npm CLI tools, a missed subdirectory dependency install / codegen step, or a missing safe env var that we can install online inside the STILL-RUNNING container in 45s and re-run Phase 2!"
+    _is_pure_cold_timeout = (
+        "RUNNER_WF_TIMEOUT_CAP_REACHED" in rc_txt
+        and not re.search(r"\] Failed:\s", rc_txt)
     )
-    plan = _ask_agent_fast(prompt, _AGENT_LIVE_RESCUE_SCHEMA, timeout_sec=240)
-    if not isinstance(plan, dict):
-        return False, rc_txt, ""
+    if _is_pure_cold_timeout:
+        verdict = "repairable"
+        reason = "cold_cache_timeout_warm_rerun (0 failed steps before timeout; re-running against warmed container caches)"
+        plan = {}
+        log.write(f"[cwci-agent-rescue] Verdict={verdict} reason={reason}\n")
+        log.flush()
+    else:
+        prompt = (
+            "You are the Live Container Rescue Engineer for an airgapped Linux GitHub Actions build container (`cwci-rec`).\n"
+            f"Repository: {row.get('repository')} (right_sha={str(row.get('right') or '')[:8]} — MUST PASS all required CI jobs offline!)\n"
+            f"Changed files in developer.patch: {patch_files[:20]}\n"
+            f"Target workflows/jobs: prim_wfs={prim_wfs}, jobs_map={jobs_map}\n\n"
+            "Phase 1 online dependency pre-warm already ran, then Phase 2 airgapped `Runner.Client` (proxies set to 127.0.0.1:9) failed on `right_sha`.\n"
+            "=== Focused Error Lines from /_rec/rc_out.log ===\n" + "\n".join(err_focus) + "\n\n"
+            "=== Last 90 Lines of /_rec/rc_out.log ===\n" + "\n".join(tail_90) + "\n\n"
+            + "\n".join(wf_blobs) + "\n\n"
+            "Decide:\n"
+            "- verdict='infeasible': if the test suite itself genuinely requires live external internet/public APIs (e.g. api.github.com, registry.terraform.io), cloud secrets, nested Docker/GUI, OR right_sha's own business assertions fail upstream.\n"
+            "- verdict='transient_network': ONLY if a local action server / runner infra glitch occurred.\n"
+            "- verdict='repairable': if the failure is caused by 1-4 missing Ubuntu 24.04 apt packages, missing Python wheels/packages, missing global npm CLI tools, a missed subdirectory dependency install / codegen step, or a missing safe env var that we can install online inside the STILL-RUNNING container in 45s and re-run Phase 2!"
+        )
+        plan = _ask_agent_fast(prompt, _AGENT_LIVE_RESCUE_SCHEMA, timeout_sec=240)
+        if not isinstance(plan, dict):
+            return False, rc_txt, ""
 
-    verdict = str(plan.get("verdict") or "").strip()
-    reason = str(plan.get("reason") or "").strip()
-    log.write(f"[cwci-agent-rescue] Verdict={verdict} reason={reason[:220]}\n")
-    log.flush()
+        verdict = str(plan.get("verdict") or "").strip()
+        reason = str(plan.get("reason") or "").strip()
+        log.write(f"[cwci-agent-rescue] Verdict={verdict} reason={reason[:220]}\n")
+        log.flush()
     if verdict == "transient_network":
         raise RuntimeError(f"transient_record_once_network_error: {reason[:240]}")
     if verdict == "infeasible":
@@ -1181,7 +1192,7 @@ def _try_agent_live_container_rescue(
     warm_cmds = _sanitize_agent_warm_cmds(plan.get("extra_prewarm_cmds"), max_cmds=4)
     safe_env = _sanitize_agent_env(plan.get("offline_safe_env"), max_items=6)
 
-    if not (apt_pkgs or pip_pkgs or npm_pkgs or warm_cmds or safe_env):
+    if not _is_pure_cold_timeout and not (apt_pkgs or pip_pkgs or npm_pkgs or warm_cmds or safe_env):
         return False, rc_txt, f"agent_live_rescue_no_actionable_fix: {reason[:200]}"
 
     if safe_env:
@@ -12679,12 +12690,12 @@ def build_gha_image(
                             ["docker", "build", *_net_flags("build"), "--pull=false", "--progress=plain", "-t", base_tag, str(rec_ctx)],
                             stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(600, _rem_build_sec(150)), env=build_env,
                         )
-                    rec_wall_budget = max(1500, _rem_build_sec(90))
-                    _is_compiled_eco = any(t in eco["tools"] for t in ("rust", "java", "cpp"))
-                    _fast_lang_cap = int(os.environ.get("CWCI_FAST_LANG_RECORD_TIMEOUT", "720") or 720)
-                    default_rc_to = "900" if _is_compiled_eco else str(_fast_lang_cap)
+                    rec_wall_budget = max(2100, _rem_build_sec(90))
+                    _is_compiled_eco = any(t in eco["tools"] for t in ("rust", "java", "cpp", "go"))
+                    _fast_lang_cap = int(os.environ.get("CWCI_FAST_LANG_RECORD_TIMEOUT", "1320") or 1320)
+                    default_rc_to = "1500" if _is_compiled_eco else str(_fast_lang_cap)
                     cfg_rec_timeout = int(os.environ.get("HARDCI_GHA_RECORD_TIMEOUT", default_rc_to) or default_rc_to)
-                    if cfg_rec_timeout == 600 and int(default_rc_to) > 600:
+                    if cfg_rec_timeout <= 720 and int(default_rc_to) > cfg_rec_timeout:
                         cfg_rec_timeout = int(default_rc_to)
                     if not _is_compiled_eco:
                         cfg_rec_timeout = min(cfg_rec_timeout, _fast_lang_cap)
