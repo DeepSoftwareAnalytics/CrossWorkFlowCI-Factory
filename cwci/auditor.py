@@ -2153,8 +2153,9 @@ def collect(*, publish=True):
             or task.get("has_service_sidecar")
             or task.get("services")
         )
+        accept_all_diff = bool(policy.get("accept_all_difficulties"))
         if repair_id not in accepted_keys:
-            if policy.get("hard_source_gate") and not hard_source_gate(
+            if policy.get("hard_source_gate") and not accept_all_diff and not hard_source_gate(
                 repo_cf,
                 changed_map,
                 hard_funnel_v2=bool(hard_funnel_v2 or (_early_multi_or_sidecar and (nt_lines is None or nt_lines >= 85))),
@@ -2217,6 +2218,7 @@ def collect(*, publish=True):
             # unless they have multi-job / cascade failure AND deep cross-module scope (>= 5 non-test files, >= 220 non-test lines).
             if (
                 min_non_test_lines >= 60
+                and not accept_all_diff
                 and (bool(policy.get("strict_hard_only_gate")) or os.environ.get("CWCI_STRICT_HARD_ONLY_GATE", "0") == "1")
                 and not is_deep_kernel
                 and not bool(task.get("has_service_sidecar") or task.get("services"))
@@ -2533,9 +2535,14 @@ def collect(*, publish=True):
                 )
             )
         )
+        accept_all_diff_q = bool(policy.get("accept_all_difficulties"))
         if is_priority_hard_salvage and queue != "excluded_coverage_removed":
             queue = "build_ready"
-        if queue == "build_ready" and not is_priority_hard_salvage and row.get("single_file_core") and int(row.get("non_test_files_count", 2) or 0) == 1:
+        if accept_all_diff_q and queue == "excluded_simple":
+            build_git_chk = store / "builds" / row["repository"].replace("/", "__") / f"{row['wrong']}..{row['right']}" / "source.git"
+            if not (build_git_chk.is_dir() and not final_commit_touches_non_test_source(build_git_chk, row["wrong"], row["right"])):
+                queue = "build_ready"
+        if queue == "build_ready" and not accept_all_diff_q and not is_priority_hard_salvage and row.get("single_file_core") and int(row.get("non_test_files_count", 2) or 0) == 1:
             chain_len = len(set((rev or {}).get("dependency_chain") or ()))
             if chain_len < 3:
                 queue = "excluded_simple"
@@ -2563,9 +2570,11 @@ def collect(*, publish=True):
             build_git = store / "builds" / row["repository"].replace("/", "__") / f"{row['wrong']}..{row['right']}" / "source.git"
             if build_git.is_dir() and not final_commit_touches_non_test_source(build_git, row["wrong"], row["right"]):
                 queue = "excluded_simple"
-            elif int(row.get("commit_count", 1) or 1) >= 2 and not build_git.is_dir():
+            elif int(row.get("commit_count", 1) or 1) >= 2 and not build_git.is_dir() and not accept_all_diff_q:
                 # Multi-commit span without local git verification must wait for `semantic` causal review
                 pass
+            elif accept_all_diff_q:
+                queue = "build_ready"
             else:
                 _hf_v2_q = hard_funnel_v2_enabled(policy)
                 _dr_q = row.get("log_patch_disjoint_ratio")
@@ -2582,7 +2591,7 @@ def collect(*, publish=True):
                     queue = "excluded_simple"
         # Hard floor on non-accepted build_ready tasks: block tiny tasks even if LLM said hard,
         # while preserving verdaccio-caliber (127L) and sea-orm-caliber (56L, golden) monsters.
-        if queue == "build_ready" and not is_priority_hard_salvage and pair_key(row) not in accepted_keys and (nt_lines > 0 or nt_files > 0):
+        if queue == "build_ready" and not accept_all_diff_q and not is_priority_hard_salvage and pair_key(row) not in accepted_keys and (nt_lines > 0 or nt_files > 0):
             _hf_v2_f = hard_funnel_v2_enabled(policy)
             meets_ultra_floor = bool(
                 (nt_lines >= 150 and nt_files >= 4)

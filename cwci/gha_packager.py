@@ -11812,7 +11812,7 @@ def build_gha_image(
         save(receipt, out)
         return out
 
-    if _rt_policy.get("strict_killer_000_gate") and not row.get("salvage_override"):
+    if _rt_policy.get("strict_killer_000_gate") and not _rt_policy.get("accept_all_difficulties") and not row.get("salvage_override"):
         killer_rej = _evaluate_strict_killer_000_gate(dest, row, jobs_map, wf_texts=wf_texts)
         if killer_rej:
             out = dict(
@@ -11869,7 +11869,7 @@ def build_gha_image(
                 combined_jblob,
                 re.I | re.M,
             ))
-            if not has_behavioral_test_or_arch_gate and re.search(
+            if not _rt_policy.get("accept_all_difficulties") and not has_behavioral_test_or_arch_gate and re.search(
                 r"\b(?:build|compile|lint|ruff|flake8|eslint|biome|prettier|clippy|fmt|typecheck|tsc)\b",
                 combined_jblob,
                 re.I,
@@ -12027,6 +12027,8 @@ def build_gha_image(
     _ts_cap = int(_early_policy.get("max_historical_test_count", os.environ.get("CWCI_MAX_HISTORICAL_TEST_COUNT", "15000")) or 0)
     _ts_fast_floor = int(_early_policy.get("fast_only_above_test_count", os.environ.get("CWCI_FAST_ONLY_ABOVE_TEST_COUNT", "3000")) or 3000)
     _ts_fast_max_sec = int(_early_policy.get("large_test_suite_max_ci_sec", os.environ.get("CWCI_LARGE_TEST_SUITE_MAX_CI_SEC", "480")) or 480)
+    if _early_policy.get("accept_all_difficulties"):
+        _ts_fast_max_sec = max(_ts_fast_max_sec, 1200)
     _repo_slug_pfx = str(row.get("repository") or "").strip().casefold().replace("/", "-") + "-"
     _ht_root = Path(__file__).resolve().parents[1] / "harbor_tasks"
     _is_proven_pub_repo = bool(_repo_slug_pfx != "-" and _ht_root.is_dir() and any(_ht_root.glob(f"{_repo_slug_pfx}*-gha")))
@@ -12061,6 +12063,7 @@ def build_gha_image(
     if (
         os.environ.get("CWCI_ENFORCE_MINIMAL_FIX_BREADTH", "1") == "1"
         and _hsg_policy.get("hard_source_gate", True)
+        and not _hsg_policy.get("accept_all_difficulties")
         and dev_patch_file.is_file()
     ):
         from cwci.auditor import golden_domain, hard_source_gate, non_test_changed_files, passes_minimal_fix_breadth_gate

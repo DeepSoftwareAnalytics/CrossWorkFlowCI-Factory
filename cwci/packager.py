@@ -2744,22 +2744,27 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                 )
                 if not is_salvage and not is_shared_prio and not _has_local_src_probe and not core.repo_in_shard(row["repository"]):
                     continue
+                _accept_all_b = bool(hard_policy.get("accept_all_difficulties"))
                 _hf_v2_b = bool(
                     hard_policy.get("hard_funnel_v2")
                     or os.environ.get("CWCI_HARD_FUNNEL_V2", "").strip().lower() in ("1", "true", "yes")
                 )
-                _default_min_l = "35" if _hf_v2_b else "80"
-                min_b_lines = int(os.environ.get("CWCI_MIN_BUILD_NON_TEST_LINES", _default_min_l) or 0)
-                min_b_files = int(os.environ.get("CWCI_MIN_BUILD_NON_TEST_FILES", "2") or 0)
+                if _accept_all_b:
+                    min_b_lines = int(hard_policy.get("minimum_non_test_lines", 6) or 0)
+                    min_b_files = int(hard_policy.get("minimum_non_test_files", 1) or 0)
+                else:
+                    _default_min_l = "35" if _hf_v2_b else "80"
+                    min_b_lines = int(os.environ.get("CWCI_MIN_BUILD_NON_TEST_LINES", _default_min_l) or 0)
+                    min_b_files = int(os.environ.get("CWCI_MIN_BUILD_NON_TEST_FILES", "2") or 0)
                 if not is_salvage and row.get("non_test_lines_count") is not None and min_b_lines > 0 and int(row.get("non_test_lines_count") or 0) < min_b_lines:
                     continue
                 if not is_salvage and row.get("non_test_files_count") is not None and min_b_files > 0 and int(row.get("non_test_files_count") or 0) < min_b_files:
                     continue
-                # Triple-fail historical filter: disabled when CWCI_HARD_FUNNEL_V2=1 so sea-orm-caliber
-                # (0/0/1, 56L, tL=0) pure-source-fix hard tasks are never skipped.
-                _skip_zero_test_default = "0" if _hf_v2_b else "1"
+                # Triple-fail historical filter: disabled when CWCI_HARD_FUNNEL_V2=1 or accept_all_difficulties
+                _skip_zero_test_default = "0" if (_hf_v2_b or _accept_all_b) else "1"
                 if (
                     not is_salvage
+                    and not _accept_all_b
                     and os.environ.get("CWCI_SKIP_ZERO_TEST_SINGLE_JOB_EASY", _skip_zero_test_default) == "1"
                     and row.get("test_lines_count") is not None
                     and int(row.get("test_lines_count") or 0) == 0
@@ -3162,17 +3167,27 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                         and not is_heavy_ml_dep
                         and repo_name.casefold() in eval_accepted_repos
                     )
+                    is_clean_fast_sprint = (
+                        bool(hard_policy.get("accept_all_difficulties"))
+                        and not is_heavy
+                        and not is_heavy_ml_dep
+                        and not is_repo_eval_cooldown
+                        and build_eco_tier <= 1
+                        and 1 <= nt_files <= 6
+                        and 6 <= nt_lines <= 220
+                        and item[3] <= 3
+                    )
                     is_light_000_front = (
                         not is_heavy
                         and not is_repo_eval_cooldown
                         and not is_heavy_ml_dep
                         and build_eco_tier <= 1
-                        and (is_fast_proven_accepted or priority_000_ladder <= 3 or is_pure_000 or is_proven_zero or is_fast_000_gene)
+                        and (is_clean_fast_sprint or is_fast_proven_accepted or priority_000_ladder <= 3 or is_pure_000 or is_proven_zero or is_fast_000_gene)
                     )
                     return (
                         active_repos.get(repo_name, 0) >= repo_cap,
-                        not is_rescue_priority and not is_fast_proven_accepted,
-                        (eff_kickoff if is_rescue_priority else -100) if (is_rescue_priority or is_fast_proven_accepted) else 0,
+                        not is_rescue_priority and not is_fast_proven_accepted and not is_clean_fast_sprint,
+                        (eff_kickoff if is_rescue_priority else (-100 if is_fast_proven_accepted else -50)) if (is_rescue_priority or is_fast_proven_accepted or is_clean_fast_sprint) else 0,
                         is_repo_eval_cooldown,
                         is_heavy_ml_dep,
                         not in_own_shard and not is_rescue_priority and not is_fast_proven_accepted,
