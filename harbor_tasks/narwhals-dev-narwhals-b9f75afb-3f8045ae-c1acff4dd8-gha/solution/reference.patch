@@ -1,0 +1,361 @@
+diff --git a/src/narwhals/_arrow/dataframe.py b/src/narwhals/_arrow/dataframe.py
+index c0750e3..8734e32 100644
+--- a/src/narwhals/_arrow/dataframe.py
++++ b/src/narwhals/_arrow/dataframe.py
+@@ -546,7 +546,7 @@ class ArrowDataFrame(
+         if self._backend_version < (20,):
+             new_col = data.take(pc.sort_indices(indices))
+         else:
+-            new_col = pc.scatter(data, indices.cast(pa.int64()))  # type: ignore[attr-defined]
++            new_col = pc.scatter(data, indices.cast(pa.int64()))
+         return self._with_native(self.native.add_column(0, name, new_col))
+ 
+     def filter(self, predicate: ArrowExpr) -> Self:
+@@ -798,7 +798,8 @@ class ArrowDataFrame(
+                 # A keyless `group_by` (zero-column frame) over zero rows yields one null.
+                 mask[keep_idx_native.drop_null().to_numpy()] = True
+                 return self._with_native(
+-                    native.filter(pa.array(mask)), validate_column_names=False
++                    native.filter(pa.array(mask)),  # pyright: ignore[reportArgumentType]
++                    validate_column_names=False,
+                 )
+             return self._with_native(
+                 native.take(keep_idx_native), validate_column_names=False
+diff --git a/src/narwhals/_arrow/series.py b/src/narwhals/_arrow/series.py
+index 8a9291b..f8047f4 100644
+--- a/src/narwhals/_arrow/series.py
++++ b/src/narwhals/_arrow/series.py
+@@ -542,7 +542,9 @@ class ArrowSeries(EagerSeries["ChunkedArrayAny"]):
+         next_indices = pa.concat_arrays(
+             [*sorted_indices[1:].chunks, pa.nulls(1, sorted_indices.type)]
+         )
+-        keep = pc.not_equal(sorted_indices, next_indices).fill_null(True)
++        keep = cast(
++            "pa.BooleanArray", pc.not_equal(sorted_indices, next_indices).fill_null(True)
++        )
+         if n_values == n_indices:
+             replacements = values_native.take(order).filter(keep).combine_chunks()
+         else:
+@@ -729,18 +731,20 @@ class ArrowSeries(EagerSeries["ChunkedArrayAny"]):
+         strategy: FillNullStrategy | None,
+         limit: int | None,
+     ) -> Self:
+-        def fill_null_forward_limit(arr: ChunkedArrayAny, limit: int) -> ArrayAny:
++        def fill_null_forward_limit(arr: ChunkedArrayAny, limit: int) -> ChunkedArrayAny:
+             # this algorithm first finds the indices of the valid values to fill all the null value positions
+             # then it calculates the distance of each new index and the original index
+             # if the distance is equal to or less than the limit and the original value is null, it is replaced
+             sentinel = lit(-1)
+             is_not_null = pc.is_valid(arr)
+             index = arange(0, len(arr), 1)
+-            index_not_null = pc.cumulative_max(pc.if_else(is_not_null, index, sentinel))
++            index_not_null = pc.cumulative_max(
++                cast("ArrayAny", pc.if_else(is_not_null, index, sentinel))
++            )
+             # NOTE: The correction here is for nulls at either end of the array
+             # They should be preserved when the `strategy` would need an out-of-bounds index
+             not_oob = pc.not_equal(index_not_null, sentinel)
+-            index_not_null = pc.if_else(not_oob, index_not_null, None)
++            index_not_null = cast("ArrayAny", pc.if_else(not_oob, index_not_null, None))
+             beyond_limit = pc.greater(pc.subtract(index, index_not_null), lit(limit))
+             return pc.if_else(
+                 pc.or_(is_not_null, beyond_limit), arr, arr.take(index_not_null)
+@@ -1107,7 +1111,9 @@ class ArrowSeries(EagerSeries["ChunkedArrayAny"]):
+                 (rolling_sum_sq - (rolling_sum**2 / count_in_window)).native,
+                 None,
+             )
+-        ) / self._with_native(pc.max_element_wise((count_in_window - ddof).native, 0))
++        ) / self._with_native(
++            pc.max_element_wise((count_in_window - ddof).native, lit(0))
++        )
+ 
+         return result._gather_slice(slice(offset, None, None))
+ 
+@@ -1336,7 +1342,7 @@ class _ArrowHist(
+ 
+         bin_indices = np.searchsorted(bins, ser, side="left")
+         # lowest bin is inclusive
+-        bin_indices = pc.if_else(pc.equal(ser, lit(bins[0])), 1, bin_indices)
++        bin_indices = pc.if_else(pc.equal(ser, lit(bins[0])), 1, bin_indices)  # type: ignore[call-overload]
+ 
+         # Align unique categories and counts appropriately
+         obs_cats, obs_counts = np.unique(bin_indices, return_counts=True)
+diff --git a/src/narwhals/_arrow/utils.py b/src/narwhals/_arrow/utils.py
+index d059643..1c0ae35 100644
+--- a/src/narwhals/_arrow/utils.py
++++ b/src/narwhals/_arrow/utils.py
+@@ -105,7 +105,7 @@ def arange(start: int, end: int, step: int) -> ArrayAny:
+ 
+         return pa.array(np.arange(start, end, step))
+     # NOTE: Added in https://github.com/apache/arrow/pull/46778
+-    return pa.arange(start, end, step)  # type: ignore[attr-defined]
++    return pa.arange(start, end, step)
+ 
+ 
+ def build_list_array(arrays: list[pa.Array[Any]]) -> pa.ChunkedArray[Any]:
+@@ -570,7 +570,9 @@ def list_agg(
+     return pa.chunked_array(
+         [
+             pc.replace_with_mask(
+-                base_array, cast("pa.BooleanArray", non_empty_mask.fill_null(False)), agg
++                cast("ArrayAny", base_array),
++                cast("pa.BooleanArray", non_empty_mask.fill_null(False)),
++                agg,
+             )
+         ]
+     )
+@@ -673,12 +675,12 @@ def _list_block_contains(block: ListArrayAny, item: NonNestedLiteral) -> pa.Bool
+     )
+     # `matches_before[i]` counts the matches before flattened position `i`.
+     matches = pa.concat_arrays([pa.array([False]), matches.fill_null(False)])
+-    matches_before = pc.cumulative_sum(matches.cast(count_type))
++    matches_before = pc.cumulative_sum(matches.cast(count_type))  # type: ignore[type-var]
+     contains = pc.not_equal(matches_before.take(ends), matches_before.take(starts))
+     return (
+         contains
+         if block.null_count == 0
+-        else pc.if_else(block.is_valid(), contains, None)
++        else cast("pa.BooleanArray", pc.if_else(block.is_valid(), contains, None))
+     )
+ 
+ 
+@@ -698,10 +700,12 @@ def sortable(array: ChunkedArrayAny, /) -> ChunkedArrayAny:
+     if not chunks:
+         return chunked_array([[]], pa.uint64())
+     dictionary = chunks[0].dictionary
+-    ranks = pc.rank(dictionary, sort_keys="ascending", tiebreaker="min")
++    ranks: ArrayAny = pc.rank(dictionary, sort_keys="ascending", tiebreaker="min")
+     if dictionary.null_count:
+         # NOTE: a null *value* must stay null, `rank` would give it a (largest) rank.
+-        ranks = pc.if_else(pc.is_null(dictionary), lit(None, ranks.type), ranks)
++        ranks = cast(
++            "ArrayAny", pc.if_else(pc.is_null(dictionary), lit(None, ranks.type), ranks)
++        )
+     return pa.chunked_array([ranks.take(chunk.indices) for chunk in chunks])
+ 
+ 
+@@ -742,13 +746,16 @@ def bin_interval_indices(
+ 
+         search_values = values.fill_null(lit(0, values.type)).to_numpy()
+         bin_indices = np.searchsorted(edges.to_numpy(), search_values, side=side)
+-        indices = pc.if_else(
+-            values.is_null(),
+-            lit(None, index_type),
+-            pa.array(np.asarray(bin_indices, dtype=np.uint32)),
++        indices = cast(
++            "ArrayOrChunkedArray",
++            pc.if_else(
++                values.is_null(),
++                lit(None, index_type),
++                pa.array(np.asarray(bin_indices, dtype=np.uint32)),
++            ),
+         )
+     else:
+-        indices = pc.search_sorted(edges, values, side=side).cast(index_type)  # type: ignore[attr-defined]
++        indices = pc.search_sorted(edges, values, side=side).cast(index_type)
+     return pc.add(indices, lit(offset, index_type)) if offset else indices
+ 
+ 
+@@ -774,7 +781,9 @@ def list_sort(
+     )
+ 
+     offsets = not_sorted_part.column(v).combine_chunks().offsets  # type: ignore[attr-defined]
+-    list_array_cls = pa.LargeListArray if is_large_list(array.type) else pa.ListArray
++    list_array_cls: Incomplete = (
++        pa.LargeListArray if is_large_list(array.type) else pa.ListArray
++    )
+     sorted_imploded = list_array_cls.from_arrays(
+         offsets, exploded.take(sorted_indices).column(v).combine_chunks(), type=array.type
+     )
+diff --git a/src/narwhals/_pandas_like/series.py b/src/narwhals/_pandas_like/series.py
+index 58059c7..1874db1 100644
+--- a/src/narwhals/_pandas_like/series.py
++++ b/src/narwhals/_pandas_like/series.py
+@@ -1269,7 +1269,7 @@ class PandasLikeSeries(EagerSeries[Any]):
+             import pyarrow.compute as pc
+ 
+             def pc_log(ca: ChunkedArrayAny) -> ChunkedArrayAny:
+-                return pc.logb(ca, base)  # type: ignore[return-value]
++                return pc.logb(ca, base)  # type: ignore[call-overload]
+ 
+             result_native = self._apply_pyarrow_compute_func(native, pc_log)
+         else:
+@@ -1302,7 +1302,7 @@ class PandasLikeSeries(EagerSeries[Any]):
+             def pc_sqrt(ca: ChunkedArrayAny) -> ChunkedArrayAny:
+                 result = pc.sqrt(pc.cast(ca, pa.float64()))
+                 null = pa.scalar(None, pa.float64())
+-                return pc.if_else(pc.is_nan(result), null, result)
++                return pc.if_else(pc.is_nan(result), null, result)  # type: ignore[return-value]
+ 
+             result_native = self._apply_pyarrow_compute_func(native, pc_sqrt)
+         else:
+diff --git a/src/narwhals/_translate.py b/src/narwhals/_translate.py
+index 91ddb64..8c092e3 100644
+--- a/src/narwhals/_translate.py
++++ b/src/narwhals/_translate.py
+@@ -76,12 +76,12 @@ if TYPE_CHECKING:
+ 
+ 
+ class ArrowStreamExportable(Protocol):
+-    def __arrow_c_stream__(self, requested_schema: object | None = None) -> object: ...
++    def __arrow_c_stream__(self, requested_schema: Any = None) -> object: ...
+ 
+ 
+ class ArrowArrayExportable(Protocol):
+     def __arrow_c_array__(
+-        self, requested_schema: object | None = None
++        self, requested_schema: Any = None
+     ) -> tuple[object, object]: ...
+ 
+ 
+diff --git a/src/narwhals/dataframe.py b/src/narwhals/dataframe.py
+index 04cf233..df1a7e3 100644
+--- a/src/narwhals/dataframe.py
++++ b/src/narwhals/dataframe.py
+@@ -832,7 +832,7 @@ class DataFrame(BaseFrame[IntoDataFrameT]):
+             msg = f"'pyarrow>=14.0.0' is required for `DataFrame.__arrow_c_stream__` for object of type {qualified_type_name(native_frame)!r}"
+             raise ModuleNotFoundError(msg) from None
+         pa_table = self.to_arrow()
+-        return pa_table.__arrow_c_stream__(requested_schema=requested_schema)  # type: ignore[no-untyped-call]
++        return pa_table.__arrow_c_stream__(requested_schema=requested_schema)  # type: ignore[arg-type]
+ 
+     def lazy(
+         self,
+diff --git a/src/narwhals/series.py b/src/narwhals/series.py
+index 7b55503..3e9d4e0 100644
+--- a/src/narwhals/series.py
++++ b/src/narwhals/series.py
+@@ -422,7 +422,7 @@ class Series(Generic[IntoSeriesT]):
+         from narwhals._arrow.utils import chunked_array
+ 
+         ca = chunked_array(self.to_arrow())
+-        return ca.__arrow_c_stream__(requested_schema=requested_schema)
++        return ca.__arrow_c_stream__(requested_schema=requested_schema)  # type: ignore[arg-type]
+ 
+     def __arrow_c_array__(
+         self, requested_schema: object | None = None
+diff --git a/tests/dtypes/pyarrow_extension_dtypes_test.py b/tests/dtypes/pyarrow_extension_dtypes_test.py
+index e6c0dc2..3090f00 100644
+--- a/tests/dtypes/pyarrow_extension_dtypes_test.py
++++ b/tests/dtypes/pyarrow_extension_dtypes_test.py
+@@ -29,8 +29,8 @@ class CustomInt32(pa.ExtensionType):
+         return hash((self.__class__.__name__, self.storage_type))
+ 
+ 
+-pa.register_extension_type(CustomInt16())  # type: ignore[arg-type]
+-pa.register_extension_type(CustomInt32())  # type: ignore[arg-type]
++pa.register_extension_type(CustomInt16())
++pa.register_extension_type(CustomInt32())
+ 
+ custom_16 = CustomInt16()
+ custom_32 = CustomInt32()
+diff --git a/tests/expr_and_series/is_close_test.py b/tests/expr_and_series/is_close_test.py
+index 94995f2..7f37ad9 100644
+--- a/tests/expr_and_series/is_close_test.py
++++ b/tests/expr_and_series/is_close_test.py
+@@ -169,7 +169,6 @@ def test_is_close_series_with_scalar(
+ # Expr
+ @cases_columnar
+ def test_is_close_expr_with_expr(
+-    request: pytest.FixtureRequest,
+     constructor: Constructor,
+     abs_tol: float,
+     rel_tol: float,
+@@ -177,13 +176,6 @@ def test_is_close_expr_with_expr(
+     nans_equal: bool,
+     expected: list[Any],
+ ) -> None:
+-    if "sqlframe" in str(constructor):
+-        # TODO(FBruzzesi): Figure out a MRE and report upstream
+-        reason = (
+-            "duckdb.duckdb.ParserException: Parser Error: syntax error at or near '='"
+-        )
+-        request.applymarker(pytest.mark.xfail(reason=reason))
+-
+     x, y = nw.col("x"), nw.col("y")
+     result = (
+         nw.from_native(constructor(data))
+@@ -213,7 +205,6 @@ def test_is_close_expr_with_expr(
+ 
+ @cases_scalar
+ def test_is_close_expr_with_scalar(
+-    request: pytest.FixtureRequest,
+     constructor: Constructor,
+     other: NumericLiteral,
+     abs_tol: float,
+@@ -222,13 +213,6 @@ def test_is_close_expr_with_scalar(
+     nans_equal: bool,
+     expected: list[Any],
+ ) -> None:
+-    if "sqlframe" in str(constructor):
+-        # TODO(FBruzzesi): Figure out a MRE and report upstream
+-        reason = (
+-            "duckdb.duckdb.ParserException: Parser Error: syntax error at or near '='"
+-        )
+-        request.applymarker(pytest.mark.xfail(reason=reason))
+-
+     y = nw.col("y")
+     result = (
+         nw.from_native(constructor(data))
+@@ -279,12 +263,8 @@ def test_issue_3474_series_decimal(constructor_eager: ConstructorEager) -> None:
+ def test_issue_3474_expr_decimal(
+     constructor: Constructor, request: pytest.FixtureRequest
+ ) -> None:
+-    if any(x in str(constructor) for x in ("dask", "sqlframe")):
+-        # TODO(FBruzzesi): Figure out a MRE and report upstream
+-        reason = (
+-            "SQLFrame: duckdb.duckdb.ParserException: Parser Error: syntax error at or near '='\n"
+-            "Dask: Converting to Decimal dtype is not supported."
+-        )
++    if "dask" in str(constructor):
++        reason = "Converting to Decimal dtype is not supported."
+         request.applymarker(pytest.mark.xfail(reason=reason))
+ 
+     frame = nw.from_native(constructor({"a": [0, 1, 2]}))
+diff --git a/tests/series_only/scatter_test.py b/tests/series_only/scatter_test.py
+index 3f1e8c1..766c06e 100644
+--- a/tests/series_only/scatter_test.py
++++ b/tests/series_only/scatter_test.py
+@@ -142,7 +142,7 @@ def test_scatter_out_of_bounds(
+ ) -> None:
+     s = series(constructor_eager, "a", [1, 2, 3, 4])
+     # Error type is backend-specific (e.g. `IndexError`, Polars' `OutOfBoundsError`).
+-    with pytest.raises(Exception, match=r"(?i)out of bounds"):
++    with pytest.raises(Exception, match=r"(?i)out[ -]of[ -]bounds"):
+         s.scatter(indices, 0)
+ 
+ 
+diff --git a/uv.lock b/uv.lock
+index f7d631d..8cae3c0 100644
+--- a/uv.lock
++++ b/uv.lock
+@@ -119,25 +119,25 @@ conflicts = [[
+     { package = "narwhals", group = "extreme-not-so-old-versions" },
+     { package = "narwhals", group = "extreme-pretty-old-versions" },
+ ], [
+-    { package = "narwhals", group = "core-tests" },
+     { package = "narwhals", group = "extreme-minimum-versions" },
+     { package = "narwhals", group = "extreme-not-so-old-versions" },
+     { package = "narwhals", group = "extreme-pretty-old-versions" },
++    { package = "narwhals", group = "local-dev" },
+ ], [
+-    { package = "narwhals", group = "dev-core" },
+     { package = "narwhals", group = "extreme-minimum-versions" },
+     { package = "narwhals", group = "extreme-not-so-old-versions" },
+     { package = "narwhals", group = "extreme-pretty-old-versions" },
++    { package = "narwhals", group = "min-pyspark-version" },
+ ], [
++    { package = "narwhals", group = "dev-core" },
+     { package = "narwhals", group = "extreme-minimum-versions" },
+     { package = "narwhals", group = "extreme-not-so-old-versions" },
+     { package = "narwhals", group = "extreme-pretty-old-versions" },
+-    { package = "narwhals", group = "local-dev" },
+ ], [
++    { package = "narwhals", group = "core-tests" },
+     { package = "narwhals", group = "extreme-minimum-versions" },
+     { package = "narwhals", group = "extreme-not-so-old-versions" },
+     { package = "narwhals", group = "extreme-pretty-old-versions" },
+-    { package = "narwhals", group = "min-pyspark-version" },
+ ]]
+ 
+ [manifest]
