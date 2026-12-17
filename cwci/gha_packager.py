@@ -5505,8 +5505,8 @@ def record_once_freeze_image(
 
         eff_exec_timeout = int(exec_wall_timeout) if exec_wall_timeout is not None else min(MAX_SINGLE_BUILD_SEC - 90, int(timeout_sec) + 240)
         _fw_budget = max(720, int(os.environ.get("CWCI_FAST_WARM_REPAIR_BUDGET_SEC", "1080") or 1080))
-        warm_repair_budget = _fw_budget if fast_warm_flag == "1" else max(840, min(1140, eff_exec_timeout - 560))
-        warm_delta_budget = 660
+        warm_repair_budget = _fw_budget if fast_warm_flag == "1" else max(360, min(540, eff_exec_timeout - 660))
+        warm_delta_budget = 360
         runner_wf_timeout = max(150, min(int(timeout_sec), eff_exec_timeout - warm_repair_budget - 40))
 
         _selective_seed_sh = _build_selective_seed_import_script(smoke_tools, base_tag)
@@ -12657,7 +12657,7 @@ def build_gha_image(
                             ["docker", "build", *_net_flags("build"), "--pull=false", "--progress=plain", "-t", base_tag, str(rec_ctx)],
                             stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(600, _rem_build_sec(150)), env=build_env,
                         )
-                    rec_wall_budget = max(720, _rem_build_sec(90))
+                    rec_wall_budget = max(1500, _rem_build_sec(90))
                     _is_compiled_eco = any(t in eco["tools"] for t in ("rust", "java", "cpp"))
                     _fast_lang_cap = int(os.environ.get("CWCI_FAST_LANG_RECORD_TIMEOUT", "720") or 720)
                     default_rc_to = "900" if _is_compiled_eco else str(_fast_lang_cap)
