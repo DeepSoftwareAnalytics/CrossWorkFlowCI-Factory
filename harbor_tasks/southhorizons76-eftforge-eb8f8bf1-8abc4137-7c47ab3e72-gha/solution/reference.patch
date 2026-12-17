@@ -1,0 +1,263 @@
+diff --git a/backend/build_images.py b/backend/build_images.py
+index f3dfb56..c2e441e 100644
+--- a/backend/build_images.py
++++ b/backend/build_images.py
+@@ -25,8 +25,10 @@ _MAX_CACHE_BYTES = 64 * 2**20
+ _lock = threading.Lock()
+ _compositor = None
+ _error_type = None
++_unsupported_type = None
+ _load_failed = False
+-_cache: OrderedDict[str, bytes] = OrderedDict()
++# key -> (webp bytes, templates of the parts left out)
++_cache: OrderedDict[str, tuple[bytes, list[str]]] = OrderedDict()
+ _cache_bytes = 0
+ 
+ 
+@@ -94,15 +96,16 @@ def loaded_image_key(key: str, ammo: str | None, ubgl_ammo: str | None) -> str:
+ 
+ def _get():
+     # Import and load the manifest once per worker, on first use.
+-    global _compositor, _error_type, _load_failed
++    global _compositor, _error_type, _unsupported_type, _load_failed
+     if _compositor is None and not _load_failed:
+         try:
+             if KITBASH_DIR not in sys.path:
+                 sys.path.insert(0, KITBASH_DIR)
+-            from kitbash import Compositor, KitbashError
++            from kitbash import Compositor, KitbashError, UnsupportedWeapon
+ 
+             _compositor = Compositor(cache_mb=KITBASH_CACHE_MB)
+             _error_type = KitbashError
++            _unsupported_type = UnsupportedWeapon
+         except Exception:
+             _load_failed = True
+             _logger.exception("Kitbash! failed to load from %s", KITBASH_DIR)
+@@ -110,13 +113,20 @@ def _get():
+ 
+ 
+ class Unrenderable(Exception):
+-    """The build has a part Kitbash! has no sprite for."""
++    """Kitbash! cannot draw the build."""
+ 
+ 
+-def render_webp(key: str, items: list, ammo: str | None = None, ubgl_ammo: str | None = None) -> bytes:
++class UnsupportedWeapon(Unrenderable):
++    """Kitbash! cannot draw the weapon itself."""
++
++
++def render_webp(
++    key: str, items: list, ammo: str | None = None, ubgl_ammo: str | None = None
++) -> tuple[bytes, list[str]]:
+     """WebP bytes for a validated build tree, its magazines full of `ammo` and its
+     UBGL loaded with `ubgl_ammo` when given (key must cover both, see
+-    loaded_image_key). Blocking; call from a thread."""
++    loaded_image_key), and the templates of the parts Kitbash! left out because it
++    cannot draw them yet. Blocking; call from a thread."""
+     global _cache_bytes
+     with _lock:
+         hit = _cache.get(key)
+@@ -131,19 +141,22 @@ def render_webp(key: str, items: list, ammo: str | None = None, ubgl_ammo: str |
+                 items = comp.load_ammo(items, ammo)
+             if ubgl_ammo:
+                 items = comp.load_ammo(items, ubgl_ammo, chamber=True)
++            items, skipped = comp.drawable(items)
+             im = comp.render(items, scale=SCALE)
++        except _unsupported_type as exc:
++            raise UnsupportedWeapon(str(exc)) from exc
+         except _error_type as exc:
+             raise Unrenderable(str(exc)) from exc
+         buf = io.BytesIO()
+         # Method 0 encodes in a few ms at nearly the size of the slow methods.
+         im.save(buf, "WEBP", quality=WEBP_QUALITY, method=0)
+-        data = buf.getvalue()
+-        _cache[key] = data
+-        _cache_bytes += len(data)
++        result = buf.getvalue(), [it["_tpl"] for it in skipped]
++        _cache[key] = result
++        _cache_bytes += len(result[0])
+         while _cache_bytes > _MAX_CACHE_BYTES and len(_cache) > 1:
+-            _, old = _cache.popitem(last=False)
++            _, (old, _) = _cache.popitem(last=False)
+             _cache_bytes -= len(old)
+-        return data
++        return result
+ 
+ 
+ def data_url(data: bytes) -> str:
+diff --git a/backend/main.py b/backend/main.py
+index 220e45b..040da57 100644
+--- a/backend/main.py
++++ b/backend/main.py
+@@ -2766,7 +2766,7 @@ async def get_gun_image(gun_id: str, bare: bool = False, db: Session = Depends(g
+     if build_images.available():
+         try:
+             items = _build_spt_items(gun_id, [] if bare else _factory_pairs(db, gun))
+-            data = await asyncio.to_thread(build_images.render_webp, build_image_key(gun_id, items), items)
++            data, _ = await asyncio.to_thread(build_images.render_webp, build_image_key(gun_id, items), items)
+             return Response(content=data, media_type="image/webp", headers={"Cache-Control": "public, max-age=3600"})
+         except (build_images.Unrenderable, ValueError) as exc:
+             _logger.info("gun-image Kitbash! cannot draw %s: %s", gun_id, exc)
+@@ -3377,11 +3377,20 @@ async def build_image(
+     except ValueError as exc:
+         raise HTTPException(status_code=422, detail=str(exc))
+     try:
+-        data = await asyncio.to_thread(build_images.render_webp, render_key, items, ammo, ubgl_ammo)
++        data, skipped = await asyncio.to_thread(build_images.render_webp, render_key, items, ammo, ubgl_ammo)
++    except build_images.UnsupportedWeapon as exc:
++        _logger.info("build-image Kitbash! cannot draw weapon %s source=%s: %s", id, source, exc)
++        raise HTTPException(
++            status_code=422,
++            detail={"code": "unsupported_weapon", "message": f"Kitbash! cannot draw this weapon: {exc}"},
++        )
+     except build_images.Unrenderable as exc:
+         _logger.info("build-image Kitbash! cannot draw build=%s source=%s: %s", cache_key[:16], source, exc)
+         raise HTTPException(status_code=422, detail=f"Kitbash! cannot draw this build: {exc}")
+-    return {"image_url": build_images.data_url(data)}
++    if skipped:
++        _logger.info("build-image Kitbash! left out %s in build=%s source=%s", skipped, cache_key[:16], source)
++    # Parts Kitbash! cannot draw yet are left out of the image rather than failing it.
++    return {"image_url": build_images.data_url(data), "skipped": skipped}
+ 
+ 
+ # ---------------------------------------------------
+@@ -3682,10 +3691,14 @@ def _generate_and_save_build_image(build_id: int, gun_id: str, pairs: list) -> b
+         return False
+     try:
+         items = _build_spt_items(gun_id, pairs)
+-        image_bytes = build_images.render_webp(build_image_key(gun_id, items), items)
++        image_bytes, skipped = build_images.render_webp(build_image_key(gun_id, items), items)
+     except (build_images.Unrenderable, ValueError) as exc:
+         _logger.error("build-image Kitbash! cannot draw build %s: %s", build_id, exc)
+         return False
++    if skipped:
++        # A stored card outlives the missing sprite, so wait until Kitbash! has every part.
++        _logger.error("build-image Kitbash! cannot draw %s in build %s", skipped, build_id)
++        return False
+     return _save_build_card(build_id, image_bytes, "webp")
+ 
+ 
+diff --git a/backend/tests/test_build_images.py b/backend/tests/test_build_images.py
+index 8f653bb..812dbe3 100644
+--- a/backend/tests/test_build_images.py
++++ b/backend/tests/test_build_images.py
+@@ -1,9 +1,13 @@
+ """Exercise build image cache keys without Kitbash! or the game database."""
+ 
++import os
+ from copy import deepcopy
+ 
+ import pytest
+ 
++os.environ.setdefault("IP_HASH_SECRET", "build-images-test-secret")
++os.environ.setdefault("ADMIN_API_KEY", "build-images-test-admin")
++
+ from build_images import build_image_key, loaded_image_key
+ 
+ GUN = "1" * 24
+diff --git a/backend/tests/test_image_api.py b/backend/tests/test_image_api.py
+index 187f947..94ae5a0 100644
+--- a/backend/tests/test_image_api.py
++++ b/backend/tests/test_image_api.py
+@@ -29,7 +29,7 @@ def fake_renderer(monkeypatch, api, unrenderable_ammo=None):
+         calls.append((key, ammo, ubgl_ammo))
+         if unrenderable_ammo and ammo == unrenderable_ammo:
+             raise api.build_images.Unrenderable("no sprite for that round")
+-        return b"webp"
++        return b"webp", []
+ 
+     monkeypatch.setattr(api.build_images, "render_webp", render)
+     return calls
+@@ -89,7 +89,7 @@ def test_loaded_build_renders_with_its_ammo(api, monkeypatch):
+         loaded = await api.build_image(GUN, with_mag(), "preview", db, True, "6" * 24, "8" * 24)
+         ignored = await api.build_image(GUN, with_mag(), "preview", db, False, "6" * 24, None)
+         magless = await api.build_image(GUN, build(), "preview", db, True, "6" * 24, None)
+-        assert empty == ignored == loaded == magless == {"image_url": api.build_images.data_url(b"webp")}
++        assert empty == ignored == loaded == magless == {"image_url": api.build_images.data_url(b"webp"), "skipped": []}
+         (k0, *none0), (k1, *ammo1), (k2, *none2), (k3, *none3) = calls
+         assert none0 == none2 == none3 == [None, None] and k0 == k2
+         assert ammo1 == ["6" * 24, "8" * 24] and k1 != k0
+@@ -116,6 +116,25 @@ def test_unrenderable_build_is_rejected_with_the_reason(api, monkeypatch):
+     asyncio.run(run())
+ 
+ 
++def test_parts_kitbash_cannot_draw_are_left_out(api, monkeypatch):
++    monkeypatch.setattr(api.build_images, "render_webp", lambda *args: (b"webp", ["9" * 24]))
++    db = SimpleNamespace(get=lambda *args: SimpleNamespace(is_weapon=True, name="test gun"))
++    result = asyncio.run(api.build_image(GUN, build(), "preview", db))
++    assert result == {"image_url": api.build_images.data_url(b"webp"), "skipped": ["9" * 24]}
++
++
++def test_weapon_kitbash_cannot_draw_is_rejected_with_its_own_code(api, monkeypatch):
++    def unsupported(*args):
++        raise api.build_images.UnsupportedWeapon("no baked model")
++
++    monkeypatch.setattr(api.build_images, "render_webp", unsupported)
++    db = SimpleNamespace(get=lambda *args: SimpleNamespace(is_weapon=True, name="test gun"))
++    with pytest.raises(HTTPException) as error:
++        asyncio.run(api.build_image(GUN, build(), "preview", db))
++    assert error.value.status_code == 422
++    assert error.value.detail["code"] == "unsupported_weapon"
++
++
+ def test_gun_list_points_only_unknown_images_at_kitbash(api, monkeypatch):
+     monkeypatch.setattr(api.build_images, "available", lambda: True)
+     gun = SimpleNamespace(id=GUN, image_512_link=api.UNKNOWN_IMAGE_512, bare_image_512_link="https://x/bare.webp")
+diff --git a/frontend/modules/build-preview.js b/frontend/modules/build-preview.js
+index 28854ea..372326f 100644
+--- a/frontend/modules/build-preview.js
++++ b/frontend/modules/build-preview.js
+@@ -463,8 +463,13 @@ async function _bpGenerate(snapshot, revision) {
+                 // An admin turned generation off since the page loaded.
+                 _bpSetGlobalDisabled(true);
+             } else if (resp.status === 422) {
++                // Only a weapon Kitbash! cannot draw fails the build; parts it
++                // cannot draw are left out of the image instead.
++                const detail = (await resp.json().catch(() => null))?.detail;
++                if (!current()) return;
+                 const t = EFTForge.lang.t;
+-                EFTForge.utils.showToast(t("toast.imgGenFailed"), t("toast.imgGenFailedMsg"), 4000, "#e74c3c");
++                const msg = detail?.code === "unsupported_weapon" ? "toast.imgGenGunUnsupportedMsg" : "toast.imgGenFailedMsg";
++                EFTForge.utils.replaceToast("build-preview", t("toast.imgGenFailed"), t(msg), 4000, "#e74c3c");
+             }
+             return;
+         }
+@@ -474,6 +479,10 @@ async function _bpGenerate(snapshot, revision) {
+             _bpApplyImageUrl(null);
+             return;
+         }
++        if (data.skipped?.length) {
++            const t = EFTForge.lang.t;
++            EFTForge.utils.replaceToast("build-preview", t("toast.imgGenPartial"), t("toast.imgGenPartialMsg"), 4000, "#f5a623");
++        }
+         _bpLastKey = key;
+         _bpLastAmmoKey = ammoKey;
+         _bpLastGunId = gunId;
+diff --git a/frontend/modules/lang.js b/frontend/modules/lang.js
+index 82a5cad..2f64ef7 100644
+--- a/frontend/modules/lang.js
++++ b/frontend/modules/lang.js
+@@ -446,7 +446,10 @@ const _TRANSLATIONS = {
+         "toast.pasteFailed":          "Paste Failed",
+         "toast.attachmentConflict":   "Attachment Conflict",
+         "toast.imgGenFailed":         "Preview Generation Failed",
+-        "toast.imgGenFailedMsg":      "Kitbash! can't draw one of the parts in this build yet.",
++        "toast.imgGenFailedMsg":      "Kitbash! couldn't draw this build.",
++        "toast.imgGenGunUnsupportedMsg": "Kitbash! can't draw this weapon yet.",
++        "toast.imgGenPartial":        "Some Parts Not Shown",
++        "toast.imgGenPartialMsg":     "Kitbash! can't draw one of the parts in this build yet.",
+         "toast.imgGenDisabledTip":    "Build preview generation is temporarily unavailable.",
+         "toast.mobileWarningTitle":   "Mobile Device Detected",
+         "toast.mobileWarningMsg":     "This site is optimised for desktop. For the best experience, enable \"Request Desktop Site\" in your browser or visit on a PC.",
+@@ -1400,7 +1403,10 @@ const _TRANSLATIONS = {
+         "toast.pasteFailed":          "粘贴失败",
+         "toast.attachmentConflict":   "配件冲突",
+         "toast.imgGenFailed":         "预览图生成失败",
+-        "toast.imgGenFailedMsg":      "Kitbash! 暂时无法绘制此配置中的部分配件。",
++        "toast.imgGenFailedMsg":      "Kitbash! 无法绘制此配置。",
++        "toast.imgGenGunUnsupportedMsg": "Kitbash! 暂时无法绘制此武器。",
++        "toast.imgGenPartial":        "部分配件未显示",
++        "toast.imgGenPartialMsg":     "Kitbash! 暂时无法绘制此配置中的部分配件。",
+         "toast.imgGenDisabledTip":    "预览图生成功能暂时不可用。",
+         "toast.mobileWarningTitle":   "检测到移动设备",
+         "toast.mobileWarningMsg":     "本站针对桌面端优化。如需最佳体验，请使用电脑访问。",
