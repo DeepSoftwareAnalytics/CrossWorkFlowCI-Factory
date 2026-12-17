@@ -1,0 +1,421 @@
+diff --git a/apps/game/.env b/apps/game/.env
+index 13d8e75f..c9c472e9 100644
+--- a/apps/game/.env
++++ b/apps/game/.env
+@@ -1,8 +1,8 @@
+ # Default local environment. Personal values go in .env.local (gitignored), which always wins over this file;
+ # tester builds layer .env.production on top.
+-# The environment's L2 comes from its address book (contracts/common/addresses): a dev build is on Sepolia, a build with
+-# VITE_PUBLIC_ENVIRONMENT=production on mainnet. VITE_PUBLIC_IDENTITY_RPC_URL, the team's keyed Alchemy URL for that
+-# chain, is never committed: set it in .env.local for development; deployed builds take it from the
++# The environment's L2 and ledger come from its address book (contracts/common/addresses): dev.json for a dev build,
++# mainnet.json for a build with VITE_PUBLIC_ENVIRONMENT=production. Both are on Starknet mainnet; a dev build's ledger is
++# paid in a test token. VITE_PUBLIC_IDENTITY_RPC_URL, the team's keyed Alchemy URL for that chain, is never committed: set it in .env.local for development; deployed builds take it from the
+ # CLIENT_IDENTITY_RPC_URL secret. The dev server and the build refuse to start without it.
+ 
+ VITE_PUBLIC_EXPLORER_URL=
+diff --git a/apps/game/src/runtime/l2-environment.test.ts b/apps/game/src/runtime/l2-environment.test.ts
+index eb1356b4..02650a13 100644
+--- a/apps/game/src/runtime/l2-environment.test.ts
++++ b/apps/game/src/runtime/l2-environment.test.ts
+@@ -2,22 +2,23 @@ import { expect, it } from "vitest";
+ 
+ import { l2EnvironmentProblem } from "./l2-environment";
+ 
+-const SEPOLIA = "https://starknet-sepolia.g.alchemy.com/starknet/version/rpc/v0_9/key";
+ const MAINNET = "https://starknet-mainnet.g.alchemy.com/starknet/version/rpc/v0_9/key";
++const SEPOLIA = "https://starknet-sepolia.g.alchemy.com/starknet/version/rpc/v0_9/key";
+ 
+-it("takes only an https Alchemy endpoint for the network of the build's environment", () => {
+-  expect(l2EnvironmentProblem(undefined, SEPOLIA)).toBeNull();
+-  expect(l2EnvironmentProblem("staging", SEPOLIA)).toBeNull();
++it("takes only an https Alchemy endpoint for Starknet mainnet, the L2 of the dev and the production book alike", () => {
++  expect(l2EnvironmentProblem(undefined, MAINNET)).toBeNull();
++  expect(l2EnvironmentProblem("staging", MAINNET)).toBeNull();
+   expect(l2EnvironmentProblem("production", MAINNET)).toBeNull();
+ });
+ 
+-it("refuses a missing or public RPC, and an Alchemy endpoint for the other environment's network", () => {
++it("refuses a missing or public RPC, and an Alchemy endpoint for another network, in a dev build too", () => {
+   expect(l2EnvironmentProblem("staging", undefined)).toMatch(/VITE_PUBLIC_IDENTITY_RPC_URL/);
+-  expect(l2EnvironmentProblem("staging", "https://api.zan.top/public/starknet-sepolia")).toMatch(/Alchemy/);
+-  expect(l2EnvironmentProblem("staging", MAINNET)).toMatch(/SN_SEPOLIA/);
++  expect(l2EnvironmentProblem("staging", "https://api.zan.top/public/starknet-mainnet")).toMatch(/Alchemy/);
++  // No build is on Sepolia: its endpoint is refused by the name of the chain the book gives.
++  expect(l2EnvironmentProblem("staging", SEPOLIA)).toMatch(/SN_MAIN/);
++  expect(l2EnvironmentProblem(undefined, SEPOLIA)).toMatch(/SN_MAIN/);
+   expect(l2EnvironmentProblem("production", SEPOLIA)).toMatch(/SN_MAIN/);
+-  expect(l2EnvironmentProblem(undefined, MAINNET)).toMatch(/SN_SEPOLIA/);
+-  expect(l2EnvironmentProblem("staging", SEPOLIA.replace("https:", "http:"))).toMatch(/Alchemy/);
+-  expect(l2EnvironmentProblem("staging", "https://starknet-sepolia.g.alchemy.com/")).toMatch(/Alchemy/);
++  expect(l2EnvironmentProblem("staging", MAINNET.replace("https:", "http:"))).toMatch(/Alchemy/);
++  expect(l2EnvironmentProblem("staging", "https://starknet-mainnet.g.alchemy.com/")).toMatch(/Alchemy/);
+   expect(l2EnvironmentProblem("staging", "not a url")).toMatch(/Alchemy/);
+ });
+diff --git a/apps/game/src/runtime/l2-environment.ts b/apps/game/src/runtime/l2-environment.ts
+index 9b4ed4a3..dbbb53a1 100644
+--- a/apps/game/src/runtime/l2-environment.ts
++++ b/apps/game/src/runtime/l2-environment.ts
+@@ -5,13 +5,14 @@ import { environmentL2 } from "../../../../packages/chain/src/value-plane";
+ 
+ import { valueEnvironmentOf } from "../shell/frame/environment";
+ 
+-const NETWORKS = { SN_MAIN: "mainnet", SN_SEPOLIA: "sepolia" } as const;
++/** Alchemy's name for each L2 an address book may name. */
++const NETWORKS = { SN_MAIN: "mainnet" } as const;
+ 
+ /**
+  * Why a build's L2 RPC is refused, or null when it is sound: VITE_PUBLIC_IDENTITY_RPC_URL is the team's https Alchemy
+- * endpoint for the network of the build's environment (VITE_PUBLIC_ENVIRONMENT: production on mainnet, every other
+- * build on Sepolia, from contracts/common/addresses), never a public node or the other network's. The identity Worker
+- * holds its RPC to the same rule.
++ * endpoint for the L2 the build's environment names in its address book (contracts/common/addresses: Starknet mainnet
++ * for dev and for production), never a public node or another network's. The identity Worker holds its RPC to the same
++ * rule.
+  */
+ export const l2EnvironmentProblem = (environment: string | undefined, rpcUrl: string | undefined): string | null => {
+   const { chain } = environmentL2(valueEnvironmentOf(environment));
+diff --git a/apps/game/src/runtime/l2-rpc.ts b/apps/game/src/runtime/l2-rpc.ts
+index 6a493c94..4a3b3e30 100644
+--- a/apps/game/src/runtime/l2-rpc.ts
++++ b/apps/game/src/runtime/l2-rpc.ts
+@@ -6,10 +6,13 @@ import { getCachedRpcProvider } from "@/utils/cached-rpc-provider";
+ 
+ import { env } from "../../env";
+ 
+-/** STRK, the token every Starknet network fee is paid in, at its address on both networks. */
++/** STRK, the token every Starknet network fee is paid in. */
+ const STRK = "0x04718f5a0fc34cc1af16a1cdee98ffb20c31f5cd61d6ab07201858f4287c938d";
+ 
+-/** Each L2 an environment can run on: its chain id, its name for players, its fee (gas) token and its explorer. */
++/**
++ * The L2 an environment's address book may name, by that name: its chain id, its name for players, its fee (gas)
++ * token and its explorer. Dev and production are both on Starknet mainnet, each with its own ledger and token.
++ */
+ const L2_CHAINS = {
+   SN_MAIN: {
+     id: constants.StarknetChainId.SN_MAIN,
+@@ -17,24 +20,21 @@ const L2_CHAINS = {
+     gasToken: STRK,
+     explorer: "https://voyager.online",
+   },
+-  SN_SEPOLIA: {
+-    id: constants.StarknetChainId.SN_SEPOLIA,
+-    label: "Starknet Sepolia",
+-    gasToken: STRK,
+-    explorer: "https://sepolia.voyager.online",
+-  },
+ } as const;
+ 
+ /** The build's environment's L2 and ledger, from that environment's checked-in address book. */
+ const ENVIRONMENT_L2 = environmentL2(valueEnvironmentOf(import.meta.env.VITE_PUBLIC_ENVIRONMENT));
+ 
+ /**
+- * The environment's one L2: Sepolia for dev, mainnet for production. The wallet connectors, the link proof, the
+- * ledger reads and every other L2 read follow it; it is never inferred from what an RPC reports.
++ * The environment's one L2, as its address book names it. The wallet connectors, the link proof, the ledger reads and
++ * every other L2 read follow it; it is never inferred from what an RPC reports.
+  */
+ export const L2_CHAIN = { name: ENVIRONMENT_L2.chain, ...L2_CHAINS[ENVIRONMENT_L2.chain] };
+ 
+-/** The environment's one GameLedger, from the same address book; null until it is deployed there. */
++/**
++ * The environment's one GameLedger, from the same address book; null until it is deployed there. Dev's and
++ * production's share a chain and nothing else: a build only ever knows its own environment's.
++ */
+ export const L2_LEDGER = ENVIRONMENT_L2.ledger;
+ 
+ /** Where a player reads one of this build's L2 transactions. */
+diff --git a/apps/game/src/shell/blitz/entry-panel.test.tsx b/apps/game/src/shell/blitz/entry-panel.test.tsx
+index 2dcbd0d9..390ccd3f 100644
+--- a/apps/game/src/shell/blitz/entry-panel.test.tsx
++++ b/apps/game/src/shell/blitz/entry-panel.test.tsx
+@@ -6,13 +6,10 @@ import type { Call } from "starknet";
+ import { afterEach, expect, it, vi } from "vitest";
+ 
+ const signed = vi.hoisted(() => ({ calls: [] as Call[][], owners: [] as string[] }));
+-/** The build's L2: Sepolia on dev, where LORDS is a test token, or mainnet. */
+-const build = vi.hoisted(() => ({ name: "SN_SEPOLIA" }));
+ // The ledger answers nothing here: a refetch after a send stays pending, never reaching a network.
+ vi.mock("@/runtime/l2-rpc", async (importOriginal) => ({
+   ...(await importOriginal<typeof import("@/runtime/l2-rpc")>()),
+   L2_LEDGER: "0x1ed9e7",
+-  L2_CHAIN: build,
+   l2Provider: () => ({ callContract: () => new Promise(() => {}) }),
+ }));
+ vi.mock("@/ui/modules/identity/wallet-actions", () => ({
+@@ -100,7 +97,7 @@ afterEach(async () => {
+   for (const unmount of unmounts.splice(0)) await unmount();
+   signed.calls = [];
+   signed.owners = [];
+-  build.name = "SN_SEPOLIA";
++  vi.unstubAllEnvs();
+ });
+ 
+ it("pays the seat and the chosen flags from the payout wallet, a credit paying for the sword", async () => {
+@@ -211,18 +208,23 @@ it("reads a slot's entry and refund with the payout wallet that pays, signed by
+   expect(signed.owners).toEqual(["0x4a1", "0xb0b"]);
+ });
+ 
+-it("mints test LORDS to the paying wallet on a Sepolia build, and offers no such thing on mainnet", async () => {
++it("mints the test token to the paying wallet in a dev build, and offers no such thing in a production build", async () => {
++  vi.stubEnv("VITE_PUBLIC_ENVIRONMENT", "staging");
+   const short = await mount({ ...TERMS, lords: 320n * WEI });
+   expect(short.textContent).toContain("Need 180 more LORDS");
+-  await press(short, "Mint 1,000 test LORDS");
++  // The button names a test token: it never says LORDS.
++  const mint = [...short.querySelectorAll("button")].find((button) => button.textContent?.startsWith("Mint"))!;
++  expect(mint.textContent).toBe("Mint 1,000 test tokens");
++  await press(short, "Mint 1,000 test tokens");
+   await press(short, "Sign");
+-  // The test token's own public mint, on the token the ledger names, to the wallet that pays: 1,000 LORDS.
++  // The test token's own public mint, on the token the ledger names, to the wallet that pays: 1,000 of it.
+   expect(signed.calls).toEqual([
+     [{ contractAddress: "0x10e5", entrypoint: "mint", calldata: ["0x4a1", String(1_000n * WEI), "0"] }],
+   ]);
+   expect(signed.owners).toEqual(["0x4a1"]);
+ 
+-  build.name = "SN_MAIN";
++  // Both environments are on Starknet mainnet: the build's environment, not its chain, decides.
++  vi.stubEnv("VITE_PUBLIC_ENVIRONMENT", "production");
+   const words = (panel: HTMLElement) => [...panel.querySelectorAll("button")].map((button) => button.textContent);
+   expect(words(await mount({ ...TERMS, lords: 320n * WEI })).join()).not.toContain("Mint");
+   expect(words(await mount(TERMS)).join()).not.toContain("Mint");
+diff --git a/apps/game/src/shell/blitz/entry-panel.tsx b/apps/game/src/shell/blitz/entry-panel.tsx
+index 2ab030c1..dd2bdeb0 100644
+--- a/apps/game/src/shell/blitz/entry-panel.tsx
++++ b/apps/game/src/shell/blitz/entry-panel.tsx
+@@ -13,16 +13,15 @@ import { ServiceFailure } from "../service-failure";
+ import { useNowSeconds } from "../use-now";
+ import {
+   type EnvironmentLedger,
+-  isTestLordsBuild,
+   lordsOf,
+   lordsShortOf,
+-  mintTestLordsCall,
++  mintTestTokenCall,
+   refundCall,
+   type SlotKey,
+-  TEST_LORDS_MINT,
++  TEST_TOKEN_MINT,
+ } from "../value/ledger";
+ import { gameRowKey } from "../blitz-rows";
+-import { ENTRY_WORDS, WALLET_WORDS } from "../words";
++import { ENTRY_WORDS, mintTestTokenWord, WALLET_WORDS } from "../words";
+ import {
+   entryCalls,
+   entryCost,
+@@ -185,22 +184,26 @@ const EntryPanel = ({
+         ) : (
+           <Button role="primary" word={ENTRY_WORDS.payAndJoin} icon="Pl" onClick={() => setSigning(true)} />
+         ))}
+-      {isTestLordsBuild() && !signing && <MintTestLords token={terms.lordsToken} owner={owner} onMinted={onSent} />}
++      {/* Asked of the build constant here, at this line: a production bundle holds neither the button nor its call. */}
++      {import.meta.env.VITE_PUBLIC_ENVIRONMENT !== "production" && !signing && (
++        <MintTestToken token={terms.lordsToken} owner={owner} onMinted={onSent} />
++      )}
+     </Plate>
+   );
+ };
+ 
+ /**
+- * On a Sepolia build only: test LORDS for the wallet that pays, by the test token's own public mint, so an entry can be
+- * tried on dev. One signature of its own; the wallet's balance is read again once it lands.
++ * A dev build only: its ledger is paid in a test token with no value, never LORDS, and the wallet that pays mints some
++ * to itself through that token's own public mint, so an entry can be tried. One signature of its own; the wallet's
++ * balance is read again once it lands.
+  */
+-const MintTestLords = ({ token, owner, onMinted }: { token: string; owner: string; onMinted: () => void }) => {
++const MintTestToken = ({ token, owner, onMinted }: { token: string; owner: string; onMinted: () => void }) => {
+   const [signing, setSigning] = useState(false);
+   if (!signing)
+     return (
+       <Button
+         role="outline"
+-        word={ENTRY_WORDS.mintTestLords(formatExact(lordsOf(TEST_LORDS_MINT)))}
++        word={mintTestTokenWord(formatExact(lordsOf(TEST_TOKEN_MINT)))}
+         icon="Lo"
+         onClick={() => setSigning(true)}
+       />
+@@ -209,7 +212,7 @@ const MintTestLords = ({ token, owner, onMinted }: { token: string; owner: strin
+     <Suspense fallback={<Loading />}>
+       <WalletSign
+         owner={owner}
+-        calls={[mintTestLordsCall(token, owner)]}
++        calls={[mintTestTokenCall(token, owner)]}
+         onLanded={() => {
+           setSigning(false);
+           onMinted();
+diff --git a/apps/game/src/shell/blitz/slot-lobby-times.test.tsx b/apps/game/src/shell/blitz/slot-lobby-times.test.tsx
+index d2f413e6..504b5d6b 100644
+--- a/apps/game/src/shell/blitz/slot-lobby-times.test.tsx
++++ b/apps/game/src/shell/blitz/slot-lobby-times.test.tsx
+@@ -55,7 +55,9 @@ const lobby = async (closesIn: number, closed: boolean) => {
+       </MemoryRouter>,
+     ),
+   );
+-  for (let tick = 0; tick < 10 && !container.textContent?.includes("Entry"); tick += 1) await act(async () => {});
++  // The session, the directory and the slot list each answer in their own time: wait for the lobby itself.
++  for (let turn = 0; turn < 100 && !container.textContent?.includes("Entry"); turn += 1)
++    await act(() => new Promise((resolve) => setTimeout(resolve, 5)));
+   unmount = () => act(async () => root.unmount());
+   return container.textContent ?? "";
+ };
+diff --git a/apps/game/src/shell/value/ledger.ts b/apps/game/src/shell/value/ledger.ts
+index 9470ffcf..442b61a8 100644
+--- a/apps/game/src/shell/value/ledger.ts
++++ b/apps/game/src/shell/value/ledger.ts
+@@ -14,7 +14,7 @@ import {
+   decodeWithdrawalPayment,
+ } from "@realms-world/value-ledger/codecs";
+ 
+-import { L2_CHAIN, L2_LEDGER, l2Provider } from "@/runtime/l2-rpc";
++import { L2_LEDGER, l2Provider } from "@/runtime/l2-rpc";
+ 
+ /**
+  * The client's side of GameLedger on Starknet: the reads the value screens show and the calls a player's own wallet
+@@ -97,19 +97,19 @@ export const registerCalls = (
+ ];
+ 
+ /**
+- * Whether this build's ledger is paid in test LORDS, which anyone may mint: the Sepolia build's. A mainnet build's
+- * LORDS is the real token and has no such entry.
++ * What one tap mints in a dev build, whose ledger is paid in a test token with no value: enough for a ranked entry
++ * with its sword and its shield.
+  */
+-export const isTestLordsBuild = (): boolean => L2_CHAIN.name === "SN_SEPOLIA";
++export const TEST_TOKEN_MINT = 1_000n * LORDS_UNIT;
+ 
+-/** What one tap mints on a Sepolia build: enough test LORDS for a ranked entry with its sword and its shield. */
+-export const TEST_LORDS_MINT = 1_000n * LORDS_UNIT;
+-
+-/** mint(recipient, amount) on the test LORDS token the dev ledger names: its own public mint, to the wallet given. */
+-export const mintTestLordsCall = (lords: string, recipient: string): Call => ({
+-  contractAddress: lords,
++/**
++ * mint(recipient, amount) on the test token the dev environment's ledger names as its payment token: that token's own
++ * public mint, to the wallet given. Production's ledger is paid in LORDS, which has no such entry.
++ */
++export const mintTestTokenCall = (token: string, recipient: string): Call => ({
++  contractAddress: token,
+   entrypoint: "mint",
+-  calldata: [recipient, ...u256(TEST_LORDS_MINT)],
++  calldata: [recipient, ...u256(TEST_TOKEN_MINT)],
+ });
+ 
+ /** Chest.approve(ledger, token) then open_request(token): the holder's one signature; the chest burns, no way back. */
+diff --git a/apps/game/src/shell/words.ts b/apps/game/src/shell/words.ts
+index eb2df67b..5caea088 100644
+--- a/apps/game/src/shell/words.ts
++++ b/apps/game/src/shell/words.ts
+@@ -246,8 +246,6 @@ export const ENTRY_WORDS = {
+   total: "Total",
+   payAndJoin: "Pay & join",
+   needMore: (amount: string) => `Need ${amount} more LORDS`,
+-  /** On a Sepolia build only: test LORDS for the wallet that pays. */
+-  mintTestLords: (amount: string) => `Mint ${amount} test LORDS`,
+   paidFromWallet: "Entry is paid from your payout wallet",
+   registered: "Registered",
+   registeredLine: "Your seat is drawn when entry closes.",
+@@ -273,6 +271,12 @@ export const ENTRY_WORDS = {
+   whereItGoes: "Where this entry goes: the season pool, the season's chests, the treasury",
+ } as const;
+ 
++/**
++ * A dev build only: the test token its ledger is paid in, minted to the wallet that pays. A word of its own, outside
++ * the entry's table, so a production build drops it with the button.
++ */
++export const mintTestTokenWord = (amount: string) => `Mint ${amount} test tokens`;
++
+ /** After a paid Blitz: the rating's change and the chest the result minted. */
+ export const REWARD_WORDS = {
+   unreadable: "This game's reward could not be read.",
+diff --git a/apps/game/src/ui/modules/identity/identity-failures.test.ts b/apps/game/src/ui/modules/identity/identity-failures.test.ts
+index c696a2b6..55c251ca 100644
+--- a/apps/game/src/ui/modules/identity/identity-failures.test.ts
++++ b/apps/game/src/ui/modules/identity/identity-failures.test.ts
+@@ -17,7 +17,7 @@ describe("identity failure sentences", () => {
+ it("explains how to link an undeployed wallet while transient failures still offer retry", () => {
+   vi.spyOn(console, "error").mockImplementation(() => {});
+   expect(failureSentence("link", new IdentityRequestError(400, "WALLET_NOT_DEPLOYED"))).toBe(
+-    "This wallet is not deployed on Starknet Sepolia. Deploy it in your wallet app, then link it again.",
++    "This wallet is not deployed on Starknet mainnet. Deploy it in your wallet app, then link it again.",
+   );
+   expect(failureSentence("link", new Error("RPC unavailable"))).toBe(
+     "The wallet was not linked. Try again in a moment.",
+diff --git a/apps/game/src/ui/modules/identity/l2-wallet.test.ts b/apps/game/src/ui/modules/identity/l2-wallet.test.ts
+index 0988042d..3462da62 100644
+--- a/apps/game/src/ui/modules/identity/l2-wallet.test.ts
++++ b/apps/game/src/ui/modules/identity/l2-wallet.test.ts
+@@ -9,7 +9,7 @@ beforeEach(() => {
+ });
+ afterEach(() => vi.unstubAllEnvs());
+ 
+-it("connects, signs the link proof and reads the ledger on Sepolia only, in a dev build", async () => {
++it("connects, signs the link proof and reads its own ledger on Starknet mainnet, in a dev build", async () => {
+   const { L2_WALLET_CHAIN, assertWalletOnL2 } = await import("./l2-wallet");
+   const { walletProofForAccount } = await import("./wallet-proof");
+   const { failureSentence, WrongNetworkError } = await import("./identity-failures");
+@@ -17,18 +17,20 @@ it("connects, signs the link proof and reads the ledger on Sepolia only, in a de
+   const { environmentL2 } = await import("@realms-world/chain");
+ 
+   // The wallet connectors know one chain, and a wallet on any other is refused before it signs.
+-  expect(L2_WALLET_CHAIN.id).toBe(BigInt(SN_SEPOLIA));
+-  expect(() => assertWalletOnL2(BigInt(SN_SEPOLIA))).not.toThrow();
+-  expect(() => assertWalletOnL2(BigInt(SN_MAIN))).toThrow(WrongNetworkError);
++  expect(L2_WALLET_CHAIN.id).toBe(BigInt(SN_MAIN));
++  expect(() => assertWalletOnL2(BigInt(SN_MAIN))).not.toThrow();
++  expect(() => assertWalletOnL2(BigInt(SN_SEPOLIA))).toThrow(WrongNetworkError);
+   vi.spyOn(console, "error").mockImplementation(() => {});
+-  expect(failureSentence("link", new WrongNetworkError())).toBe("Switch this wallet to Starknet Sepolia.");
++  expect(failureSentence("link", new WrongNetworkError())).toBe("Switch this wallet to Starknet mainnet.");
+ 
+-  // The link proof is signed for Sepolia.
++  // The link proof is signed for mainnet.
+   const account = { address: "0x4a1", signMessage: vi.fn(async () => ["0x1", "0x2"]) };
+   const deployed = { getClassHashAt: vi.fn(async () => "0x1") };
+-  expect((await walletProofForAccount(account as never, deployed as never, "braavos")).chainId).toBe("SN_SEPOLIA");
++  expect((await walletProofForAccount(account as never, deployed as never, "braavos")).chainId).toBe("SN_MAIN");
+ 
+-  // The ledger is the dev environment's, from Sepolia's address book: never an address a service reply names.
+-  expect(L2_CHAIN.name).toBe("SN_SEPOLIA");
++  // Dev shares the chain with production and nothing else: the ledger is the dev book's, never production's, and
++  // never an address a service reply names.
++  expect(L2_CHAIN.name).toBe("SN_MAIN");
++  expect(L2_CHAIN.explorer).toBe("https://voyager.online");
+   expect(L2_LEDGER).toBe(environmentL2("staging").ledger);
+ });
+diff --git a/apps/game/src/ui/modules/identity/l2-wallet.ts b/apps/game/src/ui/modules/identity/l2-wallet.ts
+index dabe73a7..d65d7edc 100644
+--- a/apps/game/src/ui/modules/identity/l2-wallet.ts
++++ b/apps/game/src/ui/modules/identity/l2-wallet.ts
+@@ -1,11 +1,11 @@
+-import { mainnet, sepolia } from "@starknet-react/chains";
++import { mainnet } from "@starknet-react/chains";
+ 
+ import { isL2Chain, L2_CHAIN } from "@/runtime/l2-rpc";
+ 
+ import { WrongNetworkError } from "./identity-failures";
+ 
+-/** The wallet connectors' one chain: the build's L2. */
+-export const L2_WALLET_CHAIN = L2_CHAIN.name === "SN_SEPOLIA" ? sepolia : mainnet;
++/** The wallet connectors' one chain: the build's L2, by the name its address book gives it. */
++export const L2_WALLET_CHAIN = { SN_MAIN: mainnet }[L2_CHAIN.name];
+ 
+ /** A wallet connected on any chain but the build's L2 is refused before it signs anything. */
+ export const assertWalletOnL2 = (walletChainId: bigint | string): void => {
+diff --git a/apps/game/vite.config.ts b/apps/game/vite.config.ts
+index e41c5a5b..1e4ee9fc 100644
+--- a/apps/game/vite.config.ts
++++ b/apps/game/vite.config.ts
+@@ -17,8 +17,8 @@ import { l2EnvironmentProblem } from "./src/runtime/l2-environment";
+ import { COLORS } from "./src/tokens";
+ 
+ /**
+- * The environment's one L2 RPC: the team's https Alchemy endpoint for the network of the build's environment (Sepolia
+- * for dev, mainnet for production, from contracts/common/addresses), never committed and never a public node. Checked once
++ * The environment's one L2 RPC: the team's https Alchemy endpoint for the L2 the build's environment names in its
++ * address book (contracts/common/addresses), never committed and never a public node. Checked once
+  * Vite has resolved its env, so the dev server and the build (and so the deploy, before its upload) fail at once, by
+  * name; tools that only read this file for its settings (knip) are not stopped by it.
+  */
