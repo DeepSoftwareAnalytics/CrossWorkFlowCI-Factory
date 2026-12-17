@@ -4159,6 +4159,14 @@ def extract_auto_matrix_pin(
                             v for v in mv
                             if not NON_LINUX_RE.search(str(v)) and not NON_X64_RE.search(str(v))
                         ]
+                    # Drop EOL Python <=3.9 (e.g. 3.7, 3.8, 3.9 not in modern Ubuntu 24.04 toolcache) when >=3.10 exists
+                    if re.match(r"^python(?:[-_]?version[s]?)?$", str(mk).strip(), re.I) and len(linux_vals) >= 2:
+                        modern_py = [
+                            v for v in linux_vals
+                            if not re.match(r"^(?:2\.\d+|3\.[0-9])(?:\.\d+|\.x|\*)?$", str(v).strip())
+                        ]
+                        if modern_py:
+                            linux_vals = modern_py
                     if len(linux_vals) < len(mv):
                         needs_pin = True
                     if linux_vals:
@@ -4199,7 +4207,10 @@ def extract_auto_matrix_pin(
                         # Anti-dilution Guardrail #2: version-specific failure -> keep failed version + primary!
                         # Otherwise align 100% with ci-bench-test v2 (e.g. uvicorn-config-ci & gorm-multidb-migration):
                         # pin pure runtime-version axes to 1 primary LTS version even on single-job tasks.
-                        is_version_specific_bug = 0 < len(matched) < len(lvals)
+                        # Pin Python runtime matrix strictly to 1 ABI matching the single container-warmed wheelhouse;
+                        # other runtimes keep failed + primary (max 2) on version-specific failures.
+                        is_py_ver_axis = bool(re.match(r"^python(?:[-_]?version[s]?)?$", str(mk).strip(), re.I))
+                        is_version_specific_bug = (not is_py_ver_axis) and (0 < len(matched) < len(lvals))
                         if is_version_specific_bug:
                             chosen = list(matched[:2])
                             if rep_val not in chosen and len(chosen) < 2:
