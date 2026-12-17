@@ -1955,7 +1955,7 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
                      "for req in $(find . -maxdepth 4 \\( -name 'requirements*.txt' -o -name '*-requirements.txt' \\) -not -path '*/.git/*' -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 12); do "
                      '{ (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY timeout 25 pip download --timeout 8 -d /opt/wheels -i https://repo.huaweicloud.com/repository/pypi/simple/ --trusted-host repo.huaweicloud.com -r "$req" || timeout 90 pip download -d /opt/wheels -r "$req"); _rrc=$?; [ "$_rrc" -eq 124 ] || timeout 90 pip install --cache-dir /opt/pip-cache --find-links /opt/wheels -r "$req" || true; }; done; fi')
         lines.append("if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY timeout 20 pip download --timeout 8 -d /opt/wheels -i https://repo.huaweicloud.com/repository/pypi/simple/ --trusted-host repo.huaweicloud.com uv pip setuptools setuptools-scm wheel build packaging hatchling hatch-vcs pathspec pluggy trove-classifiers editables flit-core poetry-core typing-extensions pytest pytest-asyncio pytest-xdist || timeout 60 pip download -d /opt/wheels uv pip setuptools setuptools-scm wheel build packaging hatchling hatch-vcs pathspec pluggy trove-classifiers editables flit-core poetry-core typing-extensions pytest pytest-asyncio pytest-xdist || true); fi")
-        lines.append("if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ] && command -v uv >/dev/null 2>&1; then timeout 60 uv pip install --python /opt/venv/bin/python --find-links /opt/wheels setuptools setuptools-scm wheel build packaging hatchling hatch-vcs pathspec pluggy trove-classifiers editables flit-core poetry-core || true; fi")
+        lines.append("if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ] && command -v uv >/dev/null 2>&1; then timeout 60 uv pip install --python /opt/venv/bin/python --find-links /opt/wheels pip setuptools setuptools-scm wheel build packaging hatchling hatch-vcs pathspec pluggy trove-classifiers editables flit-core poetry-core || true; fi")
         lines.append("if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then timeout 60 pip install --cache-dir /opt/pip-cache --find-links /opt/wheels pytest pytest-asyncio pytest-xdist || true; fi")
         lines.append("find /opt/pip-cache /root/.cache/pip -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec ln -sft /opt/wheels {} + 2>/dev/null || true")
     if "node" in tools:
@@ -6613,6 +6613,9 @@ if [ -f /_rec/repo/uv.lock ] && command -v uv >/dev/null; then
   find /opt/pip-cache /root/.cache/pip -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec cp -n {{}} /opt/wheels/ \\; 2>/dev/null || true
   if grep -rq 'lowest-direct' .github 2>/dev/null && [ -x /opt/venv/bin/python ]; then
     UV_OFFLINE=0 timeout 300 uv sync --python /opt/venv/bin/python --resolution lowest-direct || true
+  fi
+  if [ -x /opt/venv/bin/python ] && ! /opt/venv/bin/python -m pip --version >/dev/null 2>&1; then
+    (UV_OFFLINE=0 uv pip install --python /opt/venv/bin/python --find-links /opt/wheels pip setuptools wheel || /opt/venv/bin/python -m ensurepip --upgrade || true)
   fi
 elif [ -f /_rec/repo/pyproject.toml ] && command -v python3 >/dev/null; then
   mkdir -p /opt/wheels
