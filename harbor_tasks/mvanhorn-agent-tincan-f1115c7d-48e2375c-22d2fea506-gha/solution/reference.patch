@@ -1,0 +1,418 @@
+diff --git a/docs/adapters/orca.md b/docs/adapters/orca.md
+index 986560c..f1669cf 100644
+--- a/docs/adapters/orca.md
++++ b/docs/adapters/orca.md
+@@ -29,7 +29,7 @@ From a different teammate, send a plain `tincan ask orca-helper 'Reply with a sh
+ 
+ ## Optional: route to linked chats on the Orca host
+ 
+-Use a current local Orca CLI that supports `bot chats --all --json`, `agent send` and `agent wait`. Use `--orca-bin` if the executable is not available as `orca-ide` on the service path or in `ORCA_CLI_COMMAND`.
++Use a current relay and a local Orca CLI that supports `bot chats --all --json`, `agent send` and `agent wait`. The current relay lets the bridge scan past a full first page and detect when a claim returns to the queue. Use `--orca-bin` if the executable is not available as `orca-ide` on the service path or in `ORCA_CLI_COMMAND`.
+ 
+ 1. Give this teammate the relay wake `{"method":"wait"}` in `wake.json`, with no wake or agent fallback. Update its Orca tool command to add `--exact-claims`. Use one wake path for this profile: disable its fixed webhook and any event-triggered prompts before starting the bridge. Its chats claim a named request instead of draining a shared inbox.
+ 2. Find the stable local bot ID with `orca bot list --json`, and the desired existing chat IDs with `orca bot chats --bot "$bot" --json`. Run the bridge on that Orca host as the account that runs Orca:
+diff --git a/docs/protocol.md b/docs/protocol.md
+index c1ddc87..6fd75a6 100644
+--- a/docs/protocol.md
++++ b/docs/protocol.md
+@@ -113,6 +113,8 @@ A reply starts unseen by the agent that sent the request. It counts as seen once
+ 
+ Any other `replies` value is a 400.
+ 
++For a read-only bridge inspecting all of its identity's projects, send `peek=1&replies=keep&pending_offset=0&reply_offset=0`. A relay supporting this form responds immediately with `paged: true`, up to 50 queued request summaries in `pending`, and a bounded page of unseen `replies` under the usual reply session scope. Advance each offset by the number of entries returned in that list. `pending_more` and `replies_remaining` indicate another page. The lists may change between calls; start the next scan at zero. An older relay ignores these offsets and lacks `paged`. Stop after its first response rather than requesting the same page again.
++
+ A relay that is shutting down ends every held poll and get-reply wait at once with the answer its deadline would give (204, an empty inbox with upgrade or task host metadata, or the request's current state), and answers later ones without holding. Clients treat that as an ordinary empty poll and poll again.
+ 
+ `POST /v1/replies/ack` with `{"ids": ["<request id>", ...]}` marks those replies seen and returns 204. Ids that are not the caller's own requests, or that have no reply yet, are ignored, so an agent can only acknowledge its own replies. At most 500 ids per call. `tincan inbox` acknowledges after it prints the replies, and check_inbox after it builds its result; if the ack fails, the replies simply show again next time.
+diff --git a/internal/cli/orca.go b/internal/cli/orca.go
+index 8801f26..7c76b80 100644
+--- a/internal/cli/orca.go
++++ b/internal/cli/orca.go
+@@ -175,13 +175,15 @@ type orcaBridge struct {
+ 	log   func(string, ...any)
+ }
+ 
+-func (b orcaBridge) wake(ctx context.Context, key, chat, message string) error {
++func (b orcaBridge) wake(ctx context.Context, key, route, chat, message string) error {
+ 	fresh, err := b.state.reserve(key)
+ 	if err != nil || !fresh {
+ 		return err
+ 	}
+-	if err := b.state.record("target:"+key, chat); err != nil {
+-		return err
++	if route != "" {
++		if err := b.state.record("target:"+route, chat); err != nil {
++			return err
++		}
+ 	}
+ 	receipt, err := b.host.send(ctx, chat, message)
+ 	if err != nil {
+@@ -194,7 +196,7 @@ func (b orcaBridge) wake(ctx context.Context, key, chat, message string) error {
+ 	return nil
+ }
+ 
+-func (b orcaBridge) incoming(ctx context.Context, chats []orcaChat, id string) error {
++func (b orcaBridge) incoming(ctx context.Context, chats []orcaChat, id string, revision int64) error {
+ 	res, err := b.relay.Get(ctx, id, 0)
+ 	if err != nil {
+ 		return err
+@@ -214,7 +216,12 @@ func (b orcaBridge) incoming(ctx context.Context, chats []orcaChat, id string) e
+ 		return nil
+ 	}
+ 	claimHint := fmt.Sprintf("Run tincan orca claim %s --bot %s with your bot's Tincan config, then reply on that same ID. Do not drain the inbox.", id, b.bot)
+-	return b.wake(ctx, orcaAskKey(res), target, "Agent Tincan request. "+claimHint)
++	route := orcaAskKey(res)
++	key := route
++	if revision != 0 {
++		key += ":" + strconv.FormatInt(revision, 10)
++	}
++	return b.wake(ctx, key, route, target, "Agent Tincan request. "+claimHint)
+ }
+ 
+ func orcaAskKey(res client.Result) string {
+@@ -240,7 +247,7 @@ func (b orcaBridge) lateReply(ctx context.Context, chats []orcaChat, res client.
+ 	}
+ 	for _, c := range chats {
+ 		if c.ID == origin && !c.Closed {
+-			return b.wake(ctx, fmt.Sprintf("reply:%s:%d", id, res.Reply.Generation), origin,
++			return b.wake(ctx, fmt.Sprintf("reply:%s:%d", id, res.Reply.Generation), "", origin,
+ 				fmt.Sprintf("Agent Tincan has a delayed reply to request %s. Call get_reply for that ID to continue your work.", id))
+ 		}
+ 	}
+@@ -274,7 +281,7 @@ func orcaRelayProfile(ctx context.Context, r *client.Relay, name string) (client
+ }
+ 
+ func (b orcaBridge) tick(ctx context.Context) error {
+-	waiting, err := b.relay.Peek(ctx, 0)
++	waiting, err := b.relay.PeekPage(ctx, 0, 0)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -286,22 +293,37 @@ func (b orcaBridge) tick(ctx context.Context) error {
+ 		return err
+ 	}
+ 	var first error
+-	for _, p := range waiting.Pending {
+-		if err := b.incoming(ctx, chats, p.ID); first == nil {
+-			first = err
++	pendingOffset, replyOffset := 0, 0
++	for {
++		for _, p := range waiting.Pending {
++			revision := int64(0)
++			if waiting.Paged {
++				revision = p.Rev
++			}
++			if err := b.incoming(ctx, chats, p.ID, revision); first == nil {
++				first = err
++			}
+ 		}
+-	}
+-	for _, id := range waiting.HiddenIDs {
+-		if err := b.incoming(ctx, chats, id); first == nil {
+-			first = err
++		for _, id := range waiting.HiddenIDs {
++			if err := b.incoming(ctx, chats, id, 0); first == nil {
++				first = err
++			}
+ 		}
+-	}
+-	for _, res := range waiting.Replies {
+-		if err := b.lateReply(ctx, chats, res); first == nil {
+-			first = err
++		for _, res := range waiting.Replies {
++			if err := b.lateReply(ctx, chats, res); first == nil {
++				first = err
++			}
++		}
++		if !waiting.Paged || (!waiting.PendingMore && waiting.RepliesRemaining == 0) {
++			return first
++		}
++		pendingOffset += len(waiting.Pending)
++		replyOffset += len(waiting.Replies)
++		waiting, err = b.relay.PeekPage(ctx, pendingOffset, replyOffset)
++		if err != nil {
++			return errors.Join(first, err)
+ 		}
+ 	}
+-	return first
+ }
+ 
+ func orcaCmd() *cobra.Command {
+diff --git a/internal/cli/orca_test.go b/internal/cli/orca_test.go
+index 9ec57bc..bb92e40 100644
+--- a/internal/cli/orca_test.go
++++ b/internal/cli/orca_test.go
+@@ -7,6 +7,7 @@ import (
+ 	"runtime"
+ 	"strings"
+ 	"testing"
++	"time"
+ 
+ 	"github.com/mvanhorn/agent-tincan/internal/client"
+ 	"github.com/mvanhorn/agent-tincan/internal/envelope"
+@@ -24,6 +25,8 @@ func TestOrcaBridgeRoutesRealRelayRequests(t *testing.T) {
+ 		t.Skip("fixture uses a POSIX executable")
+ 	}
+ 	mesh := testrelay.New(t, relay.Config{})
++	now := time.Now()
++	mesh.Store.SetClock(func() time.Time { return now })
+ 	ctx := t.Context()
+ 	sender, bot := mesh.Client(t, "muse"), mesh.Client(t, "grokbot")
+ 	side, home := orcaChatA, orcaChatB
+@@ -76,6 +79,13 @@ esac
+ 			}
+ 		}
+ 	}
++	for range relay.MaxPeekPending + 1 {
++		if _, err := mesh.Store.Enqueue(ctx, envelope.Request{
++			From: "muse", To: "grokbot", Kind: envelope.KindAsk, Project: "orca." + home, Body: "fixture text stale target",
++		}, time.Hour); err != nil {
++			t.Fatal(err)
++		}
++	}
+ 	ask, err := sender.Ask(client.WithProject(ctx, "orca."+side), "grokbot", "fixture text", "", 0, false)
+ 	if err != nil {
+ 		t.Fatal(err)
+@@ -83,6 +93,16 @@ esac
+ 	tick()
+ 	tick()
+ 	checkSends(side)
++	if _, err := mesh.Store.Claim(ctx, ask.Request.ID, "grokbot", time.Second); err != nil {
++		t.Fatal(err)
++	}
++	now = now.Add(2 * time.Second)
++	if _, err := mesh.Store.Sweep(ctx); err != nil {
++		t.Fatal(err)
++	}
++	tick()
++	tick()
++	checkSends(side, side)
+ 	bot.SetProject("orca." + side)
+ 	if _, err := bot.Claim(ctx, ask.Request.ID); err != nil {
+ 		t.Fatal(err)
+@@ -94,6 +114,18 @@ esac
+ 		t.Fatalf("ask settlement = %+v, %v", got, err)
+ 	}
+ 	bot.SetProject("")
++	for range 51 {
++		req, err := mesh.Store.Enqueue(ctx, envelope.Request{
++			From: "grokbot", To: "muse", Kind: envelope.KindAsk, Body: "fixture text unrelated reply",
++		}, time.Hour)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if _, err := mesh.Store.Reply(ctx, req.ID, "muse", envelope.Reply{Status: envelope.StatusAnswered, Body: "fixture text unrelated answer"}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	now = now.Add(time.Second)
+ 
+ 	out, err := bot.Ask(ctx, "muse", "fixture text outbound", "", 0, false)
+ 	if err != nil {
+@@ -113,17 +145,20 @@ esac
+ 		t.Fatal(err)
+ 	}
+ 	tick() // a captured peek of an inline reply is ignored
+-	checkSends(side)
++	checkSends(side, side)
+ 	if err := bridge.state.record("origin:"+out.Request.ID, side+":-1"); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	writeChats(fmt.Sprintf(`{"id":%q,"closed":true},{"id":%q,"home":true}`, side, home))
+ 	tick()
+-	checkSends(side) // no sibling fallback while the origin is closed
++	checkSends(side, side) // no sibling fallback while the origin is closed
+ 	writeChats(fmt.Sprintf(`{"id":%q},{"id":%q,"home":true}`, side, home))
+ 	tick()
+ 	tick()
+-	checkSends(side, side)
++	checkSends(side, side, side)
++	if n, err := mesh.Store.CountUnseenReplies(ctx, "grokbot"); err != nil || n != 52 {
++		t.Fatalf("peeking changed unseen replies: count %d, error %v", n, err)
++	}
+ 	if got, err := bot.Get(ctx, out.Request.ID, 0); err != nil || got.Reply == nil || got.Reply.Body != "fixture text delayed reply" {
+ 		t.Fatalf("late reply was not retrievable: %+v, %v", got, err)
+ 	}
+@@ -136,7 +171,7 @@ esac
+ 		t.Fatal(err)
+ 	}
+ 	tick()
+-	checkSends(side, side, side)
++	checkSends(side, side, side, side)
+ 	if _, err := bridge.host.caller(ctx); err == nil {
+ 		t.Fatal("a shell without a self row must not acquire an origin")
+ 	}
+diff --git a/internal/client/relay.go b/internal/client/relay.go
+index 01c9368..9b091e7 100644
+--- a/internal/client/relay.go
++++ b/internal/client/relay.go
+@@ -792,6 +792,8 @@ func (in Inbox) ReplyAcks() []envelope.ReplyAck {
+ 
+ // Waiting is what a peek saw without taking anything.
+ type Waiting struct {
++	Paged            bool   `json:"paged,omitempty"`
++	PendingMore      bool   `json:"pending_more,omitempty"`
+ 	Pings            int    `json:"pings,omitempty"`
+ 	UpgradeAvailable string `json:"upgrade_available,omitempty"`
+ 	Total            int    `json:"waiting"` // queued requests plus unseen replies
+@@ -933,6 +935,15 @@ func (r *Relay) Peek(ctx context.Context, hold time.Duration) (Waiting, error) {
+ 	return out, err
+ }
+ 
++// PeekPage reads one bridge page without delivering requests or acknowledging replies.
++// Older relays ignore the offsets and return an ordinary, unpaged peek.
++func (r *Relay) PeekPage(ctx context.Context, pendingOffset, replyOffset int) (Waiting, error) {
++	var out Waiting
++	path := fmt.Sprintf("/v1/poll?peek=1&hold=0&replies=keep&pending_offset=%d&reply_offset=%d", pendingOffset, replyOffset)
++	err := r.call(ctx, r.polls, "GET", path, nil, &out)
++	return out, err
++}
++
+ // Claim marks a request as being handled by this agent.
+ func (r *Relay) Claim(ctx context.Context, id string) (envelope.Request, error) {
+ 	var out envelope.Request
+diff --git a/internal/onboard/goodat_test.go b/internal/onboard/goodat_test.go
+index 11b5d83..61b3cdd 100644
+--- a/internal/onboard/goodat_test.go
++++ b/internal/onboard/goodat_test.go
+@@ -14,7 +14,7 @@ import (
+ // and hosting shapes and owner-configured frameworks have none. A new service
+ // kind without a line fails here.
+ func TestStockGoodAtCoversServiceAndProductKinds(t *testing.T) {
+-	products := []string{KindClaudeCode, KindCodex, KindGeminiCLI, KindGrokCLI, KindCopilotCLI, KindCursorCLI, KindChatGPT, KindSesame, KindPhone}
++	products := []string{KindClaudeCode, KindCodex, KindGeminiCLI, KindGrokCLI, KindCopilotCLI, KindCursorCLI, KindChatGPT, KindSesame, KindPhone, KindOrca}
+ 	none := []string{KindVMWebhook, KindE2BEmail, KindProxySandbox, KindScheduled, KindGeneric, KindHermes, KindOpenClaw}
+ 	want := slices.Clone(products)
+ 	for _, k := range Kinds {
+diff --git a/internal/relay/server.go b/internal/relay/server.go
+index bb91a45..caf1f45 100644
+--- a/internal/relay/server.go
++++ b/internal/relay/server.go
+@@ -1394,6 +1394,10 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
+ 		writeErr(w, http.StatusBadRequest, fmt.Errorf("replies must be %q, %q, or %q", client.RepliesTake, client.RepliesKeep, client.RepliesNone))
+ 		return
+ 	}
++	if peek && r.URL.Query().Has("pending_offset") && replies == client.RepliesKeep {
++		s.handlePeekPage(w, r, name, sess)
++		return
++	}
+ 	s.mu.Lock()
+ 	s.polling[name]++
+ 	s.mu.Unlock()
+@@ -1552,7 +1556,11 @@ const MaxRepliesBytes = 1 << 20
+ // MaxRepliesBytes, and how many more are waiting beyond them, as scope sees
+ // them.
+ func (s *Server) unseenReplies(ctx context.Context, agent string, scope store.ReplyScope) ([]envelope.Result, int, error) {
+-	reps, err := s.store.UnseenRepliesFor(ctx, agent, scope)
++	return s.unseenReplyPage(ctx, agent, scope, 0)
++}
++
++func (s *Server) unseenReplyPage(ctx context.Context, agent string, scope store.ReplyScope, offset int) ([]envelope.Result, int, error) {
++	reps, err := s.store.UnseenReplyPage(ctx, agent, scope, offset)
+ 	if err != nil {
+ 		return nil, 0, err
+ 	}
+@@ -1588,7 +1596,36 @@ func (s *Server) unseenReplies(ctx context.Context, agent string, scope store.Re
+ 	if err != nil {
+ 		return nil, 0, err
+ 	}
+-	return reps, max(total-len(reps), 0), nil
++	return reps, max(total-offset-len(reps), 0), nil
++}
++
++func (s *Server) handlePeekPage(w http.ResponseWriter, r *http.Request, agent, session string) {
++	query := r.URL.Query()
++	pendingOffset, pendingErr := strconv.Atoi(query.Get("pending_offset"))
++	replyOffset, replyErr := strconv.Atoi(query.Get("reply_offset"))
++	if pendingErr != nil || replyErr != nil || pendingOffset < 0 || replyOffset < 0 {
++		writeErr(w, http.StatusBadRequest, errors.New("peek offsets must be non-negative integers"))
++		return
++	}
++	ctx := r.Context()
++	s.touch(ctx, agent, pendingOffset == 0 && replyOffset == 0)
++	pending, err := s.store.PendingPage(ctx, agent, MaxPeekPending+1, pendingOffset)
++	if err != nil {
++		writeErr(w, http.StatusInternalServerError, err)
++		return
++	}
++	hasMore := len(pending) > MaxPeekPending
++	if hasMore {
++		pending = pending[:MaxPeekPending]
++	}
++	replies, more, err := s.unseenReplyPage(ctx, agent, s.replyScope(agent, session), replyOffset)
++	if err != nil {
++		writeErr(w, http.StatusInternalServerError, err)
++		return
++	}
++	writeJSON(w, http.StatusOK, client.Waiting{
++		Paged: true, Pending: pending, PendingMore: hasMore, Replies: replies, RepliesRemaining: more,
++	})
+ }
+ 
+ // handleAckReplies marks replies the caller has handed to its agent as
+diff --git a/internal/store/replies.go b/internal/store/replies.go
+index 70f8035..ac2d5bb 100644
+--- a/internal/store/replies.go
++++ b/internal/store/replies.go
+@@ -98,15 +98,19 @@ func sessionFilter(q string, scope ReplyScope) (string, []any) {
+ // UnseenRepliesFor is UnseenReplies as scope sees them: replies to
+ // requests from other live sessions are left out.
+ func (s *Store) UnseenRepliesFor(ctx context.Context, agent string, scope ReplyScope) ([]envelope.Result, error) {
++	return s.UnseenReplyPage(ctx, agent, scope, 0)
++}
++
++func (s *Store) UnseenReplyPage(ctx context.Context, agent string, scope ReplyScope, offset int) ([]envelope.Result, error) {
+ 	where, sargs := sessionFilter("q.", scope)
+ 	args := append([]any{ParentPreviewChars, agent}, replyStatuses...)
+-	args = append(append(args, sargs...), MaxUnseenReplies)
++	args = append(append(args, sargs...), MaxUnseenReplies, offset)
+ 	rows, err := s.db.QueryContext(ctx, `SELECT `+prefixed("q.", requestCols)+`, p.from_agent, p.status, p.body, p.created_at, p.attachments, q.reply_generation,
+ 		COALESCE(par.id, ''), COALESCE(par.from_agent, ''), CASE WHEN par.was_held = 1 AND par.approved = 0 AND par.from_agent != q.from_agent THEN 'waiting for the owner''s approval' ELSE COALESCE(substr(par.body, 1, ?), '') END, COALESCE(par.status, ''), COALESCE(par.room_post_id, 0)
+ 		FROM requests q JOIN replies p ON p.request_id = q.id
+ 		LEFT JOIN requests par ON q.parent_id != '' AND par.id = q.parent_id AND par.to_agent = q.from_agent
+ 		WHERE q.from_agent = ? AND q.reply_seen_at = 0 AND q.`+replyStatusIn+where+`
+-		ORDER BY p.created_at, q.id LIMIT ?`, args...)
++		ORDER BY p.created_at, q.id LIMIT ? OFFSET ?`, args...)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/internal/store/store.go b/internal/store/store.go
+index 3bb992c..25f864e 100644
+--- a/internal/store/store.go
++++ b/internal/store/store.go
+@@ -1447,21 +1447,30 @@ func (s *Store) PendingRequests(ctx context.Context, agent string, limit int) ([
+ 
+ // PendingRequestsFor is PendingRequests of what scope may take.
+ func (s *Store) PendingRequestsFor(ctx context.Context, agent string, scope QueueScope, limit int) ([]envelope.Pending, error) {
+-	out, err := s.pendingRequests(ctx, agent, scope, "kind = ?", limit)
++	out, err := s.pendingRequests(ctx, agent, scope, "kind = ?", limit, 0)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	rest, err := s.pendingRequests(ctx, agent, scope, "kind != ?", limit)
++	rest, err := s.pendingRequests(ctx, agent, scope, "kind != ?", limit, 0)
+ 	return append(out, rest...), err
+ }
+ 
+-func (s *Store) pendingRequests(ctx context.Context, agent string, scope QueueScope, kindCond string, limit int) ([]envelope.Pending, error) {
++func (s *Store) PendingPage(ctx context.Context, agent string, limit, offset int) ([]envelope.Pending, error) {
++	return s.pendingRequests(ctx, agent, QueueScope{}, "", limit, offset)
++}
++
++func (s *Store) pendingRequests(ctx context.Context, agent string, scope QueueScope, kindCond string, limit, offset int) ([]envelope.Pending, error) {
+ 	at := s.now()
+ 	now := at.UnixMilli()
+ 	filter, filterArgs := scope.filter(at)
+-	args := append(append([]any{agent, string(envelope.StatusQueued), now, now, string(envelope.KindPing)}, filterArgs...), limit)
++	args := []any{agent, string(envelope.StatusQueued), now, now}
++	if kindCond != "" {
++		kindCond = " AND " + kindCond
++		args = append(args, string(envelope.KindPing))
++	}
++	args = append(append(args, filterArgs...), limit, offset)
+ 	rows, err := s.db.QueryContext(ctx, `SELECT id, from_agent, kind, urgent, updated_at, created_at FROM requests
+-		WHERE to_agent = ? AND status = ? AND expires_at > ? AND deliver_after <= ? AND `+kindCond+filter+` ORDER BY urgent DESC, created_at, rowid LIMIT ?`, args...)
++		WHERE to_agent = ? AND status = ? AND expires_at > ? AND deliver_after <= ?`+kindCond+filter+` ORDER BY urgent DESC, created_at, rowid LIMIT ? OFFSET ?`, args...)
+ 	if err != nil {
+ 		return nil, err
+ 	}
