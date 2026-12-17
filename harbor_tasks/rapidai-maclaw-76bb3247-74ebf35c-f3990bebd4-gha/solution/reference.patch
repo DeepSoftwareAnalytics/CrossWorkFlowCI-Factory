@@ -1,0 +1,1889 @@
+diff --git a/MaClawSrv/chat_card_http.go b/MaClawSrv/chat_card_http.go
+index afada378..ba26960d 100644
+--- a/MaClawSrv/chat_card_http.go
++++ b/MaClawSrv/chat_card_http.go
+@@ -39,6 +39,7 @@ type interactionDecisionBody struct {
+ 	Fields           map[string]string `json:"fields"`
+ 	OperationVersion int               `json:"operation_version"`
+ 	PayloadHash      string            `json:"payload_hash"`
++	ConsentHash      string            `json:"consent_hash"`
+ 	Decline          bool              `json:"decline"`
+ 	TargetOrigin     string            `json:"target_origin"`
+ 	TargetURL        string            `json:"target_url"`
+@@ -144,7 +145,7 @@ func (s *HTTPServer) handleInteractionDecision(w http.ResponseWriter, r *http.Re
+ 	out, err := s.chatCards.Submit(chatActor(p), chatcard.Submission{
+ 		RequestID: r.PathValue("requestId"), TaskID: body.TaskID, BotID: body.BotID, RunID: run.ID,
+ 		ChoiceIDs: body.ChoiceIDs, Fields: body.Fields, OperationVersion: body.OperationVersion,
+-		PayloadHash: body.PayloadHash, Decline: body.Decline, TargetOrigin: body.TargetOrigin,
++		PayloadHash: body.PayloadHash, ConsentHash: body.ConsentHash, Decline: body.Decline, TargetOrigin: body.TargetOrigin,
+ 		TargetURL: body.TargetURL, TargetFrame: body.TargetFrame, ShotID: body.ShotID,
+ 		CapturedAt: body.CapturedAt, LeaseID: body.LeaseID,
+ 	})
+@@ -152,15 +153,18 @@ func (s *HTTPServer) handleInteractionDecision(w http.ResponseWriter, r *http.Re
+ 		writeChatCardError(w, err)
+ 		return
+ 	}
+-	resumed, err := s.svc.ApplyChatCardDecision(r.Context(), p, run.InstanceID, out)
+-	if err != nil {
+-		writeRedactedError(w, err, s.svc.DataRoot())
+-		return
++	delivered := run
++	if out.Resume {
++		delivered, err = s.svc.DeliverChatCardResume(r.Context(), p, run.InstanceID, out)
++		if err != nil {
++			writeRedactedError(w, err, s.svc.DataRoot())
++			return
++		}
+ 	}
+ 	writeJSON(w, http.StatusOK, map[string]any{
+ 		"status": out.Status, "resume": out.Resume, "already": out.Already, "mode": out.Mode,
+-		"task_id": out.TaskID, "run_id": resumed.ID, "request_id": out.RequestID,
+-		"bot_id": out.BotID, "done": false, "granted": out.Granted,
++		"task_id": out.TaskID, "run_id": delivered.ID, "request_id": out.RequestID,
++		"resume_id": out.ResumeID, "bot_id": out.BotID, "done": false,
+ 	})
+ }
+ 
+diff --git a/MaClawSrv/chat_card_http_test.go b/MaClawSrv/chat_card_http_test.go
+index 66a8e954..90d32716 100644
+--- a/MaClawSrv/chat_card_http_test.go
++++ b/MaClawSrv/chat_card_http_test.go
+@@ -147,23 +147,39 @@ func TestChatCardDecisionResumesSameTask(t *testing.T) {
+ 		t.Fatalf("desktop = %#v", desk)
+ 	}
+ 	op := opened["operation"].(map[string]any)
++	consent := opened["consent_hash"]
++	before, err := svc.ListMessages(ctx, principal, inst.ID, run.SessionID, agentservice.ListMessagesInput{})
++	if err != nil {
++		t.Fatal(err)
++	}
+ 	decided := postJSON(t, server, token, "/api/v1/instances/"+inst.ID+"/runs/"+run.ID+"/interactions/"+cardID+"/decision", map[string]any{
+ 		"task_id": taskID, "bot_id": "bot-a", "choice_ids": []string{"completed"},
+-		"operation_version": op["version"], "payload_hash": op["hash"],
++		"operation_version": op["version"], "payload_hash": op["hash"], "consent_hash": consent,
+ 		"lease_id": "lease-a", "shot_id": shotView["id"], "captured_at": shotView["captured_at"],
+ 		"target_origin": "shop.example", "target_url": "https://shop.example/pay",
+ 	}, http.StatusOK)
+-	if decided["resume"] != true || decided["done"] == true || decided["mode"] != "verify" || decided["run_id"] != run.ID || decided["task_id"] != taskID {
++	if decided["resume"] != true || decided["done"] == true || decided["mode"] != "verify" || decided["run_id"] != run.ID || decided["task_id"] != taskID || decided["resume_id"] == "" {
+ 		t.Fatalf("decision = %#v", decided)
+ 	}
+-	if granted, _ := decided["granted"].([]any); len(granted) != 0 {
++	if decided["granted"] != nil {
+ 		t.Fatalf("granted = %#v", decided["granted"])
+ 	}
+-	waitOutcome(t, svc, principal, inst.ID, run.ID)
++	after, err := svc.ListMessages(ctx, principal, inst.ID, run.SessionID, agentservice.ListMessagesInput{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(after) != len(before) {
++		t.Fatalf("resume replayed the task: messages %d -> %d", len(before), len(after))
++	}
++	kept, err := svc.GetRun(ctx, principal, inst.ID, run.ID)
++	if err != nil || kept.Status != agentservice.RunStatusSucceeded || kept.Metadata["chat_card_resume_id"] == "" {
++		t.Fatalf("run = %#v %v", kept, err)
++	}
+ 	again := postJSON(t, server, token, "/api/v1/instances/"+inst.ID+"/runs/"+run.ID+"/interactions/"+cardID+"/decision", map[string]any{
+ 		"task_id": taskID, "bot_id": "bot-a", "choice_ids": []string{"completed"},
+-		"operation_version": op["version"], "payload_hash": op["hash"],
++		"operation_version": op["version"], "payload_hash": op["hash"], "consent_hash": consent,
+ 		"lease_id": "lease-a", "shot_id": shotView["id"], "captured_at": shotView["captured_at"],
++		"target_origin": "shop.example", "target_url": "https://shop.example/pay",
+ 	}, http.StatusOK)
+ 	if again["resume"] == true || again["already"] != true || again["run_id"] != run.ID {
+ 		t.Fatalf("repeat = %#v", again)
+@@ -206,23 +222,6 @@ func openSibling(t *testing.T, svc *agentservice.Service, p agentservice.Princip
+ 	return run
+ }
+ 
+-func waitOutcome(t *testing.T, svc *agentservice.Service, p agentservice.Principal, instanceID, runID string) {
+-	t.Helper()
+-	deadline := time.Now().Add(3 * time.Second)
+-	for time.Now().Before(deadline) {
+-		run, err := svc.GetRun(context.Background(), p, instanceID, runID)
+-		if err == nil && run.Metadata["task_outcome"] == agentservice.TaskOutcomeUnverified {
+-			if run.Metadata["task_outcome"] == "done" {
+-				t.Fatal("card continuation was marked done")
+-			}
+-			return
+-		}
+-		time.Sleep(20 * time.Millisecond)
+-	}
+-	run, _ := svc.GetRun(context.Background(), p, instanceID, runID)
+-	t.Fatalf("run outcome = %#v", run)
+-}
+-
+ func postJSON(t *testing.T, server *HTTPServer, token, path string, body any, want int) map[string]any {
+ 	t.Helper()
+ 	status, decoded := doJSON(t, server, token, http.MethodPost, path, body)
+diff --git a/corelib/agentservice/chat_card.go b/corelib/agentservice/chat_card.go
+index 1abd2ecc..de219b7b 100644
+--- a/corelib/agentservice/chat_card.go
++++ b/corelib/agentservice/chat_card.go
+@@ -89,16 +89,12 @@ func askOptions(raw string) []string {
+ 	return out
+ }
+ 
+-// ApplyChatCardDecision continues the same run when the store says so.
+-// A repeated decision does not start another run.
+-func (s *Service) ApplyChatCardDecision(ctx context.Context, p Principal, instanceID string, out chatcard.Outcome) (*Run, error) {
+-	if s == nil {
++// DeliverChatCardResume stores the continuation checkpoint for a queued
++// resume. It does not reset the run and does not execute the task again.
++func (s *Service) DeliverChatCardResume(ctx context.Context, p Principal, instanceID string, out chatcard.Outcome) (*Run, error) {
++	if s == nil || s.chatCards == nil {
+ 		return nil, ErrRunNotFound
+ 	}
+-	if !out.Resume {
+-		run, err := s.GetRun(ctx, p, instanceID, out.RunID)
+-		return run, err
+-	}
+ 	run, err := s.GetRun(ctx, p, instanceID, out.RunID)
+ 	if err != nil {
+ 		return nil, err
+@@ -106,40 +102,34 @@ func (s *Service) ApplyChatCardDecision(ctx context.Context, p Principal, instan
+ 	if run.InstanceID != instanceID || run.UserID != p.UserID || run.TenantID != p.TenantID || run.ID != out.RunID {
+ 		return nil, ErrRunNotFound
+ 	}
+-	sess, err := s.GetSession(ctx, p, instanceID, run.SessionID)
+-	if err != nil {
+-		return nil, err
++	if strings.TrimSpace(out.ResumeID) == "" {
++		return run, nil
+ 	}
+-	if sess.Metadata == nil {
+-		sess.Metadata = map[string]string{}
+-	}
+-	sess.Metadata = clearPendingAskUserMetadata(sess.Metadata)
+-	delete(sess.Metadata, sessionMetaPendingChatCard)
+-	sess.UpdatedAt = s.now()
+-	_ = s.store.SaveSession(*sess)
+-	meta := map[string]string{
+-		"chat_card_decision": "1",
+-		"chat_card_request":  out.RequestID,
+-		"chat_card_mode":     out.Mode,
+-		"chat_card_task":     out.TaskID,
+-		"bot_id":             out.BotID,
+-	}
+-	if id := strings.TrimSpace(run.Metadata["bot_id"]); id != "" {
+-		meta["bot_id"] = id
+-	}
+-	continuing := *run
+-	resumed, err := s.PostMessageAsync(ctx, p, instanceID, run.SessionID, PostMessageInput{
+-		Content:   chatcard.ResumeText(out),
+-		Metadata:  meta,
+-		resumeRun: &continuing,
+-	})
+-	if err != nil {
++	if run.Metadata == nil {
++		run.Metadata = map[string]string{}
++	}
++	if existing := strings.TrimSpace(run.Metadata["chat_card_resume_id"]); existing != "" && existing != out.ResumeID {
++		return nil, ErrForbidden
++	}
++	status := run.Status
++	completed := run.CompletedAt
++	sideEffect := run.Metadata["side_effect"]
++	if existing := strings.TrimSpace(run.Metadata["chat_card_resume_id"]); existing == out.ResumeID {
++		_ = s.chatCards.MarkDelivered(out.ResumeID)
++		return run, nil
++	}
++	run.Metadata["chat_card_resume_id"] = out.ResumeID
++	run.Metadata["chat_card_checkpoint"] = out.Mode + ":" + out.TaskID
++	run.Metadata["side_effect"] = sideEffect
++	run.Status = status
++	run.CompletedAt = completed
++	if err := s.store.SaveRun(*run); err != nil {
+ 		return nil, err
+ 	}
+-	if resumed.ID != run.ID {
+-		return nil, ErrRunNotFound
++	if err := s.chatCards.MarkDelivered(out.ResumeID); err != nil {
++		return nil, err
+ 	}
+-	return resumed, nil
++	return run, nil
+ }
+ 
+ // ParseAskUserOptions is unused by the model. Kept so a host test can build
+diff --git a/corelib/agentservice/chat_card_test.go b/corelib/agentservice/chat_card_test.go
+new file mode 100644
+index 00000000..04414362
+--- /dev/null
++++ b/corelib/agentservice/chat_card_test.go
+@@ -0,0 +1,62 @@
++package agentservice
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"github.com/RapidAI/CodeClaw/corelib/chatcard"
++)
++
++func TestChatCardResumeDoesNotReplaySideEffect(t *testing.T) {
++	svc, principal, inst := setupCaptureAgentService(t, EchoExecutor{})
++	defer svc.Close()
++	cards, err := chatcard.Open(t.TempDir() + "/cards.db")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer cards.Close()
++	svc.SetChatCards(cards)
++	now := time.Now().UTC()
++	run := Run{
++		ID: "run-side", TenantID: principal.TenantID, UserID: principal.UserID, InstanceID: inst.ID,
++		SessionID: "sess-side", Status: RunStatusSucceeded, StartedAt: now, CompletedAt: &now,
++		Metadata: map[string]string{"side_effect": "invoice-1", "bot_id": "bot-a"},
++	}
++	if err := svc.store.SaveRun(run); err != nil {
++		t.Fatal(err)
++	}
++	card, err := cards.Put(chatcard.OpenInput{
++		TenantID: principal.TenantID, UserID: principal.UserID, BotID: "bot-a", TaskID: "task-side", RunID: run.ID,
++		Kind: chatcard.KindConfirm, Question: "继续这一步？",
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	out, err := cards.Submit(chatcard.Actor{Kind: chatcard.ActorUser, TenantID: principal.TenantID, UserID: principal.UserID, Authenticated: true}, chatcard.Submission{
++		RequestID: card.ID, TaskID: card.TaskID, BotID: card.BotID, RunID: card.RunID,
++		ChoiceIDs: []string{chatcard.ChoiceApprove}, OperationVersion: card.Operation.Version,
++		PayloadHash: card.Operation.Hash, ConsentHash: card.ConsentHash,
++	})
++	if err != nil || !out.Resume {
++		t.Fatalf("submit = %#v %v", out, err)
++	}
++	got, err := svc.DeliverChatCardResume(context.Background(), principal, inst.ID, out)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if got.Status != RunStatusSucceeded || got.Metadata["side_effect"] != "invoice-1" || got.Metadata["chat_card_resume_id"] != out.ResumeID {
++		t.Fatalf("delivered run = %#v", got)
++	}
++	again, err := svc.DeliverChatCardResume(context.Background(), principal, inst.ID, out)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if again.Metadata["side_effect"] != "invoice-1" || again.Status != RunStatusSucceeded {
++		t.Fatalf("second delivery = %#v", again)
++	}
++	queued, err := cards.QueuedResumes()
++	if err != nil || len(queued) != 0 {
++		t.Fatalf("queue = %#v %v", queued, err)
++	}
++}
+diff --git a/corelib/agentservice/checkout_confirm.go b/corelib/agentservice/checkout_confirm.go
+deleted file mode 100644
+index a6897072..00000000
+--- a/corelib/agentservice/checkout_confirm.go
++++ /dev/null
+@@ -1,18 +0,0 @@
+-package agentservice
+-
+-import (
+-	"strings"
+-
+-	"github.com/RapidAI/CodeClaw/corelib/browser"
+-)
+-
+-// recordUserCheckoutConfirmation lets the user's own message, and nothing
+-// the model writes, unlock one order-submit or payment click. The browser
+-// guard binds it to the amount visible on the page.
+-func recordUserCheckoutConfirmation(req ExecuteRequest) {
+-	text := strings.TrimSpace(req.Message.Content)
+-	if text == "" {
+-		return
+-	}
+-	browser.RecordCheckoutConfirmation(memoryOwnerIDForPrincipal(req.Principal), text)
+-}
+diff --git a/corelib/agentservice/checkout_confirm_test.go b/corelib/agentservice/checkout_confirm_test.go
+index 1fa23b42..bdcbeaea 100644
+--- a/corelib/agentservice/checkout_confirm_test.go
++++ b/corelib/agentservice/checkout_confirm_test.go
+@@ -6,17 +6,22 @@ import (
+ 	"github.com/RapidAI/CodeClaw/corelib/browser"
+ )
+ 
+-func TestUserMessageRecordsCheckoutConfirmation(t *testing.T) {
++func TestUserMessageDoesNotRecordCheckoutConfirmation(t *testing.T) {
+ 	p := Principal{TenantID: "t", UserID: "u-checkout"}
+ 	owner := memoryOwnerIDForPrincipal(p)
+ 	browser.ClearCheckoutConfirmation(owner)
+-	recordUserCheckoutConfirmation(ExecuteRequest{Principal: p, Message: Message{Content: "帮我把购物车结算一下"}})
+ 	if _, ok := browser.PendingCheckoutConfirmation(owner); ok {
+-		t.Fatal("ordinary request must not confirm a payment")
++		t.Fatal("a user started with a payment authorization")
+ 	}
+-	recordUserCheckoutConfirmation(ExecuteRequest{Principal: p, Message: Message{Content: "确认支付 ¥99"}})
+-	if amt, ok := browser.PendingCheckoutConfirmation(owner); !ok || amt != "99.00" {
+-		t.Fatalf("got %q %v", amt, ok)
++	amt, ok := browser.RecordCheckoutConfirmation(owner, "确认支付 ¥99")
++	if !ok || amt != "99.00" {
++		t.Fatalf("explicit one-operation record = %q %v", amt, ok)
++	}
++	if got, ok := browser.PendingCheckoutConfirmation(owner); !ok || got != "99.00" {
++		t.Fatalf("pending = %q %v", got, ok)
+ 	}
+ 	browser.ClearCheckoutConfirmation(owner)
++	if _, ok := browser.PendingCheckoutConfirmation(owner); ok {
++		t.Fatal("cleared confirmation was still pending")
++	}
+ }
+diff --git a/corelib/agentservice/core_agent_executor.go b/corelib/agentservice/core_agent_executor.go
+index 5659350b..0c90f588 100644
+--- a/corelib/agentservice/core_agent_executor.go
++++ b/corelib/agentservice/core_agent_executor.go
+@@ -749,7 +749,9 @@ func (e *CoreAgentExecutor) executeDirectWithRuntimeBinding(ctx context.Context,
+ 	if text, handled := e.consumeMailboxConfirmation(ctx, req); handled {
+ 		return &ExecuteResult{Content: text, OutputType: "text/plain"}, nil
+ 	}
+-	recordUserCheckoutConfirmation(req)
++	// Chat text is not a payment authorization. A purchase uses the browser
++	// guard's one-operation confirmation, recorded by that host after the
++	// amount was read from the page.
+ 	llmCfg, err := ResolveTurnLLMRole(req.Config, req.Message.Metadata, req.Instance.Metadata)
+ 	if err != nil {
+ 		return nil, err
+diff --git a/corelib/chatcard/card.go b/corelib/chatcard/card.go
+index 50efbd54..aef09060 100644
+--- a/corelib/chatcard/card.go
++++ b/corelib/chatcard/card.go
+@@ -123,33 +123,35 @@ type Shot struct {
+ 
+ // Card is one pending question bound to a tenant, user, bot, task, and run.
+ type Card struct {
+-	ID          string     `json:"id"`
+-	TenantID    string     `json:"tenant_id"`
+-	UserID      string     `json:"user_id"`
+-	BotID       string     `json:"bot_id"`
+-	TaskID      string     `json:"task_id"`
+-	RunID       string     `json:"run_id"`
+-	Kind        string     `json:"kind"`
+-	Question    string     `json:"question"`
+-	Choices     []Choice   `json:"choices,omitempty"`
+-	Fields      []Field    `json:"fields,omitempty"`
+-	Operation   Operation  `json:"operation"`
+-	Evidence    []Evidence `json:"evidence,omitempty"`
+-	Lines       []Line     `json:"lines,omitempty"`
+-	Target      *Target    `json:"target,omitempty"`
+-	Handoff     string     `json:"handoff,omitempty"`
+-	Spotlight   bool       `json:"spotlight"`
+-	Shot        *Shot      `json:"shot,omitempty"`
+-	LeaseID     string     `json:"lease_id,omitempty"`
+-	DesktopMode string     `json:"desktop_mode,omitempty"`
+-	Status      string     `json:"status"`
+-	ExpiresAt   time.Time  `json:"expires_at"`
+-	InputPaused bool       `json:"input_paused,omitempty"`
+-	CreatedAt   time.Time  `json:"created_at"`
+-	UpdatedAt   time.Time  `json:"updated_at"`
+-	Decision    *Decision  `json:"decision,omitempty"`
+-	Result      *Result    `json:"result,omitempty"`
+-	ResumeCount int        `json:"resume_count"`
++	ID             string     `json:"id"`
++	TenantID       string     `json:"tenant_id"`
++	UserID         string     `json:"user_id"`
++	BotID          string     `json:"bot_id"`
++	TaskID         string     `json:"task_id"`
++	RunID          string     `json:"run_id"`
++	Kind           string     `json:"kind"`
++	Question       string     `json:"question"`
++	Choices        []Choice   `json:"choices,omitempty"`
++	Fields         []Field    `json:"fields,omitempty"`
++	Operation      Operation  `json:"operation"`
++	Evidence       []Evidence `json:"evidence,omitempty"`
++	Lines          []Line     `json:"lines,omitempty"`
++	Target         *Target    `json:"target,omitempty"`
++	Handoff        string     `json:"handoff,omitempty"`
++	Spotlight      bool       `json:"spotlight"`
++	Shot           *Shot      `json:"shot,omitempty"`
++	LeaseID        string     `json:"lease_id,omitempty"`
++	DesktopMode    string     `json:"desktop_mode,omitempty"`
++	ConsentHash    string     `json:"consent_hash"`
++	ConsentVersion int        `json:"consent_version"`
++	Status         string     `json:"status"`
++	ExpiresAt      time.Time  `json:"expires_at"`
++	InputPaused    bool       `json:"input_paused,omitempty"`
++	CreatedAt      time.Time  `json:"created_at"`
++	UpdatedAt      time.Time  `json:"updated_at"`
++	Decision       *Decision  `json:"decision,omitempty"`
++	Result         *Result    `json:"result,omitempty"`
++	ResumeCount    int        `json:"resume_count"`
+ }
+ 
+ // Decision is the person's recorded choice. It is not proof the action finished.
+@@ -189,6 +191,7 @@ type Submission struct {
+ 	Fields           map[string]string
+ 	OperationVersion int
+ 	PayloadHash      string
++	ConsentHash      string
+ 	Decline          bool
+ 	// Target fields are what the card showed. A different frame is rejected.
+ 	TargetOrigin string
+@@ -202,16 +205,16 @@ type Submission struct {
+ // Outcome is the server's answer. Resume is true only on the transition that
+ // continues the same task. Done is never set here.
+ type Outcome struct {
+-	Status    string   `json:"status"`
+-	Resume    bool     `json:"resume"`
+-	Already   bool     `json:"already,omitempty"`
+-	Mode      string   `json:"mode,omitempty"`
+-	TaskID    string   `json:"task_id"`
+-	RunID     string   `json:"run_id"`
+-	RequestID string   `json:"request_id"`
+-	BotID     string   `json:"bot_id"`
+-	Done      bool     `json:"done"`
+-	Granted   []string `json:"granted,omitempty"`
++	Status    string `json:"status"`
++	Resume    bool   `json:"resume"`
++	Already   bool   `json:"already,omitempty"`
++	Mode      string `json:"mode,omitempty"`
++	TaskID    string `json:"task_id"`
++	RunID     string `json:"run_id"`
++	RequestID string `json:"request_id"`
++	BotID     string `json:"bot_id"`
++	ResumeID  string `json:"resume_id,omitempty"`
++	Done      bool   `json:"done"`
+ }
+ 
+ // DesktopBinding is where a screenshot click may attach.
+@@ -329,26 +332,19 @@ func validEvidence(item Evidence) bool {
+ 	return (source == "tool" || source == "page") && strings.TrimSpace(item.Excerpt) != ""
+ }
+ 
+-// Grants reports whether an accepted decision authorizes action.
+-// A confirm whose operation is anything else does not.
+-func Grants(card Card, action string) bool {
+-	action = strings.TrimSpace(action)
+-	if card.Decision == nil || card.Decision.Decline || card.Decision.Mode == "verify" {
+-		return false
+-	}
+-	if card.Status != StatusProcessing && card.Status != StatusDone {
+-		return false
+-	}
+-	if card.Operation.Kind != action {
+-		return false
+-	}
+-	if card.Decision.PayloadHash == "" || card.Decision.PayloadHash != card.Operation.Hash {
+-		return false
+-	}
+-	if card.Decision.OperationVersion != card.Operation.Version {
++// Grants is false for this slice. A chat card does not authorize purchase,
++// payment, send, or publish. Those stay on their existing checked paths.
++func Grants(Card, string) bool { return false }
++
++// SafeField reports an id this slice will store. It is an allowlist, not a
++// scanner that claims to recognize every secret.
++func SafeField(id string) bool {
++	switch strings.TrimSpace(id) {
++	case "info", "note", "detail":
++		return true
++	default:
+ 		return false
+ 	}
+-	return true
+ }
+ 
+ func fingerprint(sub Submission) string {
+diff --git a/corelib/chatcard/prepare.go b/corelib/chatcard/prepare.go
+index 126abbb9..90518cf5 100644
+--- a/corelib/chatcard/prepare.go
++++ b/corelib/chatcard/prepare.go
+@@ -65,7 +65,10 @@ func Prepare(in OpenInput, now time.Time) (Card, []byte, error) {
+ 	if strings.TrimSpace(card.Operation.Kind) == "" {
+ 		card.Operation.Kind = "continue"
+ 	}
+-	if err := validateFacts(card); err != nil {
++	if consequentialKind(card.Operation.Kind) || paymentWording(card.Question) {
++		return Card{}, nil, fmt.Errorf("%w: this card cannot grant purchase, payment, send, or publish", ErrInvalid)
++	}
++	if err := validateFacts(&card); err != nil {
+ 		return Card{}, nil, err
+ 	}
+ 	if err := validateShape(&card); err != nil {
+@@ -117,9 +120,63 @@ func Prepare(in OpenInput, now time.Time) (Card, []byte, error) {
+ 	} else {
+ 		card.ExpiresAt = in.ExpiresAt.UTC()
+ 	}
++	card.ConsentVersion = 1
++	card.ConsentHash = ConsentOf(card)
+ 	return card, shot, nil
+ }
+ 
++func consequentialKind(kind string) bool {
++	switch strings.ToLower(strings.TrimSpace(kind)) {
++	case "purchase", "pay", "payment", "checkout", "send", "publish":
++		return true
++	default:
++		return consequentialOps[strings.ToLower(strings.TrimSpace(kind))]
++	}
++}
++
++func paymentWording(text string) bool {
++	t := strings.ToLower(text)
++	for _, needle := range []string{"确认支付", "确认付款", "确认下单", "立即支付", "立即付款", "purchase", "pay now"} {
++		if strings.Contains(t, needle) {
++			return true
++		}
++	}
++	return false
++}
++
++// ConsentOf is the hash of everything the card shows. A changed line, option,
++// price, address, origin, frame, or payload is a different hash.
++func ConsentOf(card Card) string {
++	doc := struct {
++		Version     int             `json:"version"`
++		TaskID      string          `json:"task_id"`
++		RunID       string          `json:"run_id"`
++		BotID       string          `json:"bot_id"`
++		Kind        string          `json:"kind"`
++		Question    string          `json:"question"`
++		Choices     []Choice        `json:"choices,omitempty"`
++		Fields      []Field         `json:"fields,omitempty"`
++		Lines       []Line          `json:"lines,omitempty"`
++		Target      *Target         `json:"target,omitempty"`
++		OpKind      string          `json:"operation_kind"`
++		OpVersion   int             `json:"operation_version"`
++		OpPayload   json.RawMessage `json:"operation_payload,omitempty"`
++		LeaseID     string          `json:"lease_id,omitempty"`
++		DesktopMode string          `json:"desktop_mode,omitempty"`
++	}{
++		Version: card.ConsentVersion, TaskID: card.TaskID, RunID: card.RunID, BotID: card.BotID,
++		Kind: card.Kind, Question: card.Question, Choices: card.Choices, Fields: card.Fields,
++		Lines: card.Lines, Target: card.Target, OpKind: card.Operation.Kind, OpVersion: card.Operation.Version,
++		OpPayload: card.Operation.Payload, LeaseID: card.LeaseID, DesktopMode: card.DesktopMode,
++	}
++	if doc.Version == 0 {
++		doc.Version = 1
++	}
++	raw, _ := json.Marshal(doc)
++	sum := sha256.Sum256(raw)
++	return hex.EncodeToString(sum[:])
++}
++
+ func validateShape(card *Card) error {
+ 	switch card.Kind {
+ 	case KindConfirm:
+@@ -156,11 +213,8 @@ func validateShape(card *Card) error {
+ 			card.Fields = []Field{{ID: "info", Label: card.Question}}
+ 		}
+ 		for _, field := range card.Fields {
+-			if secretField(field.ID) || secretField(field.Label) {
+-				return fmt.Errorf("%w: text fields cannot collect a secret", ErrInvalid)
+-			}
+-			if strings.TrimSpace(field.ID) == "" || strings.TrimSpace(field.Label) == "" {
+-				return fmt.Errorf("%w: field id and label", ErrInvalid)
++			if !SafeField(field.ID) || strings.TrimSpace(field.Label) == "" {
++				return fmt.Errorf("%w: text fields are limited to info, note, and detail", ErrInvalid)
+ 			}
+ 		}
+ 	case KindNativeHandoff:
+@@ -176,22 +230,14 @@ func validateShape(card *Card) error {
+ 	return nil
+ }
+ 
+-func validateFacts(card Card) error {
+-	known := evidenceByID(card.Evidence)
+-	for _, item := range card.Evidence {
+-		if strings.TrimSpace(item.ID) == "" || !validEvidence(item) {
+-			return fmt.Errorf("%w: evidence must come from a tool or a page", ErrInvalid)
+-		}
+-	}
++func validateFacts(card *Card) error {
+ 	for _, line := range card.Lines {
+-		if !consequentialLine(line.Text) {
+-			continue
+-		}
+-		item, ok := known[strings.TrimSpace(line.EvidenceID)]
+-		if !ok || !excerptHolds(item.Excerpt, line.Text) {
+-			return fmt.Errorf("%w: a price, address, or recipient needs page or tool evidence", ErrInvalid)
++		if consequentialLine(line.Text) || paymentWording(line.Text) {
++			return fmt.Errorf("%w: a price, address, or recipient is not evidence on this card", ErrInvalid)
+ 		}
+ 	}
++	// Client-supplied evidence text is not an authority. It is not stored.
++	card.Evidence = nil
+ 	return nil
+ }
+ 
+diff --git a/corelib/chatcard/store.go b/corelib/chatcard/store.go
+index 655eb3e1..8a519710 100644
+--- a/corelib/chatcard/store.go
++++ b/corelib/chatcard/store.go
+@@ -14,11 +14,26 @@ import (
+ 	_ "modernc.org/sqlite"
+ )
+ 
++// Resume is one durable continuation queued with the decision.
++// Delivering it stores a checkpoint. It does not run the task again.
++type Resume struct {
++	ID     string `json:"id"`
++	CardID string `json:"card_id"`
++	TaskID string `json:"task_id"`
++	RunID  string `json:"run_id"`
++	BotID  string `json:"bot_id"`
++	Mode   string `json:"mode"`
++	Status string `json:"status"`
++}
++
+ // Store is the durable record of chat cards. A process restart reopens it.
+ type Store struct {
+ 	db  *sql.DB
+ 	mu  sync.Mutex
+ 	now func() time.Time
++	// BeforeCommit runs inside the decision transaction and before the
++	// card or the outbox row is written. A test uses it to fail that write.
++	BeforeCommit func() error
+ }
+ 
+ func Open(path string) (*Store, error) {
+@@ -55,9 +70,25 @@ func (s *Store) migrate() error {
+ 		status TEXT NOT NULL,
+ 		updated_at TEXT NOT NULL
+ 	)`)
++	if err != nil {
++		return err
++	}
++	_, err = s.db.Exec(`CREATE TABLE IF NOT EXISTS chat_card_outbox (
++		resume_id TEXT PRIMARY KEY,
++		card_id TEXT NOT NULL,
++		task_id TEXT NOT NULL,
++		run_id TEXT NOT NULL,
++		bot_id TEXT NOT NULL,
++		mode TEXT NOT NULL,
++		status TEXT NOT NULL,
++		created_at TEXT NOT NULL,
++		delivered_at TEXT
++	)`)
+ 	return err
+ }
+ 
++func resumeKey(cardID string) string { return "resume_" + strings.TrimSpace(cardID) }
++
+ func (s *Store) clock() time.Time {
+ 	if s != nil && s.now != nil {
+ 		return s.now()
+@@ -230,6 +261,18 @@ func (s *Store) Submit(actor Actor, sub Submission) (Outcome, error) {
+ 	if err := json.Unmarshal([]byte(raw), &card); err != nil {
+ 		return Outcome{}, err
+ 	}
++	if card.Status != StatusPending {
++		if strings.TrimSpace(sub.ConsentHash) != card.ConsentHash {
++			return Outcome{}, ErrStale
++		}
++		if err := checkTarget(card, sub); err != nil {
++			return Outcome{}, err
++		}
++		if !sameDecision(card, sub) {
++			return Outcome{}, ErrConflict
++		}
++		return storedOutcome(tx, card)
++	}
+ 	out, err := decide(&card, actor, sub, s.clock())
+ 	if err != nil {
+ 		if errors.Is(err, ErrExpired) {
+@@ -239,6 +282,11 @@ func (s *Store) Submit(actor Actor, sub Submission) (Outcome, error) {
+ 		}
+ 		return Outcome{}, err
+ 	}
++	if s.BeforeCommit != nil {
++		if err := s.BeforeCommit(); err != nil {
++			return Outcome{}, err
++		}
++	}
+ 	encoded, err := json.Marshal(card)
+ 	if err != nil {
+ 		return Outcome{}, err
+@@ -258,17 +306,41 @@ func (s *Store) Submit(actor Actor, sub Submission) (Outcome, error) {
+ 		if json.Unmarshal([]byte(again), &current) != nil {
+ 			return Outcome{}, ErrConflict
+ 		}
+-		if sameDecision(current, sub) {
+-			return outcomeOf(current, false, true), nil
++		if strings.TrimSpace(sub.ConsentHash) == current.ConsentHash && sameDecision(current, sub) {
++			return storedOutcome(tx, current)
+ 		}
+ 		return Outcome{}, ErrConflict
+ 	}
++	if out.Resume {
++		if _, err := tx.Exec(`INSERT INTO chat_card_outbox(resume_id, card_id, task_id, run_id, bot_id, mode, status, created_at) VALUES(?,?,?,?,?,?,?,?)`,
++			out.ResumeID, card.ID, card.TaskID, card.RunID, card.BotID, out.Mode, "queued", card.UpdatedAt.Format(time.RFC3339Nano)); err != nil {
++			return Outcome{}, err
++		}
++	}
+ 	if err := tx.Commit(); err != nil {
+ 		return Outcome{}, err
+ 	}
+ 	return out, nil
+ }
+ 
++func storedOutcome(tx *sql.Tx, card Card) (Outcome, error) {
++	if card.Decision != nil && (card.Decision.Mode == "cancel" || card.Status == StatusDeclined || card.Status == StatusCancelled) {
++		out := outcomeOf(card, false, true)
++		return out, nil
++	}
++	var status string
++	err := tx.QueryRow(`SELECT status FROM chat_card_outbox WHERE resume_id=?`, resumeKey(card.ID)).Scan(&status)
++	if errors.Is(err, sql.ErrNoRows) {
++		return Outcome{}, ErrConflict
++	}
++	if err != nil {
++		return Outcome{}, err
++	}
++	out := outcomeOf(card, status == "queued", true)
++	out.ResumeID = resumeKey(card.ID)
++	return out, nil
++}
++
+ func decide(card *Card, actor Actor, sub Submission, now time.Time) (Outcome, error) {
+ 	if actor.TenantID != card.TenantID || actor.UserID != card.UserID {
+ 		return Outcome{}, ErrForbidden
+@@ -276,26 +348,23 @@ func decide(card *Card, actor Actor, sub Submission, now time.Time) (Outcome, er
+ 	if strings.TrimSpace(sub.TaskID) != card.TaskID || strings.TrimSpace(sub.BotID) != card.BotID || strings.TrimSpace(sub.RunID) != card.RunID {
+ 		return Outcome{}, ErrForbidden
+ 	}
+-	if card.Status != StatusPending {
+-		if sameDecision(*card, sub) {
+-			return outcomeOf(*card, false, true), nil
+-		}
+-		return Outcome{}, ErrConflict
+-	}
+ 	if !card.ExpiresAt.IsZero() && !now.Before(card.ExpiresAt) {
+ 		card.Status = StatusExpired
+ 		card.UpdatedAt = now
+ 		return Outcome{}, ErrExpired
+ 	}
++	if strings.TrimSpace(sub.ConsentHash) == "" || sub.ConsentHash != card.ConsentHash {
++		return Outcome{}, ErrStale
++	}
+ 	if sub.OperationVersion != card.Operation.Version || sub.PayloadHash != card.Operation.Hash {
+ 		return Outcome{}, ErrStale
+ 	}
+ 	if err := checkTarget(*card, sub); err != nil {
+ 		return Outcome{}, err
+ 	}
+-	for _, value := range sub.Fields {
+-		if secretField(value) {
+-			return Outcome{}, fmt.Errorf("%w: a secret cannot be sent on this card", ErrInvalid)
++	for id := range sub.Fields {
++		if !SafeField(id) {
++			return Outcome{}, fmt.Errorf("%w: field is not on the safe list", ErrInvalid)
+ 		}
+ 	}
+ 	decline := sub.Decline
+@@ -312,7 +381,7 @@ func decide(card *Card, actor Actor, sub Submission, now time.Time) (Outcome, er
+ 			allowed[field.ID] = true
+ 		}
+ 		for id, value := range sub.Fields {
+-			if !allowed[id] || strings.TrimSpace(value) == "" || secretField(id) {
++			if !allowed[id] || !SafeField(id) || strings.TrimSpace(value) == "" {
+ 				return Outcome{}, fmt.Errorf("%w: field", ErrInvalid)
+ 			}
+ 		}
+@@ -344,7 +413,11 @@ func decide(card *Card, actor Actor, sub Submission, now time.Time) (Outcome, er
+ 		At:               now,
+ 	}
+ 	resume := card.ResumeCount > 0 && (mode == "continue" || mode == "verify")
+-	return outcomeOf(*card, resume, false), nil
++	out := outcomeOf(*card, resume, false)
++	if resume {
++		out.ResumeID = resumeKey(card.ID)
++	}
++	return out, nil
+ }
+ 
+ func outcomeOf(card Card, resume, already bool) Outcome {
+@@ -352,27 +425,24 @@ func outcomeOf(card Card, resume, already bool) Outcome {
+ 	if card.Decision != nil {
+ 		mode = card.Decision.Mode
+ 	}
+-	var granted []string
+-	if mode == "continue" {
+-		if consequentialOps[card.Operation.Kind] && Grants(card, card.Operation.Kind) {
+-			granted = []string{card.Operation.Kind}
+-		}
+-	}
+ 	return Outcome{
+ 		Status:    card.Status,
+-		Resume:    resume && !already,
++		Resume:    resume,
+ 		Already:   already,
+ 		Mode:      mode,
+ 		TaskID:    card.TaskID,
+ 		RunID:     card.RunID,
+ 		RequestID: card.ID,
+ 		BotID:     card.BotID,
++		ResumeID:  resumeKey(card.ID),
+ 		Done:      false,
+-		Granted:   granted,
+ 	}
+ }
+ 
+ func checkTarget(card Card, sub Submission) error {
++	if card.Target != nil && strings.TrimSpace(card.Target.Frame) != "" && strings.TrimSpace(sub.TargetFrame) != card.Target.Frame {
++		return ErrStale
++	}
+ 	if card.Kind != KindNativeHandoff {
+ 		return nil
+ 	}
+@@ -388,6 +458,9 @@ func checkTarget(card Card, sub Submission) error {
+ 		}
+ 	}
+ 	if card.Target == nil {
++		if strings.TrimSpace(sub.TargetFrame) != "" {
++			return ErrStale
++		}
+ 		return nil
+ 	}
+ 	if sub.TargetOrigin != "" && sub.TargetOrigin != card.Target.Origin {
+@@ -396,17 +469,49 @@ func checkTarget(card Card, sub Submission) error {
+ 	if sub.TargetURL != "" && sub.TargetURL != card.Target.URL {
+ 		return ErrStale
+ 	}
+-	if sub.TargetFrame != "" && card.Target.Frame != "" && sub.TargetFrame != card.Target.Frame {
++	if strings.TrimSpace(card.Target.Frame) != "" && strings.TrimSpace(sub.TargetFrame) != card.Target.Frame {
+ 		return ErrStale
+ 	}
+-	if card.Target.Frame == "" && sub.TargetFrame != "" {
+-		// The card never identified a frame. A frame id now would highlight
+-		// a spot the server did not bind.
++	if strings.TrimSpace(card.Target.Frame) == "" && strings.TrimSpace(sub.TargetFrame) != "" {
+ 		return ErrStale
+ 	}
+ 	return nil
+ }
+ 
++// QueuedResumes lists continuations that were committed and not delivered.
++func (s *Store) QueuedResumes() ([]Resume, error) {
++	if s == nil || s.db == nil {
++		return nil, nil
++	}
++	rows, err := s.db.Query(`SELECT resume_id, card_id, task_id, run_id, bot_id, mode, status FROM chat_card_outbox WHERE status=? ORDER BY created_at`, "queued")
++	if err != nil {
++		return nil, err
++	}
++	defer rows.Close()
++	var out []Resume
++	for rows.Next() {
++		var item Resume
++		if err := rows.Scan(&item.ID, &item.CardID, &item.TaskID, &item.RunID, &item.BotID, &item.Mode, &item.Status); err != nil {
++			return nil, err
++		}
++		out = append(out, item)
++	}
++	return out, rows.Err()
++}
++
++// MarkDelivered records that the continuation checkpoint was stored.
++// A second call is a no-op.
++func (s *Store) MarkDelivered(resumeID string) error {
++	if s == nil || s.db == nil {
++		return ErrNotFound
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	_, err := s.db.Exec(`UPDATE chat_card_outbox SET status=?, delivered_at=? WHERE resume_id=? AND status=?`,
++		"delivered", s.clock().UTC().Format(time.RFC3339Nano), strings.TrimSpace(resumeID), "queued")
++	return err
++}
++
+ func checkChoices(card Card, ids []string, decline *bool) error {
+ 	known := map[string]bool{}
+ 	for _, choice := range card.Choices {
+@@ -491,43 +596,6 @@ func shotID(card Card) string {
+ 	return card.Shot.ID
+ }
+ 
+-// RecordResult stores a verified outcome. A click cannot call this.
+-// Done requires a non-empty evidence note from the host.
+-func (s *Store) RecordResult(id, evidence string, done bool) (Card, error) {
+-	if s == nil {
+-		return Card{}, ErrNotFound
+-	}
+-	s.mu.Lock()
+-	defer s.mu.Unlock()
+-	card, _, err := s.get(id)
+-	if err != nil {
+-		return Card{}, err
+-	}
+-	if card.Status != StatusProcessing {
+-		return Card{}, ErrConflict
+-	}
+-	evidence = strings.TrimSpace(evidence)
+-	if done && evidence == "" {
+-		return Card{}, fmt.Errorf("%w: completion needs verified evidence", ErrInvalid)
+-	}
+-	now := s.clock()
+-	status := StatusProcessing
+-	if done {
+-		status = StatusDone
+-	}
+-	card.Status = status
+-	card.UpdatedAt = now
+-	card.Result = &Result{Status: status, Evidence: evidence, At: now}
+-	raw, err := json.Marshal(card)
+-	if err != nil {
+-		return Card{}, err
+-	}
+-	if _, err := s.db.Exec(`UPDATE chat_cards SET body=?, status=?, updated_at=? WHERE id=?`, string(raw), status, now.Format(time.RFC3339Nano), card.ID); err != nil {
+-		return Card{}, err
+-	}
+-	return card, nil
+-}
+-
+ func compact(ids []string) []string {
+ 	out := make([]string, 0, len(ids))
+ 	for _, id := range ids {
+diff --git a/corelib/chatcard/store_test.go b/corelib/chatcard/store_test.go
+index a3a6233f..72e4df2a 100644
+--- a/corelib/chatcard/store_test.go
++++ b/corelib/chatcard/store_test.go
+@@ -2,6 +2,7 @@ package chatcard
+ 
+ import (
+ 	"errors"
++	"sync"
+ 	"testing"
+ 	"time"
+ )
+@@ -61,7 +62,7 @@ func TestNativeHandoffCompletedVerifiesOnce(t *testing.T) {
+ 	}
+ 	sub := Submission{
+ 		RequestID: card.ID, TaskID: card.TaskID, BotID: card.BotID, RunID: card.RunID,
+-		ChoiceIDs: []string{ChoiceCompleted}, OperationVersion: card.Operation.Version, PayloadHash: card.Operation.Hash,
++		ChoiceIDs: []string{ChoiceCompleted}, OperationVersion: card.Operation.Version, PayloadHash: card.Operation.Hash, ConsentHash: card.ConsentHash,
+ 		ShotID: card.Shot.ID, CapturedAt: card.Shot.CapturedAt, LeaseID: card.LeaseID,
+ 		TargetOrigin: "shop.example", TargetURL: "https://shop.example/pay",
+ 	}
+@@ -69,26 +70,29 @@ func TestNativeHandoffCompletedVerifiesOnce(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if !first.Resume || first.Done || first.Mode != "verify" || first.RunID != card.RunID || first.TaskID != card.TaskID || len(first.Granted) != 0 {
++	if !first.Resume || first.Done || first.Mode != "verify" || first.ResumeID == "" || first.RunID != card.RunID || first.TaskID != card.TaskID {
+ 		t.Fatalf("first = %#v", first)
+ 	}
+ 	if Grants(mustGet(t, store, card.ID), "purchase") || Grants(mustGet(t, store, card.ID), "pay") {
+ 		t.Fatal("completion granted a payment")
+ 	}
++	queued, err := store.QueuedResumes()
++	if err != nil || len(queued) != 1 || queued[0].ID != first.ResumeID {
++		t.Fatalf("queued = %#v %v", queued, err)
++	}
+ 	second, err := store.Submit(user(), sub)
+-	if err != nil {
+-		t.Fatal(err)
++	if err != nil || !second.Resume || second.ResumeID != first.ResumeID {
++		t.Fatalf("retry before delivery = %#v %v", second, err)
+ 	}
+-	if second.Resume || !second.Already || mustGet(t, store, card.ID).ResumeCount != 1 {
+-		t.Fatalf("second = %#v count %d", second, mustGet(t, store, card.ID).ResumeCount)
++	if err := store.MarkDelivered(first.ResumeID); err != nil {
++		t.Fatal(err)
+ 	}
+-	got, err := store.RecordResult(card.ID, "", true)
+-	if err == nil || got.Status == StatusDone {
+-		t.Fatal("empty evidence marked the task done")
++	third, err := store.Submit(user(), sub)
++	if err != nil || third.Resume || !third.Already || third.ResumeID != first.ResumeID || mustGet(t, store, card.ID).ResumeCount != 1 {
++		t.Fatalf("after delivery = %#v count %d %v", third, mustGet(t, store, card.ID).ResumeCount, err)
+ 	}
+-	got, err = store.RecordResult(card.ID, "page shows the order is unpaid", true)
+-	if err != nil || got.Status != StatusDone || got.Result.Evidence == "" {
+-		t.Fatalf("result = %#v %v", got, err)
++	if mustGet(t, store, card.ID).Status == StatusDone {
++		t.Fatal("the click marked the card done")
+ 	}
+ }
+ 
+@@ -104,7 +108,7 @@ func TestHandoffRejectsTamperStaleWrongOwnerAndSibling(t *testing.T) {
+ 	}
+ 	base := Submission{
+ 		RequestID: card.ID, TaskID: card.TaskID, BotID: card.BotID, RunID: card.RunID,
+-		ChoiceIDs: []string{ChoiceCompleted}, OperationVersion: card.Operation.Version, PayloadHash: card.Operation.Hash,
++		ChoiceIDs: []string{ChoiceCompleted}, OperationVersion: card.Operation.Version, PayloadHash: card.Operation.Hash, ConsentHash: card.ConsentHash,
+ 		ShotID: card.Shot.ID, CapturedAt: card.Shot.CapturedAt, LeaseID: card.LeaseID,
+ 	}
+ 	if _, err := store.Submit(Actor{Kind: ActorModel, TenantID: "t", UserID: "u", Authenticated: true}, base); !errors.Is(err, ErrUnauthorized) {
+@@ -146,7 +150,7 @@ func TestHandoffRejectsTamperStaleWrongOwnerAndSibling(t *testing.T) {
+ 	cancel := base
+ 	cancel.ChoiceIDs = []string{ChoiceCancel}
+ 	out, err := store.Submit(user(), cancel)
+-	if err != nil || out.Resume || out.Mode != "cancel" || len(out.Granted) != 0 {
++	if err != nil || out.Resume || out.Mode != "cancel" {
+ 		t.Fatalf("cancel = %#v %v", out, err)
+ 	}
+ 	if mustGet(t, store, other.ID).Status != StatusPending {
+@@ -166,9 +170,9 @@ func TestConfirmIsNotPurchaseAndTextRejectsSecrets(t *testing.T) {
+ 	}
+ 	out, err := store.Submit(user(), Submission{
+ 		RequestID: card.ID, TaskID: card.TaskID, BotID: card.BotID, RunID: card.RunID,
+-		ChoiceIDs: []string{ChoiceApprove}, OperationVersion: card.Operation.Version, PayloadHash: card.Operation.Hash,
++		ChoiceIDs: []string{ChoiceApprove}, OperationVersion: card.Operation.Version, PayloadHash: card.Operation.Hash, ConsentHash: card.ConsentHash,
+ 	})
+-	if err != nil || !out.Resume || out.Done || len(out.Granted) != 0 || Grants(mustGet(t, store, card.ID), "purchase") {
++	if err != nil || !out.Resume || out.Done || Grants(mustGet(t, store, card.ID), "purchase") {
+ 		t.Fatalf("confirm = %#v %v", out, err)
+ 	}
+ 	_, err = store.Put(OpenInput{
+@@ -205,7 +209,7 @@ func TestReopenKeepsTheDecision(t *testing.T) {
+ 	}
+ 	if _, err := store.Submit(user(), Submission{
+ 		RequestID: card.ID, TaskID: card.TaskID, BotID: card.BotID, RunID: card.RunID,
+-		ChoiceIDs: []string{"opt_1"}, OperationVersion: card.Operation.Version, PayloadHash: card.Operation.Hash,
++		ChoiceIDs: []string{"opt_1"}, OperationVersion: card.Operation.Version, PayloadHash: card.Operation.Hash, ConsentHash: card.ConsentHash,
+ 	}); err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -221,6 +225,178 @@ func TestReopenKeepsTheDecision(t *testing.T) {
+ 	}
+ }
+ 
++func TestResumeOutboxSurvivesCrashAndRestart(t *testing.T) {
++	path := t.TempDir() + "/cards.db"
++	store, err := Open(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	card, err := store.Put(OpenInput{
++		TenantID: "t", UserID: "u", BotID: "bot-a", TaskID: "task-crash", RunID: "run-crash",
++		Kind: KindConfirm, Question: "继续这一步？",
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	sub := Submission{
++		RequestID: card.ID, TaskID: card.TaskID, BotID: card.BotID, RunID: card.RunID,
++		ChoiceIDs: []string{ChoiceApprove}, OperationVersion: card.Operation.Version,
++		PayloadHash: card.Operation.Hash, ConsentHash: card.ConsentHash,
++	}
++	store.BeforeCommit = func() error { return errors.New("crash before commit") }
++	if _, err := store.Submit(user(), sub); err == nil {
++		t.Fatal("commit succeeded during the crash")
++	}
++	if mustGet(t, store, card.ID).Status != StatusPending {
++		t.Fatal("failed commit changed the card")
++	}
++	queued, err := store.QueuedResumes()
++	if err != nil || len(queued) != 0 {
++		t.Fatalf("outbox after crash = %#v %v", queued, err)
++	}
++	store.BeforeCommit = nil
++	first, err := store.Submit(user(), sub)
++	if err != nil || !first.Resume || first.ResumeID == "" {
++		t.Fatalf("submit after crash = %#v %v", first, err)
++	}
++	_ = store.Close()
++	again, err := Open(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer again.Close()
++	queued, err = again.QueuedResumes()
++	if err != nil || len(queued) != 1 || queued[0].ID != first.ResumeID || queued[0].RunID != card.RunID {
++		t.Fatalf("restart queue = %#v %v", queued, err)
++	}
++	if err := again.MarkDelivered(first.ResumeID); err != nil {
++		t.Fatal(err)
++	}
++	if err := again.MarkDelivered(first.ResumeID); err != nil {
++		t.Fatal(err)
++	}
++	left, err := again.QueuedResumes()
++	if err != nil || len(left) != 0 {
++		t.Fatalf("delivered queue = %#v %v", left, err)
++	}
++	third, err := again.Submit(user(), sub)
++	if err != nil || third.Resume || !third.Already || third.ResumeID != first.ResumeID {
++		t.Fatalf("retry after restart delivery = %#v %v", third, err)
++	}
++}
++
++func TestParallelClientsShareOneResume(t *testing.T) {
++	store := newStore(t)
++	card, err := store.Put(OpenInput{
++		TenantID: "t", UserID: "u", BotID: "bot-a", TaskID: "task-par", RunID: "run-par",
++		Kind: KindConfirm, Question: "继续这一步？",
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	sub := Submission{
++		RequestID: card.ID, TaskID: card.TaskID, BotID: card.BotID, RunID: card.RunID,
++		ChoiceIDs: []string{ChoiceApprove}, OperationVersion: card.Operation.Version,
++		PayloadHash: card.Operation.Hash, ConsentHash: card.ConsentHash,
++	}
++	var wg sync.WaitGroup
++	ids := make([]string, 8)
++	errs := make([]error, 8)
++	for i := 0; i < 8; i++ {
++		wg.Add(1)
++		go func(i int) {
++			defer wg.Done()
++			out, err := store.Submit(user(), sub)
++			errs[i] = err
++			ids[i] = out.ResumeID
++		}(i)
++	}
++	wg.Wait()
++	for i, err := range errs {
++		if err != nil || ids[i] == "" || ids[i] != ids[0] {
++			t.Fatalf("client %d id %q err %v", i, ids[i], err)
++		}
++	}
++	queued, err := store.QueuedResumes()
++	if err != nil || len(queued) != 1 {
++		t.Fatalf("queue = %#v %v", queued, err)
++	}
++}
++
++func TestDisplayedChangeInvalidatesConsent(t *testing.T) {
++	store := newStore(t)
++	card, err := store.Put(OpenInput{
++		TenantID: "t", UserID: "u", BotID: "bot-a", TaskID: "task-hash", RunID: "run-hash",
++		Kind: KindChoice, Question: "选一个",
++		Choices:   []Choice{{ID: "opt_0", Label: "甲"}, {ID: "opt_1", Label: "乙"}},
++		Lines:     []Line{{Text: "下一步"}},
++		Target:    &Target{URL: "https://shop.example/item", Origin: "shop.example", Frame: "frame-1"},
++		Operation: Operation{Kind: "continue", Payload: []byte(`{"step":"look"}`)},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if card.ConsentHash == "" || card.ConsentHash != ConsentOf(card) {
++		t.Fatalf("hash = %s", card.ConsentHash)
++	}
++	base := Submission{
++		RequestID: card.ID, TaskID: card.TaskID, BotID: card.BotID, RunID: card.RunID,
++		ChoiceIDs: []string{"opt_0"}, OperationVersion: card.Operation.Version,
++		PayloadHash: card.Operation.Hash, ConsentHash: card.ConsentHash, TargetFrame: "frame-1",
++	}
++	changed := card
++	changed.Lines = []Line{{Text: "价格 ¥10"}}
++	base.ConsentHash = ConsentOf(changed)
++	if _, err := store.Submit(user(), base); !errors.Is(err, ErrStale) {
++		t.Fatalf("changed line err = %v", err)
++	}
++	changed = card
++	changed.Choices[1].Label = "丙"
++	base.ConsentHash = ConsentOf(changed)
++	if _, err := store.Submit(user(), base); !errors.Is(err, ErrStale) {
++		t.Fatalf("changed option err = %v", err)
++	}
++	changed = card
++	changed.Target = &Target{URL: "https://evil.example", Origin: "evil.example", Frame: "frame-1"}
++	base.ConsentHash = ConsentOf(changed)
++	if _, err := store.Submit(user(), base); !errors.Is(err, ErrStale) {
++		t.Fatalf("changed url err = %v", err)
++	}
++	changed = card
++	changed.Operation.Payload = []byte(`{"step":"pay"}`)
++	base.ConsentHash = ConsentOf(changed)
++	if _, err := store.Submit(user(), base); !errors.Is(err, ErrStale) {
++		t.Fatalf("changed payload err = %v", err)
++	}
++	base.ConsentHash = card.ConsentHash
++	base.TargetFrame = ""
++	if _, err := store.Submit(user(), base); !errors.Is(err, ErrStale) {
++		t.Fatalf("missing frame err = %v", err)
++	}
++	base.TargetFrame = "other-frame"
++	if _, err := store.Submit(user(), base); !errors.Is(err, ErrStale) {
++		t.Fatalf("wrong frame err = %v", err)
++	}
++	base.TargetFrame = "frame-1"
++	if _, err := store.Submit(user(), base); err != nil {
++		t.Fatal(err)
++	}
++	_, err = store.Put(OpenInput{
++		TenantID: "t", UserID: "u", BotID: "bot-a", TaskID: "task-pay", RunID: "run-pay",
++		Kind: KindConfirm, Question: "确认支付 ¥99", Operation: Operation{Kind: "continue"},
++	})
++	if err == nil {
++		t.Fatal("a payment sentence was accepted as a card")
++	}
++	_, err = store.Put(OpenInput{
++		TenantID: "t", UserID: "u", BotID: "bot-a", TaskID: "task-grant", RunID: "run-grant",
++		Kind: KindConfirm, Question: "继续？", Operation: Operation{Kind: "purchase"},
++	})
++	if err == nil {
++		t.Fatal("a purchase operation was accepted")
++	}
++}
++
+ func mustGet(t *testing.T, store *Store, id string) Card {
+ 	t.Helper()
+ 	card, err := store.Get(id)
+diff --git a/docs/pr-gate.md b/docs/pr-gate.md
+index 24c75e29..1c9d9494 100644
+--- a/docs/pr-gate.md
++++ b/docs/pr-gate.md
+@@ -35,7 +35,7 @@ A selected `go test` that prints `[no tests to run]` or `[no test files]`, or th
+ `lifecycle` (`go test -race -count=1`, `MACLAW_TEST_MODELS=off`):
+ 
+ - `./MaClawSrv`: `TestDesktopReceiptPersistsVisibleOutcome`, `TestDesktopDeliverableExtractionChain`, `TestPlanFileIsNotDelivery`, `TestTextItemsNeedExplicitIDs`, `TestHTTPReadDuringFinalize`, `TestDesktopReceiptStaysUnreadyPastTwoSeconds`, `TestDesktopAbandonedReceiptBecomesUnverified`, `TestDesktopReceiptPersistFailureIsNotReady`, `TestBotPDFWorksWithAndWithoutDesktopAndAttachesToTurn`, `TestNoDesktopAsyncFinishKeepsGeneratedPDF`, `TestChatCardDecisionResumesSameTask`
+-- `./corelib/agentservice`: `TestDesktopDeliverablesOnlyForExecuteDesktopTurns`
++- `./corelib/agentservice`: `TestDesktopDeliverablesOnlyForExecuteDesktopTurns`, `TestUserMessageDoesNotRecordCheckoutConfirmation`, `TestChatCardResumeDoesNotReplaySideEffect`
+ 
+ `hub-outcome` (no race, httptest, no credentials):
+ 
+diff --git a/guiapp/desktop_bot_hub.go b/guiapp/desktop_bot_hub.go
+index faa07b1a..c02dd02b 100644
+--- a/guiapp/desktop_bot_hub.go
++++ b/guiapp/desktop_bot_hub.go
+@@ -1523,6 +1523,7 @@ func (a *App) SubmitDesktopBotInteraction(botID, runID, requestID, body string)
+ 
+ // OpenDesktopBotInteraction attaches the existing remote desktop for this
+ // card's bot. It watches that bot and does not wake a different computer.
++// The PR gate does not compile or click this native GUI path.
+ func (a *App) OpenDesktopBotInteraction(botID, runID, requestID, leaseID, capturedAt string) (*DesktopBotWatch, error) {
+ 	botID = strings.TrimSpace(botID)
+ 	var out struct {
+diff --git a/guiapp/frontend/src/components/bots/chatInteractionCard.test.tsx b/guiapp/frontend/src/components/bots/chatInteractionCard.test.tsx
+index c9169f8d..5d58a060 100644
+--- a/guiapp/frontend/src/components/bots/chatInteractionCard.test.tsx
++++ b/guiapp/frontend/src/components/bots/chatInteractionCard.test.tsx
+@@ -11,6 +11,7 @@ const handoff: ChatInteraction = {
+     question: '请在这台电脑上完成登录',
+     choices: [{ id: 'cancel', label: '取消' }, { id: 'completed', label: '我已完成' }],
+     operation: { kind: 'verify_native', version: 1, hash: 'abc' },
++    consent_hash: 'consent-1',
+     target: { origin: 'shop.example', url: 'https://shop.example/pay' },
+     handoff: 'full_page',
+     spotlight: false,
+@@ -51,6 +52,7 @@ describe('chat interaction card', () => {
+         expect(decision.choice_ids).toEqual(['completed']);
+         expect(decision.task_id).toBe('task-a');
+         expect(decision.payload_hash).toBe('abc');
++        expect(decision.consent_hash).toBe('consent-1');
+         expect(decision.done).toBeUndefined();
+         expect(decision.user_id).toBeUndefined();
+         expect(decision.resume).toBeUndefined();
+@@ -77,6 +79,7 @@ describe('chat interaction card', () => {
+             kind: 'confirm', question: '继续这一步？',
+             choices: [{ id: 'approve', label: '确认' }, { id: 'decline', label: '取消' }],
+             operation: { kind: 'continue', version: 1, hash: 'def' },
++            consent_hash: 'consent-2',
+             status: 'pending',
+         });
+         const decision = interactionDecision(card!, ['approve']);
+diff --git a/guiapp/frontend/src/components/bots/chatInteractionCard.tsx b/guiapp/frontend/src/components/bots/chatInteractionCard.tsx
+index 7ad71f05..62653de3 100644
+--- a/guiapp/frontend/src/components/bots/chatInteractionCard.tsx
++++ b/guiapp/frontend/src/components/bots/chatInteractionCard.tsx
+@@ -22,6 +22,7 @@ export type ChatInteraction = {
+     choices?: ChatInteractionChoice[];
+     fields?: ChatInteractionField[];
+     operation?: { kind?: string; version?: number; hash?: string };
++    consent_hash?: string;
+     target?: { url?: string; origin?: string; title?: string };
+     handoff?: string;
+     spotlight?: boolean;
+@@ -38,6 +39,7 @@ export type ChatInteractionDecision = {
+     fields?: Record<string, string>;
+     operation_version: number;
+     payload_hash: string;
++    consent_hash: string;
+     decline?: boolean;
+     target_origin?: string;
+     target_url?: string;
+@@ -83,6 +85,7 @@ export function parseChatInteraction(raw: unknown): ChatInteraction | undefined
+             version: Number(operation.version) || 0,
+             hash: text(operation.hash),
+         } : undefined,
++        consent_hash: text(card.consent_hash),
+         target: targetOf(card.target),
+         handoff: text(card.handoff) || 'full_page',
+         spotlight: false,
+@@ -94,7 +97,7 @@ export function parseChatInteraction(raw: unknown): ChatInteraction | undefined
+ }
+ 
+ export function interactionDecision(card: ChatInteraction, choiceIds: string[], fields?: Record<string, string>, decline = false): ChatInteractionDecision | undefined {
+-    if (!card.operation?.hash || !card.operation.version) return undefined;
++    if (!card.operation?.hash || !card.operation.version || !card.consent_hash) return undefined;
+     const cleanFields: Record<string, string> = {};
+     for (const [key, value] of Object.entries(fields || {})) {
+         if (SECRET_FIELD.test(key) || SECRET_FIELD.test(value)) return undefined;
+@@ -107,6 +110,7 @@ export function interactionDecision(card: ChatInteraction, choiceIds: string[],
+         fields: Object.keys(cleanFields).length ? cleanFields : undefined,
+         operation_version: card.operation.version,
+         payload_hash: card.operation.hash,
++        consent_hash: card.consent_hash,
+         decline,
+         target_origin: card.target?.origin,
+         target_url: card.target?.url,
+diff --git a/hub/internal/httpapi/edge_viewer_test.go b/hub/internal/httpapi/edge_viewer_test.go
+index a9fd1efa..9ed3921f 100644
+--- a/hub/internal/httpapi/edge_viewer_test.go
++++ b/hub/internal/httpapi/edge_viewer_test.go
+@@ -16,7 +16,27 @@ import (
+ 	"github.com/RapidAI/CodeClaw/hub/internal/store"
+ )
+ 
++// isolateViewerSession clears the package-level publisher hook and ticket
++// map for this test. NewRouter installs viewerStillOpen and leaves it set,
++// and a closed hook makes the next edgeDirectURL drop the ticket it just
++// stored.
++func isolateViewerSession(t *testing.T) {
++	t.Helper()
++	prevOpen := viewerStillOpen
++	viewerStillOpen = nil
++	viewerGrants.mu.Lock()
++	viewerGrants.items = nil
++	viewerGrants.mu.Unlock()
++	t.Cleanup(func() {
++		viewerStillOpen = prevOpen
++		viewerGrants.mu.Lock()
++		viewerGrants.items = nil
++		viewerGrants.mu.Unlock()
++	})
++}
++
+ func TestDirectViewHidesTheGateTokenAndConfirmStopsWhenThePictureIsGone(t *testing.T) {
++	isolateViewerSession(t)
+ 	t.Setenv("HUB_EDGE_NODES", "on")
+ 	reg := edgenode.NewRegistry(&edgeMemSettings{})
+ 	code, err := reg.IssueCode(context.Background(), store.DefaultTenantID, "lab")
+@@ -97,6 +117,7 @@ func TestDirectViewHidesTheGateTokenAndConfirmStopsWhenThePictureIsGone(t *testi
+ }
+ 
+ func TestViewCapLeavesTheNextPictureOnTheHubRelay(t *testing.T) {
++	isolateViewerSession(t)
+ 	t.Setenv("HUB_EDGE_NODES", "on")
+ 	reg := edgenode.NewRegistry(&edgeMemSettings{})
+ 	code, err := reg.IssueCode(context.Background(), "tenant-a", "lab")
+@@ -142,6 +163,7 @@ func TestViewCapLeavesTheNextPictureOnTheHubRelay(t *testing.T) {
+ }
+ 
+ func TestViewCapFreesAPictureHubAlreadyClosed(t *testing.T) {
++	isolateViewerSession(t)
+ 	t.Setenv("HUB_EDGE_NODES", "on")
+ 	reg := edgenode.NewRegistry(&edgeMemSettings{})
+ 	code, err := reg.IssueCode(context.Background(), "tenant-a", "lab")
+diff --git a/hub/internal/httpapi/knowledge_sync_handler.go b/hub/internal/httpapi/knowledge_sync_handler.go
+index be5da8ec..a765be29 100644
+--- a/hub/internal/httpapi/knowledge_sync_handler.go
++++ b/hub/internal/httpapi/knowledge_sync_handler.go
+@@ -3,12 +3,14 @@ package httpapi
+ import (
+ 	"encoding/base64"
+ 	"encoding/json"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"net/http"
+ 	"os"
+ 	"path/filepath"
+ 	"strings"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/RapidAI/CodeClaw/hub/internal/auth"
+@@ -21,8 +23,19 @@ const (
+ 	knowledgeSyncOfficialLimitBytes  int64 = 500 << 20
+ 	knowledgeSyncMaxUploadBytes            = knowledgeSyncOfficialLimitBytes + (1 << 20)
+ 	knowledgeSyncNormalRetentionDays       = 7
++
++	// knowledgeSyncEmailCaseConflictCode is returned when more than one
++	// mixed-case _email directory matches the account. Nothing is renamed.
++	knowledgeSyncEmailCaseConflictCode    = "KNOWLEDGE_SYNC_CASE_CONFLICT"
++	knowledgeSyncEmailCaseConflictMessage = "more than one mixed-case knowledge sync directory matches this email; none were moved"
+ )
+ 
++var errKnowledgeSyncEmailCaseConflict = errors.New(knowledgeSyncEmailCaseConflictMessage)
++
++// knowledgeSyncEmailCaseMu serializes the case-variant scan and rename so
++// two reads cannot each treat a different directory as the only candidate.
++var knowledgeSyncEmailCaseMu sync.Mutex
++
+ type KnowledgeSyncView struct {
+ 	OwnerUserID         string         `json:"owner_user_id,omitempty"`
+ 	OwnerUserEmail      string         `json:"owner_user_email,omitempty"`
+@@ -78,7 +91,11 @@ func KnowledgeSyncStatusHandler(identity *auth.IdentityService, baseDir string,
+ 			return
+ 		}
+ 		status := knowledgeSyncServiceStatus(r, principal, firstKnowledgeSyncCenterService(centerSvc...))
+-		meta, _ := loadKnowledgeSyncMeta(baseDir, principal)
++		meta, _, err := loadKnowledgeSyncMeta(baseDir, principal)
++		if errors.Is(err, errKnowledgeSyncEmailCaseConflict) {
++			writeError(w, http.StatusConflict, knowledgeSyncEmailCaseConflictCode, knowledgeSyncEmailCaseConflictMessage)
++			return
++		}
+ 		if meta != nil {
+ 			if status.ServiceStatus == "official_active" && (strings.TrimSpace(meta.ExpiresAt) != "" || meta.ServiceStatus != "official_active" || strings.TrimSpace(meta.OfficialExpiredAt) != "") {
+ 				meta.ExpiresAt = ""
+@@ -151,7 +168,10 @@ func UploadKnowledgeSyncPackageHandler(identity *auth.IdentityService, baseDir s
+ 		if meta.PackageVersion <= 0 {
+ 			meta.PackageVersion = 1
+ 		}
+-		if previous, _ := loadKnowledgeSyncMeta(baseDir, principal); previous != nil && strings.TrimSpace(previous.CreatedAt) != "" {
++		if previous, _, err := loadKnowledgeSyncMeta(baseDir, principal); errors.Is(err, errKnowledgeSyncEmailCaseConflict) {
++			writeError(w, http.StatusConflict, knowledgeSyncEmailCaseConflictCode, knowledgeSyncEmailCaseConflictMessage)
++			return
++		} else if previous != nil && strings.TrimSpace(previous.CreatedAt) != "" {
+ 			meta.CreatedAt = previous.CreatedAt
+ 		}
+ 		if err := saveKnowledgeSyncPackage(baseDir, principal, payload, meta); err != nil {
+@@ -169,7 +189,11 @@ func DownloadKnowledgeSyncPackageHandler(identity *auth.IdentityService, baseDir
+ 			return
+ 		}
+ 		status := knowledgeSyncServiceStatus(r, principal, firstKnowledgeSyncCenterService(centerSvc...))
+-		meta, path := loadKnowledgeSyncMeta(baseDir, principal)
++		meta, path, err := loadKnowledgeSyncMeta(baseDir, principal)
++		if errors.Is(err, errKnowledgeSyncEmailCaseConflict) {
++			writeError(w, http.StatusConflict, knowledgeSyncEmailCaseConflictCode, knowledgeSyncEmailCaseConflictMessage)
++			return
++		}
+ 		if meta == nil || strings.TrimSpace(path) == "" {
+ 			writeError(w, http.StatusNotFound, "KNOWLEDGE_SYNC_NOT_FOUND", "knowledge sync package not found")
+ 			return
+@@ -406,6 +430,74 @@ func knowledgeSyncUserStorageKey(principal *auth.ViewerPrincipal) string {
+ 	return principal.UserID
+ }
+ 
++// adoptKnowledgeSyncEmailCaseDir moves a legacy mixed-case directory onto
++// the account's lowercased _email key. The path is derived here from the
++// principal; a caller-supplied path is not used. Any existing canonical
++// path, including an empty directory, is left untouched. Every eligible
++// direct child is counted first. Exactly one may be renamed. Two or more
++// is a conflict: nothing is renamed and the canonical path is not created.
++func adoptKnowledgeSyncEmailCaseDir(baseDir string, principal *auth.ViewerPrincipal) error {
++	if principal == nil || strings.TrimSpace(baseDir) == "" {
++		return nil
++	}
++	want := sanitizeKnowledgeSyncPathPart(knowledgeSyncUserStorageKey(principal))
++	if want == "" || want == "." || want == ".." || want != strings.ToLower(want) || strings.ContainsAny(want, `/\`) {
++		return nil
++	}
++	knowledgeSyncEmailCaseMu.Lock()
++	defer knowledgeSyncEmailCaseMu.Unlock()
++
++	parent := filepath.Clean(filepath.Join(baseDir, "_email"))
++	canonical := filepath.Join(parent, want)
++	if filepath.Base(canonical) != want || filepath.Dir(canonical) != parent {
++		return nil
++	}
++	if _, err := os.Lstat(canonical); err == nil {
++		return nil
++	} else if !os.IsNotExist(err) {
++		return nil
++	}
++	entries, err := os.ReadDir(parent)
++	if err != nil {
++		return nil
++	}
++	var candidates []string
++	for _, entry := range entries {
++		name := entry.Name()
++		if name == want || !strings.EqualFold(name, want) || strings.ContainsAny(name, `/\`) {
++			continue
++		}
++		legacy := filepath.Join(parent, name)
++		if filepath.Base(legacy) != name || filepath.Dir(legacy) != parent {
++			continue
++		}
++		info, err := os.Lstat(legacy)
++		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
++			continue
++		}
++		metaInfo, err := os.Lstat(filepath.Join(legacy, "meta.json"))
++		if err != nil || metaInfo.Mode()&os.ModeSymlink != 0 || !metaInfo.Mode().IsRegular() {
++			continue
++		}
++		candidates = append(candidates, legacy)
++	}
++	if len(candidates) == 0 {
++		return nil
++	}
++	if len(candidates) != 1 {
++		return errKnowledgeSyncEmailCaseConflict
++	}
++	if _, err := os.Lstat(canonical); err == nil {
++		return nil
++	} else if !os.IsNotExist(err) {
++		return nil
++	}
++	if err := os.Rename(candidates[0], canonical); err != nil {
++		return nil
++	}
++	return nil
++}
++
+ func legacyKnowledgeSyncEmailDir(baseDir string, principal *auth.ViewerPrincipal) string {
+ 	user := sanitizeKnowledgeSyncPathPart(firstNonEmptyKnowledgeShare(principal.Email, principal.UserID))
+ 	return filepath.Join(baseDir, "_email", user)
+@@ -431,11 +523,14 @@ func sanitizeKnowledgeSyncPathPart(value string) string {
+ 	return strings.NewReplacer("/", "_", "\\", "_", ":", "_", " ", "_", "..", "_").Replace(value)
+ }
+ 
+-func loadKnowledgeSyncMeta(baseDir string, principal *auth.ViewerPrincipal) (*knowledgeSyncMeta, string) {
++func loadKnowledgeSyncMeta(baseDir string, principal *auth.ViewerPrincipal) (*knowledgeSyncMeta, string, error) {
+ 	if principal == nil || strings.TrimSpace(baseDir) == "" {
+-		return nil, ""
++		return nil, "", nil
+ 	}
+ 	dir := knowledgeSyncUserDir(baseDir, principal)
++	if err := adoptKnowledgeSyncEmailCaseDir(baseDir, principal); err != nil {
++		return nil, "", err
++	}
+ 	for _, legacy := range []string{legacyKnowledgeSyncEmailDir(baseDir, principal), legacyKnowledgeSyncTenantEmailDir(baseDir, principal), legacyKnowledgeSyncUserDir(baseDir, principal)} {
+ 		if legacy == dir {
+ 			continue
+@@ -450,17 +545,17 @@ func loadKnowledgeSyncMeta(baseDir string, principal *auth.ViewerPrincipal) (*kn
+ 	metaPath := filepath.Join(dir, "meta.json")
+ 	data, err := os.ReadFile(metaPath)
+ 	if err != nil {
+-		return nil, ""
++		return nil, "", nil
+ 	}
+ 	var meta knowledgeSyncMeta
+ 	if err := json.Unmarshal(data, &meta); err != nil {
+-		return nil, ""
++		return nil, "", nil
+ 	}
+ 	packagePath := filepath.Join(dir, "package.mksync")
+ 	if _, err := os.Stat(packagePath); err != nil {
+-		return &meta, ""
++		return &meta, "", nil
+ 	}
+-	return &meta, packagePath
++	return &meta, packagePath, nil
+ }
+ 
+ func removeKnowledgeSyncUserDirs(baseDir string, principal *auth.ViewerPrincipal) error {
+diff --git a/hub/internal/httpapi/knowledge_sync_handler_test.go b/hub/internal/httpapi/knowledge_sync_handler_test.go
+index 97ab547e..da95f0fa 100644
+--- a/hub/internal/httpapi/knowledge_sync_handler_test.go
++++ b/hub/internal/httpapi/knowledge_sync_handler_test.go
+@@ -3,13 +3,17 @@ package httpapi
+ import (
+ 	"encoding/base64"
+ 	"encoding/json"
++	"errors"
+ 	"net/http"
+ 	"net/http/httptest"
+ 	"os"
+ 	"path/filepath"
++	"strings"
++	"sync"
+ 	"testing"
+ 	"time"
+ 
++	"github.com/RapidAI/CodeClaw/hub/internal/auth"
+ 	"github.com/RapidAI/CodeClaw/hub/internal/llmservice"
+ )
+ 
+@@ -515,3 +519,297 @@ func TestKnowledgeSyncMigratesLegacyEmailCaseDirectory(t *testing.T) {
+ 		t.Fatalf("download = %d body=%s", downloadRec.Code, downloadRec.Body.String())
+ 	}
+ }
++
++func writeKnowledgeSyncCaseDir(t *testing.T, dir, packageID, body string) {
++	t.Helper()
++	if err := os.MkdirAll(dir, 0o755); err != nil {
++		t.Fatalf("mkdir %s: %v", dir, err)
++	}
++	payload := []byte(body)
++	meta, err := json.Marshal(knowledgeSyncMeta{
++		OwnerUserEmail:      "Case.Legacy@example.com",
++		TenantID:            "tenant_case",
++		PackageID:           packageID,
++		PackageVersion:      1,
++		CompressedSizeBytes: int64(len(payload)),
++		StoredSizeBytes:     int64(len(payload)),
++		CreatedAt:           time.Now().UTC().Format(time.RFC3339),
++		UpdatedAt:           time.Now().UTC().Format(time.RFC3339),
++		ServiceStatus:       "normal",
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(dir, "meta.json"), meta, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(dir, "package.mksync"), payload, 0o600); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestAdoptKnowledgeSyncEmailCaseDirDoesNotClobberOrCrossUsers(t *testing.T) {
++	const want = "case.legacy@example.com"
++	principal := &auth.ViewerPrincipal{TenantID: "tenant_case", UserID: "user-case", Email: want}
++
++	t.Run("existing canonical meta is not replaced", func(t *testing.T) {
++		base := t.TempDir()
++		canonical := filepath.Join(base, "_email", want)
++		writeKnowledgeSyncCaseDir(t, canonical, "canonical-id", "canonical-body")
++		variant := filepath.Join(base, "_email", "Case.Legacy@example.com")
++		writeKnowledgeSyncCaseDir(t, variant, "variant-id", "variant-body")
++
++		meta, path, err := loadKnowledgeSyncMeta(base, principal)
++		if err != nil || meta == nil || meta.PackageID != "canonical-id" || path == "" {
++			t.Fatalf("meta = %#v path %q", meta, path)
++		}
++		got, err := os.ReadFile(filepath.Join(canonical, "package.mksync"))
++		if err != nil || string(got) != "canonical-body" {
++			t.Fatalf("canonical package = %q err=%v", got, err)
++		}
++		if _, err := os.Stat(filepath.Join(variant, "package.mksync")); err != nil {
++			t.Fatalf("variant was removed: %v", err)
++		}
++	})
++
++	t.Run("incomplete canonical path is not overwritten", func(t *testing.T) {
++		base := t.TempDir()
++		canonical := filepath.Join(base, "_email", want)
++		if err := os.MkdirAll(canonical, 0o755); err != nil {
++			t.Fatal(err)
++		}
++		if err := os.WriteFile(filepath.Join(canonical, "note.txt"), []byte("keep"), 0o600); err != nil {
++			t.Fatal(err)
++		}
++		variant := filepath.Join(base, "_email", "CASE.LEGACY@example.com")
++		writeKnowledgeSyncCaseDir(t, variant, "variant-id", "variant-body")
++
++		if meta, _, err := loadKnowledgeSyncMeta(base, principal); err != nil || meta != nil {
++			t.Fatalf("incomplete canonical was replaced: %#v", meta)
++		}
++		note, err := os.ReadFile(filepath.Join(canonical, "note.txt"))
++		if err != nil || string(note) != "keep" {
++			t.Fatalf("note = %q err=%v", note, err)
++		}
++		body, err := os.ReadFile(filepath.Join(variant, "package.mksync"))
++		if err != nil || string(body) != "variant-body" {
++			t.Fatalf("variant package = %q err=%v", body, err)
++		}
++	})
++
++	t.Run("a file at the canonical path is not replaced", func(t *testing.T) {
++		base := t.TempDir()
++		canonical := filepath.Join(base, "_email", want)
++		if err := os.MkdirAll(filepath.Join(base, "_email"), 0o755); err != nil {
++			t.Fatal(err)
++		}
++		if err := os.WriteFile(canonical, []byte("file-blocks-rename"), 0o600); err != nil {
++			t.Fatal(err)
++		}
++		variant := filepath.Join(base, "_email", "Case.Legacy@example.com")
++		writeKnowledgeSyncCaseDir(t, variant, "variant-id", "variant-body")
++		outside := filepath.Join(base, "Case.Legacy@example.com")
++		writeKnowledgeSyncCaseDir(t, outside, "escape-id", "escape-body")
++
++		meta, _, err := loadKnowledgeSyncMeta(base, principal)
++		if err != nil || meta != nil {
++			t.Fatalf("file canonical was adopted: meta=%#v err=%v", meta, err)
++		}
++		blocked, err := os.ReadFile(canonical)
++		if err != nil || string(blocked) != "file-blocks-rename" {
++			t.Fatalf("canonical file = %q err=%v", blocked, err)
++		}
++		body, err := os.ReadFile(filepath.Join(variant, "package.mksync"))
++		if err != nil || string(body) != "variant-body" {
++			t.Fatalf("variant package = %q err=%v", body, err)
++		}
++		escaped, err := os.ReadFile(filepath.Join(outside, "package.mksync"))
++		if err != nil || string(escaped) != "escape-body" {
++			t.Fatalf("outside package = %q err=%v", escaped, err)
++		}
++	})
++
++	t.Run("an empty canonical directory blocks migration", func(t *testing.T) {
++		base := t.TempDir()
++		canonical := filepath.Join(base, "_email", want)
++		if err := os.MkdirAll(canonical, 0o755); err != nil {
++			t.Fatal(err)
++		}
++		variant := filepath.Join(base, "_email", "Case.Legacy@example.com")
++		writeKnowledgeSyncCaseDir(t, variant, "variant-id", "variant-body")
++
++		meta, path, err := loadKnowledgeSyncMeta(base, principal)
++		if err != nil || meta != nil || path != "" {
++			t.Fatalf("empty canonical promoted the variant: meta=%#v path=%q err=%v", meta, path, err)
++		}
++		entries, err := os.ReadDir(canonical)
++		if err != nil || len(entries) != 0 {
++			t.Fatalf("empty canonical = %v err=%v", entries, err)
++		}
++		body, err := os.ReadFile(filepath.Join(variant, "package.mksync"))
++		if err != nil || string(body) != "variant-body" {
++			t.Fatalf("variant package = %q err=%v", body, err)
++		}
++	})
++
++	t.Run("two case variants are not migrated", func(t *testing.T) {
++		base := t.TempDir()
++		first := filepath.Join(base, "_email", "Case.Legacy@example.com")
++		second := filepath.Join(base, "_email", "CASE.LEGACY@example.com")
++		writeKnowledgeSyncCaseDir(t, first, "first-id", "first-body")
++		writeKnowledgeSyncCaseDir(t, second, "second-id", "second-body")
++		canonical := filepath.Join(base, "_email", want)
++
++		meta, path, err := loadKnowledgeSyncMeta(base, principal)
++		if !errors.Is(err, errKnowledgeSyncEmailCaseConflict) || meta != nil || path != "" {
++			t.Fatalf("meta=%#v path=%q err=%v", meta, path, err)
++		}
++		if _, err := os.Lstat(canonical); !os.IsNotExist(err) {
++			t.Fatalf("canonical was created: %v", err)
++		}
++		for _, dir := range []string{first, second} {
++			body, err := os.ReadFile(filepath.Join(dir, "package.mksync"))
++			if err != nil {
++				t.Fatalf("%s moved: %v", dir, err)
++			}
++			if dir == first && string(body) != "first-body" || dir == second && string(body) != "second-body" {
++				t.Fatalf("%s payload changed to %q", dir, body)
++			}
++		}
++	})
++
++	t.Run("other users and paths outside _email are not moved", func(t *testing.T) {
++		base := t.TempDir()
++		variant := filepath.Join(base, "_email", "Case.Legacy@example.com")
++		writeKnowledgeSyncCaseDir(t, variant, "variant-id", "variant-body")
++		other := filepath.Join(base, "_email", "other.user@example.com")
++		writeKnowledgeSyncCaseDir(t, other, "other-id", "other-body")
++		prefix := filepath.Join(base, "_email", "case.legacy@example.com.extra")
++		writeKnowledgeSyncCaseDir(t, prefix, "prefix-id", "prefix-body")
++		outside := filepath.Join(base, "tenant_case", "Case.Legacy@example.com")
++		writeKnowledgeSyncCaseDir(t, outside, "outside-id", "outside-body")
++		link := filepath.Join(base, "_email", "CaSe.LeGaCy@example.com")
++		if err := os.Symlink(other, link); err != nil {
++			t.Fatal(err)
++		}
++
++		meta, _, err := loadKnowledgeSyncMeta(base, principal)
++		if err != nil || meta == nil || meta.PackageID != "variant-id" {
++			t.Fatalf("meta = %#v", meta)
++		}
++		for _, dir := range []string{other, prefix, outside} {
++			body, err := os.ReadFile(filepath.Join(dir, "package.mksync"))
++			if err != nil {
++				t.Fatalf("%s was moved: %v", dir, err)
++			}
++			if _, err := os.Stat(dir); err != nil {
++				t.Fatalf("%s missing: %v", dir, err)
++			}
++			_ = body
++		}
++		if target, err := os.Readlink(link); err != nil || target != other {
++			t.Fatalf("symlink = %q err=%v", target, err)
++		}
++		otherBody, err := os.ReadFile(filepath.Join(other, "package.mksync"))
++		if err != nil || string(otherBody) != "other-body" {
++			t.Fatalf("other user package = %q err=%v", otherBody, err)
++		}
++	})
++}
++
++func TestKnowledgeSyncStatusAndDownloadReportEmailCaseConflict(t *testing.T) {
++	_, identity, syncDir := newKnowledgeShareHandlerTestDeps(t)
++	token := issueViewerTokenForTenant(t, identity, "tenant_case", "Case.Legacy@example.com")
++	writeKnowledgeSyncCaseDir(t, filepath.Join(syncDir, "_email", "Case.Legacy@example.com"), "first-id", "first-body")
++	writeKnowledgeSyncCaseDir(t, filepath.Join(syncDir, "_email", "CASE.LEGACY@example.com"), "second-id", "second-body")
++
++	statusRec := doKnowledgeShareJSON(t, KnowledgeSyncStatusHandler(identity, syncDir), http.MethodGet, "/api/knowledge/sync/status", token, nil)
++	if statusRec.Code != http.StatusConflict || !strings.Contains(statusRec.Body.String(), knowledgeSyncEmailCaseConflictCode) {
++		t.Fatalf("status = %d body=%s", statusRec.Code, statusRec.Body.String())
++	}
++	downloadRec := doKnowledgeShareJSON(t, DownloadKnowledgeSyncPackageHandler(identity, syncDir), http.MethodGet, "/api/knowledge/sync/package", token, nil)
++	if downloadRec.Code != http.StatusConflict || !strings.Contains(downloadRec.Body.String(), knowledgeSyncEmailCaseConflictCode) {
++		t.Fatalf("download = %d body=%s", downloadRec.Code, downloadRec.Body.String())
++	}
++	uploadRec := doKnowledgeShareJSON(t, UploadKnowledgeSyncPackageHandler(identity, syncDir), http.MethodPut, "/api/knowledge/sync/package", token, map[string]any{
++		"package_id":            "should-not-land",
++		"package_version":       1,
++		"compressed_size_bytes": 4,
++		"payload_base64":        base64.StdEncoding.EncodeToString([]byte("nope")),
++	})
++	if uploadRec.Code != http.StatusConflict || !strings.Contains(uploadRec.Body.String(), knowledgeSyncEmailCaseConflictCode) {
++		t.Fatalf("upload = %d body=%s", uploadRec.Code, uploadRec.Body.String())
++	}
++	if _, err := os.Lstat(filepath.Join(syncDir, "_email", "case.legacy@example.com")); !os.IsNotExist(err) {
++		t.Fatalf("conflict created a canonical directory: %v", err)
++	}
++	for _, name := range []string{"Case.Legacy@example.com", "CASE.LEGACY@example.com"} {
++		if _, err := os.Stat(filepath.Join(syncDir, "_email", name, "package.mksync")); err != nil {
++			t.Fatalf("%s was moved: %v", name, err)
++		}
++	}
++}
++
++func TestAdoptKnowledgeSyncEmailCaseDirRace(t *testing.T) {
++	principal := &auth.ViewerPrincipal{TenantID: "tenant_case", UserID: "user-case", Email: "case.legacy@example.com"}
++
++	t.Run("ambiguous candidates never promote a canonical directory", func(t *testing.T) {
++		base := t.TempDir()
++		first := filepath.Join(base, "_email", "Case.Legacy@example.com")
++		second := filepath.Join(base, "_email", "CASE.LEGACY@example.com")
++		writeKnowledgeSyncCaseDir(t, first, "first-id", "first-body")
++		writeKnowledgeSyncCaseDir(t, second, "second-id", "second-body")
++		var wg sync.WaitGroup
++		errs := make(chan error, 16)
++		for i := 0; i < 16; i++ {
++			wg.Add(1)
++			go func() {
++				defer wg.Done()
++				_, _, err := loadKnowledgeSyncMeta(base, principal)
++				errs <- err
++			}()
++		}
++		wg.Wait()
++		close(errs)
++		for err := range errs {
++			if !errors.Is(err, errKnowledgeSyncEmailCaseConflict) {
++				t.Fatalf("err = %v", err)
++			}
++		}
++		if _, err := os.Lstat(filepath.Join(base, "_email", principal.Email)); !os.IsNotExist(err) {
++			t.Fatalf("race created canonical: %v", err)
++		}
++		for _, dir := range []string{first, second} {
++			if _, err := os.Stat(filepath.Join(dir, "package.mksync")); err != nil {
++				t.Fatalf("%s moved during the race: %v", dir, err)
++			}
++		}
++	})
++
++	t.Run("one candidate is renamed by exactly one caller", func(t *testing.T) {
++		base := t.TempDir()
++		variant := filepath.Join(base, "_email", "Case.Legacy@example.com")
++		writeKnowledgeSyncCaseDir(t, variant, "only-id", "only-body")
++		var wg sync.WaitGroup
++		for i := 0; i < 16; i++ {
++			wg.Add(1)
++			go func() {
++				defer wg.Done()
++				_, _, _ = loadKnowledgeSyncMeta(base, principal)
++			}()
++		}
++		wg.Wait()
++		canonical := filepath.Join(base, "_email", principal.Email)
++		body, err := os.ReadFile(filepath.Join(canonical, "package.mksync"))
++		if err != nil || string(body) != "only-body" {
++			t.Fatalf("canonical package = %q err=%v", body, err)
++		}
++		if _, err := os.Lstat(variant); !os.IsNotExist(err) {
++			t.Fatalf("variant still present: %v", err)
++		}
++		entries, err := os.ReadDir(filepath.Join(base, "_email"))
++		if err != nil || len(entries) != 1 || entries[0].Name() != principal.Email {
++			t.Fatalf("email dir = %v err=%v", entries, err)
++		}
++	})
++}
+diff --git a/scripts/pr-gate/suites.mjs b/scripts/pr-gate/suites.mjs
+index c969e965..dc63b827 100644
+--- a/scripts/pr-gate/suites.mjs
++++ b/scripts/pr-gate/suites.mjs
+@@ -22,6 +22,8 @@ export const lifecycleSuite = {
+     ],
+     "./corelib/agentservice": [
+       "TestDesktopDeliverablesOnlyForExecuteDesktopTurns",
++      "TestUserMessageDoesNotRecordCheckoutConfirmation",
++      "TestChatCardResumeDoesNotReplaySideEffect",
+     ],
+   },
+ };
