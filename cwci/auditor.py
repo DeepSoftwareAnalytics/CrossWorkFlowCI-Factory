@@ -3068,10 +3068,13 @@ def run_review_queue(follow):
                     continue
                 receipt = bdest / "source-status.json"
                 pkg_st_path = bdest / "workflow-build" / "status.json"
-                pkg_state = (read(pkg_st_path).get("state") if pkg_st_path.is_file() else None)
+                pkg_st_doc = read(pkg_st_path) if pkg_st_path.is_file() else {}
+                pkg_state = pkg_st_doc.get("state")
+                pkg_rsn = str(pkg_st_doc.get("reason") or "")
                 acc_path = STORE / CAMPAIGN_NAME / "accepted" / row["repository"].replace("/", "__") / (row["right"] + ".json")
                 is_terminal_build = (
-                    pkg_state in ("image_ready", "filtered_out", "build_failed", "unsupported")
+                    pkg_state in ("image_ready", "filtered_out", "unsupported")
+                    or (pkg_state == "build_failed" and "missing_source_trees" not in pkg_rsn and int(pkg_st_doc.get("attempt") or 0) >= 2)
                     or acc_path.is_file()
                     or row["repository"].casefold() in flaky_blk
                 )

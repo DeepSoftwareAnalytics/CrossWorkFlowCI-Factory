@@ -11517,6 +11517,12 @@ def build_gha_image(
             return out
 
     if not (dest / "wrong").is_dir() or not (dest / "right").is_dir():
+        if not (dest / "source.git").is_dir() and row.get("wrong") and row.get("right"):
+            try:
+                (dest / "source-status.json").unlink(missing_ok=True)
+                auditor.stage(row)
+            except Exception:
+                pass
         if (dest / "source.git").is_dir() and row.get("wrong") and row.get("right"):
             for _side in ("wrong", "right"):
                 _sdir = dest / _side
@@ -11556,15 +11562,14 @@ def build_gha_image(
                 stale_src.unlink()
             except OSError:
                 pass
-        out = dict(
+        receipt.unlink(missing_ok=True)
+        return dict(
             pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src.get("trees") or {},
             recipe="gha-runner", state="build_failed", attempt=0,
             retry_after=time.time() + 60,
             reason="missing_source_trees (wrong/right directory absent; invalidated stale source-status.json)",
             updated=time.time(),
         )
-        save(receipt, out)
-        return out
 
     _rt_policy = read(auditor.STORE / "policy.json") if (auditor.STORE / "policy.json").is_file() else {}
     if (
