@@ -1396,23 +1396,33 @@ def inspect_pair(repo, w, bad, good, fetch=api, meta=None):
         )
     )
     prev_reason = str(previous.get("reason") or "") if previous else ""
+    cur_policy = read(ROOT / "harbor-intake/policy.json", {}) if previous else {}
+    cur_hf_v2 = bool(cur_policy.get("hard_funnel_v2")) if cur_policy else bool(read(ROOT / "harbor-intake/policy.json", {}).get("hard_funnel_v2"))
     if previous and prev_reason not in RECHECK_REASONS and not (
         same_pr_amend_ok
         and not previous.get("amend_checked")
         and prev_reason in ("wrong commit is not an ancestor", "repair commit is not ahead of failing commit")
     ):
-        m_prev = re.fullmatch(r"fewer than (\d+) effective lines", str(previous.get("reason") or ""))
-        if not m_prev:
-            return bool(previous.get("eligible"))
-        cur_policy = read(ROOT / "harbor-intake/policy.json", {})
-        cur_min = int(cur_policy.get("minimum_developer_effective_lines", MIN_EFFECTIVE_LINES))
-        if int(m_prev.group(1)) <= cur_min:
-            return False
+        if cur_hf_v2 and not previous.get("hf_v2_checked") and prev_reason == "insufficient independent core source edits":
+            pass
+        else:
+            m_rng = re.match(r"commit range total line changes outside \[(\d+),", prev_reason)
+            m_prev = re.match(r"fewer than (\d+) (?:non-test )?effective lines", prev_reason)
+            if m_rng and int(m_rng.group(1)) > MIN_TOTAL_CHANGES:
+                pass
+            elif m_prev:
+                cur_min = int(cur_policy.get("minimum_developer_effective_lines", MIN_EFFECTIVE_LINES))
+                if int(m_prev.group(1)) <= cur_min:
+                    return False
+            else:
+                return bool(previous.get("eligible"))
     amend_checked = False
     def skip(reason):
         rec = dict(eligible=False, reason=reason)
         if amend_checked:
             rec["amend_checked"] = True
+        if cur_hf_v2:
+            rec["hf_v2_checked"] = True
         save(dest / "assessment.json", rec)
         return False
     if int(good.get("run_attempt") or 1) != 1:
@@ -1498,9 +1508,10 @@ def inspect_pair(repo, w, bad, good, fetch=api, meta=None):
     ):
         min_nt_files = int(policy.get("minimum_non_test_files", 0) or 0)
         min_nt_lines = int(policy.get("minimum_non_test_lines", 0) or 0)
-        if min_nt_files >= 2 and min_nt_lines >= 60:
+        hf_v2_scan = bool(policy.get("hard_funnel_v2"))
+        if min_nt_files >= 2 and min_nt_lines >= (35 if hf_v2_scan else 60):
             from cwci.auditor import hard_source_gate, non_test_changed_files
-            if policy.get("hard_source_gate") and not hard_source_gate(repo, changed, patch):
+            if policy.get("hard_source_gate") and not hard_source_gate(repo, changed, patch, hard_funnel_v2=hf_v2_scan):
                 return skip("insufficient independent core source edits")
             nt_files = non_test_changed_files({"changed": changed, "raw_changed_files": raw_changed_files})
             nt_lines = sum(int(changed.get(p, 0) or 0) for p in nt_files)
@@ -1508,7 +1519,7 @@ def inspect_pair(repo, w, bad, good, fetch=api, meta=None):
                 return skip("test-only or non-substantive patch")
             if len(nt_files) < 2:
                 return skip(f"fewer than 2 non-test substantive files ({len(nt_files)})")
-            eff_floor = min(80, min_nt_lines)
+            eff_floor = min(35 if hf_v2_scan else 80, min_nt_lines)
             if nt_lines < eff_floor:
                 return skip(f"fewer than {eff_floor} non-test effective lines ({nt_lines})")
     workflow_changed = any(line.startswith("diff --git ") and line.partition(" b/")[2] == w["path"]

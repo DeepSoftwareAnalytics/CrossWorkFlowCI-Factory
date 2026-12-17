@@ -541,6 +541,18 @@ def _ge50_199_deep_orthogonal_queries(pushed_cutoff: str) -> list[tuple[str, str
             for st in wave_p_stars:
                 queries.append((f'language:"{lg}" stars:{st} size:100..6000000 fork:false archived:false is:public pushed:{q_start}..{q_end}', "updated", "desc", pg))
 
+    # Wave R (DAYS 7..14 AGO pushed:2026-12-03..2026-12-10 + DEEP ASC/PG6..8 DAYS 2..6 >=50* CORE & POLYGLOT FAST REPOS — 1-WINDOW fast15-0 DELTA REFRESH UNDER PLAN A!):
+    r_end = (datetime.now(timezone.utc).date() - timedelta(days=7)).isoformat()
+    r_start = (datetime.now(timezone.utc).date() - timedelta(days=14)).isoformat()
+    for pg, od in ((1, "desc"), (2, "desc"), (3, "desc"), (4, "desc"), (5, "desc"), (1, "asc")):
+        for lg in ("Go", "Python", "TypeScript", "JavaScript", "PHP", "Ruby", "C", "Vue", "Svelte", "Elixir", "HCL", "Shell"):
+            for st in wave_p_stars:
+                queries.append((f'language:"{lg}" stars:{st} size:100..6000000 fork:false archived:false is:public pushed:{r_start}..{r_end}', "updated", od, pg))
+    for pg, od in ((6, "desc"), (7, "desc"), (1, "asc"), (2, "asc")):
+        for lg in ("Python", "TypeScript", "JavaScript", "Go"):
+            for st in wave_p_stars:
+                queries.append((f'language:"{lg}" stars:{st} size:100..6000000 fork:false archived:false is:public pushed:{q_start}..{q_end}', "updated", od, pg))
+
     # Wave J2 (BACKFALL RUST 50..199* PAGES 2..3 & UPDATED-ASC <=220MB, strictly behind fast languages):
     for lo in range(50, 200, 2):
         hi = min(199, lo + 1)
