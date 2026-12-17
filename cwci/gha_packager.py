@@ -1191,7 +1191,11 @@ def _try_agent_live_container_rescue(
                 if isinstance(wf_doc, dict):
                     wf_doc["env"] = merge_workflow_env_case_insensitive(wf_doc.get("env"), safe_env)
                     wf_f.write_text(yaml.safe_dump(wf_doc, sort_keys=False), encoding="utf-8")
-                    subprocess.run(["docker", "cp", str(wf_f), f"{cname}:/_rec/norm_wf/{wf_f.name}"], check=False, timeout=15)
+                    with wf_f.open("rb") as _wfin:
+                        subprocess.run(
+                            ["docker", "exec", "-i", cname, "sh", "-c", f"cat > /_rec/norm_wf/{shlex.quote(wf_f.name)}"],
+                            stdin=_wfin, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=15,
+                        )
             except Exception:
                 pass
         if out_meta is not None:
@@ -1294,10 +1298,11 @@ def _try_agent_live_container_rescue(
             _reap_record_service_resources(cname.replace("cwci-rec-", ""), cname)
 
     rc_log_host = stage_dir / "rc_out.log"
-    subprocess.run(
-        ["docker", "cp", f"{cname}:/_rec/rc_out.log", str(rc_log_host)],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=30,
-    )
+    with rc_log_host.open("wb") as _rcf:
+        subprocess.run(
+            ["docker", "exec", cname, "cat", "/_rec/rc_out.log"],
+            stdout=_rcf, stderr=subprocess.DEVNULL, check=False, timeout=30,
+        )
     new_rc_txt = rc_log_host.read_text(encoding="utf-8", errors="replace") if rc_log_host.is_file() else ""
     if not new_rc_txt.strip() or "Job Completed with Status: Succeeded" not in new_rc_txt:
         return False, new_rc_txt or rc_txt, f"agent_live_rescue_exhausted ({reason[:160]})"
@@ -6773,7 +6778,12 @@ mkdir -p "${{HOME:-/root}}/.local/bin" "${{HOME:-/root}}/.cargo/bin"
 [ -x /usr/local/bin/uvx ] && ln -sf /usr/local/bin/uvx "${{HOME:-/root}}/.local/bin/uvx"
 CWCI_UV_B
     exit 0 ;;
+  *127.0.0.1*|*localhost*|*mirrors.aliyun.com*|*npmmirror.com*|*goproxy.cn*|*rsproxy.cn*)
+    exec /usr/bin/curl "$@" ;;
 esac
+if [ -n "${{CWCI_REC_PROXY:-}}" ]; then
+  exec /usr/bin/curl -x "$CWCI_REC_PROXY" "$@"
+fi
 exec /usr/bin/curl "$@"
 CWCI_P2_CURL
   chmod 755 /_rec/phase2_bin/curl
@@ -6783,13 +6793,15 @@ CWCI_P2_CURL
   fi
   echo "[cwci-record-once] Starting airgap-equivalent Runner.Client pass for {row['repository']}..."
   : > /_rec/rc_out.log
+  _REC_PXY="${{HTTPS_PROXY:-${{http_proxy:-}}}}"
   _LOCAL_NP="localhost,127.0.0.1,::1,$(hostname 2>/dev/null || true),$(hostname -I 2>/dev/null | tr ' ' ',' | sed 's/,,*/,/g; s/^,//; s/,$//'),10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,mirrors.aliyun.com,registry.npmmirror.com,goproxy.cn,rsproxy.cn,mirrors.ustc.edu.cn,mirrors.tuna.tsinghua.edu.cn"
   _wf_idx=0
   for _wf_f in /_rec/norm_wf/*.yml /_rec/norm_wf/*.yaml; do
     [ -f "$_wf_f" ] || continue
     _wf_idx=$((_wf_idx + 1))
     mkdir -p /root/.cache/mongodb-binaries /opt/npm-cache/bun
-    NO_PROXY="$_LOCAL_NP" no_proxy="$_LOCAL_NP" PATH="$REC_PATH" \\
+    env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy -u npm_config_proxy -u npm_config_https_proxy -u NPM_CONFIG_PROXY -u NPM_CONFIG_HTTPS_PROXY -u JAVA_TOOL_OPTIONS \\
+      CWCI_REC_PROXY="$_REC_PXY" NO_PROXY="$_LOCAL_NP" no_proxy="$_LOCAL_NP" PATH="$REC_PATH" \\
       PIP_CACHE_DIR=/opt/pip-cache BUN_INSTALL_CACHE_DIR=/opt/npm-cache/bun \\
       UV_CACHE_DIR=/opt/eco-cache/uv UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python UV_FIND_LINKS=/opt/wheels PIP_FIND_LINKS=/opt/wheels \\
       MONGOMS_DOWNLOAD_DIR=/root/.cache/mongodb-binaries XDG_DATA_HOME=/_rec/xdg timeout {int(runner_wf_timeout)} /_rec/rs/Runner.Client \\
@@ -6990,10 +7002,11 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
             )
 
         rc_log_host = stage_dir / "rc_out.log"
-        subprocess.run(
-            ["docker", "cp", f"{cname}:/_rec/rc_out.log", str(rc_log_host)],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=30,
-        )
+        with rc_log_host.open("wb") as _rcf:
+            subprocess.run(
+                ["docker", "exec", cname, "cat", "/_rec/rc_out.log"],
+                stdout=_rcf, stderr=subprocess.DEVNULL, check=False, timeout=30,
+            )
         rc_txt = rc_log_host.read_text(encoding="utf-8", errors="replace") if rc_log_host.is_file() else ""
 
         # Fail-fast BEFORE expensive sanitize + 15GB `docker commit` + Harbor `nop`/`oracle` if Phase 2
@@ -7277,10 +7290,11 @@ done
                 if enable_rec_dood:
                     _reap_record_service_resources(run_id, cname)
                 wrong_rc_host = stage_dir / "wrong_rc_out.log"
-                subprocess.run(
-                    ["docker", "cp", f"{cname}:/_rec/wrong_rc_out.log", str(wrong_rc_host)],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=20,
-                )
+                with wrong_rc_host.open("wb") as _wrcf:
+                    subprocess.run(
+                        ["docker", "exec", cname, "cat", "/_rec/wrong_rc_out.log"],
+                        stdout=_wrcf, stderr=subprocess.DEVNULL, check=False, timeout=20,
+                    )
                 wrong_rc_txt = wrong_rc_host.read_text(encoding="utf-8", errors="replace") if wrong_rc_host.is_file() else ""
                 if wrong_rc_txt.strip():
                     all_prim_passed_on_wrong = True
@@ -7390,10 +7404,11 @@ done
                                 except subprocess.TimeoutExpired:
                                     pass
                                 cf_host = stage_dir / "cf_rc_out.log"
-                                subprocess.run(
-                                    ["docker", "cp", f"{cname}:/_rec/cf_rc_out.log", str(cf_host)],
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=20,
-                                )
+                                with cf_host.open("wb") as _cfout:
+                                    subprocess.run(
+                                        ["docker", "exec", cname, "cat", "/_rec/cf_rc_out.log"],
+                                        stdout=_cfout, stderr=subprocess.DEVNULL, check=False, timeout=20,
+                                    )
                                 cf_rc_txt = cf_host.read_text(encoding="utf-8", errors="replace") if cf_host.is_file() else ""
                                 if cf_rc_txt.strip():
                                     cf_all_ok = True
@@ -7471,10 +7486,11 @@ fi
                             )
                         except subprocess.TimeoutExpired:
                             pass
-                        subprocess.run(
-                            ["docker", "cp", f"{cname}:/_rec/wrong_rc_out.log", str(wrong_rc_host)],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=20,
-                        )
+                        with wrong_rc_host.open("wb") as _wrcf2:
+                            subprocess.run(
+                                ["docker", "exec", cname, "cat", "/_rec/wrong_rc_out.log"],
+                                stdout=_wrcf2, stderr=subprocess.DEVNULL, check=False, timeout=20,
+                            )
                         wrong_rc_txt2 = wrong_rc_host.read_text(encoding="utf-8", errors="replace") if wrong_rc_host.is_file() else ""
                         if GHA_SETUP_INFRA_ERROR_RE.search(wrong_rc_txt2) or GHA_FAILED_SETUP_STEP_RE.search(wrong_rc_txt2) or GHA_MISSING_LIB_OR_TOOL_RE.search(wrong_rc_txt2):
                             raise PrimaryRecordFailedError(
@@ -7584,10 +7600,11 @@ done
                         if enable_rec_dood:
                             _reap_record_service_resources(run_id, cname)
                         right_rc_host = stage_dir / "right_rc_out.log"
-                        subprocess.run(
-                            ["docker", "cp", f"{cname}:/_rec/right_rc_out.log", str(right_rc_host)],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=20,
-                        )
+                        with right_rc_host.open("wb") as _rrcf:
+                            subprocess.run(
+                                ["docker", "exec", cname, "cat", "/_rec/right_rc_out.log"],
+                                stdout=_rrcf, stderr=subprocess.DEVNULL, check=False, timeout=20,
+                            )
                         right_rc_txt = right_rc_host.read_text(encoding="utf-8", errors="replace") if right_rc_host.is_file() else ""
                         if (
                             not rg_timed_out
@@ -7642,10 +7659,11 @@ fi
                                 rg_timed_out = True
                             if enable_rec_dood:
                                 _reap_record_service_resources(run_id, cname)
-                            subprocess.run(
-                                ["docker", "cp", f"{cname}:/_rec/right_rc_out.log", str(right_rc_host)],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=20,
-                            )
+                            with right_rc_host.open("wb") as _rrcf2:
+                                subprocess.run(
+                                    ["docker", "exec", cname, "cat", "/_rec/right_rc_out.log"],
+                                    stdout=_rrcf2, stderr=subprocess.DEVNULL, check=False, timeout=20,
+                                )
                             right_rc_txt = right_rc_host.read_text(encoding="utf-8", errors="replace") if right_rc_host.is_file() else ""
                         if not rg_timed_out and right_rc_txt.strip():
                             for pwf in prim_wfs_gate:
