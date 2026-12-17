@@ -1559,11 +1559,35 @@ def build(row):
                            retry_after=time.time()+min(900, 60*2**(attempt-1))))
 
 
+def _try_acquire_pair_build_lock(row):
+    import fcntl
+    pkg = directory(row, "builds") / "workflow-build"
+    pkg.mkdir(parents=True, exist_ok=True)
+    lf = (pkg / ".dispatch.lock").open("a+", encoding="utf-8")
+    try:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return lf
+    except OSError:
+        lf.close()
+        return None
+
+
 def dispatch(row):
-    # Each new build imports the current adapters independently. A long-running
-    # image cannot keep later tasks on a superseded translation policy.
-    subprocess.run([sys.executable, "-m", "cwci.cli", "image-build-one"],
-                   input=json.dumps(row), text=True, check=True)
+    # Atomic kernel-level per-candidate flock prevents any two lanes (imgbuild / imgboost*)
+    # from ever building the same repo@wrong..right pair simultaneously.
+    lf = _try_acquire_pair_build_lock(row)
+    if lf is None:
+        return
+    try:
+        subprocess.run([sys.executable, "-m", "cwci.cli", "image-build-one"],
+                       input=json.dumps(row), text=True, check=True)
+    finally:
+        import fcntl
+        try:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        lf.close()
 
 
 def _estimate_jobs(dest, package, row):
@@ -2613,7 +2637,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
     iowait_ema = 0.0
     last_cap = workers
     proxy_guard = _ProxyDispatchGuard()
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    with ThreadPoolExecutor(max_workers=max(24, workers)) as pool:
         dispatch_count = 0
         while True:
             for key, future in list(running.items()):
@@ -4590,6 +4614,7 @@ def _run_direct_gha_verifier_trial(
         }
         proc = None
     finally:
+        import fcntl
         try:
             subprocess.run(["docker", "network", "rm", net_name], capture_output=True, timeout=20, check=False)
         except subprocess.SubprocessError:
