@@ -11937,6 +11937,68 @@ def build_gha_image(
                 save(receipt, out)
                 return out
 
+    # Hard Bandwidth-Hog Pre-Build Guard (`v1055`, 6 MB/s WAN protection):
+    # Unconditionally block/defer candidates requiring multi-hundred-MB/GB ML/CUDA wheels
+    # (`torch`, `triton`, `tensorflow`, `nvidia-*`, `vllm`, `deepspeed`, `jaxlib`, `onnxruntime-gpu`, `paddlepaddle`, `pyspark`, etc.)
+    # BEFORE starting any Docker build or Runner.Client recording container.
+    if (
+        os.environ.get("CWCI_BLOCK_HEAVY_ML_WHEELS", "1").strip().lower() not in ("0", "false", "no")
+        and not row.get("salvage_override")
+    ):
+        _ml_hit = ""
+        _w_root = dest / "wrong"
+        _ml_check_files: list[Path] = []
+        if _w_root.is_dir():
+            for _mfn in (
+                "pyproject.toml", "uv.lock", "poetry.lock", "Pipfile", "Pipfile.lock",
+                "setup.py", "setup.cfg", "environment.yml", "conda.yaml",
+                "requirements.txt", "requirements-dev.txt", "requirements-test.txt",
+            ):
+                if (_w_root / _mfn).is_file():
+                    _ml_check_files.append(_w_root / _mfn)
+            if (_w_root / "requirements").is_dir():
+                try:
+                    _ml_check_files.extend(sorted((_w_root / "requirements").glob("*.txt"))[:12])
+                except OSError:
+                    pass
+            try:
+                for _sd in _w_root.iterdir():
+                    if _sd.is_dir() and not _sd.name.startswith(".") and _sd.name not in ("docs", "doc", "examples", "testdata", "vendor", "third_party", "node_modules"):
+                        for _sfn in ("pyproject.toml", "requirements.txt", "uv.lock", "poetry.lock", "setup.py"):
+                            if (_sd / _sfn).is_file():
+                                _ml_check_files.append(_sd / _sfn)
+            except OSError:
+                pass
+        for _mfp in _ml_check_files:
+            try:
+                _mtxt = _mfp.read_text(encoding="utf-8", errors="ignore")[:2500000]
+                _mm = _pkg_fast_guard._HEAVY_PYTHON_GPU_DEPS_RE.search(_mtxt)
+                if _mm:
+                    _ml_hit = f"{_mfp.relative_to(_w_root)}:{_mm.group(0)}"
+                    break
+            except Exception:
+                pass
+        if not _ml_hit:
+            _wf_pip_ml_re = re.compile(
+                r"\b(?:pip|pip3|uv|poetry|conda|mamba)\b[^\n]{0,160}\b(?:torch|torchvision|torchaudio|triton|tensorflow|tensorflow-cpu|tensorflow-gpu|nvidia-cudnn|nvidia-cublas|nvidia-nccl|vllm|sglang|deepspeed|jaxlib|paddlepaddle|onnxruntime-gpu|flash-attn|xformers|bitsandbytes|sentence-transformers|diffusers|unsloth|pyspark)\b",
+                re.I,
+            )
+            for _wrel, _wtxt in wf_texts.items():
+                if Path(_wrel).name in primary_wfs:
+                    _wm = _wf_pip_ml_re.search(_wtxt)
+                    if _wm:
+                        _ml_hit = f"{Path(_wrel).name}:{_wm.group(0)[:60]}"
+                        break
+        if _ml_hit:
+            out = dict(
+                pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
+                recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=False,
+                reason=f"deferred_heavy_ml_bandwidth_hog ({_ml_hit})",
+                updated=time.time(),
+            )
+            save(receipt, out)
+            return out
+
     # Align with ci-bench-test v2: do not force unrelated auxiliary workflows by default (keep all failing workflows in primary_wfs)
     pruned_aux = set(repair_doc.get("prune_aux_workflows") or ())
     max_aux_cfg = (

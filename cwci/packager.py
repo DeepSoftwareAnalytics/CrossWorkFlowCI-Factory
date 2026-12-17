@@ -1849,8 +1849,11 @@ _SLOW_POOL_REPO_RE = re.compile(
 )
 _HEAVY_PYTHON_GPU_DEPS_RE = re.compile(
     r"\b(?:nvidia-cudnn|nvidia-nccl|nvidia-cublas|nvidia-cusparse|nvidia-cufft|"
-    r"torch|torchvision|torchaudio|tensorflow|tensorflow-gpu|vllm|sglang|deepspeed|"
-    r"triton|jaxlib|paddlepaddle|onnxruntime-gpu|cupy|cupy-cuda|megatron|flash-attn)\b",
+    r"nvidia-curand|nvidia-cusolver|nvidia-cuda-runtime|nvidia-cuda-nvrtc|nvidia-cuda-cupti|"
+    r"torch|torchvision|torchaudio|pytorch-lightning|tensorflow|tensorflow-cpu|tensorflow-gpu|tf-nightly|"
+    r"vllm|sglang|deepspeed|triton|jaxlib|paddlepaddle|paddlepaddle-gpu|onnxruntime-gpu|"
+    r"cupy|cupy-cuda|cupy-cuda11x|cupy-cuda12x|megatron|megatron-core|flash-attn|xformers|"
+    r"bitsandbytes|mmcv-full|detectron2|sentence-transformers|diffusers|unsloth|auto-gptq|autoawq|pyspark)\b",
     re.I,
 )
 _SLOW_ECOSYSTEM_CAT_RE = re.compile(r"(?:rust|cargo|cpp|cmake|meson|clang|sanitizer|pyo3|ffi|wasm|jvm|gradle|maven)", re.I)
@@ -1899,8 +1902,12 @@ def _classify_repo_build_fs(bdir: Path, wrong_sha: str = "HEAD") -> tuple[bool, 
         r"\b(?:ibapi|alpaca-trade-api|ta-lib|vectorbt|backtrader|zipline|qlib|xgboost|lightgbm|catboost)\b",
         re.I,
     )
-    _go_py_roots = {"go.mod", "pyproject.toml", "uv.lock", "setup.py", "requirements.txt"}
-    _py_dep_files = ("pyproject.toml", "uv.lock", "setup.py", "setup.cfg", "requirements.txt", "requirements-dev.txt")
+    _go_py_roots = {"go.mod", "pyproject.toml", "uv.lock", "poetry.lock", "Pipfile", "setup.py", "requirements.txt"}
+    _py_dep_files = (
+        "pyproject.toml", "uv.lock", "poetry.lock", "Pipfile", "Pipfile.lock",
+        "setup.py", "setup.cfg", "environment.yml", "conda.yaml",
+        "requirements.txt", "requirements-dev.txt", "requirements-test.txt",
+    )
     _heavy_manifests = {"Cargo.toml", "CMakeLists.txt", "pom.xml", "build.gradle", "build.gradle.kts", "pubspec.yaml", "WORKSPACE", "MODULE.bazel", "meson.build"}
     wdir = bdir / "wrong"
     if wdir.is_dir():
@@ -1911,24 +1918,37 @@ def _classify_repo_build_fs(bdir: Path, wrong_sha: str = "HEAD") -> tuple[bool, 
                 uv_lock_sz = max(uv_lock_sz, (wdir / "uv.lock").stat().st_size)
             except OSError:
                 pass
-        for pfn in _py_dep_files:
-            pfp = wdir / pfn
-            if pfp.is_file():
-                try:
-                    _ptxt = pfp.read_text(encoding="utf-8", errors="ignore")[:160000]
-                    if _HEAVY_PYTHON_GPU_DEPS_RE.search(_ptxt) or (_strict_zero_heavy and _fat_py_quant_re.search(_ptxt)):
+        _cand_py_files = [wdir / pfn for pfn in _py_dep_files if (wdir / pfn).is_file()]
+        if (wdir / "requirements").is_dir():
+            try:
+                _cand_py_files.extend(sorted((wdir / "requirements").glob("*.txt"))[:10])
+            except OSError:
+                pass
+        try:
+            for _sd in wdir.iterdir():
+                if _sd.is_dir() and not _sd.name.startswith(".") and _sd.name not in ("docs", "doc", "examples", "testdata", "vendor", "third_party", "node_modules"):
+                    for _sfn in ("pyproject.toml", "requirements.txt", "uv.lock", "poetry.lock"):
+                        if (_sd / _sfn).is_file():
+                            _cand_py_files.append(_sd / _sfn)
+        except OSError:
+            pass
+        for pfp in _cand_py_files:
+            pfn = pfp.name
+            try:
+                _ptxt = pfp.read_text(encoding="utf-8", errors="ignore")[:2500000]
+                if _HEAVY_PYTHON_GPU_DEPS_RE.search(_ptxt) or (_strict_zero_heavy and _fat_py_quant_re.search(_ptxt)):
+                    is_heavy_py_ml = True
+                    break
+                if _strict_zero_heavy and pfn.startswith("requirements"):
+                    _req_cnt = sum(
+                        1 for _rl in _ptxt.splitlines()
+                        if _rl.strip() and not _rl.lstrip().startswith(("#", "-r", "--"))
+                    )
+                    if _req_cnt >= 65:
                         is_heavy_py_ml = True
                         break
-                    if _strict_zero_heavy and pfn.startswith("requirements"):
-                        _req_cnt = sum(
-                            1 for _rl in _ptxt.splitlines()
-                            if _rl.strip() and not _rl.lstrip().startswith(("#", "-r", "--"))
-                        )
-                        if _req_cnt >= 65:
-                            is_heavy_py_ml = True
-                            break
-                except OSError:
-                    pass
+            except OSError:
+                pass
         if (wdir / "pnpm-workspace.yaml").is_file():
             root_pnpm_ws = True
         for lfn in ("pnpm-lock.yaml", "yarn.lock", "package-lock.json"):
@@ -1980,7 +2000,7 @@ def _classify_repo_build_fs(bdir: Path, wrong_sha: str = "HEAD") -> tuple[bool, 
                         _pblob = subprocess.run(
                             ["git", "-C", str(bdir / "source.git"), "show", f"{wrong_sha or 'HEAD'}:{fname}"],
                             capture_output=True, text=True, timeout=3,
-                        ).stdout[:160000]
+                        ).stdout[:2500000]
                         if _HEAVY_PYTHON_GPU_DEPS_RE.search(_pblob) or (_strict_zero_heavy and _fat_py_quant_re.search(_pblob)):
                             is_heavy_py_ml = True
                         elif _strict_zero_heavy and fname.startswith("requirements"):
@@ -2835,6 +2855,10 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                     and (
                         status.get("gha_prefiltered_v6")
                         or (status.get("compiler") == cur_comp_ver and seen.get(key))
+                        or (
+                            os.environ.get("CWCI_BLOCK_HEAVY_ML_WHEELS", "1").strip().lower() not in ("0", "false", "no")
+                            and str(status.get("reason") or "").startswith("deferred_heavy_ml_bandwidth_hog")
+                        )
                     )
                 ):
                     seen[key] = (policy, ())
