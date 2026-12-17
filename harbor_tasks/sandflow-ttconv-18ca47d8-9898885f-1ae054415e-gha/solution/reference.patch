@@ -1,0 +1,455 @@
+diff --git a/src/main/python/ttconv/imsc/validator/imsc11_model.py b/src/main/python/ttconv/imsc/validator/imsc11_model.py
+index 6f33c7d..8ce6dfe 100644
+--- a/src/main/python/ttconv/imsc/validator/imsc11_model.py
++++ b/src/main/python/ttconv/imsc/validator/imsc11_model.py
+@@ -24,6 +24,8 @@
+ # SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ 
+ from __future__ import annotations
++import base64
++import binascii
+ from dataclasses import dataclass, field
+ import io
+ from typing import List
+@@ -86,6 +88,7 @@ class IMSCValidationContext(other_attrs.ValidationContext):
+   element_stack: List[IS.Element] = field(default_factory=lambda: [])
+   rule_stack: List[Rule] = field(default_factory=lambda: [])
+   style_defs: typing.Dict[str, StyleDefinition] = field(default_factory=dict)
++  has_smpte_information: bool = False
+ 
+ PARAMETER_ATTRIBUTES = AttributeVocabulary(
+   other_attrs.ActiveAreaAttribute,
+@@ -396,6 +399,53 @@ class AltText(IMSCElement):
+   def validate_contents(self, element: IS.Element, ctx: IMSCValidationContext):
+     ctx.event_handler.warn("ittm:altText element is deprecated")
+ 
++class SMPTEData(IMSCElement):
++  '''smpte:data element (SMPTE ST 2052-1, 5.7.2)'''
++  qname = ttconv.imsc.namespaces.QName(NS.SMPTE, "data")
++  content_model: Rule = PCDATARule()
++  optional_attributes = AttributeVocabulary(
++    other_attrs.SMPTEEncodingAttribute,
++    other_attrs.SMPTEDataTypeAttribute,
++    other_attrs.XMLIDAttribute,
++    )
++
++  def validate_contents(self, element: IS.Element, ctx: IMSCValidationContext):
++    super().validate_contents(element, ctx)
++
++    # Base64 is the only encoding defined by SMPTE ST 2052-1.
++    encoding = element.get_attribute(other_attrs.SMPTEEncodingAttribute.qname)
++    if encoding is not None and encoding.value != "Base64":
++      return
++
++    data ="".join(c.value for c in element.get_children() if isinstance(c, IS.Text))
++    try:
++      base64.b64decode("".join(data.split()), validate=True)
++    except binascii.Error:
++      ctx.event_handler.error("smpte:data contents is not valid Base64 (line %s)", element.get_line_number())
++
++class SMPTEInformation(IMSCElement):
++  '''smpte:information element (SMPTE ST 2052-1, 5.7.4). Attributes in other
++  namespaces, e.g., `m608:channel`, are foreign and therefore not validated.'''
++  qname = ttconv.imsc.namespaces.QName(NS.SMPTE, "information")
++  content_model: Rule = EmptyRule()
++  optional_attributes = AttributeVocabulary(
++    other_attrs.SMPTEOriginAttribute,
++    other_attrs.SMPTEThresholdAttribute,
++    other_attrs.SMPTEModeAttribute,
++    other_attrs.XMLIDAttribute,
++    )
++
++  def validate_attributes(self, e: IS.Element, ctx: IMSCValidationContext):
++    super().validate_attributes(e, ctx)
++
++    # smpte:information can only appear once and as a child of metadata in head
++    if len(ctx.element_stack) < 2 or ctx.element_stack[-2].get_name().qname != Head.qname:
++      ctx.event_handler.error("smpte:information SHALL be a child of a <metadata> element that is a child of <head> (line %s)", e.get_line_number())
++
++    if ctx.has_smpte_information:
++      ctx.event_handler.error("Only a single smpte:information element SHALL be present (line %s)", e.get_line_number())
++    ctx.has_smpte_information = True
++
+ class Metadata(IMSCElement):
+   qname = ttconv.imsc.namespaces.QName(NS.TTML, "metadata")
+   optional_attributes = AttributeVocabulary(
+@@ -404,7 +454,7 @@ class Metadata(IMSCElement):
+     other_attrs.XMLSpaceAttribute,
+     METADATA_ATTRIBUTES,
+     )
+-  content_model: Rule = ZeroOrMoreRule(AnyRule(Agent(), Name(), Actor(), Copyright(), Desc(), Title(), Item(), AltText(), ForeignElement()))
++  content_model: Rule = ZeroOrMoreRule(AnyRule(Agent(), Name(), Actor(), Copyright(), Desc(), Title(), Item(), AltText(), SMPTEData(), SMPTEInformation(), ForeignElement()))
+ 
+ class Initial(IMSCElement):
+   qname = ttconv.imsc.namespaces.QName(NS.TTML, "initial")
+diff --git a/src/main/python/ttconv/imsc/validator/nbcu053/model.py b/src/main/python/ttconv/imsc/validator/nbcu053/model.py
+index f452039..daa19be 100644
+--- a/src/main/python/ttconv/imsc/validator/nbcu053/model.py
++++ b/src/main/python/ttconv/imsc/validator/nbcu053/model.py
+@@ -195,7 +195,10 @@ class AspectRatio(Enum):
+   RATIO_0_80 = "0.80"  # 4:5
+   RATIO_1_00 = "1.00"  # 1:1
+ 
+-def _decode_frame_rate(value: str) -> PermittedFrameRate:
++def _decode_frame_rate(value: typing.Optional[str]) -> typing.Optional[PermittedFrameRate]:
++  if value is None:
++    return None
++
+   try:
+     if isinstance(value, str):
+       return PermittedFrameRate.from_text(value)
+diff --git a/src/main/python/ttconv/imsc/validator/other_attributes.py b/src/main/python/ttconv/imsc/validator/other_attributes.py
+index 57cf680..0b3594c 100644
+--- a/src/main/python/ttconv/imsc/validator/other_attributes.py
++++ b/src/main/python/ttconv/imsc/validator/other_attributes.py
+@@ -678,3 +678,61 @@ class MetadataRoleAttribute:
+       if token in MetadataRoleAttribute._ROLE_TOKENS or token.startswith("x-"):
+         continue
+       raise ValueError("Bad ttm:role value (%s)" % token)
++
++@attribute
++class SMPTEEncodingAttribute:
++  '''encoding attribute of the smpte:data and smpte:image elements (SMPTE ST
++  2052-1, 5.7.2 and 5.7.3)
++  '''
++  qname = QName(None, "encoding")
++
++  @staticmethod
++  def validate(value, _):
++    if value != "Base64":
++      raise ValueError("Bad encoding value (%s)" % value)
++
++@attribute
++class SMPTEDataTypeAttribute:
++  '''datatype attribute of the smpte:data element (SMPTE ST 2052-1, 5.7.2)
++  '''
++  qname = QName(None, "datatype")
++
++  @staticmethod
++  def validate(value, _):
++    if len(value) == 0:
++      raise ValueError("Empty datatype value")
++
++@attribute
++class SMPTEOriginAttribute:
++  '''origin attribute of the smpte:information element (SMPTE ST 2052-1, 5.7.4)
++  '''
++  qname = QName(None, "origin")
++
++  @staticmethod
++  def validate(value, _):
++    if value != "NONE" and not is_uri(value):
++      raise ValueError("Bad origin value: `%s` is neither NONE nor a URI" % value)
++
++@attribute
++class SMPTEThresholdAttribute:
++  '''threshold attribute of the smpte:information element (SMPTE ST 2052-1, 5.7.4)
++  '''
++  qname = QName(None, "threshold")
++
++  _THRESHOLD_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
++
++  @staticmethod
++  def validate(value, _):
++    if SMPTEThresholdAttribute._THRESHOLD_RE.match(value) is None:
++      raise ValueError("Bad threshold value (%s)" % value)
++
++@attribute
++class SMPTEModeAttribute:
++  '''mode attribute of the smpte:information element (SMPTE ST 2052-1, 5.7.4)
++  '''
++  qname = QName(None, "mode")
++
++  @staticmethod
++  def validate(value, _):
++    if value not in ("Enhanced", "Preserved"):
++      raise ValueError("Bad mode value (%s)" % value)
+diff --git a/src/test/python/imsc_validator/test_nbcu053_validator.py b/src/test/python/imsc_validator/test_nbcu053_validator.py
+index e05e865..ed16da1 100644
+--- a/src/test/python/imsc_validator/test_nbcu053_validator.py
++++ b/src/test/python/imsc_validator/test_nbcu053_validator.py
+@@ -78,13 +78,14 @@ class NBCU053ValidatorConfigurationTests(unittest.TestCase):
+     config = NBCU053ValidatorConfiguration.parse(json.loads('{"frame_rate": "25", "aspect_ratio": null}'))
+     self.assertIsNone(config.aspect_ratio)
+ 
+-  def test_frame_rate_is_required(self):
+-    with self.assertRaises(ValueError):
+-      NBCU053ValidatorConfiguration.parse({"hdr": True})
++  def test_frame_rate_is_optional(self):
++    # the frame rate is then inferred from the document
++    self.assertIsNone(NBCU053ValidatorConfiguration.parse({"hdr": True}).frame_rate)
++    self.assertIsNone(NBCU053ValidatorConfiguration.parse(json.loads('{"frame_rate": null}')).frame_rate)
+ 
+   def test_bad_values(self):
+     # frame_rate and aspect_ratio are strings from a known set: no number, and no other way of writing them
+-    for bad in ({"frame_rate": 30}, {"frame_rate": "30"}, {"frame_rate": "abc"}, {"frame_rate": None}, {"frame_rate": ["25"]},
++    for bad in ({"frame_rate": 30}, {"frame_rate": "30"}, {"frame_rate": "abc"}, {"frame_rate": ["25"]},
+                 {"frame_rate": 25}, {"frame_rate": 25.0}, {"frame_rate": 23.98}, {"frame_rate": "25.0"}, {"frame_rate": " 25"},
+                 {"frame_rate": "23.976"}, {"frame_rate": True},
+                 {"frame_rate": "25", "aspect_ratio": 2.39}, {"frame_rate": "25", "aspect_ratio": 2.4}, {"frame_rate": "25", "aspect_ratio": 1},
+diff --git a/src/test/python/test_tt.py b/src/test/python/test_tt.py
+index 1a4bc8b..3022d43 100644
+--- a/src/test/python/test_tt.py
++++ b/src/test/python/test_tt.py
+@@ -366,7 +366,7 @@ class ValidateNBCU053SubcommandTest(unittest.TestCase):
+   def test_invalid_document_returns_one_and_prints_error(self):
+     code, stderr = self._validate(self._INVALID_DOCUMENT, "--config", self._CONFIG)
+     self.assertEqual(code, 1)
+-    self.assertIn("ttp:frameRate SHALL be", stderr)
++    self.assertIn("is not one of the permitted values", stderr)
+ 
+   def test_config_file(self):
+     with tempfile.TemporaryDirectory() as directory:
+@@ -384,15 +384,25 @@ class ValidateNBCU053SubcommandTest(unittest.TestCase):
+       code, _ = self._validate(self._VALID_DOCUMENT, "--config", self._CONFIG, "--config_file", path)
+     self.assertEqual(code, 1)
+ 
+-  def test_missing_configuration_exits(self):
++  def test_missing_configuration_uses_defaults(self):
++    # without a configuration, the frame rate is inferred from the document, which is SDR and has no vertical text
++    self.assertEqual(self._validate("src/test/resources/ttml/nbcu/valid/nbcu053-25-sdr.ttml"), (0, ""))
++
++  def test_missing_configuration_with_vertical_text_fails(self):
+     code, stderr = self._validate(self._VALID_DOCUMENT)
+-    self.assertNotIn(code, (0, None))
+-    self.assertIn("requires a nbcu053 configuration", stderr)
++    self.assertEqual(code, 1)
++    self.assertIn("aspect_ratio parameter SHALL be specified", stderr)
+ 
+-  def test_missing_frame_rate_exits(self):
+-    code, stderr = self._validate(self._VALID_DOCUMENT, "--config", '{"nbcu053": {"hdr": true}}')
+-    self.assertNotIn(code, (0, None))
+-    self.assertIn("frame_rate", stderr)
++  def test_missing_frame_rate_is_inferred(self):
++    self.assertEqual(
++      self._validate(self._VALID_DOCUMENT, "--config", '{"nbcu053": {"hdr": true, "aspect_ratio": "2.39"}}'),
++      (0, "")
++    )
++
++  def test_unexpected_frame_rate_fails(self):
++    code, stderr = self._validate(self._VALID_DOCUMENT, "--config", '{"nbcu053": {"frame_rate": "25", "hdr": true, "aspect_ratio": "2.39"}}')
++    self.assertEqual(code, 1)
++    self.assertIn("is not the expected frame rate", stderr)
+ 
+   def test_bad_frame_rate_exits(self):
+     code, stderr = self._validate(self._VALID_DOCUMENT, "--config", '{"nbcu053": {"frame_rate": 30}}')
+diff --git a/src/test/resources/ttml/reference-results/ttml1-tests-validation-invalid-results.json b/src/test/resources/ttml/reference-results/ttml1-tests-validation-invalid-results.json
+index 9b3109e..bd00116 100644
+--- a/src/test/resources/ttml/reference-results/ttml1-tests-validation-invalid-results.json
++++ b/src/test/resources/ttml/reference-results/ttml1-tests-validation-invalid-results.json
+@@ -1763,7 +1763,7 @@
+     "file": "ttml1-invld-metadata-non-element-content.xml",
+     "result": "fail",
+     "errors": [
+-      "metadata contents does not match (agent | name | actor | copyright | desc | title | item | altText | FOREIGN)*"
++      "metadata contents does not match (agent | name | actor | copyright | desc | title | item | altText | data | information | FOREIGN)*"
+     ]
+   },
+   {
+diff --git a/src/test/resources/ttml/validation/div-metadata-with-smpte-data-valid.ttml b/src/test/resources/ttml/validation/div-metadata-with-smpte-data-valid.ttml
+new file mode 100644
+index 0000000..9e1d064
+--- /dev/null
++++ b/src/test/resources/ttml/validation/div-metadata-with-smpte-data-valid.ttml
+@@ -0,0 +1,12 @@
++<tt xml:lang="en"
++    xmlns="http://www.w3.org/ns/ttml"
++    xmlns:smpte="http://www.smpte-ra.org/schemas/2052-1/2010/smpte-tt">
++  <body>
++    <div>
++      <metadata>
++        <smpte:data encoding="Base64" datatype="x-example">SGVsbG8gd29ybGQ=</smpte:data>
++      </metadata>
++      <p>Hello</p>
++    </div>
++  </body>
++</tt>
+diff --git a/src/test/resources/ttml/validation/div-metadata-with-smpte-information-invalid.ttml b/src/test/resources/ttml/validation/div-metadata-with-smpte-information-invalid.ttml
+new file mode 100644
+index 0000000..d960fed
+--- /dev/null
++++ b/src/test/resources/ttml/validation/div-metadata-with-smpte-information-invalid.ttml
+@@ -0,0 +1,12 @@
++<tt xml:lang="en"
++    xmlns="http://www.w3.org/ns/ttml"
++    xmlns:smpte="http://www.smpte-ra.org/schemas/2052-1/2010/smpte-tt">
++  <body>
++    <div>
++      <metadata>
++        <smpte:information/>
++      </metadata>
++      <p>Hello</p>
++    </div>
++  </body>
++</tt>
+diff --git a/src/test/resources/ttml/validation/tt-head-metadata-with-smpte-data-bad-base64-invalid.ttml b/src/test/resources/ttml/validation/tt-head-metadata-with-smpte-data-bad-base64-invalid.ttml
+new file mode 100644
+index 0000000..b6058af
+--- /dev/null
++++ b/src/test/resources/ttml/validation/tt-head-metadata-with-smpte-data-bad-base64-invalid.ttml
+@@ -0,0 +1,9 @@
++<tt xml:lang="en"
++    xmlns="http://www.w3.org/ns/ttml"
++    xmlns:smpte="http://www.smpte-ra.org/schemas/2052-1/2010/smpte-tt">
++  <head>
++    <metadata>
++      <smpte:data encoding="Base64" datatype="x-example">Not Base64!</smpte:data>
++    </metadata>
++  </head>
++</tt>
+diff --git a/src/test/resources/ttml/validation/tt-head-metadata-with-smpte-data-bad-encoding-invalid.ttml b/src/test/resources/ttml/validation/tt-head-metadata-with-smpte-data-bad-encoding-invalid.ttml
+new file mode 100644
+index 0000000..6c61f52
+--- /dev/null
++++ b/src/test/resources/ttml/validation/tt-head-metadata-with-smpte-data-bad-encoding-invalid.ttml
+@@ -0,0 +1,9 @@
++<tt xml:lang="en"
++    xmlns="http://www.w3.org/ns/ttml"
++    xmlns:smpte="http://www.smpte-ra.org/schemas/2052-1/2010/smpte-tt">
++  <head>
++    <metadata>
++      <smpte:data encoding="hex" datatype="x-example">48656c6c6f</smpte:data>
++    </metadata>
++  </head>
++</tt>
+diff --git a/src/test/resources/ttml/validation/tt-head-metadata-with-smpte-data-content-invalid.ttml b/src/test/resources/ttml/validation/tt-head-metadata-with-smpte-data-content-invalid.ttml
+new file mode 100644
+index 0000000..abcdc7f
+--- /dev/null
++++ b/src/test/resources/ttml/validation/tt-head-metadata-with-smpte-data-content-invalid.ttml
+@@ -0,0 +1,10 @@
++<tt xml:lang="en"
++    xmlns="http://www.w3.org/ns/ttml"
++    xmlns:smpte="http://www.smpte-ra.org/schemas/2052-1/2010/smpte-tt"
++    xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
++  <head>
++    <metadata>
++      <smpte:data datatype="x-example"><ttm:desc>Not text</ttm:desc></smpte:data>
++    </metadata>
++  </head>
++</tt>
+diff --git a/src/test/resources/ttml/validation/tt-head-metadata-with-smpte-data-valid.ttml b/src/test/resources/ttml/validation/tt-head-metadata-with-smpte-data-valid.ttml
+new file mode 100644
+index 0000000..87fcdda
+--- /dev/null
++++ b/src/test/resources/ttml/validation/tt-head-metadata-with-smpte-data-valid.ttml
+@@ -0,0 +1,9 @@
++<tt xml:lang="en"
++    xmlns="http://www.w3.org/ns/ttml"
++    xmlns:smpte="http://www.smpte-ra.org/schemas/2052-1/2010/smpte-tt">
++  <head>
++    <metadata>
++      <smpte:data xml:id="d1" encoding="Base64" datatype="x-example">SGVsbG8gd29ybGQ=</smpte:data>
++    </metadata>
++  </head>
++</tt>
+diff --git a/src/test/resources/ttml/validation/tt-head-metadata-with-smpte-data-wrapped-base64-valid.ttml b/src/test/resources/ttml/validation/tt-head-metadata-with-smpte-data-wrapped-base64-valid.ttml
+new file mode 100644
+index 0000000..a1c2623
+--- /dev/null
++++ b/src/test/resources/ttml/validation/tt-head-metadata-with-smpte-data-wrapped-base64-valid.ttml
+@@ -0,0 +1,12 @@
++<tt xml:lang="en"
++    xmlns="http://www.w3.org/ns/ttml"
++    xmlns:smpte="http://www.smpte-ra.org/schemas/2052-1/2010/smpte-tt">
++  <head>
++    <metadata>
++      <smpte:data encoding="Base64" datatype="x-example">
++        SGVsbG8g
++        d29ybGQ=
++      </smpte:data>
++    </metadata>
++  </head>
++</tt>
+diff --git a/src/test/resources/ttml/validation/tt-head-metadata-with-smpte-information-bad-mode-invalid.ttml b/src/test/resources/ttml/validation/tt-head-metadata-with-smpte-information-bad-mode-invalid.ttml
+new file mode 100644
+index 0000000..44661d3
+--- /dev/null
++++ b/src/test/resources/ttml/validation/tt-head-metadata-with-smpte-information-bad-mode-invalid.ttml
+@@ -0,0 +1,9 @@
++<tt xml:lang="en"
++    xmlns="http://www.w3.org/ns/ttml"
++    xmlns:smpte="http://www.smpte-ra.org/schemas/2052-1/2010/smpte-tt">
++  <head>
++    <metadata>
++      <smpte:information mode="Faithful"/>
++    </metadata>
++  </head>
++</tt>
+diff --git a/src/test/resources/ttml/validation/tt-head-metadata-with-smpte-information-bad-threshold-invalid.ttml b/src/test/resources/ttml/validation/tt-head-metadata-with-smpte-information-bad-threshold-invalid.ttml
+new file mode 100644
+index 0000000..1b43501
+--- /dev/null
++++ b/src/test/resources/ttml/validation/tt-head-metadata-with-smpte-information-bad-threshold-invalid.ttml
+@@ -0,0 +1,9 @@
++<tt xml:lang="en"
++    xmlns="http://www.w3.org/ns/ttml"
++    xmlns:smpte="http://www.smpte-ra.org/schemas/2052-1/2010/smpte-tt">
++  <head>
++    <metadata>
++      <smpte:information threshold="short"/>
++    </metadata>
++  </head>
++</tt>
+diff --git a/src/test/resources/ttml/validation/tt-head-metadata-with-smpte-information-content-invalid.ttml b/src/test/resources/ttml/validation/tt-head-metadata-with-smpte-information-content-invalid.ttml
+new file mode 100644
+index 0000000..a542afa
+--- /dev/null
++++ b/src/test/resources/ttml/validation/tt-head-metadata-with-smpte-information-content-invalid.ttml
+@@ -0,0 +1,9 @@
++<tt xml:lang="en"
++    xmlns="http://www.w3.org/ns/ttml"
++    xmlns:smpte="http://www.smpte-ra.org/schemas/2052-1/2010/smpte-tt">
++  <head>
++    <metadata>
++      <smpte:information>Not empty</smpte:information>
++    </metadata>
++  </head>
++</tt>
+diff --git a/src/test/resources/ttml/validation/tt-head-metadata-with-smpte-information-origin-none-valid.ttml b/src/test/resources/ttml/validation/tt-head-metadata-with-smpte-information-origin-none-valid.ttml
+new file mode 100644
+index 0000000..5981fe3
+--- /dev/null
++++ b/src/test/resources/ttml/validation/tt-head-metadata-with-smpte-information-origin-none-valid.ttml
+@@ -0,0 +1,9 @@
++<tt xml:lang="en"
++    xmlns="http://www.w3.org/ns/ttml"
++    xmlns:smpte="http://www.smpte-ra.org/schemas/2052-1/2010/smpte-tt">
++  <head>
++    <metadata>
++      <smpte:information origin="NONE" mode="Enhanced"/>
++    </metadata>
++  </head>
++</tt>
+diff --git a/src/test/resources/ttml/validation/tt-head-metadata-with-smpte-information-valid.ttml b/src/test/resources/ttml/validation/tt-head-metadata-with-smpte-information-valid.ttml
+new file mode 100644
+index 0000000..a740b32
+--- /dev/null
++++ b/src/test/resources/ttml/validation/tt-head-metadata-with-smpte-information-valid.ttml
+@@ -0,0 +1,10 @@
++<tt xml:lang="en"
++    xmlns="http://www.w3.org/ns/ttml"
++    xmlns:smpte="http://www.smpte-ra.org/schemas/2052-1/2010/smpte-tt"
++    xmlns:m608="http://www.smpte-ra.org/schemas/2052-1/2010/smpte-tt#cea608">
++  <head>
++    <metadata>
++      <smpte:information origin="http://www.smpte-ra.org/schemas/2052-1/2010/smpte-tt#cea608" mode="Preserved" threshold="0.05" m608:channel="CC1" m608:programName="Demo"/>
++    </metadata>
++  </head>
++</tt>
+diff --git a/src/test/resources/ttml/validation/tt-head-metadata-with-two-smpte-information-invalid.ttml b/src/test/resources/ttml/validation/tt-head-metadata-with-two-smpte-information-invalid.ttml
+new file mode 100644
+index 0000000..768414f
+--- /dev/null
++++ b/src/test/resources/ttml/validation/tt-head-metadata-with-two-smpte-information-invalid.ttml
+@@ -0,0 +1,10 @@
++<tt xml:lang="en"
++    xmlns="http://www.w3.org/ns/ttml"
++    xmlns:smpte="http://www.smpte-ra.org/schemas/2052-1/2010/smpte-tt">
++  <head>
++    <metadata>
++      <smpte:information/>
++      <smpte:information/>
++    </metadata>
++  </head>
++</tt>
