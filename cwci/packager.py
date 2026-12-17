@@ -3423,16 +3423,16 @@ def _extract_harbor_cli_prefixes(argv: list[str]) -> set[str]:
         elif arg in ("-o", "--output-dir", "--jobs-dir") and nxt:
             out_p = Path(nxt)
             out.add(out_p.name.lower())
-            if out_p.is_dir():
-                try:
+            try:
+                if out_p.is_dir():
                     for sub in out_p.iterdir():
                         if sub.is_dir():
                             out.add(sub.name.lower())
                             for sub2 in sub.iterdir():
                                 if sub2.is_dir() and "__" in sub2.name:
                                     out.add(sub2.name.lower())
-                except OSError:
-                    pass
+            except OSError:
+                pass
     return {p for p in out if p}
 
 
