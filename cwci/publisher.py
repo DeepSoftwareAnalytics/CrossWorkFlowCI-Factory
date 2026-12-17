@@ -467,17 +467,20 @@ def publish_once(
         tasks_out = repo_dir / "harbor_tasks"
         tasks_out.mkdir(parents=True, exist_ok=True)
         existing_pairs: set[tuple[str, str, str]] = set()
+        existing_repo_endpoints: set[tuple[str, str]] = set()
         existing_repo_patch_hashes: set[tuple[str, str]] = set()
         existing_repo_linesets: dict[str, list[frozenset[str]]] = {}
         for lk_p in tasks_out.glob("*/environment.lock.json"):
             try:
                 lk = json.loads(lk_p.read_bytes())
                 r_cf = str(lk.get("repository") or "").casefold()
-                existing_pairs.add((
-                    r_cf,
-                    str(lk.get("fault") or "")[:12],
-                    str(lk.get("repair") or "")[:12],
-                ))
+                w12 = str(lk.get("fault") or "")[:12]
+                ri12 = str(lk.get("repair") or "")[:12]
+                existing_pairs.add((r_cf, w12, ri12))
+                if r_cf and len(w12) >= 8:
+                    existing_repo_endpoints.add((r_cf, w12[:8]))
+                if r_cf and len(ri12) >= 8:
+                    existing_repo_endpoints.add((r_cf, ri12[:8]))
                 p_ref = lk_p.parent / "solution" / "reference.patch"
                 if r_cf and p_ref.is_file():
                     ptxt = p_ref.read_text(encoding="utf-8", errors="replace")
@@ -516,6 +519,12 @@ def publish_once(
             )
             if pair_sig[0] and pair_sig in existing_pairs:
                 logging.info("Skipping duplicate pair publish %s (%s)", slug, pair_sig[0])
+                continue
+            if pair_sig[0] and (
+                (len(pair_sig[1]) >= 8 and (pair_sig[0], pair_sig[1][:8]) in existing_repo_endpoints)
+                or (len(pair_sig[2]) >= 8 and (pair_sig[0], pair_sig[2][:8]) in existing_repo_endpoints)
+            ):
+                logging.info("Skipping same-PR shared fault/repair endpoint duplicate publish %s (%s)", slug, pair_sig[0])
                 continue
             src_patch_file = src_task / "solution" / "reference.patch"
             src_patch_hash = ""
@@ -561,6 +570,10 @@ def publish_once(
                     continue
                 tmp_dst.rename(dst_task)
                 existing_pairs.add(pair_sig)
+                if pair_sig[0] and len(pair_sig[1]) >= 8:
+                    existing_repo_endpoints.add((pair_sig[0], pair_sig[1][:8]))
+                if pair_sig[0] and len(pair_sig[2]) >= 8:
+                    existing_repo_endpoints.add((pair_sig[0], pair_sig[2][:8]))
                 if pair_sig[0] and src_patch_hash:
                     existing_repo_patch_hashes.add((pair_sig[0], src_patch_hash))
                 if pair_sig[0] and src_patch_ls:
