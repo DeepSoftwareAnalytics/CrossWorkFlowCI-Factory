@@ -6717,7 +6717,7 @@ CWCI_WARM_DELTA_SCRIPT
   fi
 fi
 
-if [ "{fast_warm_flag}" = "1" ]; then
+if [ "{fast_warm_flag}" = "1" ] && [ "$_wr_rc" -eq 0 ]; then
   echo "[cwci-fast-warm] Dependency caches & toolchains warmed (aligned with ci-bench-test v2); skipping redundant Runner.Client full test execution during image build."
   : > /_rec/rc_out.log
 else

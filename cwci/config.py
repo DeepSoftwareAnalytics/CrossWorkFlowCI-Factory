@@ -399,9 +399,9 @@ def mirror_settings() -> dict[str, Any]:
         has_outbound_proxy = bool(
             (os.environ.get("CWCI_GHA_RECORD_PROXY") or os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY") or "").strip()
         )
-        default_npm = "https://registry.npmjs.org" if has_outbound_proxy else "https://registry.npmmirror.com"
-        default_pip = "https://mirrors.nju.edu.cn/pypi/web/simple"
-        default_pip_extra = "https://pypi.org/simple" if has_outbound_proxy else "https://mirrors.aliyun.com/pypi/simple/"
+        default_npm = "https://registry.npmmirror.com"
+        default_pip = "https://mirrors.aliyun.com/pypi/simple/"
+        default_pip_extra = "https://mirrors.nju.edu.cn/pypi/web/simple"
         raw_pip_idx = (os.environ.get("HARDCI_PIP_INDEX_URL") or "").strip()
         raw_pip_extra = (os.environ.get("HARDCI_PIP_EXTRA_INDEX_URL") or "").strip()
         if (
@@ -420,7 +420,7 @@ def mirror_settings() -> dict[str, Any]:
             "profile": "cn",
             "docker_mirrors": docker_mirrors,
             "npm_registry": os.environ.get("HARDCI_NPM_REGISTRY", default_npm),
-            "goproxy": os.environ.get("HARDCI_GOPROXY", "https://proxy.golang.org,https://mirrors.aliyun.com/goproxy/,direct"),
+            "goproxy": os.environ.get("HARDCI_GOPROXY", "https://goproxy.cn,https://mirrors.aliyun.com/goproxy/,https://proxy.golang.org,direct"),
             "cargo_mirror": os.environ.get("HARDCI_CARGO_MIRROR", "sparse+https://mirror.nju.edu.cn/crates.io-index/"),
             "rustup_dist_server": os.environ.get("HARDCI_RUSTUP_DIST_SERVER", "https://mirrors.nju.edu.cn/rustup"),
             "rustup_update_root": os.environ.get("HARDCI_RUSTUP_UPDATE_ROOT", "https://mirrors.nju.edu.cn/rustup/rustup"),
