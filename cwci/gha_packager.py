@@ -1803,8 +1803,8 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             '(timeout 120 go test -run=^$ ./... >/dev/null 2>&1 || true); fi'
         )
     if "rust" in tools:
-        _r_dist = str(ms.get("rustup_dist_server") or "https://mirrors.nju.edu.cn/rustup")
-        _r_root = str(ms.get("rustup_update_root") or "https://mirrors.nju.edu.cn/rustup/rustup")
+        _r_dist = str(ms.get("rustup_dist_server") or "https://rsproxy.cn")
+        _r_root = str(ms.get("rustup_update_root") or "https://rsproxy.cn/rustup")
         lines.append("echo '[cwci-gha-warm] Warming Cargo crates...'")
         lines.append(f"export RUSTUP_DIST_SERVER={shlex.quote(_r_dist)} RUSTUP_UPDATE_ROOT={shlex.quote(_r_root)}")
         lines.append("if [ -d /usr/local/rustup ] && [ ! -e /root/.rustup ]; then ln -s /usr/local/rustup /root/.rustup || true; fi")

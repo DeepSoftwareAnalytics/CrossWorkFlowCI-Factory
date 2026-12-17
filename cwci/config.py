@@ -390,10 +390,10 @@ def mirror_settings() -> dict[str, Any]:
         docker_mirrors = []
     if profile == "cn":
         apt_cmd = (
-            "sed -i 's|http://deb.debian.org/debian-security|http://mirrors.nju.edu.cn/debian-security|g; "
-            "s|http://deb.debian.org/debian|http://mirrors.nju.edu.cn/debian|g; "
-            "s|https://deb.debian.org/debian-security|http://mirrors.nju.edu.cn/debian-security|g; "
-            "s|https://deb.debian.org/debian|http://mirrors.nju.edu.cn/debian|g' "
+            "sed -i 's|http://deb.debian.org/debian-security|http://mirrors.aliyun.com/debian-security|g; "
+            "s|http://deb.debian.org/debian|http://mirrors.aliyun.com/debian|g; "
+            "s|https://deb.debian.org/debian-security|http://mirrors.aliyun.com/debian-security|g; "
+            "s|https://deb.debian.org/debian|http://mirrors.aliyun.com/debian|g' "
             "/etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list 2>/dev/null || true"
         )
         has_outbound_proxy = bool(
@@ -401,9 +401,13 @@ def mirror_settings() -> dict[str, Any]:
         )
         default_npm = "https://registry.npmmirror.com"
         default_pip = "https://mirrors.aliyun.com/pypi/simple/"
-        default_pip_extra = "https://mirrors.nju.edu.cn/pypi/web/simple"
+        default_pip_extra = ""
         raw_pip_idx = (os.environ.get("HARDCI_PIP_INDEX_URL") or "").strip()
         raw_pip_extra = (os.environ.get("HARDCI_PIP_EXTRA_INDEX_URL") or "").strip()
+        if "nju.edu.cn" in raw_pip_idx:
+            raw_pip_idx = default_pip
+        if "nju.edu.cn" in raw_pip_extra:
+            raw_pip_extra = ""
         if (
             not raw_pip_idx
             or (
@@ -421,9 +425,9 @@ def mirror_settings() -> dict[str, Any]:
             "docker_mirrors": docker_mirrors,
             "npm_registry": os.environ.get("HARDCI_NPM_REGISTRY", default_npm),
             "goproxy": os.environ.get("HARDCI_GOPROXY", "https://goproxy.cn,https://mirrors.aliyun.com/goproxy/,https://proxy.golang.org,direct"),
-            "cargo_mirror": os.environ.get("HARDCI_CARGO_MIRROR", "sparse+https://mirror.nju.edu.cn/crates.io-index/"),
-            "rustup_dist_server": os.environ.get("HARDCI_RUSTUP_DIST_SERVER", "https://mirrors.nju.edu.cn/rustup"),
-            "rustup_update_root": os.environ.get("HARDCI_RUSTUP_UPDATE_ROOT", "https://mirrors.nju.edu.cn/rustup/rustup"),
+            "cargo_mirror": os.environ.get("HARDCI_CARGO_MIRROR", "sparse+https://rsproxy.cn/index/"),
+            "rustup_dist_server": os.environ.get("HARDCI_RUSTUP_DIST_SERVER", "https://rsproxy.cn"),
+            "rustup_update_root": os.environ.get("HARDCI_RUSTUP_UPDATE_ROOT", "https://rsproxy.cn/rustup"),
             "pip_index_url": pip_idx,
             "pypi_index": pip_idx,
             "pip_extra_index_url": pip_extra,
