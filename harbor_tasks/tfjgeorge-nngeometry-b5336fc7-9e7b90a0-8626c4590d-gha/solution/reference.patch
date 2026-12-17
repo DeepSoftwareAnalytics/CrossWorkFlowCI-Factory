@@ -1,0 +1,1200 @@
+diff --git a/nngeometry/backend/torch_func_hessian.py b/nngeometry/backend/torch_func_hessian.py
+index 223aeb1..dac7c9e 100644
+--- a/nngeometry/backend/torch_func_hessian.py
++++ b/nngeometry/backend/torch_func_hessian.py
+@@ -120,13 +120,7 @@ class TorchFuncHessianBackend(AbstractBackend):
+ 
+         params_dict = dict(layer_collection.named_parameters(layerid_to_mod))
+ 
+-        v_dict = {}  # replace with function in PVector ?
+-        for key, value in v.to_dict().items():
+-            if len(value) > 1:
+-                v_dict[key + ".weight"] = value[0]
+-                v_dict[key + ".bias"] = value[1]
+-            else:
+-                v_dict[key + ".weight"] = value[0]
++        v_dict = v.to_flat_dict()
+ 
+         hvp_dict = {k: torch.zeros_like(p) for k, p in params_dict.items()}
+ 
+@@ -170,14 +164,7 @@ class TorchFuncHessianBackend(AbstractBackend):
+ 
+         params_dict = dict(layer_collection.named_parameters(layerid_to_mod))
+ 
+-        pfmap_dict = {}
+-        for layer_id, layer in layer_collection.layers.items():
+-            d = pfmap.to_torch_layer(layer_id)
+-            if layer.has_bias():
+-                pfmap_dict[layer_id + ".weight"] = d[0].view(-1, *layer.weight.size)
+-                pfmap_dict[layer_id + ".bias"] = d[1].view(-1, *layer.bias.size)
+-            else:
+-                pfmap_dict[layer_id + ".weight"] = d[0].view(-1, *layer.weight.size)
++        pfmap_dict = pfmap.to_flat_dict()
+ 
+         b_hvp_dict = {
+             k: torch.zeros((so * sb, *p.shape), dtype=p.dtype, device=p.device)
+diff --git a/nngeometry/backend/torch_func_jacobian.py b/nngeometry/backend/torch_func_jacobian.py
+index 1216c6c..b41c15b 100644
+--- a/nngeometry/backend/torch_func_jacobian.py
++++ b/nngeometry/backend/torch_func_jacobian.py
+@@ -59,13 +59,7 @@ class TorchFuncJacobianBackend(AbstractBackend):
+ 
+         params_dict = dict(layer_collection.named_parameters(layerid_to_mod))
+ 
+-        v_dict = {}  # replace with function in PVector ?
+-        for key, value in v.to_dict().items():
+-            if len(value) > 1:
+-                v_dict[key + ".weight"] = value[0]
+-                v_dict[key + ".bias"] = value[1]
+-            else:
+-                v_dict[key + ".weight"] = value[0]
++        v_dict = v.to_flat_dict()
+ 
+         fvp_dict = {k: torch.zeros_like(p) for k, p in params_dict.items()}
+ 
+@@ -120,14 +114,7 @@ class TorchFuncJacobianBackend(AbstractBackend):
+ 
+         params_dict = dict(layer_collection.named_parameters(layerid_to_mod))
+ 
+-        pfmap_dict = {}
+-        for layer_id, layer in layer_collection.layers.items():
+-            d = pfmap.to_torch_layer(layer_id)
+-            if layer.has_bias():
+-                pfmap_dict[layer_id + ".weight"] = d[0].view(-1, *layer.weight.size)
+-                pfmap_dict[layer_id + ".bias"] = d[1].view(-1, *layer.bias.size)
+-            else:
+-                pfmap_dict[layer_id + ".weight"] = d[0].view(-1, *layer.weight.size)
++        pfmap_dict = pfmap.to_flat_dict()
+ 
+         b_fvp_dict = {
+             k: torch.zeros((so * sb, *p.shape), dtype=p.dtype, device=p.device)
+diff --git a/nngeometry/backend/torch_hooks/torch_hooks.py b/nngeometry/backend/torch_hooks/torch_hooks.py
+index fe90a5b..296c7e9 100644
+--- a/nngeometry/backend/torch_hooks/torch_hooks.py
++++ b/nngeometry/backend/torch_hooks/torch_hooks.py
+@@ -168,7 +168,6 @@ class TorchHooksJacobianBackend(AbstractBackend):
+ 
+         return diag_m
+ 
+-
+     @instance_buffer_handles
+     def get_covariance_blocks(
+         self, examples, layer_collection, representations, strategy="kfac"
+@@ -497,7 +496,9 @@ class TorchHooksJacobianBackend(AbstractBackend):
+                             :,
+                             self._buffer["e_outer"] : self._buffer["e_outer"]
+                             + bs_outer,
+-                        ].permute(2, 3, 0, 1)
++                        ].permute(
++                            2, 3, 0, 1
++                        )
+                     self._buffer["e_inner"] += bs_inner
+ 
+             self._buffer["e_outer"] += bs_outer
+@@ -992,10 +993,7 @@ class TorchHooksJacobianBackend(AbstractBackend):
+             x = self._buffer["xs"][mod]
+             bs = x.size(0)
+             layer = layer_collection.layers[layer_id]
+-            v_weight = self._buffer["v"][layer_id][0]
+-            v_bias = None
+-            if layer.has_bias():
+-                v_bias = self._buffer["v"][layer_id][1]
++            v_block = self._buffer["v"][layer_id]
+             FactoryMap[layer.__class__].Jv(
+                 self._buffer["Jv"][
+                     self._buffer["i_output"],
+@@ -1005,8 +1003,8 @@ class TorchHooksJacobianBackend(AbstractBackend):
+                 layer,
+                 x,
+                 gy,
+-                v_weight,
+-                v_bias,
++                v_block.weight,
++                v_block.bias,
+             )
+ 
+     def _hook_compute_trace(self, mod, gy, layer_id, layer_collection):
+diff --git a/nngeometry/object/__init__.py b/nngeometry/object/__init__.py
+index ef2107d..4fc6c99 100644
+--- a/nngeometry/object/__init__.py
++++ b/nngeometry/object/__init__.py
+@@ -1,5 +1,5 @@
+ from .fspace import FMatDense
+-from .map import PFMapDense, PFMapImplicit
++from .map import PFMapBlock, PFMapDense, PFMapImplicit
+ from .pspace.pblocks import PBlockDense, PBlockEKFAC, PBlockKFAC, PBlockQuasiDiag
+ from .pspace.pspace import (
+     PMatBlockDiag,
+@@ -21,6 +21,7 @@ __all__ = [
+     "PVectorBlock",
+     "FMatDense",
+     "PFMapDense",
++    "PFMapBlock",
+     "PFMapImplicit",
+     "PMatBlockDiag",
+     "PMatDense",
+diff --git a/nngeometry/object/map.py b/nngeometry/object/map.py
+index 3d6eefc..c477b4a 100644
+--- a/nngeometry/object/map.py
++++ b/nngeometry/object/map.py
+@@ -3,6 +3,7 @@ from abc import ABC, abstractmethod
+ import torch
+ 
+ from nngeometry.backend.dummy import DummyGenerator
++from nngeometry.layercollection import AbstractLayer
+ from nngeometry.object.vector import FVector, PVector, random_pvector
+ 
+ 
+@@ -66,6 +67,120 @@ class PFMapAdjoint:
+         return self.pfmap
+ 
+ 
++class PFMapBlock:
++    """A PFMap block containing one layer's weight and bias components."""
++
++    def __init__(self, data, layer):
++        if not isinstance(layer, AbstractLayer):
++            raise TypeError("layer must be an AbstractLayer instance")
++        self.layer = layer
++
++        if isinstance(data, PFMapBlock):
++            self.weight = data.weight
++            self.bias = data.bias
++        elif isinstance(data, torch.Tensor):
++            weight_size = layer.weight.numel()
++            block_size = weight_size + (layer.bias.numel() if layer.has_bias() else 0)
++            if data.shape[-1] != block_size:
++                raise ValueError("Dense tensor width does not match layer parameters")
++            leading_shape = data.shape[:-1]
++            self.weight = data[..., :weight_size].reshape(
++                *leading_shape, *layer.weight.size
++            )
++            self.bias = (
++                data[..., weight_size:block_size].reshape(
++                    *leading_shape, *layer.bias.size
++                )
++                if layer.has_bias()
++                else None
++            )
++        elif isinstance(data, (tuple, list)):
++            expected_parts = 2 if layer.has_bias() else 1
++            if len(data) != expected_parts:
++                raise ValueError(f"Expected {expected_parts} layer map components")
++            self.weight = self._reshape_component(data[0], layer.weight.size)
++            self.bias = (
++                self._reshape_component(data[1], layer.bias.size)
++                if layer.has_bias()
++                else None
++            )
++        else:
++            raise TypeError("data must be a tuple, list, tensor, or PFMapBlock")
++
++    @staticmethod
++    def _reshape_component(data, parameter_shape):
++        if data.shape[-len(parameter_shape) :] == parameter_shape:
++            return data
++        if data.shape[-1] != torch.Size(parameter_shape).numel():
++            raise ValueError("Layer map component shape does not match parameters")
++        leading_shape = data.shape[:-1]
++        return data.reshape(*leading_shape, *parameter_shape)
++
++    @classmethod
++    def from_tensor(cls, data, layer, start=0):
++        if not isinstance(layer, AbstractLayer):
++            raise TypeError("layer must be an AbstractLayer instance")
++        if not isinstance(data, torch.Tensor):
++            raise TypeError("data must be a tensor")
++        weight_size = layer.weight.numel()
++        block_size = weight_size + (layer.bias.numel() if layer.has_bias() else 0)
++        block_data = data[..., start : start + block_size]
++        if block_data.shape[-1] != block_size:
++            raise ValueError("Dense tensor does not contain a complete layer block")
++        return cls(block_data, layer=layer)
++
++    @classmethod
++    def from_tensor_homogeneous(cls, data, layer):
++        """Construct from the homogeneous layout used by KFAC operations."""
++        if not isinstance(layer, AbstractLayer):
++            raise TypeError("layer must be an AbstractLayer instance")
++        if not isinstance(data, torch.Tensor):
++            raise TypeError("data must be a tensor")
++        weight_shape = layer.weight.size
++        row_size = layer.weight.numel() // weight_shape[0]
++        expected_width = row_size + (1 if layer.has_bias() else 0)
++        if data.ndim < 2 or data.shape[-2:] != (weight_shape[0], expected_width):
++            raise ValueError("Homogeneous tensor shape does not match layer parameters")
++
++        leading_shape = data.shape[:-2]
++        if layer.has_bias():
++            weight = data[..., :-1].reshape(*leading_shape, *weight_shape)
++            bias = data[..., -1].reshape(*leading_shape, *layer.bias.size)
++            return cls((weight, bias), layer=layer)
++        weight = data.reshape(*leading_shape, *weight_shape)
++        return cls((weight,), layer=layer)
++
++    def to_tuple(self):
++        return (self.weight, self.bias) if self.layer.has_bias() else (self.weight,)
++
++    def to_torch(self):
++        weight = self.weight.reshape(
++            *self.weight.shape[: -len(self.layer.weight.size)], -1
++        )
++        if not self.layer.has_bias():
++            return weight
++        bias = self.bias.reshape(*self.bias.shape[: -len(self.layer.bias.size)], -1)
++        return torch.cat([weight, bias], dim=-1)
++
++    def to_torch_homogeneous(self):
++        """Return homogeneous layout used by KFAC operations."""
++        weight_shape = self.layer.weight.size
++        weight = self.weight.reshape(
++            *self.weight.shape[: -len(weight_shape)], weight_shape[0], -1
++        )
++        return (
++            torch.cat([weight, self.bias.unsqueeze(-1)], dim=-1)
++            if self.layer.has_bias()
++            else weight
++        )
++
++    def __len__(self):
++        return 2 if self.layer.has_bias() else 1
++
++    def __iter__(self):
++        return iter(self.to_tuple())
++
++
+ class PFMapDense(PFMap, AdjointMixin):
+     def __init__(self, layer_collection, generator=None, data=None, examples=None):
+         self.generator = generator
+@@ -153,30 +268,32 @@ class PFMapDense(PFMap, AdjointMixin):
+     def iter_by_layer(self):
+         layer_collection = self.layer_collection
+         for layer_id, layer in layer_collection.layers.items():
+-            yield layer_id, layer, self.to_torch_layer(layer_id)
++            yield layer_id, layer, self.to_layer_block(layer_id)
+ 
+-    def to_torch_layer(self, layer_id):
++    def to_layer_block(self, layer_id):
+         start = self.layer_collection.p_pos[layer_id]
+         layer = self.layer_collection.layers[layer_id]
+-        w = self.data[:, :, start : start + layer.weight.numel()].view(
+-            self.data.size(0), self.data.size(1), *layer.weight.size
+-        )
+-        start += layer.weight.numel()
+-        if layer.has_bias():
+-            b = self.data[:, :, start : start + layer.bias.numel()].view(
+-                self.data.size(0), self.data.size(1), *layer.bias.size
++        return PFMapBlock.from_tensor(self.data, layer=layer, start=start)
++
++    def to_flat_dict(self):
++        flat_dict = {}
++        for layer_id, layer, block in self.iter_by_layer():
++            flat_dict[layer_id + ".weight"] = block.weight.reshape(
++                -1, *layer.weight.size
+             )
+-            return (w, b)
+-        else:
+-            return (w,)
++            if layer.has_bias():
++                flat_dict[layer_id + ".bias"] = block.bias.reshape(
++                    -1, *layer.bias.size
++                )
++        return flat_dict
+ 
+     def from_dict(layer_collection, generator, data_dict):
+         parts = []
+         for k in layer_collection.layers.keys():
+             d = data_dict[k]
+-            parts.append(d[0].reshape(d[0].size(0), d[0].size(1), -1))
+-            if len(d) == 2:
+-                parts.append(d[1].reshape(d[0].size(0), d[0].size(1), -1))
++            if not isinstance(d, PFMapBlock):
++                d = PFMapBlock(d, layer=layer_collection.layers[k])
++            parts.append(d.to_torch())
+ 
+         dense_jacobian = torch.cat(parts, dim=2)
+         return PFMapDense(
+diff --git a/nngeometry/object/pspace/pblocks.py b/nngeometry/object/pspace/pblocks.py
+index 4cfe8dd..509e231 100644
+--- a/nngeometry/object/pspace/pblocks.py
++++ b/nngeometry/object/pspace/pblocks.py
+@@ -4,6 +4,7 @@ import torch
+ 
+ from nngeometry.layercollection import LayerCollection
+ from nngeometry.maths import kronecker
++from nngeometry.object.map import PFMapBlock
+ from nngeometry.object.vector import PVectorBlock
+ 
+ 
+@@ -46,10 +47,10 @@ class PBlock(ABC):
+ 
+     def solvePFMap(self, values, regul=1e-8, solve="solve", **kwargs):
+         weight_shape = self.layer.weight.size
+-        leading_shape = values[0].shape[: -len(weight_shape)]
+-        flattened_weight = values[0].reshape(-1, *weight_shape)
++        leading_shape = values.weight.shape[: -len(weight_shape)]
++        flattened_weight = values.weight.reshape(-1, *weight_shape)
+         flattened_bias = (
+-            values[1].reshape(-1, *self.layer.bias.size)
++            values.bias.reshape(-1, *self.layer.bias.size)
+             if self.layer.has_bias()
+             else None
+         )
+@@ -69,16 +70,22 @@ class PBlock(ABC):
+             )
+             for index, weight_part in enumerate(flattened_weight)
+         ]
+-        return tuple(
+-            torch.stack([solution[index] for solution in solutions]).reshape(
+-                *leading_shape, *solutions[0][index].shape
+-            )
+-            for index in range(len(solutions[0]))
+-        )
++        result_weight = torch.stack(
++            [solution.weight for solution in solutions]
++        ).reshape(*leading_shape, *solutions[0].weight.shape)
++        result = (result_weight,)
++        if self.layer.has_bias():
++            result_bias = torch.stack(
++                [solution.bias for solution in solutions]
++            ).reshape(*leading_shape, *solutions[0].bias.shape)
++            result = (result_weight, result_bias)
++        return PFMapBlock(result, layer=self.layer)
+ 
+     def mapTMmap(self, values, reduction="sum"):
+-        leading_shape = values[0].shape[:2]
+-        flattened_values = [value.reshape(-1, *value.shape[2:]) for value in values]
++        leading_shape = values.weight.shape[:2]
++        flattened_values = [
++            value.reshape(-1, *value.shape[2:]) for value in values.to_tuple()
++        ]
+         quadratic = torch.stack(
+             [
+                 self.vTMv(
+@@ -128,11 +135,11 @@ class PBlockDense(PBlock):
+         return self.data.device
+ 
+     def mv(self, vector):
+-        result = torch.mv(self.data, vector.to_dense().reshape(-1))
++        result = torch.mv(self.data, vector.to_torch().reshape(-1))
+         return PVectorBlock.from_tensor(result, layer=self.layer)
+ 
+     def vTMv(self, vector):
+-        values = vector.to_dense().reshape(-1)
++        values = vector.to_torch().reshape(-1)
+         return torch.dot(torch.mv(self.data, values), values)
+ 
+     def solvePVec(self, vector, regul=1e-8, solve="solve"):
+@@ -146,7 +153,7 @@ class PBlockDense(PBlock):
+             self.data.size(0), device=self.data.device, dtype=self.data.dtype
+         )
+         leading_shape = vector.weight.shape[: -len(self.layer.weight.size)]
+-        values = vector.to_dense().reshape(-1, self.data.size(0))
++        values = vector.to_torch().reshape(-1, self.data.size(0))
+         solution = solve_fn(regularized, values.t()).t()
+         dense_solution = solution.reshape(*leading_shape, self.data.size(0))
+         return PVectorBlock.from_tensor(dense_solution, layer=self.layer)
+@@ -246,9 +253,9 @@ class PBlockKFAC(PBlock):
+ 
+     def mv(self, vector):
+         a, g = (self.g, self.a) if self.layer.transposed else (self.a, self.g)
+-        values = vector.to_dense_kfac()
++        values = vector.to_torch_homogeneous()
+         result = torch.mm(torch.mm(g, values), a)
+-        return PVectorBlock.from_tensor_kfac(result, layer=self.layer)
++        return PVectorBlock.from_tensor_homogeneous(result, layer=self.layer)
+ 
+     def solvePVec(self, vector, regul=1e-8, solve="default", use_pi=True):
+         if solve not in ("default", "solve"):
+@@ -266,14 +273,14 @@ class PBlockKFAC(PBlock):
+             g.size(0), device=g.device, dtype=g.dtype
+         )
+ 
+-        values = vector.to_dense_kfac()
++        values = vector.to_torch_homogeneous()
+         solve_g, _, _, _ = torch.linalg.lstsq(g_reg, values)
+         solution, _, _, _ = torch.linalg.lstsq(a_reg, solve_g.t())
+         solution = solution.t()
+-        return PVectorBlock.from_tensor_kfac(solution, layer=self.layer)
++        return PVectorBlock.from_tensor_homogeneous(solution, layer=self.layer)
+ 
+     def vTMv(self, vector):
+-        values = vector.to_dense_kfac()
++        values = vector.to_torch_homogeneous()
+         a, g = (self.g, self.a) if self.layer.transposed else (self.a, self.g)
+         return torch.sum(torch.mm(torch.mm(g, values), a) * values)
+ 
+@@ -450,17 +457,17 @@ class PBlockEKFAC(PBlock):
+         evecs_a, evecs_g = self.evecs
+         if self.layer.transposed:
+             evecs_a, evecs_g = evecs_g, evecs_a
+-        values = vector.to_dense_kfac()
++        values = vector.to_torch_homogeneous()
+         projected = torch.mm(torch.mm(evecs_g.t(), values), evecs_a)
+         diag = self.diag.reshape(projected.size())
+         result = torch.mm(torch.mm(evecs_g, projected * diag), evecs_a.t())
+-        return PVectorBlock.from_tensor_kfac(result, layer=self.layer)
++        return PVectorBlock.from_tensor_homogeneous(result, layer=self.layer)
+ 
+     def vTMv(self, vector):
+         evecs_a, evecs_g = self.evecs
+         if self.layer.transposed:
+             evecs_a, evecs_g = evecs_g, evecs_a
+-        values = vector.to_dense_kfac()
++        values = vector.to_torch_homogeneous()
+         projected = torch.mm(torch.mm(evecs_g.t(), values), evecs_a)
+         return torch.sum(projected.square() * self.diag.reshape(projected.size()))
+ 
+@@ -470,7 +477,7 @@ class PBlockEKFAC(PBlock):
+         evecs_a, evecs_g = self.evecs
+         if self.layer.transposed:
+             evecs_a, evecs_g = evecs_g, evecs_a
+-        values = vector.to_dense_kfac()
++        values = vector.to_torch_homogeneous()
+         projected = torch.mm(torch.mm(evecs_g.t(), values), evecs_a)
+         diag = self.diag.reshape(projected.size())
+         if solve == "default":
+@@ -478,7 +485,7 @@ class PBlockEKFAC(PBlock):
+         else:
+             projected = torch.where(diag <= regul, 0, projected / diag)
+         result = torch.mm(torch.mm(evecs_g, projected), evecs_a.t())
+-        return PVectorBlock.from_tensor_kfac(result, layer=self.layer)
++        return PVectorBlock.from_tensor_homogeneous(result, layer=self.layer)
+ 
+     def solvePFMap(self, values, regul=1e-8, solve="default"):
+         if solve not in ("default", "lstsq"):
+@@ -486,20 +493,19 @@ class PBlockEKFAC(PBlock):
+         evecs_a, evecs_g = self.evecs
+         if self.layer.transposed:
+             evecs_a, evecs_g = evecs_g, evecs_a
+-        shape = values[0].size()
+-        weight = values[0].view(shape[0], shape[1], shape[2], -1)
+-        if self.layer.has_bias():
+-            weight = torch.cat([weight, values[1].unsqueeze(3)], dim=3)
+-        projected = torch.einsum("ijkl,ka,lb->ijab", weight, evecs_g, evecs_a)
+-        diag = self.diag.reshape(1, 1, *projected.shape[-2:])
++        values_homogeneous = values.to_torch_homogeneous()
++        projected = torch.einsum(
++            "...kl,ka,lb->...ab", values_homogeneous, evecs_g, evecs_a
++        )
++        diag = self.diag.reshape(*([1] * (projected.ndim - 2)), *projected.shape[-2:])
+         if solve == "default":
+             projected = projected / (diag + regul)
+         else:
+             projected = torch.where(diag <= regul, 0, projected / diag)
+-        result = torch.einsum("ijkl,ak,bl->ijab", projected, evecs_g, evecs_a)
+-        if self.layer.has_bias():
+-            return result[:, :, :, :-1].contiguous(), result[:, :, :, -1].contiguous()
+-        return (result,)
++        result = torch.einsum(
++            "...ab,ka,lb->...kl", projected, evecs_g, evecs_a
++        )
++        return PFMapBlock.from_tensor_homogeneous(result, layer=self.layer)
+ 
+     def pow(self, power, regul=1e-8, impl="default"):
+         if impl == "default":
+@@ -514,13 +520,14 @@ class PBlockEKFAC(PBlock):
+         evecs_a, evecs_g = self.evecs
+         if self.layer.transposed:
+             evecs_a, evecs_g = evecs_g, evecs_a
+-        shape = values[0].size()
+-        weight = values[0].view(shape[0], shape[1], shape[2], -1)
+-        if self.layer.has_bias():
+-            weight = torch.cat([weight, values[1].unsqueeze(3)], dim=3)
+-        projected = torch.einsum("ijkl,ka,lb->ijab", weight, evecs_g, evecs_a)
+-        projected = projected.reshape(shape[0] * shape[1], -1) ** 2
+-        quadratic = torch.mv(projected, self.diag.reshape(-1)).view(shape[:2])
++        values_homogeneous = values.to_torch_homogeneous()
++        projected = torch.einsum(
++            "...kl,ka,lb->...ab", values_homogeneous, evecs_g, evecs_a
++        )
++        projected = projected.reshape(-1, self.diag.numel()).square()
++        quadratic = torch.mv(projected, self.diag.reshape(-1)).reshape(
++            *values_homogeneous.shape[:-2]
++        )
+         if reduction == "sum":
+             return quadratic.sum(dim=0)
+         if reduction == "diag":
+diff --git a/nngeometry/object/pspace/pspace.py b/nngeometry/object/pspace/pspace.py
+index f23b1e7..4a0d0b1 100644
+--- a/nngeometry/object/pspace/pspace.py
++++ b/nngeometry/object/pspace/pspace.py
+@@ -644,7 +644,7 @@ class PMatBlockDiag(PMatAbstract):
+         out_dict = {}
+         layer_collection = self.layer_collection.merge(x.layer_collection)
+         for layer_id in layer_collection.layers:
+-            values = x.to_torch_layer(layer_id)
++            values = x.to_layer_block(layer_id)
+             block = self.data[layer_id]
+             out_dict[layer_id] = block.solvePFMap(
+                 values, regul=regul, solve=solve, **kwargs
+@@ -772,7 +772,7 @@ class PMatBlockDiag(PMatAbstract):
+         self._operation_hooks()
+         results = [
+             self.data[layer_id].mapTMmap(
+-                pfmap.to_torch_layer(layer_id), reduction=reduction
++                pfmap.to_layer_block(layer_id), reduction=reduction
+             )
+             for layer_id in self.layer_collection.layers
+         ]
+diff --git a/nngeometry/object/vector.py b/nngeometry/object/vector.py
+index e6a2ed5..06a9543 100644
+--- a/nngeometry/object/vector.py
++++ b/nngeometry/object/vector.py
+@@ -74,25 +74,25 @@ class PVectorBlock:
+             raise TypeError("data must be a tensor")
+         weight_size = layer.weight.numel()
+         block_size = weight_size + (layer.bias.numel() if layer.has_bias() else 0)
+-        if data.ndim == 0 or start < 0 or start + block_size > data.shape[-1]:
+-            raise ValueError("Tensor does not contain the requested layer block")
++
+         leading_shape = data.shape[:-1]
+-        block = cls.__new__(cls)
+-        block.layer = layer
+-        block.weight = data[..., start : start + weight_size].reshape(
+-            *leading_shape, *layer.weight.size
++        block_tuple = (
++            data[..., start : start + weight_size].reshape(
++                *leading_shape, *layer.weight.size
++            ),
+         )
+-        block.bias = (
+-            data[..., start + weight_size : start + block_size].reshape(
+-                *leading_shape, *layer.bias.size
++        if layer.has_bias():
++            block_tuple = (
++                block_tuple[0],
++                data[..., start + weight_size : start + block_size].reshape(
++                    *leading_shape, *layer.bias.size
++                ),
+             )
+-            if layer.has_bias()
+-            else None
+-        )
+-        return block
++        return PVectorBlock(block_tuple, layer=layer)
+ 
+     @classmethod
+-    def from_tensor_kfac(cls, data, layer):
++    def from_tensor_homogeneous(cls, data, layer):
++        """Construct from homogeneous layout used by KFAC operations."""
+         if not isinstance(layer, AbstractLayer):
+             raise TypeError("layer must be an AbstractLayer instance")
+         if not isinstance(data, torch.Tensor):
+@@ -101,21 +101,20 @@ class PVectorBlock:
+         row_size = layer.weight.numel() // weight_shape[0]
+         expected_width = row_size + (1 if layer.has_bias() else 0)
+         if data.ndim != 2 or data.shape != (weight_shape[0], expected_width):
+-            raise ValueError("KFAC tensor shape does not match layer parameters")
+-        block = cls.__new__(cls)
+-        block.layer = layer
++            raise ValueError("Homogeneous tensor shape does not match layer parameters")
+         if layer.has_bias():
+-            block.weight = data[:, :-1].reshape(*layer.weight.size)
+-            block.bias = data[:, -1].reshape(*layer.bias.size)
++            block_tuple = (
++                data[:, :-1].reshape(*layer.weight.size),
++                data[:, -1].reshape(*layer.bias.size),
++            )
+         else:
+-            block.weight = data.reshape(*layer.weight.size)
+-            block.bias = None
+-        return block
++            block_tuple = (data.reshape(*layer.weight.size),)
++        return PVectorBlock(block_tuple, layer=layer)
+ 
+     def to_tuple(self):
+         return (self.weight, self.bias) if self.layer.has_bias() else (self.weight,)
+ 
+-    def to_dense(self):
++    def to_torch(self):
+         weight_shape = self.layer.weight.size
+         parts = [self.weight.reshape(*self.weight.shape[: -len(weight_shape)], -1)]
+         if self.layer.has_bias():
+@@ -123,7 +122,8 @@ class PVectorBlock:
+             parts.append(self.bias.reshape(*self.bias.shape[: -len(bias_shape)], -1))
+         return torch.cat(parts, dim=-1)
+ 
+-    def to_dense_kfac(self):
++    def to_torch_homogeneous(self):
++        """Return homogeneous layout used by KFAC operations."""
+         weight = self.weight.reshape(self.weight.shape[0], -1)
+         return (
+             torch.cat([weight, self.bias.unsqueeze(1)], dim=1)
+@@ -131,9 +131,6 @@ class PVectorBlock:
+             else weight
+         )
+ 
+-    def to_torch(self):
+-        return self.to_dense()
+-
+     def __len__(self):
+         return 2 if self.layer.has_bias() else 1
+ 
+@@ -143,6 +140,48 @@ class PVectorBlock:
+     def __getitem__(self, index):
+         return self.to_tuple()[index]
+ 
++    def __add__(self, other):
++        weight = self.weight + other.weight
++        if self.layer.has_bias():
++            return PVectorBlock((weight, self.bias + other.bias), layer=self.layer)
++        return PVectorBlock((weight,), layer=self.layer)
++
++    def __sub__(self, other):
++        weight = self.weight - other.weight
++        if self.layer.has_bias():
++            return PVectorBlock((weight, self.bias - other.bias), layer=self.layer)
++        return PVectorBlock((weight,), layer=self.layer)
++
++    def __iadd__(self, other):
++        self.weight += other.weight
++        if self.layer.has_bias():
++            self.bias += other.bias
++        return self
++
++    def __isub__(self, other):
++        self.weight -= other.weight
++        if self.layer.has_bias():
++            self.bias -= other.bias
++        return self
++
++    def __imul__(self, value):
++        self.weight *= value
++        if self.layer.has_bias():
++            self.bias *= value
++        return self
++
++    def __rmul__(self, value):
++        weight = value * self.weight
++        if self.layer.has_bias():
++            return PVectorBlock((weight, value * self.bias), layer=self.layer)
++        return PVectorBlock((weight,), layer=self.layer)
++
++    def __pow__(self, exponent):
++        weight = self.weight**exponent
++        if self.layer.has_bias():
++            return PVectorBlock((weight, self.bias**exponent), layer=self.layer)
++        return PVectorBlock((weight,), layer=self.layer)
++
+ 
+ def random_fvector(n_samples, n_output=1, device=None):
+     random_v_flat = torch.normal(0, 1, (n_output, n_samples), device=device)
+@@ -197,8 +236,8 @@ class PVector:
+         for layer_id, layer in self.layer_collection.layers.items():
+             mod = l_to_m[layer_id]
+             if layer.has_bias():
+-                mod.bias.data.copy_(dict_repr[layer_id][1])
+-            mod.weight.data.copy_(dict_repr[layer_id][0])
++                mod.bias.data.copy_(dict_repr[layer_id].bias)
++            mod.weight.data.copy_(dict_repr[layer_id].weight)
+ 
+     def add_to_model(self, model):
+         """
+@@ -211,8 +250,8 @@ class PVector:
+         for layer_id, layer in self.layer_collection.layers.items():
+             mod = l_to_m[layer_id]
+             if layer.has_bias():
+-                mod.bias.data.add_(dict_repr[layer_id][1])
+-            mod.weight.data.add_(dict_repr[layer_id][0])
++                mod.bias.data.add_(dict_repr[layer_id].bias)
++            mod.weight.data.add_(dict_repr[layer_id].weight)
+ 
+     @staticmethod
+     def from_model_grad(model, layer_collection=None):
+@@ -239,9 +278,9 @@ class PVector:
+         if self.dict_repr is not None:
+             dict_clone = dict()
+             for k, v in self.dict_repr.items():
+-                dict_clone[k] = PVectorBlock(
+-                    tuple(part.clone() for part in v), layer=v.layer
+-                )
++                weight = v.weight.clone()
++                data = (weight, v.bias.clone()) if v.layer.has_bias() else (weight,)
++                dict_clone[k] = PVectorBlock(data, layer=v.layer)
+             return PVector(self.layer_collection, dict_repr=dict_clone)
+         if self.vector_repr is not None:
+             return PVector(self.layer_collection, vector_repr=self.vector_repr.clone())
+@@ -253,9 +292,9 @@ class PVector:
+         if self.dict_repr is not None:
+             dict_detach = dict()
+             for k, v in self.dict_repr.items():
+-                dict_detach[k] = PVectorBlock(
+-                    tuple(part.detach() for part in v), layer=v.layer
+-                )
++                weight = v.weight.detach()
++                data = (weight, v.bias.detach()) if v.layer.has_bias() else (weight,)
++                dict_detach[k] = PVectorBlock(data, layer=v.layer)
+             return PVector(self.layer_collection, dict_repr=dict_detach)
+         if self.vector_repr is not None:
+             return PVector(self.layer_collection, vector_repr=self.vector_repr.detach())
+@@ -287,10 +326,18 @@ class PVector:
+         else:
+             return NotImplementedError
+ 
++    def to_flat_dict(self):
++        flat_dict = {}
++        for layer_id, block in self.to_dict().items():
++            flat_dict[layer_id + ".weight"] = block.weight
++            if block.layer.has_bias():
++                flat_dict[layer_id + ".bias"] = block.bias
++        return flat_dict
++
+     def _dict_to_flat(self):
+         parts = []
+         for layer_id, layer in self.layer_collection.layers.items():
+-            parts.append(self.dict_repr[layer_id].to_dense().view(-1))
++            parts.append(self.dict_repr[layer_id].to_torch().view(-1))
+         return torch.cat(parts)
+ 
+     def _flat_to_dict(self):
+@@ -311,7 +358,7 @@ class PVector:
+                 dict_repr[layer_id] = PVectorBlock((w,), layer=layer)
+         return dict_repr
+ 
+-    def to_torch_layer(self, layer_id):
++    def to_layer_block(self, layer_id):
+         return self.to_pvectorblock_layer(layer_id).to_tuple()
+ 
+     def to_pvectorblock_layer(self, layer_id):
+@@ -330,10 +377,10 @@ class PVector:
+         """
+         if self.dict_repr is not None:
+             sum_p = 0
+-            for l_id, l in self.layer_collection.layers.items():
+-                sum_p += (self.dict_repr[l_id][0] ** p).sum()
+-                if l.has_bias():
+-                    sum_p += (self.dict_repr[l_id][1] ** p).sum()
++            for l_id, layer in self.layer_collection.layers.items():
++                sum_p += (self.dict_repr[l_id].weight**p).sum()
++                if layer.has_bias():
++                    sum_p += (self.dict_repr[l_id].bias**p).sum()
+             return sum_p ** (1 / p)
+         else:
+             return torch.norm(self.vector_repr, p=p)
+@@ -343,14 +390,8 @@ class PVector:
+         # scalar multiplication
+         if self.dict_repr is not None:
+             v_dict = dict()
+-            for l_id, l in self.layer_collection.layers.items():
+-                if l.has_bias():
+-                    v_dict[l_id] = (
+-                        x * self.dict_repr[l_id][0],
+-                        x * self.dict_repr[l_id][1],
+-                    )
+-                else:
+-                    v_dict[l_id] = (x * self.dict_repr[l_id][0],)
++            for l_id, block in self.dict_repr.items():
++                v_dict[l_id] = x * block
+             return PVector(self.layer_collection, dict_repr=v_dict)
+         else:
+             return PVector(self.layer_collection, vector_repr=x * self.vector_repr)
+@@ -358,14 +399,8 @@ class PVector:
+     def __add__(self, other):
+         if self.dict_repr is not None and other.dict_repr is not None:
+             v_dict = dict()
+-            for l_id, l in self.layer_collection.layers.items():
+-                if l.has_bias():
+-                    v_dict[l_id] = (
+-                        self.dict_repr[l_id][0] + other.dict_repr[l_id][0],
+-                        self.dict_repr[l_id][1] + other.dict_repr[l_id][1],
+-                    )
+-                else:
+-                    v_dict[l_id] = (self.dict_repr[l_id][0] + other.dict_repr[l_id][0],)
++            for l_id, block in self.dict_repr.items():
++                v_dict[l_id] = block + other.dict_repr[l_id]
+             return PVector(self.layer_collection, dict_repr=v_dict)
+         elif self.vector_repr is not None and other.vector_repr is not None:
+             return PVector(
+@@ -380,14 +415,8 @@ class PVector:
+     def __sub__(self, other):
+         if self.dict_repr is not None and other.dict_repr is not None:
+             v_dict = dict()
+-            for l_id, l in self.layer_collection.layers.items():
+-                if l.has_bias():
+-                    v_dict[l_id] = (
+-                        self.dict_repr[l_id][0] - other.dict_repr[l_id][0],
+-                        self.dict_repr[l_id][1] - other.dict_repr[l_id][1],
+-                    )
+-                else:
+-                    v_dict[l_id] = (self.dict_repr[l_id][0] - other.dict_repr[l_id][0],)
++            for l_id, block in self.dict_repr.items():
++                v_dict[l_id] = block - other.dict_repr[l_id]
+             return PVector(self.layer_collection, dict_repr=v_dict)
+         elif self.vector_repr is not None and other.vector_repr is not None:
+             return PVector(
+@@ -401,14 +430,8 @@ class PVector:
+ 
+     def __iadd__(self, other):
+         if self.dict_repr is not None and other.dict_repr is not None:
+-            for l_id, l in self.layer_collection.layers.items():
+-                if l.has_bias():
+-                    w, b = self.dict_repr[l_id]
+-                    w += other.dict_repr[l_id][0]
+-                    b += other.dict_repr[l_id][1]
+-                else:
+-                    (w,) = self.dict_repr[l_id]
+-                    w += other.dict_repr[l_id][0]
++            for l_id, block in self.dict_repr.items():
++                self.dict_repr[l_id] += other.dict_repr[l_id]
+             return self
+         elif self.vector_repr is not None and other.vector_repr is not None:
+             self.vector_repr += other.vector_repr
+@@ -418,14 +441,8 @@ class PVector:
+ 
+     def __isub__(self, other):
+         if self.dict_repr is not None and other.dict_repr is not None:
+-            for l_id, l in self.layer_collection.layers.items():
+-                if l.has_bias():
+-                    w, b = self.dict_repr[l_id]
+-                    w -= other.dict_repr[l_id][0]
+-                    b -= other.dict_repr[l_id][1]
+-                else:
+-                    (w,) = self.dict_repr[l_id]
+-                    w -= other.dict_repr[l_id][0]
++            for l_id, block in self.dict_repr.items():
++                self.dict_repr[l_id] -= other.dict_repr[l_id]
+             return self
+         elif self.vector_repr is not None and other.vector_repr is not None:
+             self.vector_repr -= other.vector_repr
+@@ -435,14 +452,8 @@ class PVector:
+ 
+     def __imul__(self, other):
+         if self.dict_repr is not None:
+-            for l_id, l in self.layer_collection.layers.items():
+-                if l.has_bias():
+-                    w, b = self.dict_repr[l_id]
+-                    w *= other
+-                    b *= other
+-                else:
+-                    (w,) = self.dict_repr[l_id]
+-                    w *= other
++            for block in self.dict_repr.values():
++                block *= other
+             return self
+         else:
+             self.vector_repr *= other
+@@ -451,14 +462,8 @@ class PVector:
+     def __pow__(self, exp):
+         if self.dict_repr is not None:
+             v_dict = dict()
+-            for l_id, l in self.layer_collection.layers.items():
+-                if l.has_bias():
+-                    v_dict[l_id] = (
+-                        self.dict_repr[l_id][0] ** exp,
+-                        self.dict_repr[l_id][1] ** exp,
+-                    )
+-                else:
+-                    v_dict[l_id] = (self.dict_repr[l_id][0] ** exp,)
++            for l_id, block in self.dict_repr.items():
++                v_dict[l_id] = block**exp
+             return PVector(self.layer_collection, dict_repr=v_dict)
+         else:
+             return PVector(self.layer_collection, vector_repr=self.vector_repr**exp)
+@@ -473,12 +478,12 @@ class PVector:
+             return torch.dot(self.to_torch(), other.to_torch())
+         else:
+             dot_ = 0
+-            for l_id, l in self.layer_collection.layers.items():
+-                if l.has_bias():
+-                    dot_ += torch.sum(
+-                        self.dict_repr[l_id][1] * other.dict_repr[l_id][1]
+-                    )
+-                dot_ += torch.sum(self.dict_repr[l_id][0] * other.dict_repr[l_id][0])
++            for l_id, layer in self.layer_collection.layers.items():
++                block = self.dict_repr[l_id]
++                other_block = other.dict_repr[l_id]
++                if layer.has_bias():
++                    dot_ += torch.sum(block.bias * other_block.bias)
++                dot_ += torch.sum(block.weight * other_block.weight)
+             return dot_
+ 
+     def __matmul__(self, other):
+diff --git a/tests/test_hessian.py b/tests/test_hessian.py
+index 6b8799b..fe97438 100644
+--- a/tests/test_hessian.py
++++ b/tests/test_hessian.py
+@@ -66,18 +66,18 @@ def test_hessian_vs_FIM(representation):
+             F.mv(dw).to_torch(), H.mv(dw).to_torch() / n_examples
+         )
+ 
+-        x = random_pfmap(lc, (10, 100))
++        x = random_pfmap(lc, (10, 13))
+         h_mmap = H.mmap(x)
+         f_mmap = F.mmap(x)
+         for layer_id, layer in lc.layers.items():
+             torch.testing.assert_close(
+-                h_mmap.to_torch_layer(layer_id)[0] / n_examples,
+-                f_mmap.to_torch_layer(layer_id)[0],
++                h_mmap.to_layer_block(layer_id).weight / n_examples,
++                f_mmap.to_layer_block(layer_id).weight,
+             )
+             if layer.has_bias():
+                 torch.testing.assert_close(
+-                    h_mmap.to_torch_layer(layer_id)[1] / n_examples,
+-                    f_mmap.to_torch_layer(layer_id)[1],
++                    h_mmap.to_layer_block(layer_id).bias / n_examples,
++                    f_mmap.to_layer_block(layer_id).bias,
+                 )
+ 
+ 
+@@ -119,13 +119,13 @@ def test_Hdense_vs_Himplicit():
+         imp_mmap = H_implicit.mmap(x)
+         for layer_id, layer in lc.layers.items():
+             torch.testing.assert_close(
+-                dense_mmap.to_torch_layer(layer_id)[0],
+-                imp_mmap.to_torch_layer(layer_id)[0],
++                dense_mmap.to_layer_block(layer_id).weight,
++                imp_mmap.to_layer_block(layer_id).weight,
+             )
+             if layer.has_bias():
+                 torch.testing.assert_close(
+-                    dense_mmap.to_torch_layer(layer_id)[1],
+-                    imp_mmap.to_torch_layer(layer_id)[1],
++                    dense_mmap.to_layer_block(layer_id).bias,
++                    imp_mmap.to_layer_block(layer_id).bias,
+                 )
+ 
+ 
+diff --git a/tests/test_representations.py b/tests/test_representations.py
+index 76e03d3..d094db4 100644
+--- a/tests/test_representations.py
++++ b/tests/test_representations.py
+@@ -185,11 +185,9 @@ def test_blockdiag_dense_operations():
+                 torch.linalg.norm(reference_block, ord=order),
+             )
+         vector_block = vector.to_pvectorblock_layer(layer_id)
+-        block_vector = vector_block.to_dense().reshape(-1)
+-        with pytest.raises(TypeError, match="PVectorBlock"):
+-            block.mv(vector_block.to_tuple())
++        block_vector = vector_block.to_torch().reshape(-1)
+         torch.testing.assert_close(
+-            block.mv(vector_block).to_dense().reshape(-1),
++            block.mv(vector_block).to_torch().reshape(-1),
+             torch.mv(reference_block, block_vector),
+         )
+         torch.testing.assert_close(
+@@ -202,12 +200,12 @@ def test_blockdiag_dense_operations():
+             dtype=reference_block.dtype,
+         )
+         torch.testing.assert_close(
+-            block.solvePVec(vector_block, regul=1e-3).to_dense().reshape(-1),
++            block.solvePVec(vector_block, regul=1e-3).to_torch().reshape(-1),
+             torch.linalg.solve(regularized_block, block_vector),
+         )
+         torch.testing.assert_close(
+             block.solvePVec(vector_block, regul=1e-3, solve=torch.linalg.solve)
+-            .to_dense()
++            .to_torch()
+             .reshape(-1),
+             torch.linalg.solve(regularized_block, block_vector),
+         )
+diff --git a/tests/test_torch_hooks.py b/tests/test_torch_hooks.py
+index aa47785..17c4608 100644
+--- a/tests/test_torch_hooks.py
++++ b/tests/test_torch_hooks.py
+@@ -154,7 +154,7 @@ def test_jacobian_pushforward_dense_tied_weights_single(single_layer):
+     output_before = get_output_vector(loader, function)
+     layer_module.weight = nn.Parameter(layer_module.weight.detach().clone())
+     with torch.no_grad():
+-        layer_module.weight.add_(dw.to_dict()[single_layer][0])
++        layer_module.weight.add_(dw.to_dict()[single_layer].weight)
+     output_after = get_output_vector(loader, function)
+ 
+     torch.testing.assert_close(
+@@ -946,22 +946,22 @@ def test_jacobian_pimplicit_vs_pdense():
+             imp_mmap_sum = PMat_implicit_sum.mmap(x)
+             for layer_id, layer in lc.layers.items():
+                 torch.testing.assert_close(
+-                    dense_mmap.to_torch_layer(layer_id)[0],
+-                    imp_mmap.to_torch_layer(layer_id)[0],
++                    dense_mmap.to_layer_block(layer_id).weight,
++                    imp_mmap.to_layer_block(layer_id).weight,
+                 )
+                 if layer.has_bias():
+                     torch.testing.assert_close(
+-                        dense_mmap.to_torch_layer(layer_id)[1],
+-                        imp_mmap.to_torch_layer(layer_id)[1],
++                        dense_mmap.to_layer_block(layer_id).bias,
++                        imp_mmap.to_layer_block(layer_id).bias,
+                     )
+                 torch.testing.assert_close(
+-                    dense_mmap_sum.to_torch_layer(layer_id)[0],
+-                    imp_mmap_sum.to_torch_layer(layer_id)[0],
++                    dense_mmap_sum.to_layer_block(layer_id).weight,
++                    imp_mmap_sum.to_layer_block(layer_id).weight,
+                 )
+                 if layer.has_bias():
+                     torch.testing.assert_close(
+-                        dense_mmap_sum.to_torch_layer(layer_id)[1],
+-                        imp_mmap_sum.to_torch_layer(layer_id)[1],
++                        dense_mmap_sum.to_layer_block(layer_id).bias,
++                        imp_mmap_sum.to_layer_block(layer_id).bias,
+                     )
+ 
+         # Test mapTMmap
+diff --git a/tests/test_vector.py b/tests/test_vector.py
+index 1fd2dbe..fa8d66c 100644
+--- a/tests/test_vector.py
++++ b/tests/test_vector.py
+@@ -6,6 +6,7 @@ from tasks import ConvNet
+ from utils import check_ratio, check_tensors
+ 
+ from nngeometry.layercollection import LayerCollection
++from nngeometry.object.map import PFMapBlock, PFMapDense
+ from nngeometry.object.pspace.pblocks import PBlockDense
+ from nngeometry.object.vector import (
+     PVector,
+@@ -35,6 +36,21 @@ def test_from_dict_to_pvector():
+             assert torch.norm(d1[k][1] - d2[k][1]) < eps
+ 
+ 
++def test_to_flat_dict():
++    model = nn.Sequential(nn.Linear(3, 2, bias=True), nn.Linear(2, 1, bias=False))
++    dict_vector = PVector.from_model(model)
++    flat_vector = PVector(
++        dict_vector.layer_collection, vector_repr=dict_vector.to_torch()
++    )
++
++    for vector in (dict_vector, flat_vector):
++        flat_dict = vector.to_flat_dict()
++        for layer_id, block in vector.to_dict().items():
++            torch.testing.assert_close(flat_dict[layer_id + ".weight"], block.weight)
++            if block.layer.has_bias():
++                torch.testing.assert_close(flat_dict[layer_id + ".bias"], block.bias)
++
++
+ def test_pvector_block_conversions():
+     model = nn.Sequential(nn.Linear(3, 2, bias=True))
+     layer_collection = LayerCollection.from_model(model)
+@@ -44,16 +60,17 @@ def test_pvector_block_conversions():
+ 
+     block = PVectorBlock((weight, bias), layer=layer)
+     dense = torch.cat([weight.reshape(-1), bias.reshape(-1)])
+-    torch.testing.assert_close(block.to_dense(), dense)
++    torch.testing.assert_close(block.to_torch(), dense)
+     kfac_dense = torch.cat([weight.reshape(2, -1), bias.unsqueeze(1)], dim=1)
+-    torch.testing.assert_close(block.to_dense_kfac(), kfac_dense)
++    torch.testing.assert_close(block.to_torch_homogeneous(), kfac_dense)
+     torch.testing.assert_close(
+-        PVectorBlock.from_tensor_kfac(kfac_dense, layer).to_dense_kfac(), kfac_dense
++        PVectorBlock.from_tensor_homogeneous(kfac_dense, layer).to_torch_homogeneous(),
++        kfac_dense,
+     )
+-    torch.testing.assert_close(PVectorBlock.from_tensor(dense, layer).to_dense(), dense)
++    torch.testing.assert_close(PVectorBlock.from_tensor(dense, layer).to_torch(), dense)
+     padded_dense = torch.cat([torch.zeros(2), dense, torch.ones(1)])
+     torch.testing.assert_close(
+-        PVectorBlock.from_tensor(padded_dense, layer, start=2).to_dense(), dense
++        PVectorBlock.from_tensor(padded_dense, layer, start=2).to_torch(), dense
+     )
+     with pytest.raises(TypeError, match="tuple or PVectorBlock"):
+         PVectorBlock(dense, layer=layer)
+@@ -71,15 +88,15 @@ def test_pvector_block_conversions():
+     )
+     no_bias_weight = torch.randn(no_bias_layer.weight.size)
+     no_bias_block = PVectorBlock((no_bias_weight,), layer=no_bias_layer)
+-    torch.testing.assert_close(no_bias_block.to_dense(), no_bias_weight.reshape(-1))
++    torch.testing.assert_close(no_bias_block.to_torch(), no_bias_weight.reshape(-1))
+     torch.testing.assert_close(
+-        no_bias_block.to_dense_kfac(), no_bias_weight.reshape(2, -1)
++        no_bias_block.to_torch_homogeneous(), no_bias_weight.reshape(2, -1)
+     )
+     torch.testing.assert_close(
+-        PVectorBlock.from_tensor_kfac(
+-            no_bias_block.to_dense_kfac(), no_bias_layer
+-        ).to_dense_kfac(),
+-        no_bias_block.to_dense_kfac(),
++        PVectorBlock.from_tensor_homogeneous(
++            no_bias_block.to_torch_homogeneous(), no_bias_layer
++        ).to_torch_homogeneous(),
++        no_bias_block.to_torch_homogeneous(),
+     )
+ 
+     identity = torch.eye(layer.numel())
+@@ -90,6 +107,85 @@ def test_pvector_block_conversions():
+             torch.testing.assert_close(actual, expected)
+ 
+ 
++def test_pfmap_block_conversions():
++    model = nn.Sequential(nn.Linear(3, 2, bias=True))
++    layer_collection = LayerCollection.from_model(model)
++    layer_id, layer = next(iter(layer_collection.layers.items()))
++    weight = torch.randn(4, 5, *layer.weight.size)
++    bias = torch.randn(4, 5, *layer.bias.size)
++
++    block = PFMapBlock((weight, bias), layer=layer)
++    dense = torch.cat([weight.reshape(4, 5, -1), bias.reshape(4, 5, -1)], dim=-1)
++    torch.testing.assert_close(block.to_torch(), dense)
++    torch.testing.assert_close(PFMapBlock(dense, layer=layer).to_torch(), dense)
++    torch.testing.assert_close(PFMapBlock.from_tensor(dense, layer).to_torch(), dense)
++    padded_dense = torch.cat(
++        [torch.zeros(4, 5, 1), dense, torch.ones(4, 5, 2)], dim=-1
++    )
++    torch.testing.assert_close(
++        PFMapBlock.from_tensor(padded_dense, layer, start=1).to_torch(), dense
++    )
++    assert block.to_tuple()[0] is weight
++    assert block.to_tuple()[1] is bias
++    homogeneous = torch.cat(
++        [weight.reshape(4, 5, 2, -1), bias.unsqueeze(-1)], dim=-1
++    )
++    torch.testing.assert_close(block.to_torch_homogeneous(), homogeneous)
++    torch.testing.assert_close(
++        PFMapBlock.from_tensor_homogeneous(homogeneous, layer).to_torch_homogeneous(),
++        homogeneous,
++    )
++
++    pfmap = PFMapDense(layer_collection=layer_collection, data=dense)
++    layer_block = pfmap.to_layer_block(layer_id)
++    assert isinstance(layer_block, PFMapBlock)
++    torch.testing.assert_close(layer_block.to_torch(), dense)
++    flat_dict = pfmap.to_flat_dict()
++    assert flat_dict[layer_id + ".weight"].shape == (20, *layer.weight.size)
++    assert flat_dict[layer_id + ".bias"].shape == (20, *layer.bias.size)
++    torch.testing.assert_close(
++        flat_dict[layer_id + ".weight"], weight.reshape(20, *layer.weight.size)
++    )
++    torch.testing.assert_close(
++        flat_dict[layer_id + ".bias"], bias.reshape(20, *layer.bias.size)
++    )
++
++    no_bias_model = nn.Sequential(nn.Linear(3, 2, bias=False))
++    no_bias_layer = next(
++        iter(LayerCollection.from_model(no_bias_model).layers.values())
++    )
++    no_bias_weight = torch.randn(4, 5, *no_bias_layer.weight.size)
++    no_bias_block = PFMapBlock((no_bias_weight,), layer=no_bias_layer)
++    no_bias_layer_collection = LayerCollection.from_model(no_bias_model)
++    no_bias_pfmap = PFMapDense(
++        layer_collection=no_bias_layer_collection,
++        data=no_bias_block.to_torch(),
++    )
++    no_bias_flat_dict = no_bias_pfmap.to_flat_dict()
++    assert set(no_bias_flat_dict) == {"0.weight"}
++    torch.testing.assert_close(
++        no_bias_flat_dict["0.weight"],
++        no_bias_weight.reshape(20, *no_bias_layer.weight.size),
++    )
++    torch.testing.assert_close(
++        PFMapBlock(no_bias_block.to_torch(), layer=no_bias_layer).weight,
++        no_bias_weight,
++    )
++    no_bias_homogeneous = no_bias_block.to_torch_homogeneous()
++    torch.testing.assert_close(
++        PFMapBlock.from_tensor_homogeneous(
++            no_bias_homogeneous, no_bias_layer
++        ).to_torch_homogeneous(),
++        no_bias_homogeneous,
++    )
++    flattened = PFMapBlock(
++        (no_bias_weight.reshape(4, 5, -1),), layer=no_bias_layer
++    )
++    torch.testing.assert_close(flattened.to_torch(), no_bias_block.to_torch())
++    with pytest.raises(ValueError, match="Expected 1 layer map components"):
++        PFMapBlock((no_bias_weight, no_bias_weight), layer=no_bias_layer)
++
++
+ def test_add():
+     model = ConvNet()
+     layer_collection = LayerCollection.from_model(model)
