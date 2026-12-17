@@ -7928,34 +7928,7 @@ done
 for _pip_src in /opt/pip-cache /root/.cache/pip /_rec/xdg/pip; do
   [ -d "$_pip_src" ] && find "$_pip_src" -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec cp -n {{}} /opt/wheels/ \\; 2>/dev/null || true
 done
-python3 - <<'PY_HARVEST_HTTPV2_WHEELS
-python3 - <<'PY_DUAL_CACACHE_NPMMIRROR' 2>/dev/null || true
-import glob, hashlib, json, os, time
-roots = [r for r in ('/opt/npm-cache', '/root/.npm') if os.path.isdir(r + '/_cacache')]
-def put_idx(r, url, integ, sz):
-    key = f'make-fetch-happen:request-cache:{{url}}'
-    kh = hashlib.sha256(key.encode()).hexdigest()
-    ip = f'{{r}}/_cacache/index-v5/{{kh[:2]}}/{{kh[2:4]}}/{{kh[4:]}}'
-    if os.path.exists(ip): return
-    os.makedirs(os.path.dirname(ip), exist_ok=True)
-    now = int(time.time() * 1000)
-    body = json.dumps({{'key': key, 'integrity': integ, 'time': now, 'size': sz, 'metadata': {{'time': now, 'url': url, 'reqHeaders': {{}}, 'resHeaders': {{'content-type': 'application/octet-stream'}}, 'status': 200}}}}, separators=(',', ':')).encode()
-    open(ip, 'ab').write(b'\\n' + hashlib.sha1(body).hexdigest().encode() + b'\\t' + body)
-for r in roots:
-    for p in glob.glob(r + '/_cacache/index-v5/*/*/*'):
-        for ln in open(p, 'rb').read().splitlines():
-            if b'\\t' not in ln or b'registry.npmmirror.com/' not in ln: continue
-            try:
-                d = json.loads(ln.split(b'\\t', 1)[1])
-                u = d.get('metadata', {{}}).get('url', '') or d.get('key', '').split('request-cache:')[-1]
-                if 'registry.npmmirror.com/' in u:
-                    nu = u.replace('registry.npmmirror.com/', 'registry.npmjs.org/')
-                    for rr in roots: put_idx(rr, nu, d['integrity'], d['size'])
-            except Exception:
-                pass
-PY_DUAL_CACACHE_NPMMIRROR
-rm -f /root/.npmrc /etc/npmrc 2>/dev/null || true
-[ -f /root/.config/pnpm/rc ] && sed -i '/^registry=/d' /root/.config/pnpm/rc 2>/dev/null || true' 2>/dev/null || true
+python3 - <<'PY_HARVEST_HTTPV2_WHEELS' 2>/dev/null || true
 import email, glob, os, re, shutil, zipfile
 for root_d in ('/opt/pip-cache', '/root/.cache/pip', '/_rec/xdg/pip'):
     for bf in glob.glob(root_d + '/http-v2/**/*.body', recursive=True):
