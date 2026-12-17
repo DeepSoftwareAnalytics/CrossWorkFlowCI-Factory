@@ -1,0 +1,246 @@
+diff --git a/astro/scripts/walkthroughs/play-focus-teams.mjs b/astro/scripts/walkthroughs/play-focus-teams.mjs
+new file mode 100644
+index 0000000..ce60df4
+--- /dev/null
++++ b/astro/scripts/walkthroughs/play-focus-teams.mjs
+@@ -0,0 +1,40 @@
++// Open the "Show only" player menu on the game Akshay flagged (Georgia Tech at Georgia, 2014)
++// and check the kicker and returners sit under their own team, then narrow the play list to
++// the Tech kicker's field goals and check the list shows exactly that many plays.
++const BODY = '[data-plays-body="all"]';
++
++export default async (page, base) => {
++  const res = await page.goto(base + '/game/400547779', { waitUntil: 'networkidle', timeout: 90_000 });
++  if (!res || !res.ok()) throw new Error(`goto failed: status ${res ? res.status() : '(no response)'}`);
++  const open = page.locator('a[data-bs-toggle="collapse"][href="#all-plays"]');
++  if ((await open.count()) !== 1) throw new Error(`expected one All Plays toggle, found ${await open.count()}`);
++  await open.scrollIntoViewIfNeeded();
++  await open.click();
++  await page.locator('#all-plays').waitFor({ state: 'visible', timeout: 5000 });
++  const select = page.locator('#focus-all');
++  if ((await select.count()) !== 1) throw new Error('no "Show only" menu on the play list');
++
++  // each player's options must sit in the optgroup of the team he plays for
++  const groupOf = (name) => select.evaluate((s, n) => [...s.querySelectorAll('option')]
++    .filter((o) => o.dataset.name === n).map((o) => o.parentElement.label), name);
++  for (const name of ['Harrison Butker', 'Jamal Golden']) {
++    const groups = await groupOf(name);
++    if (!groups.length) throw new Error(`${name} is not in the menu`);
++    if (!groups.every((g) => /tech/i.test(g))) throw new Error(`${name} listed under ${groups.join(', ')}`);
++  }
++
++  await select.scrollIntoViewIfNeeded();
++  await page.waitForTimeout(1200);
++  const fg = await select.evaluate((s) => {
++    const o = [...s.options].find((x) => x.dataset.name === 'Harrison Butker' && x.dataset.role === 'fg');
++    return o && { value: o.value, label: o.textContent };
++  });
++  if (!fg) throw new Error('no field-goal option for Harrison Butker');
++  const label = fg.label;
++  const want = Number(/\((\d+)\)/.exec(label)[1]);
++  await select.selectOption(fg.value);
++  await page.waitForTimeout(800);
++  const shown = await page.locator(`${BODY} > tr.accordion-toggle`).evaluateAll((rows) => rows.filter((r) => r.offsetParent !== null).length);
++  if (shown !== want) throw new Error(`"${label.trim()}" shows ${shown} plays`);
++  await page.waitForTimeout(1500);
++};
+diff --git a/astro/src/utils/playFilterIndex.ts b/astro/src/utils/playFilterIndex.ts
+index 6242f8b..5fc0413 100644
+--- a/astro/src/utils/playFilterIndex.ts
++++ b/astro/src/utils/playFilterIndex.ts
+@@ -38,19 +38,25 @@ const ROLE_FIELDS: Record<Role, [string, string]> = {
+  * pos_team is the RECEIVING team, a punt's the kicking team, and a fumble can be
+  * recovered by either side, so the kicking roles read the processor's kicking_team /
+  * kick_return_team and a recovery its fumble_recovery_team, each falling back to the
+- * side that convention implies.
++ * side that convention implies. A fumble on a kick is the returner's (blocked punts
++ * carry no fumble_recovery_team, and their recovery is the return side's too).
++ * Measured on 222 games, 2004-2026, against the box score's rosters: every role here
++ * is 99%+ right except the two fumble roles (~92%), which is why they rank last below.
+  */
+ const ROLE_TEAM: Record<Role, (p: any) => unknown> = {
+-    pass: (p) => p.pos_team, rush: (p) => p.pos_team, recv: (p) => p.pos_team, fumble: (p) => p.pos_team,
++    pass: (p) => p.pos_team, rush: (p) => p.pos_team, recv: (p) => p.pos_team,
++    fumble: (p) => p.kick_return_team ?? p.pos_team,
+     sack: (p) => p.def_pos_team, int: (p) => p.def_pos_team, pbu: (p) => p.def_pos_team,
+     ff: (p) => p.forced_fumble_team ?? p.def_pos_team,
+-    fumrec: (p) => p.fumble_recovery_team ?? (p.fumble_lost === true ? p.def_pos_team : p.pos_team),
++    fumrec: (p) => p.fumble_recovery_team ?? p.kick_return_team ?? (p.fumble_lost === true ? p.def_pos_team : p.pos_team),
+     punt: (p) => p.kicking_team ?? p.pos_team,
+     fg: (p) => p.fg_team ?? p.pos_team,
+     kickoff: (p) => p.kicking_team ?? p.def_pos_team,
+     kret: (p) => p.kick_return_team ?? p.pos_team,
+-    pret: (p) => p.kick_return_team ?? p.def_pos_team,
++    pret: (p) => p.punt_return_team ?? p.kick_return_team ?? p.def_pos_team,
+ };
++/** The roles whose team is least certain: on a play, any other role of the same player decides his side. */
++const WEAK = new Set<Role>(["fumble", "fumrec"]);
+ 
+ /** Play-type filters that are not about one player. */
+ export const PLAY_TAGS = {
+@@ -98,34 +104,52 @@ export function buildPlayIndex(plays: any[], teamId?: number | string): PlayInde
+     const byPlay: Record<string, string[]> = {};
+     const players = new Map<string, PlayerOption>();
+     const tagCounts: Partial<Record<PlayTag, number>> = {};
+-    // player id -> team -> plays; a player's team is his majority, so one odd row
+-    // (a returner's fumble, a mislabelled recovery) cannot move his whole menu entry
+-    const votes = new Map<string, Map<string, number>>();
++    // player id -> team -> [plays from a firm role, plays from a fumble role]. A player's
++    // team is his majority, firm plays first, so one odd row (a returner's fumble, a
++    // mislabelled recovery) cannot move his whole menu entry.
++    const votes = new Map<string, Map<string, [number, number]>>();
+ 
+     for (const p of plays) {
+         const key = keyOf(p);
+         if (!key) continue;
+         const sels: string[] = [];
+ 
++        // this play's roles by player, so a player gets one side per play
++        const here = new Map<string, { name: unknown; roles: Role[]; owner: string; firm: boolean }>();
+         for (const role of Object.keys(ROLE_FIELDS) as Role[]) {
+             const [idf, namef] = ROLE_FIELDS[role];
+             const id = p[idf];
+             if (id === null || id === undefined || id === "") continue;
++            // ESPN's team pseudo-athlete is not a player
++            if (String(p[namef] ?? "").toUpperCase() === "TEAM") continue;
+             // the processor also fills fg_kicker on kickoffs; only an attempt is a field goal
+-            if (role === "fg" && p.fg_attempt === false) continue;
++            if (role === "fg" && p.fg_attempt !== true) continue;
+             const owner = String(ROLE_TEAM[role](p) ?? "");
+-            if (teamId !== undefined && String(teamId) !== owner) continue;
+             const sid = String(id);
+-            sels.push(`r:${role}:${sid}`);
++            const h = here.get(sid) ?? { name: p[namef], roles: [], owner: "", firm: false };
++            h.roles.push(role);
++            // a firm role's side beats a fumble role's; the first of each kind stands
++            if (owner && (!h.owner || (!h.firm && !WEAK.has(role)))) { h.owner = owner; h.firm = !WEAK.has(role); }
++            here.set(sid, h);
++        }
++
++        for (const [sid, h] of here) {
++            if (teamId !== undefined && String(teamId) !== h.owner) continue;
+             let e = players.get(sid);
+             if (!e) {
+-                e = { id: sid, name: String(p[namef] ?? sid), teamId: owner, roles: {}, total: 0 };
++                e = { id: sid, name: String(h.name ?? sid), teamId: h.owner, roles: {}, total: 0 };
+                 players.set(sid, e);
+             }
+-            e.roles[role] = (e.roles[role] ?? 0) + 1;
+-            e.total++;
+-            const v = votes.get(sid) ?? new Map<string, number>();
+-            v.set(owner, (v.get(owner) ?? 0) + 1);
++            for (const role of h.roles) {
++                sels.push(`r:${role}:${sid}`);
++                e.roles[role] = (e.roles[role] ?? 0) + 1;
++                e.total++;
++            }
++            if (!h.owner) continue;
++            const v = votes.get(sid) ?? new Map<string, [number, number]>();
++            const n = v.get(h.owner) ?? [0, 0];
++            n[h.firm ? 0 : 1]++;
++            v.set(h.owner, n);
+             votes.set(sid, v);
+         }
+ 
+@@ -146,7 +170,10 @@ export function buildPlayIndex(plays: any[], teamId?: number | string): PlayInde
+         if (sels.length) byPlay[key] = sels;
+     }
+ 
+-    for (const [sid, v] of votes) players.get(sid)!.teamId = [...v].sort((a, b) => b[1] - a[1])[0][0];
++    // most firm plays, then most fumble plays, then the lower team id: the same answer in any play order
++    for (const [sid, v] of votes) {
++        players.get(sid)!.teamId = [...v].sort(([ta, a], [tb, b]) => b[0] - a[0] || b[1] - a[1] || ta.localeCompare(tb))[0][0];
++    }
+ 
+     return {
+         byPlay,
+diff --git a/astro/test/gameColors.render.test.ts b/astro/test/gameColors.render.test.ts
+index f6c80ce..8443520 100644
+--- a/astro/test/gameColors.render.test.ts
++++ b/astro/test/gameColors.render.test.ts
+@@ -141,7 +141,10 @@ describe('game-colours off: the page is byte-for-byte what main renders', () =>
+     // v2 moved for G10 (was bdd540d70b5e2d07): the drive-start EP row in the Drives table (the
+     // indented "Expected Points" sub-row), and Team Stats cells keyed to the game's two team ids,
+     // so a section the payload lacks prints dashes instead of empty cells; classic did not move.
+-    const GOLDEN = { v2: 'fcf781b953128900', classic: '6adbaab93e7c7d94' };
++    // v2 moved for the play-filter team fix (was fcf781b953128900): the "Show only" menu's player
++    // groups and counts (kickers/returners on their own side, field goals = attempts, no TEAM
++    // entry) and the per-play selector order in its data-index; classic has no menu and did not move.
++    const GOLDEN = { v2: 'f8c674111d5abedf', classic: '6adbaab93e7c7d94' };
+ 
+     test.each(Object.keys(TWINS) as (keyof typeof TWINS)[])('%s', async (twin) => {
+         const html = await render(twin, {});
+diff --git a/astro/test/playFilterIndex.test.ts b/astro/test/playFilterIndex.test.ts
+index 0437bf2..3adce98 100644
+--- a/astro/test/playFilterIndex.test.ts
++++ b/astro/test/playFilterIndex.test.ts
+@@ -11,17 +11,23 @@ describe('buildPlayIndex', () => {
+     const ix = buildPlayIndex(plays);
+ 
+     test('finds every player the play text attributes something to', () => {
+-        // 30 in this game -- the exact count of distinct ids across all 14 role columns.
+-        // It is not larger because 2024 text names almost no defenders: one sack, no
+-        // breakups, no forced fumbles. A 2025 game indexes far more.
++        // 29 in this game -- the exact count of distinct ids across all 14 role columns,
++        // less ESPN's "TEAM" pseudo-athlete (one team rush, id -5136). It is not larger
++        // because 2024 text names almost no defenders: one sack, no breakups, no forced
++        // fumbles. A 2025 game indexes far more.
+         const ids = new Set<string>();
+         for (const f of ['passer_player_id', 'rusher_player_id', 'receiver_player_id', 'sack_player_id',
+             'interception_player_id', 'pass_breakup_player_id', 'fumble_forced_player_id',
+             'fumble_recovered_player_id', 'fumble_player_id', 'punter_player_id', 'fg_kicker_player_id',
+             'kickoff_player_id', 'kickoff_return_player_id', 'punt_return_player_id']) {
+-            for (const p of plays) if (p[f] !== null && p[f] !== undefined && p[f] !== '') ids.add(String(p[f]));
++            for (const p of plays) {
++                if (p[f] === null || p[f] === undefined || p[f] === '') continue;
++                if (String(p[f.replace('_id', '_name')]).toUpperCase() !== 'TEAM') ids.add(String(p[f]));
++            }
+         }
++        expect(ids.size).toBe(29);
+         expect(ix.players.length).toBe(ids.size);
++        expect(ix.players.some((p) => p.name.toUpperCase() === 'TEAM')).toBe(false);
+         expect(ix.players[0].total).toBeGreaterThan(ix.players[ix.players.length - 1].total);
+     });
+ 
+@@ -105,4 +111,41 @@ describe.each(['game-401729745.json.gz', 'game-401752696.json.gz'])('player team
+         const fg = ix.players.reduce((n, p) => n + (p.roles.fg ?? 0), 0);
+         expect(fg).toBe(g.plays.filter((p: any) => p.fg_attempt === true && p.fg_kicker_player_id).length);
+     });
++
++    test('the grouping does not depend on play order', () => {
++        const back = buildPlayIndex([...g.plays].reverse());
++        const team = (x: typeof ix) => Object.fromEntries(x.players.map((p) => [p.id, p.teamId]));
++        expect(team(back)).toEqual(team(ix));
++    });
++});
++
++// Shapes taken from the 222-game audit (2004-2026): the rows that misfiled a player
++// before a player got one side per play and the fumble roles ranked last.
++describe('fumble roles defer to the player’s other roles', () => {
++    const base = { pos_team: 1, def_pos_team: 2 };
++
++    test('a punt returner who fumbles stays on the return side', () => {
++        // 2022 401405139: two muffed returns, each one pret + one fumble on the same play
++        const muff = (n: number) => ({
++            ...base, game_play_number: n, kicking_team: 1, kick_return_team: 2, punter_player_id: 7, punter_player_name: 'P',
++            punt_return_player_id: 9, punt_return_player_name: 'R', fumble_player_id: 9, fumble_player_name: 'R',
++        });
++        const r = buildPlayIndex([muff(1), muff(2)]).players.find((p) => p.id === '9')!;
++        expect(r.teamId).toBe('2');
++        expect(r.roles).toEqual({ pret: 2, fumble: 2 });
++    });
++
++    test('a blocked punt’s recovery, which carries no fumble_recovery_team, goes to the return side', () => {
++        // 2022 401415272: the blocker recovers; fumble_lost is false and pos_team is the punting team
++        const block = { ...base, game_play_number: 1, kicking_team: 1, kick_return_team: 2, fumble_lost: false,
++            fumble_recovered_player_id: 5, fumble_recovered_player_name: 'B' };
++        expect(buildPlayIndex([block]).players[0].teamId).toBe('2');
++    });
++
++    test('a firm role outvotes a recovery the processor put on the wrong side', () => {
++        // 2006 262730057: an interception for team 2, then a recovery the processor gave to team 1
++        const int = { ...base, game_play_number: 1, interception_player_id: 4, interception_player_name: 'D' };
++        const rec = { ...base, game_play_number: 2, fumble_recovery_team: 1, fumble_recovered_player_id: 4, fumble_recovered_player_name: 'D' };
++        for (const order of [[int, rec], [rec, int]]) expect(buildPlayIndex(order).players[0].teamId).toBe('2');
++    });
+ });
