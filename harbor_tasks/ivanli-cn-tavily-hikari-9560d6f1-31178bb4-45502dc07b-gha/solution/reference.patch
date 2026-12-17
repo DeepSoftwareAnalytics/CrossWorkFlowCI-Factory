@@ -1,0 +1,680 @@
+diff --git a/scripts/ci_backend_test_manifest.json b/scripts/ci_backend_test_manifest.json
+index 3efc31f..2b8698a 100644
+--- a/scripts/ci_backend_test_manifest.json
++++ b/scripts/ci_backend_test_manifest.json
+@@ -97,6 +97,8 @@
+         "tavily_proxy::scheduler_step_tests::",
+         "tavily_proxy::tests::",
+         "tests::request_kind_and_core::parse_",
++        "tests::request_kind_and_core::keepalive_",
++        "tests::request_kind_and_core::canonicalize_",
+         "tests::proxy_affinity_and_summary::extract_",
+         "tests::request_kind_and_core::extract_",
+         "tests::proxy_affinity_and_summary::classify_",
+diff --git a/src/analysis.rs b/src/analysis.rs
+index c469921..b68a76b 100644
+--- a/src/analysis.rs
++++ b/src/analysis.rs
+@@ -1072,15 +1072,30 @@ pub(crate) fn classify_mcp_request_kind_from_message(value: &Value) -> Option<To
+     Some(build_mcp_unknown_method_kind(method))
+ }
+ 
+-pub(crate) fn classify_mcp_request_kind(path: &str, body: Option<&[u8]>) -> TokenRequestKind {
++pub(crate) fn classify_mcp_request_kind(
++    path: &str,
++    method: Option<&str>,
++    body: Option<&[u8]>,
++) -> TokenRequestKind {
+     if path != "/mcp" {
+         return build_mcp_unsupported_path_kind(path);
+     }
++    // Only a POST keepalive is a protocol heartbeat. A DELETE (session teardown) with an
++    // empty body must keep its billable unknown-payload error semantics.
++    let keepalive_allowed = method.is_none_or(|method| method.eq_ignore_ascii_case("POST"));
+     let Some(body) = body else {
+-        return build_mcp_keepalive_kind();
++        return if keepalive_allowed {
++            build_mcp_keepalive_kind()
++        } else {
++            build_mcp_unknown_payload_kind(Some(path.to_string()))
++        };
+     };
+     if body.iter().all(|byte| byte.is_ascii_whitespace()) {
+-        return build_mcp_keepalive_kind();
++        return if keepalive_allowed {
++            build_mcp_keepalive_kind()
++        } else {
++            build_mcp_unknown_payload_kind(Some(path.to_string()))
++        };
+     }
+ 
+     let parsed = match serde_json::from_slice::<Value>(body) {
+@@ -1121,7 +1136,11 @@ pub(crate) fn classify_mcp_request_kind(path: &str, body: Option<&[u8]>) -> Toke
+     }
+ }
+ 
+-pub fn classify_token_request_kind(path: &str, body: Option<&[u8]>) -> TokenRequestKind {
++pub fn classify_token_request_kind(
++    path: &str,
++    method: Option<&str>,
++    body: Option<&[u8]>,
++) -> TokenRequestKind {
+     match path {
+         "/api/tavily/search" => build_api_request_kind("search"),
+         "/api/tavily/extract" => build_api_request_kind("extract"),
+@@ -1132,7 +1151,7 @@ pub fn classify_token_request_kind(path: &str, body: Option<&[u8]>) -> TokenRequ
+         _ if path.starts_with("/api/tavily/research/") => {
+             build_api_request_kind_named("research-result", "research result")
+         }
+-        _ if path.starts_with("/mcp") => classify_mcp_request_kind(path, body),
++        _ if path.starts_with("/mcp") => classify_mcp_request_kind(path, method, body),
+         _ => build_api_unknown_path_kind(path),
+     }
+ }
+@@ -1575,7 +1594,7 @@ pub fn token_request_kind_billing_group_for_request(
+     path: &str,
+     body: Option<&[u8]>,
+ ) -> &'static str {
+-    let request_kind = classify_token_request_kind(path, body);
++    let request_kind = classify_token_request_kind(path, None, body);
+     token_request_kind_billing_group_for_request_log(&request_kind.key, body)
+ }
+ 
+@@ -1705,7 +1724,7 @@ pub fn operational_class_for_request_path(
+     result_status: &str,
+     failure_kind: Option<&str>,
+ ) -> &'static str {
+-    let request_kind = classify_token_request_kind(path, body);
++    let request_kind = classify_token_request_kind(path, None, body);
+     let counts_business_quota = request_log_counts_business_quota(&request_kind.key, body);
+     operational_class_for_token_log(
+         &request_kind.key,
+@@ -2073,11 +2092,11 @@ pub(crate) fn result_bucket_case_sql(
+ }
+ 
+ pub(crate) fn derive_token_request_kind_fallback(
+-    _method: &str,
++    method: &str,
+     path: &str,
+     _query: Option<&str>,
+ ) -> TokenRequestKind {
+-    classify_token_request_kind(path, None)
++    classify_token_request_kind(path, Some(method), None)
+ }
+ 
+ fn normalize_request_kind_field(value: Option<String>) -> Option<String> {
+@@ -2164,11 +2183,14 @@ pub fn canonicalize_request_log_request_kind(
+             stored_key,
+             normalize_request_kind_field(detail),
+         )
+-        .unwrap_or_else(|| classify_token_request_kind(path, body));
++        .unwrap_or_else(|| classify_token_request_kind(path, None, body));
+     }
+ 
+-    let classified = classify_token_request_kind(path, body);
+-    if classified.key == "mcp:unknown-payload" && path == "/mcp" {
++    let classified = classify_token_request_kind(path, None, body);
++    // Without a stored kind there is nothing to canonicalise. Re-deriving from the path
++    // alone would drop the body and turn an unknown `/mcp` payload into a keepalive.
++    let has_stored_key = key.as_deref().is_some_and(|value| !value.trim().is_empty());
++    if has_stored_key && classified.key == "mcp:unknown-payload" && path == "/mcp" {
+         finalize_token_request_kind("POST", path, None, key, label, detail)
+     } else {
+         classified
+@@ -2604,7 +2626,7 @@ mod tests {
+     #[test]
+     fn empty_mcp_payload_is_a_non_billable_keepalive() {
+         for body in [Some(&b""[..]), Some(&b" \n\t"[..]), None] {
+-            let kind = classify_token_request_kind("/mcp", body);
++            let kind = classify_token_request_kind("/mcp", Some("POST"), body);
+             assert_eq!(kind.key, "mcp:keepalive");
+             assert_eq!(kind.label, "MCP | keepalive");
+             assert!(!request_log_counts_business_quota(&kind.key, body));
+@@ -2612,6 +2634,9 @@ mod tests {
+                 request_value_bucket_from_kind(&kind.key),
+                 RequestValueBucket::Other
+             );
++            let delete_kind = classify_token_request_kind("/mcp", Some("DELETE"), body);
++            assert_eq!(delete_kind.key, "mcp:unknown-payload");
++            assert!(request_log_counts_business_quota(&delete_kind.key, body));
+             assert_eq!(
+                 operational_class_for_token_log(&kind.key, "success", None, false),
+                 OPERATIONAL_CLASS_NEUTRAL
+@@ -2619,11 +2644,11 @@ mod tests {
+         }
+ 
+         assert_eq!(
+-            classify_token_request_kind("/mcp", Some(&b"{"[..])).key,
++            classify_token_request_kind("/mcp", Some("POST"), Some(&b"{"[..])).key,
+             "mcp:unknown-payload"
+         );
+         assert_eq!(
+-            classify_token_request_kind("/mcp/extra", None).key,
++            classify_token_request_kind("/mcp/extra", None, None).key,
+             "mcp:unsupported-path"
+         );
+         assert!(is_canonical_request_kind_key("mcp:keepalive"));
+diff --git a/src/server/proxy/mcp_helpers.rs b/src/server/proxy/mcp_helpers.rs
+index dd56331..b014495 100644
+--- a/src/server/proxy/mcp_helpers.rs
++++ b/src/server/proxy/mcp_helpers.rs
+@@ -1105,7 +1105,7 @@ async fn build_and_log_local_mcp_protocol_response(
+     sse_transport: bool,
+ ) -> Result<Response<Body>, StatusCode> {
+     let analysis = analyze_mcp_attempt(response_status, response_body);
+-    let request_kind = classify_token_request_kind(path, Some(request_body));
++    let request_kind = classify_token_request_kind(path, Some(method.as_str()), Some(request_body));
+     let empty_headers: [String; 0] = [];
+     let request_log_id = match state
+         .proxy
+diff --git a/src/server/proxy/proxy_handlers_and_views.rs b/src/server/proxy/proxy_handlers_and_views.rs
+index 50e8dc9..8165c2b 100644
+--- a/src/server/proxy/proxy_handlers_and_views.rs
++++ b/src/server/proxy/proxy_handlers_and_views.rs
+@@ -491,7 +491,8 @@ async fn proxy_handler(
+             || (incoming_proxy_session_id.is_none()
+                 && is_mcp_initialize
+                 && planned_initialize_gateway_mode == tavily_hikari::MCP_GATEWAY_MODE_REBALANCE));
+-    let request_kind = classify_token_request_kind(&path, Some(body_bytes.as_ref()));
++    let request_kind =
++        classify_token_request_kind(&path, Some(method.as_str()), Some(body_bytes.as_ref()));
+ 
+     // Billing plan (1:1 upstream credits):
+     // - Non-business whitelist methods are ignored by business quota.
+diff --git a/src/server/proxy/rebalance_handlers.rs b/src/server/proxy/rebalance_handlers.rs
+index 8781f45..c2b59f2 100644
+--- a/src/server/proxy/rebalance_handlers.rs
++++ b/src/server/proxy/rebalance_handlers.rs
+@@ -572,7 +572,8 @@ async fn mcp_subpath_reject_handler(
+     let body_bytes = body::to_bytes(body, BODY_LIMIT)
+         .await
+         .map_err(|_| StatusCode::BAD_REQUEST)?;
+-    let request_kind = classify_token_request_kind(&path, Some(body_bytes.as_ref()));
++    let request_kind =
++        classify_token_request_kind(&path, Some(method.as_str()), Some(body_bytes.as_ref()));
+     let response_body = b"Not Found".as_slice();
+     let empty_headers: [String; 0] = [];
+ 
+diff --git a/src/server/tests/admin_users_and_tokens.rs b/src/server/tests/admin_users_and_tokens.rs
+index 77d3020..a9e4113 100644
+--- a/src/server/tests/admin_users_and_tokens.rs
++++ b/src/server/tests/admin_users_and_tokens.rs
+@@ -180,7 +180,7 @@ use super::upstream_support_and_manual_jobs::*;
+         let now = now.timestamp();
+         let charlie_daily_success_at = day_start + 3_601;
+         let charlie_latest_activity_at = now + 3_601;
+-        let request_kind = classify_token_request_kind("/api/tavily/search", None);
++        let request_kind = classify_token_request_kind("/api/tavily/search", None, None);
+         sqlx::query(
+             r#"
+             INSERT INTO auth_token_logs (
+diff --git a/src/store/key_store_request_log_body_retention.rs b/src/store/key_store_request_log_body_retention.rs
+index 4d4a582..0dc3258 100644
+--- a/src/store/key_store_request_log_body_retention.rs
++++ b/src/store/key_store_request_log_body_retention.rs
+@@ -261,7 +261,11 @@ impl KeyStore {
+         let binding_effect_summary = entry.binding_effect_summary.map(str::to_string);
+         let selection_effect_summary = entry.selection_effect_summary.map(str::to_string);
+         let request_kind = normalize_request_kind_for_response_context(
+-            classify_token_request_kind(entry.path, Some(entry.request_body)),
++            classify_token_request_kind(
++                entry.path,
++                Some(entry.method.as_str()),
++                Some(entry.request_body),
++            ),
+             ResponseRequestKindContext {
+                 method: entry.method.as_str(),
+                 path: entry.path,
+@@ -504,7 +508,11 @@ impl KeyStore {
+             let created_at = self.backend_time.now_ts();
+             let status_code = Some(entry.response_status.as_u16() as i64);
+             let request_kind = normalize_request_kind_for_response_context(
+-                classify_token_request_kind(&entry.path, Some(&entry.request_body)),
++                classify_token_request_kind(
++                    &entry.path,
++                    Some(entry.method.as_str()),
++                    Some(&entry.request_body),
++                ),
+                 ResponseRequestKindContext {
+                     method: entry.method.as_str(),
+                     path: &entry.path,
+diff --git a/src/store/key_store_usage_materialization.rs b/src/store/key_store_usage_materialization.rs
+index 3475d2f..2037575 100644
+--- a/src/store/key_store_usage_materialization.rs
++++ b/src/store/key_store_usage_materialization.rs
+@@ -38,7 +38,7 @@ impl KeyStore {
+             .and_then(crate::core::cache::parse_rfc3339)
+             .unwrap_or(now);
+         let path = event.path.as_deref().unwrap_or_default();
+-        let mut request_kind = classify_token_request_kind(path, None);
++        let mut request_kind = classify_token_request_kind(path, event.method.as_deref(), None);
+         if let Some(key) = event.request_kind.as_deref().map(str::trim)
+             && !key.is_empty()
+         {
+@@ -216,7 +216,7 @@ impl KeyStore {
+             .and_then(crate::core::cache::parse_rfc3339)
+             .unwrap_or(now);
+         let path = event.path.as_deref().unwrap_or_default();
+-        let mut request_kind = classify_token_request_kind(path, None);
++        let mut request_kind = classify_token_request_kind(path, event.method.as_deref(), None);
+         if let Some(key) = event.request_kind.as_deref().map(str::trim)
+             && !key.is_empty()
+         {
+diff --git a/src/store/mod.rs b/src/store/mod.rs
+index 78c0385..3aabf90 100644
+--- a/src/store/mod.rs
++++ b/src/store/mod.rs
+@@ -814,7 +814,7 @@ pub(crate) fn request_log_is_dashboard_keepalive(
+     kind == "mcp:unknown-payload"
+         && path.trim() == "/mcp"
+         && !request_body_present
+-        && request_body_bytes.unwrap_or(0) == 0
++        && request_body_bytes == Some(0)
+         && body_cleaned_reason.is_none()
+ }
+ 
+diff --git a/src/store/pg/migrations/0015_request_kind_keepalive.sql b/src/store/pg/migrations/0015_request_kind_keepalive.sql
+new file mode 100644
+index 0000000..ac1d9e3
+--- /dev/null
++++ b/src/store/pg/migrations/0015_request_kind_keepalive.sql
+@@ -0,0 +1,152 @@
++-- Teach the request-kind canonicalisation functions about `mcp:keepalive`.
++--
++-- The Rust classifier already emits `mcp:keepalive` for an empty or whitespace-only
++-- `/mcp` payload, but `request_kind_is_canonical` did not list it. The insert trigger
++-- therefore treated the value as legacy and rewrote it through the stored-kind
++-- fallback, which maps an unknown `mcp:*` key on `/mcp` to `mcp:unknown-method`.
++-- The row then lost its keepalive identity and re-entered dashboard rollups.
++--
++-- `0002_triggers.sql` is already applied in deployed databases, so replace the three
++-- functions here instead of editing the original migration.
++
++CREATE OR REPLACE FUNCTION observability.request_kind_label(kind text)
++RETURNS text
++LANGUAGE sql
++IMMUTABLE
++PARALLEL SAFE
++AS $$
++    SELECT CASE
++        WHEN lower(trim(coalesce(kind, ''))) = 'api:search' THEN 'API | search'
++        WHEN lower(trim(coalesce(kind, ''))) = 'api:extract' THEN 'API | extract'
++        WHEN lower(trim(coalesce(kind, ''))) = 'api:crawl' THEN 'API | crawl'
++        WHEN lower(trim(coalesce(kind, ''))) = 'api:map' THEN 'API | map'
++        WHEN lower(trim(coalesce(kind, ''))) = 'api:research' THEN 'API | research'
++        WHEN lower(trim(coalesce(kind, ''))) = 'api:research-result' THEN 'API | research result'
++        WHEN lower(trim(coalesce(kind, ''))) = 'api:usage' THEN 'API | usage'
++        WHEN lower(trim(coalesce(kind, ''))) = 'api:unknown-path' THEN 'API | unknown path'
++        WHEN lower(trim(coalesce(kind, ''))) = 'mcp:search' THEN 'MCP | search'
++        WHEN lower(trim(coalesce(kind, ''))) = 'mcp:extract' THEN 'MCP | extract'
++        WHEN lower(trim(coalesce(kind, ''))) = 'mcp:crawl' THEN 'MCP | crawl'
++        WHEN lower(trim(coalesce(kind, ''))) = 'mcp:map' THEN 'MCP | map'
++        WHEN lower(trim(coalesce(kind, ''))) = 'mcp:research' THEN 'MCP | research'
++        WHEN lower(trim(coalesce(kind, ''))) = 'mcp:batch' THEN 'MCP | batch'
++        WHEN lower(trim(coalesce(kind, ''))) = 'mcp:initialize' THEN 'MCP | initialize'
++        WHEN lower(trim(coalesce(kind, ''))) = 'mcp:ping' THEN 'MCP | ping'
++        WHEN lower(trim(coalesce(kind, ''))) = 'mcp:keepalive' THEN 'MCP | keepalive'
++        WHEN lower(trim(coalesce(kind, ''))) = 'mcp:tools/list' THEN 'MCP | tools/list'
++        WHEN lower(trim(coalesce(kind, ''))) = 'mcp:session-delete-unsupported'
++            THEN 'MCP | session delete unsupported'
++        WHEN lower(trim(coalesce(kind, ''))) = 'mcp:unsupported-path'
++            THEN 'MCP | unsupported path'
++        WHEN lower(trim(coalesce(kind, ''))) = 'mcp:unknown-payload'
++            THEN 'MCP | unknown payload'
++        WHEN lower(trim(coalesce(kind, ''))) = 'mcp:unknown-method'
++            THEN 'MCP | unknown method'
++        WHEN lower(trim(coalesce(kind, ''))) = 'mcp:third-party-tool'
++            THEN 'MCP | third-party tool'
++        WHEN lower(trim(coalesce(kind, ''))) LIKE 'mcp:resources/%'
++            OR lower(trim(coalesce(kind, ''))) LIKE 'mcp:prompts/%'
++            OR lower(trim(coalesce(kind, ''))) LIKE 'mcp:notifications/%'
++            THEN 'MCP | ' || substr(lower(trim(coalesce(kind, ''))), 5)
++        ELSE trim(coalesce(kind, ''))
++    END;
++$$;
++
++CREATE OR REPLACE FUNCTION observability.request_kind_is_canonical(kind text)
++RETURNS boolean
++LANGUAGE sql
++IMMUTABLE
++PARALLEL SAFE
++AS $$
++    SELECT coalesce(kind, '') IN (
++               'api:search',
++               'api:extract',
++               'api:crawl',
++               'api:map',
++               'api:research',
++               'api:research-result',
++               'api:usage',
++               'api:unknown-path',
++               'mcp:search',
++               'mcp:extract',
++               'mcp:crawl',
++               'mcp:map',
++               'mcp:research',
++               'mcp:batch',
++               'mcp:initialize',
++               'mcp:ping',
++               'mcp:keepalive',
++               'mcp:tools/list',
++               'mcp:session-delete-unsupported',
++               'mcp:unsupported-path',
++               'mcp:unknown-payload',
++               'mcp:unknown-method',
++               'mcp:third-party-tool'
++           )
++        OR coalesce(kind, '') ILIKE 'mcp:resources/%'
++        OR coalesce(kind, '') ILIKE 'mcp:prompts/%'
++        OR coalesce(kind, '') ILIKE 'mcp:notifications/%';
++$$;
++
++CREATE OR REPLACE FUNCTION observability.request_kind_stored_fallback(
++    request_path text,
++    stored_kind text
++)
++RETURNS text
++LANGUAGE sql
++IMMUTABLE
++PARALLEL SAFE
++AS $$
++    SELECT CASE
++        WHEN path = '/api/tavily/search' THEN 'api:search'
++        WHEN path = '/api/tavily/extract' THEN 'api:extract'
++        WHEN path = '/api/tavily/crawl' THEN 'api:crawl'
++        WHEN path = '/api/tavily/map' THEN 'api:map'
++        WHEN path = '/api/tavily/research' THEN 'api:research'
++        WHEN path = '/api/tavily/usage' THEN 'api:usage'
++        WHEN path LIKE '/api/tavily/research/%' THEN 'api:research-result'
++        WHEN path LIKE '/mcp/%' THEN 'mcp:unsupported-path'
++        WHEN stored_key IN (
++                'api:search',
++                'api:extract',
++                'api:crawl',
++                'api:map',
++                'api:research',
++                'api:research-result',
++                'api:usage',
++                'api:unknown-path',
++                'mcp:search',
++                'mcp:extract',
++                'mcp:crawl',
++                'mcp:map',
++                'mcp:research',
++                'mcp:batch',
++                'mcp:initialize',
++                'mcp:ping',
++                'mcp:keepalive',
++                'mcp:tools/list',
++                'mcp:session-delete-unsupported',
++                'mcp:unsupported-path',
++                'mcp:unknown-payload',
++                'mcp:unknown-method',
++                'mcp:third-party-tool'
++            )
++            OR stored_key LIKE 'mcp:resources/%'
++            OR stored_key LIKE 'mcp:prompts/%'
++            OR stored_key LIKE 'mcp:notifications/%'
++            THEN stored_key
++        WHEN stored_key LIKE 'api:raw:%'
++            OR (path NOT LIKE '/mcp%' AND path NOT LIKE '/api/tavily/%')
++            THEN 'api:unknown-path'
++        WHEN stored_key LIKE 'mcp:tool:%' THEN 'mcp:third-party-tool'
++        WHEN stored_key = 'mcp:tools/call' OR stored_key LIKE 'mcp:raw:%'
++            THEN 'mcp:unknown-payload'
++        WHEN stored_key LIKE 'mcp:%' AND path = '/mcp' THEN 'mcp:unknown-method'
++        WHEN path = '/mcp' THEN 'mcp:unknown-payload'
++        ELSE 'api:unknown-path'
++    END
++    FROM (
++        SELECT lower(coalesce(request_path, '')) AS path,
++               lower(trim(coalesce(stored_kind, ''))) AS stored_key
++    ) AS fields;
++$$;
+diff --git a/src/store/pg/runtime.rs b/src/store/pg/runtime.rs
+index d9037cc..b8a9f62 100644
+--- a/src/store/pg/runtime.rs
++++ b/src/store/pg/runtime.rs
+@@ -223,3 +223,24 @@ fn join_versions(versions: &[i64]) -> String {
+         .collect::<Vec<_>>()
+         .join(",")
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::MIGRATOR;
++
++    #[test]
++    fn embedded_migration_versions_are_unique_and_ascending() {
++        let versions = MIGRATOR
++            .migrations
++            .iter()
++            .map(|migration| migration.version)
++            .collect::<Vec<_>>();
++        let mut expected = versions.clone();
++        expected.sort_unstable();
++        expected.dedup();
++        assert_eq!(
++            versions, expected,
++            "embedded migrations must have unique, ascending versions"
++        );
++    }
++}
+diff --git a/src/tavily_proxy/proxy_core.rs b/src/tavily_proxy/proxy_core.rs
+index 8d342d7..c247d21 100644
+--- a/src/tavily_proxy/proxy_core.rs
++++ b/src/tavily_proxy/proxy_core.rs
+@@ -2156,7 +2156,8 @@ impl TavilyProxy {
+         entry: &AttemptLog<'_>,
+     ) -> hikari_protocol::UsageEvent {
+         let occurred_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+-        let request_kind = classify_token_request_kind(entry.path, Some(entry.request_body));
++        let request_kind =
++            classify_token_request_kind(entry.path, Some(entry.method.as_str()), Some(entry.request_body));
+         let failure_kind = entry
+             .failure_kind
+             .map(str::to_string)
+diff --git a/src/tavily_proxy/proxy_usage_and_metrics.rs b/src/tavily_proxy/proxy_usage_and_metrics.rs
+index 2c17e44..61f16b6 100644
+--- a/src/tavily_proxy/proxy_usage_and_metrics.rs
++++ b/src/tavily_proxy/proxy_usage_and_metrics.rs
+@@ -659,7 +659,7 @@ impl TavilyProxy {
+         selection_effect_summary: Option<&str>,
+         request_log_id: Option<i64>,
+     ) -> Result<(), ProxyError> {
+-        let request_kind = classify_token_request_kind(path, None);
++        let request_kind = classify_token_request_kind(path, Some(method.as_str()), None);
+         self.record_token_attempt_with_kind_request_log_metadata(
+             token_id,
+             method,
+@@ -1066,7 +1066,7 @@ impl TavilyProxy {
+         selection_effect_summary: Option<&str>,
+         request_log_id: Option<i64>,
+     ) -> Result<i64, ProxyError> {
+-        let request_kind = classify_token_request_kind(path, None);
++        let request_kind = classify_token_request_kind(path, Some(method.as_str()), None);
+         self.record_pending_billing_attempt_with_kind_request_log_metadata(
+             token_id,
+             method,
+@@ -1327,7 +1327,7 @@ impl TavilyProxy {
+         selection_effect_summary: Option<&str>,
+         request_log_id: Option<i64>,
+     ) -> Result<i64, ProxyError> {
+-        let request_kind = classify_token_request_kind(path, None);
++        let request_kind = classify_token_request_kind(path, Some(method.as_str()), None);
+         self.record_pending_billing_attempt_for_subject_with_kind_request_log(
+             token_id,
+             method,
+diff --git a/src/tests/dashboard_rollup_integrity.rs b/src/tests/dashboard_rollup_integrity.rs
+index 596985d..d20ffde 100644
+--- a/src/tests/dashboard_rollup_integrity.rs
++++ b/src/tests/dashboard_rollup_integrity.rs
+@@ -31,6 +31,13 @@ fn dashboard_keepalive_detection_excludes_empty_mcp_rows() {
+         Some(0),
+         Some("retention_expired")
+     ));
++    assert!(!request_log_is_dashboard_keepalive(
++        "mcp:unknown-payload",
++        "/mcp",
++        false,
++        None,
++        None
++    ));
+     assert!(!request_log_is_dashboard_keepalive(
+         "mcp:ping",
+         "/mcp",
+@@ -1648,16 +1655,26 @@ async fn rebalance_rollup_recovery_is_fenced_and_resumable() {
+         .expect("read recovery integrity status");
+     assert_eq!(integrity_status.state, "repairing");
+     assert!(integrity_status.unverified_bucket_count > 0);
+-    let second = proxy
+-        .run_dashboard_rollup_integrity_slice()
+-        .await
+-        .expect("resume fenced recovery slice");
+-    assert_eq!(second.state, "repaired");
+-    let third = proxy
+-        .run_dashboard_rollup_integrity_slice()
++    // Other shards in the lane share this PostgreSQL database, so a pending hot or GC
++    // work item may win a slice before the recovery checkpoint resumes.
++    let mut recovery_status = String::new();
++    for _ in 0..8 {
++        let slice = proxy
++            .run_dashboard_rollup_integrity_slice()
++            .await
++            .expect("resume fenced recovery slice");
++        assert!(["deferred", "repaired", "verified"].contains(&slice.state.as_str()));
++        recovery_status = sqlx::query_scalar(
++            "SELECT status FROM dashboard_rollup_rebalance_recovery WHERE id = 1",
++        )
++        .fetch_one(proxy.key_store.pg().expect("pg pool"))
+         .await
+-        .expect("complete recovery operation");
+-    assert!(matches!(third.state.as_str(), "verified" | "repaired"));
++        .expect("read recovery operation status");
++        if recovery_status == "complete" {
++            break;
++        }
++    }
++    assert_eq!(recovery_status, "complete");
+ 
+     let recovered_total: i64 = sqlx::query_scalar(
+         "SELECT COALESCE(SUM(total_requests), 0)::BIGINT FROM dashboard_request_rollup_buckets WHERE bucket_secs = 60 AND bucket_start >= $1 AND bucket_start < $2",
+@@ -1668,12 +1685,6 @@ async fn rebalance_rollup_recovery_is_fenced_and_resumable() {
+     .await
+     .expect("read recovered rebalance rollup");
+     assert_eq!(recovered_total, 501);
+-    let recovery_status: String =
+-        sqlx::query_scalar("SELECT status FROM dashboard_rollup_rebalance_recovery WHERE id = 1")
+-            .fetch_one(proxy.key_store.pg().expect("pg pool"))
+-            .await
+-            .expect("read recovery operation status");
+-    assert_eq!(recovery_status, "complete");
+ 
+     proxy
+         .run_dashboard_rollup_integrity_slice()
+diff --git a/src/tests/request_kind_and_core.rs b/src/tests/request_kind_and_core.rs
+index 6ad6b3c..e326961 100644
+--- a/src/tests/request_kind_and_core.rs
++++ b/src/tests/request_kind_and_core.rs
+@@ -7,6 +7,19 @@ fn keepalive_business_quota_sql_is_non_billable() {
+     assert!(sql.contains("'mcp:keepalive'"));
+ }
+ 
++#[test]
++fn canonicalize_without_a_stored_kind_keeps_the_body_classification() {
++    let tools_call = br#"{"jsonrpc":"2.0","method":"tools/call"}"#;
++    assert_eq!(
++        canonicalize_request_log_request_kind("/mcp", Some(tools_call), None, None, None).key,
++        "mcp:unknown-payload"
++    );
++    assert_eq!(
++        canonicalize_request_log_request_kind("/mcp", Some(b""), None, None, None).key,
++        "mcp:keepalive"
++    );
++}
++
+ #[test]
+ fn parse_hhmm_validates_clock_time() {
+     assert_eq!(parse_hhmm("07:00"), Some((7, 0)));
+@@ -273,15 +286,15 @@ fn analyze_mcp_attempt_marks_mixed_success_and_error_as_error() {
+ #[test]
+ fn classify_token_request_kind_maps_http_routes_and_unknown_paths() {
+     assert_eq!(
+-        classify_token_request_kind("/api/tavily/search", None),
++        classify_token_request_kind("/api/tavily/search", None, None),
+         TokenRequestKind::new("api:search", "API | search", None)
+     );
+     assert_eq!(
+-        classify_token_request_kind("/api/tavily/research/req_123", None),
++        classify_token_request_kind("/api/tavily/research/req_123", None, None),
+         TokenRequestKind::new("api:research-result", "API | research result", None)
+     );
+     assert_eq!(
+-        classify_token_request_kind("/api/custom/raw", None),
++        classify_token_request_kind("/api/custom/raw", None, None),
+         TokenRequestKind::new(
+             "api:unknown-path",
+             "API | unknown path",
+@@ -289,7 +302,7 @@ fn classify_token_request_kind_maps_http_routes_and_unknown_paths() {
+         )
+     );
+     assert_eq!(
+-        classify_token_request_kind("/mcp/sse", None),
++        classify_token_request_kind("/mcp/sse", Some("GET"), None),
+         TokenRequestKind::new(
+             "mcp:unsupported-path",
+             "MCP | unsupported path",
+@@ -309,7 +322,7 @@ fn classify_token_request_kind_maps_mcp_control_plane_and_canonical_unknowns() {
+       }
+     }"#;
+     assert_eq!(
+-        classify_token_request_kind("/mcp", Some(search_body)),
++        classify_token_request_kind("/mcp", Some("POST"), Some(search_body)),
+         TokenRequestKind::new("mcp:search", "MCP | search", None)
+     );
+ 
+@@ -322,7 +335,7 @@ fn classify_token_request_kind_maps_mcp_control_plane_and_canonical_unknowns() {
+       }
+     }"#;
+     assert_eq!(
+-        classify_token_request_kind("/mcp", Some(tool_body)),
++        classify_token_request_kind("/mcp", Some("POST"), Some(tool_body)),
+         TokenRequestKind::new(
+             "mcp:third-party-tool",
+             "MCP | third-party tool",
+@@ -339,7 +352,7 @@ fn classify_token_request_kind_maps_mcp_control_plane_and_canonical_unknowns() {
+       }
+     }"#;
+     assert_eq!(
+-        classify_token_request_kind("/mcp", Some(tool_variant_body)),
++        classify_token_request_kind("/mcp", Some("POST"), Some(tool_variant_body)),
+         TokenRequestKind::new(
+             "mcp:third-party-tool",
+             "MCP | third-party tool",
+@@ -353,7 +366,7 @@ fn classify_token_request_kind_maps_mcp_control_plane_and_canonical_unknowns() {
+       "method": "initialize"
+     }"#;
+     assert_eq!(
+-        classify_token_request_kind("/mcp", Some(init_body)),
++        classify_token_request_kind("/mcp", Some("POST"), Some(init_body)),
+         TokenRequestKind::new("mcp:initialize", "MCP | initialize", None)
+     );
+ }
+@@ -375,7 +388,7 @@ fn classify_token_request_kind_maps_mcp_mixed_batch_to_batch_with_detail() {
+       }
+     ]"#;
+     assert_eq!(
+-        classify_token_request_kind("/mcp", Some(mixed_batch)),
++        classify_token_request_kind("/mcp", Some("POST"), Some(mixed_batch)),
+         TokenRequestKind::new(
+             "mcp:batch",
+             "MCP | batch",
+@@ -398,7 +411,7 @@ fn classify_token_request_kind_maps_mcp_mixed_batch_to_batch_with_detail() {
+       }
+     ]"#;
+     assert_eq!(
+-        classify_token_request_kind("/mcp", Some(same_batch)),
++        classify_token_request_kind("/mcp", Some("POST"), Some(same_batch)),
+         TokenRequestKind::new("mcp:search", "MCP | search", None)
+     );
+ }
