@@ -1,0 +1,2192 @@
+diff --git a/config/config_test.go b/config/config_test.go
+index 01cfbc0..969cfdc 100644
+--- a/config/config_test.go
++++ b/config/config_test.go
+@@ -47,6 +47,13 @@ func TestDefault(t *testing.T) {
+ 		Cache:    config.Cache{Store: "memory", Prefix: "laravel_cache_", Table: "cache", LockTable: "cache_locks"},
+ 		Log:      config.Log{Level: slog.LevelInfo, Format: "text"},
+ 		Inertia:  config.Inertia{SSRURL: "http://127.0.0.1:13714"},
++		Mail: config.Mail{
++			Mailer:      "log",
++			FromAddress: "hello@example.com",
++			FromName:    "Laravel",
++			SES:         config.SES{Region: "us-east-1"},
++			SMTP:        config.SMTP{Host: "127.0.0.1", Port: 2525},
++		},
+ 	}
+ 
+ 	if diff := cmp.Diff(want, config.Default()); diff != "" {
+@@ -91,6 +98,20 @@ func TestFromEnv(t *testing.T) {
+ 		"LOG_FORMAT":              "JSON",
+ 		"INERTIA_SSR":             "true",
+ 		"INERTIA_SSR_URL":         "http://ssr.internal:13714/",
++		"MAIL_MAILER":             "SMTP",
++		"MAIL_FROM_ADDRESS":       "orders@orders.test",
++		"MAIL_LOGO_URL":           "https://orders.test/logo.png",
++		"RESEND_KEY":              "re_123",
++		"AWS_DEFAULT_REGION":      "eu-west-1",
++		"AWS_ACCESS_KEY_ID":       "AKID",
++		"AWS_SECRET_ACCESS_KEY":   "secret",
++		"SES_CONFIGURATION_SET":   "transactional",
++		"MAIL_SCHEME":             "SMTPS",
++		"MAIL_HOST":               "smtp.orders.test",
++		"MAIL_PORT":               "465",
++		"MAIL_USERNAME":           "orders",
++		"MAIL_PASSWORD":           "hunter2",
++		"MAIL_EHLO_DOMAIN":        "orders.test",
+ 	})
+ 
+ 	want := &config.Config{
+@@ -129,6 +150,15 @@ func TestFromEnv(t *testing.T) {
+ 		Cache:    config.Cache{Store: "database", Connection: "cache", Prefix: "caf_orders_eu_cache_", Table: "app_cache", LockTable: "app_cache_locks"},
+ 		Log:      config.Log{Level: slog.LevelWarn, Format: "json"},
+ 		Inertia:  config.Inertia{SSR: true, SSRURL: "http://ssr.internal:13714"},
++		Mail: config.Mail{
++			Mailer:      "smtp",
++			FromAddress: "orders@orders.test",
++			FromName:    "Café Orders (EU)",
++			LogoURL:     "https://orders.test/logo.png",
++			Resend:      config.Resend{Key: "re_123"},
++			SES:         config.SES{Region: "eu-west-1", AccessKeyID: "AKID", SecretAccessKey: "secret", ConfigurationSet: "transactional"},
++			SMTP:        config.SMTP{Scheme: "smtps", Host: "smtp.orders.test", Port: 465, Username: "orders", Password: "hunter2", LocalDomain: "orders.test"},
++		},
+ 	}
+ 
+ 	if diff := cmp.Diff(want, config.FromEnv(env)); diff != "" {
+diff --git a/docs/README.md b/docs/README.md
+index 4d9ccdf..2e0767a 100644
+--- a/docs/README.md
++++ b/docs/README.md
+@@ -27,6 +27,7 @@ import (
+ | `urls` | URL generation and signed URLs. |
+ | `validation`, `validation/rule` | Validation and its rules. |
+ | `cache` | The cache and its locks. |
++| `mail`, `mailtest` | Mail, its transports in `mail/resend`, `mail/ses`, and `mail/smtp`, and the test fake. |
+ | `rate` | Rate limits. |
+ | `view` | Laravel's helpers for views, which are templ components. |
+ | `head` | Head metadata: titles, descriptions, and social tags. |
+@@ -74,6 +75,7 @@ Examples also assume your own application's packages. The skeleton's module is n
+ 
+ - [Cache](cache.md)
+ - [Console](console.md)
++- [Mail](mail.md)
+ - [Notifications](notifications.md)
+ - [Package development](packages.md)
+ - [Rate limiting](rate-limiting.md)
+diff --git a/docs/configuration.md b/docs/configuration.md
+index 7b35c75..b62ca95 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -111,6 +111,8 @@ Treat the configuration as read-only once the application is built. Every reques
+ | `Log.Level` | `LOG_LEVEL` | `info` | The lowest [log level](logging.md#log-levels) that is written. |
+ | `Log.Format` | `LOG_FORMAT` | `text` | Whether log lines are `text` or `json`. |
+ | `Inertia.SSR` | `INERTIA_SSR` | `false` | Whether Inertia pages [render on the server](inertia.md#server-side-rendering) first. |
++| `Mail.Mailer` | `MAIL_MAILER` | `log` | The [mailer](mail.md#mailers) that email goes through. |
++| `Mail.FromAddress` | `MAIL_FROM_ADDRESS` | `hello@example.com` | The sender of every email that doesn't name its own. |
+ 
+ The `config` package's documentation lists every field with the variable it reads, and each feature's guide covers its own settings.
+ 
+diff --git a/docs/mail.md b/docs/mail.md
+new file mode 100644
+index 0000000..aca8dad
+--- /dev/null
++++ b/docs/mail.md
+@@ -0,0 +1,653 @@
++# Mail
++
++- [Introduction](#introduction)
++- [Configuration](#configuration)
++    - [Mailers](#mailers)
++    - [Resend](#resend)
++        - [Templates and topics](#transport-options)
++    - [Amazon SES](#amazon-ses)
++    - [SMTP](#smtp)
++    - [Failing over](#failing-over)
++- [Writing mailables](#writing-mailables)
++    - [The message](#the-message)
++- [Mail views](#mail-views)
++    - [Mail components](#mail-components)
++    - [Plain text versions](#plain-text-versions)
++    - [Customizing the layout](#customizing-the-layout)
++    - [Previewing mail](#previewing-mail)
++- [Sending mail](#sending-mail)
++    - [Recipients](#recipients)
++    - [Sending after the response](#sending-after-the-response)
++    - [Sending after a commit](#sending-after-a-commit)
++- [Attachments](#attachments)
++    - [Inline images](#inline-images)
++- [Writing a transport](#writing-a-transport)
++- [Testing](#testing)
++
++<a name="introduction"></a>
++## Introduction
++
++Most applications email their users, such as an order confirmation when an order ships or a link that resets a forgotten password. With package `mail`, you describe each kind of email as a mailable, a type whose `Build` method returns the message to send, with a [templ](views.md) view as its body. Then you send it through Resend, Amazon SES, an SMTP server, or a transport of your own.
++
++Laravel renders the view, generates a plain text version of it, checks every address and header, and hands the result to the mailer's transport. A handler sends with `r.Mailer()`:
++
++```go
++err := r.Mailer().To(customer).Send(r.Context(), mails.OrderShipped{Order: order})
++```
++
++<a name="configuration"></a>
++## Configuration
++
++Most applications only set these variables in `.env`:
++
++| Variable | Sets | Default |
++| --- | --- | --- |
++| `MAIL_MAILER` | The mailer that email goes through | `log` |
++| `MAIL_FROM_ADDRESS`, `MAIL_FROM_NAME` | The sender of every email that doesn't name its own | `hello@example.com`, named after `APP_NAME` |
++| `MAIL_LOGO_URL` | The image in the [email header](#mail-views) | None, so the header shows `APP_NAME` |
++
++Laravel reads them into `cfg.Mail`, which also holds each mailer's settings.
++
++<a name="mailers"></a>
++<a name="choosing-a-mailer"></a>
++### Mailers
++
++Each mailer sends email through a transport:
++
++| Mailer | Sends email |
++| --- | --- |
++| `log` | Nowhere. It writes each email to the log. |
++| `resend` | Through [Resend's API](#resend). |
++| `ses` | Through [Amazon SES](#amazon-ses). |
++| `smtp` | Through an [SMTP server](#smtp), such as Mailpit on your machine. |
++| `failover` | Through the first of several other mailers that works. See [Failing over](#failing-over). |
++
++The `log` mailer is the default, so a new application sends nothing until you choose a provider. Keep it for local development. It logs each email's sender, recipients, and subject at the `info` level, and the bodies at `debug`, so you can read what your application would have sent.
++
++To send one email through a mailer other than the default, such as `ses`, call `Use` first:
++
++```go
++err := r.Mailer().Use("ses").To(customer).Send(r.Context(), mails.OrderShipped{Order: order})
++```
++
++`Use` panics when the application has no mailer with that name, since a misspelled name is a mistake in the program.
++
++<a name="resend"></a>
++### Resend
++
++[Resend](https://resend.com) needs only an API key, so it's the shortest path from the `log` mailer to real email. Set `RESEND_KEY` to your API key, and select the mailer:
++
++```ini
++MAIL_MAILER=resend
++RESEND_KEY=re_123
++```
++
++Each email's ID goes to Resend as an idempotency key, so a send that you retry after a network error doesn't deliver the email twice.
++
++<a name="transport-options"></a>
++#### Templates and topics
++
++Resend can store an email's design as a hosted template, and lets recipients unsubscribe by topic. Package `mail/resend` holds both as options, which you put in a message's `Options`:
++
++```go
++import (
++	"github.com/laravel/go-framework/mail"
++	"github.com/laravel/go-framework/mail/resend"
++)
++
++welcome := mail.Message{
++	Subject: "Welcome to Acme",
++	Options: []any{resend.Template{ID: "welcome", Variables: map[string]any{"CTA_LINK": "https://acme.test/start"}}},
++}
++
++changelog := mail.Message{
++	Subject: "What's new in October",
++	View:    changelogView("October"),
++	Options: []any{resend.Topic{ID: "product-updates"}},
++}
++```
++
++A Resend template supplies the body, so the first message has no `View` or `Text`. Other transports ignore Resend's options, so a template email fails on SES, which has no body to send.
++
++<a name="amazon-ses"></a>
++### Amazon SES
++
++The `ses` mailer sends through Amazon SES's API with the credentials in these variables:
++
++```ini
++MAIL_MAILER=ses
++AWS_DEFAULT_REGION=us-east-1
++AWS_ACCESS_KEY_ID=AKIA...
++AWS_SECRET_ACCESS_KEY=...
++SES_CONFIGURATION_SET=transactional
++```
++
++`AWS_SESSION_TOKEN` is for temporary credentials, and `SES_CONFIGURATION_SET` is optional. SES only sends from addresses and domains that you've verified with it.
++
++<a name="smtp"></a>
++### SMTP
++
++The `smtp` mailer delivers to an SMTP server. While you develop, a local catcher such as [Mailpit](https://mailpit.axllent.org) shows every email in your browser. Mailpit listens on port `1025`:
++
++```ini
++MAIL_MAILER=smtp
++MAIL_HOST=127.0.0.1
++MAIL_PORT=1025
++```
++
++For a provider's SMTP relay, also set `MAIL_USERNAME` and `MAIL_PASSWORD`. The mailer upgrades the connection to TLS when the server offers it, and connects over TLS from the start on port `465`. Set `MAIL_SCHEME` to `smtps` or `smtp` to choose yourself.
++
++<a name="failing-over"></a>
++### Failing over
++
++When your provider has an outage, a failover mailer sends through a backup. List the mailers it tries, in order, in `bootstrap/app.go`:
++
++```go
++// bootstrap/app.go
++func Options() laravel.Options {
++	cfg := config.FromEnv(config.ReadEnv(config.Root()))
++	cfg.Mail.Failover = []string{"resend", "ses"}
++
++	return laravel.Options{
++		Config: cfg,
++		// ...
++	}
++}
++```
++
++Then select it as your mailer:
++
++```ini
++MAIL_MAILER=failover
++```
++
++The failover mailer logs a warning each time a mailer fails, and moves on to the next. When every mailer fails, `Send` returns their errors together.
++
++<a name="writing-mailables"></a>
++## Writing mailables
++
++A mailable is a type that describes one kind of email. Keep your mailables, and the views they render, in a package such as `app/mails`. Say your application has an `Order` [model](models.md). This mailable is the email a customer gets when their order ships:
++
++```go
++// mails/order_shipped.go
++package mails
++
++import (
++	"fmt"
++
++	"github.com/laravel/go-framework/mail"
++
++	"app/models"
++)
++
++type OrderShipped struct {
++	Order models.Order
++}
++
++func (m OrderShipped) Build() mail.Message {
++	return mail.Message{
++		Subject: fmt.Sprintf("Order #%d has shipped", m.Order.ID),
++		View:    orderShipped(m.Order),
++	}
++}
++```
++
++`orderShipped` is the email's view, a templ component in the same package, which [Mail views](#mail-views) shows. Only its mailable renders it, so it may stay unexported.
++
++The mailable's fields are what the email needs to know, so the code that sends it fills them in. Build runs when you send, so a field set from the database shows the data as it is then.
++
++<a name="the-message"></a>
++### The message
++
++`mail.Message` holds everything about an email except where it goes. Set the fields your email needs:
++
++| Field | Sets |
++| --- | --- |
++| `From` | The sender, in place of `MAIL_FROM_ADDRESS` and `MAIL_FROM_NAME`. |
++| `ReplyTo` | Addresses that replies go to. |
++| `To`, `CC`, `BCC` | Recipients, added to those the code that sends names. |
++| `Subject` | The subject. |
++| `View` | The HTML body, a templ component. Laravel generates the text body from it too. |
++| `Text` | The plain text body, in place of the generated one. With `Text` and no `View`, the email has only a text body. |
++| `Attachments` | [Files to attach](#attachments). |
++| `Inline` | [Images that the HTML shows](#inline-images), by content ID. |
++| `Headers` | Custom headers, such as `List-Unsubscribe`. |
++| `Tags` | Names and values that the provider stores with the email, for filtering and webhooks. |
++| `Options` | Options for one transport, such as a [Resend template](#transport-options). |
++
++A message is a mailable too, so an email that needs no type of its own may be a `mail.Message`. A command that imports data could report that it finished:
++
++```go
++err := app.Mailer().To(mail.Address{Email: "ops@example.com"}).Send(ctx, mail.Message{
++	Subject: "Import finished",
++	Text:    "The nightly import finished.",
++})
++```
++
++<a name="mail-views"></a>
++## Mail views
++
++A mail view is an ordinary templ component. Wrap its body in `mail.Layout` to give it Laravel's email frame: a header that shows your logo or `APP_NAME` and links to `APP_URL`, and a footer:
++
++```templ
++// mails/order_shipped.templ
++package mails
++
++import (
++	"strconv"
++
++	"github.com/laravel/go-framework/mail"
++	"github.com/laravel/go-framework/view"
++
++	"app/models"
++)
++
++templ orderShipped(order models.Order) {
++	@mail.Layout() {
++		<h1>Your order shipped</h1>
++		<p>Order #{ strconv.FormatInt(order.ID, 10) } is on its way.</p>
++		@mail.Panel() {
++			Arriving { order.ETA }
++		}
++		if link, err := view.Route(ctx, "orders.show", "order", order.ID); err == nil {
++			@mail.Button("Track your order", link)
++		}
++	}
++}
++```
++
++Mail views render without a request, since email often sends from a command. `view.Config`, `view.URL`, and `view.Route` work in them, with URLs rooted at `APP_URL`. The helpers that read the request, such as `view.Old`, `view.CSRFField`, and `view.Vite`, panic in a mail view.
++
++To show your logo in the header, set `MAIL_LOGO_URL` to a public URL. Use a PNG 64 pixels tall and at most 400 pixels wide, because Gmail and Outlook don't show SVG images.
++
++<a name="mail-components"></a>
++### Mail components
++
++Package `mail` holds components for the parts most emails share:
++
++| Component | Shows |
++| --- | --- |
++| `@mail.Button(label, url)` | A link styled as a button. Pass a `mail.ButtonStyle{Secondary: true}` for a white button with a border, or `Align: "center"` or `"right"` to move it. |
++| `@mail.Panel() { ... }` | A box that sets its content apart. |
++| `@mail.Table() { ... }` | A wrapper for an HTML `<table>`, which the layout styles as a data table. |
++| `@mail.Subcopy() { ... }` | Fine print below the body, for the layout's `Subcopy`. |
++| `@mail.Header(name, url, logo)` | The header row that `mail.Layout` shows. |
++| `@mail.Footer() { ... }` | The footer that `mail.Layout` shows. |
++
++<a name="plain-text-versions"></a>
++### Plain text versions
++
++Some people read email as plain text, and spam filters trust an email more when it has a text body. Laravel generates one from every view. It renders the view a second time, with simpler markup for each component, then converts the result to text. The order email above becomes:
++
++```text
++Acme: https://acme.test
++
++Your order shipped
++==================
++
++Order #42 is on its way.
++
++    Arriving Friday
++
++Track your order: https://acme.test/orders/42
++
++© Acme. All rights reserved.
++```
++
++During the second render, `mail.IsText(ctx)` is true, so your own views may leave out markup that has no place in text:
++
++```templ
++if !mail.IsText(ctx) {
++	<img src="https://acme.test/images/hero.png" alt=""/>
++}
++```
++
++To write the text body yourself, set the message's `Text`.
++
++<a name="customizing-the-layout"></a>
++### Customizing the layout
++
++To give every email the same footer, fine print, or extra CSS, write a layout of your own around `mail.CustomLayout`. Each part of its `mail.Frame` that you set replaces Laravel's:
++
++```templ
++// mails/layout.templ
++package mails
++
++import (
++	"github.com/laravel/go-framework/mail"
++	"github.com/laravel/go-framework/view"
++)
++
++templ layout() {
++	@mail.CustomLayout(mail.Frame{Footer: footer(), Head: head()}) {
++		{ children... }
++	}
++}
++
++templ footer() {
++	@mail.Footer() {
++		Acme Inc. · <a href={ templ.SafeURL(view.URL(ctx, "/settings/email")) }>Email preferences</a>
++	}
++}
++
++templ head() {
++	<style>.content h1 { font-size: 20px; }</style>
++}
++```
++
++Then wrap your views in `@layout()` in place of `@mail.Layout()`. The generated text body uses your parts too. CSS in `Head` may restyle headings, paragraphs, links, lists, and tables. It can't change the components' colors, because some mail clients ignore `<style>` blocks, so the components set their styles inline. To change those, write components of your own, starting from the ones in Laravel's `mail/layout.templ`.
++
++<a name="previewing-mail"></a>
++### Previewing mail
++
++While you design an email, you'll want to see it in your browser without sending it to an inbox. `Render` returns the `*mail.Email` that a transport would receive, without sending it, so a route that you register only in the local environment can return its HTML:
++
++```go
++// handlers/mailpreview/mailpreview.go
++package mailpreview
++
++import (
++	"github.com/laravel/go-framework/model"
++	"github.com/laravel/go-framework/web"
++
++	"app/mails"
++	"app/models"
++)
++
++func OrderShipped(r *web.Request) *web.Response {
++	order, err := model.Find[models.Order](r.Context(), r.DB(), r.PathValue("order"))
++	if err != nil {
++		return web.Fail(err)
++	}
++
++	email, err := r.Mailer().Render(r.Context(), mails.OrderShipped{Order: order})
++	if err != nil {
++		return web.Fail(err)
++	}
++
++	return web.HTML(email.HTML)
++}
++```
++
++<a name="sending-mail"></a>
++## Sending mail
++
++To send a mailable, name its recipients with `To` and call `Send`. In this handler, the customer is a `models.User`, which [Recipients](#recipients) makes a recipient:
++
++```go
++package orders
++
++import (
++	"github.com/laravel/go-framework/model"
++	"github.com/laravel/go-framework/web"
++
++	"app/mails"
++	"app/models"
++)
++
++func Ship(r *web.Request) *web.Response {
++	order, err := model.Find[models.Order](r.Context(), r.DB(), r.PathValue("order"))
++	if err != nil {
++		return web.Fail(err)
++	}
++	customer, err := model.Find[models.User](r.Context(), r.DB(), order.UserID)
++	if err != nil {
++		return web.Fail(err)
++	}
++
++	// Ship the order...
++
++	if err := r.Mailer().To(customer).Send(r.Context(), mails.OrderShipped{Order: order}); err != nil {
++		return web.Fail(err)
++	}
++
++	return web.Back()
++}
++```
++
++`Send` renders the email before anything reaches the provider, so a view that fails to render, an invalid address, or an email without recipients fails in the code that sends. It returns once the provider has accepted the email, and returns the provider's error when it doesn't. A failed send isn't retried, so a handler that must not lose the email may try again, or keep a record of it to send later.
++
++Code outside a request, such as a [command](console.md), sends with `app.Mailer()` in the same way. Code deeper in your application receives the `*mail.Mailer` as an argument or a field, as it receives the database.
++
++<a name="recipients"></a>
++### Recipients
++
++`To`, `CC`, and `BCC` take any value with a `MailAddress` method, such as a `mail.Address`. Give your user model one, in `models/user.go`, and you may pass a user:
++
++```go
++// models/user.go
++func (u User) MailAddress() mail.Address {
++	return mail.Address{Name: u.Name, Email: u.Email}
++}
++```
++
++Each call adds to the recipients and returns a new mailer, so you may chain them, and keep a mailer with recipients to send several emails:
++
++```go
++mailer := r.Mailer().To(user).CC(mail.Address{Email: "sales@example.com"}).BCC(mail.Address{Email: "audit@example.com"})
++```
++
++A mailable may name recipients of its own, in its message's `To`, `CC`, and `BCC`, and Laravel adds them to those of the mailer.
++
++<a name="sending-after-the-response"></a>
++### Sending after the response
++
++`Send` makes the handler wait for the provider, which usually takes a few hundred milliseconds. When the visitor shouldn't wait, send from [`r.OnFinish`](context.md#running-work-after-the-response), which runs once the response has been sent. In the `Ship` handler above, give it a context that stays live after the request, and report a failure, since there's no response left to fail:
++
++```go
++mailer := r.Mailer().To(customer)
++ctx := context.WithoutCancel(r.Context())
++
++r.OnFinish(func() {
++	if err := mailer.Send(ctx, mails.OrderShipped{Order: order}); err != nil {
++		r.Report(err)
++	}
++})
++
++return web.Back()
++```
++
++Laravel waits for these functions when the server shuts down, but an email that fails here isn't retried, and one that a crash interrupts is lost.
++
++<a name="sending-after-a-commit"></a>
++### Sending after a commit
++
++An email about data that you write in a [transaction](database.md#transactions) should only send once the transaction commits, so a rollback doesn't tell the customer about an order that doesn't exist. Send it from `tx.AfterCommit`, which waits for the commit and drops the email on a rollback:
++
++```go
++err := r.DB().Transaction(r.Context(), func(tx *db.DB) error {
++	if err := model.Create(r.Context(), tx, &order); err != nil {
++		return err
++	}
++
++	return tx.AfterCommit(r.Context(), func(ctx context.Context) error {
++		return r.Mailer().To(customer).Send(ctx, mails.OrderPlaced{Order: order})
++	})
++})
++```
++
++When the send fails, `Transaction` returns its error in a `*db.AfterCommitError`, and the order stays saved.
++
++<a name="attachments"></a>
++## Attachments
++
++To attach files, list them in the message's `Attachments`. This mailable attaches a PDF your application rendered and your terms of service:
++
++```go
++type InvoicePaid struct {
++	Number int
++	PDF    []byte
++}
++
++func (m InvoicePaid) Build() mail.Message {
++	return mail.Message{
++		Subject: fmt.Sprintf("Invoice #%d", m.Number),
++		View:    invoicePaid(m.Number),
++		Attachments: []mail.Attachment{
++			mail.AttachData(m.PDF, fmt.Sprintf("Invoice-%d.pdf", m.Number)),
++			mail.AttachFile("resources/terms.pdf"),
++		},
++	}
++}
++```
++
++These functions cover the places a file comes from:
++
++| Function | Attaches | Reads the file |
++| --- | --- | --- |
++| `AttachData(data, name)` | Bytes you already have | Already in memory |
++| `AttachFile(path)` | A file on disk. A relative path is relative to the application's base path | When the email sends |
++| `AttachFS(fsys, name)` | A file in any `fs.FS`, such as a storage disk or files you embed | When the email sends |
++| `AttachURL(url)` | A file at an HTTPS URL. Resend fetches it itself, and other transports download it | When the email sends |
++
++`As` sets the file name that the recipient sees, and `WithMime` the content type, as in `mail.AttachFS(disk, "contracts/8f3a.pdf").As("Contract.pdf")`. The name defaults to the last part of the path or URL, and the content type to the one the name suggests. An email's attachments may hold up to 25 MiB together.
++
++An [uploaded file](requests.md) is deleted once the response has been sent, so attach it with `AttachFile(upload.Path()).As(upload.Name)` only when you send before the handler returns.
++
++<a name="inline-images"></a>
++### Inline images
++
++To show an image inside the email, rather than as an attachment, put it in the message's `Inline` under a content ID. The HTML body shows it with a `cid:` URL:
++
++```go
++mail.Message{
++	Subject: "Welcome to Acme",
++	View:    welcome(),
++	Inline:  map[string]mail.Attachment{"logo": mail.AttachFile("resources/images/logo.png")},
++}
++```
++
++```templ
++<img src="cid:logo" alt="Acme"/>
++```
++
++<a name="writing-a-transport"></a>
++## Writing a transport
++
++To send through another provider, write a transport. A transport is any type with a `Send(ctx, *mail.Email) error` method. This Postmark transport posts each email to Postmark's API:
++
++```go
++// mails/postmark.go
++package mails
++
++import (
++	"bytes"
++	"context"
++	"encoding/json/v2"
++	"fmt"
++	"net/http"
++	"strings"
++
++	"github.com/laravel/go-framework/mail"
++)
++
++type Postmark struct {
++	Token string
++}
++
++func (p Postmark) Send(ctx context.Context, email *mail.Email) error {
++	var to []string
++	for _, address := range email.To {
++		to = append(to, address.String())
++	}
++	body, err := json.Marshal(map[string]any{
++		"From":     email.From.String(),
++		"To":       strings.Join(to, ","),
++		"Subject":  email.Subject,
++		"HtmlBody": email.HTML,
++		"TextBody": email.Text,
++	})
++	if err != nil {
++		return err
++	}
++
++	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.postmarkapp.com/email", bytes.NewReader(body))
++	if err != nil {
++		return err
++	}
++	req.Header.Set("Content-Type", "application/json")
++	req.Header.Set("X-Postmark-Server-Token", p.Token)
++
++	res, err := http.DefaultClient.Do(req)
++	if err != nil {
++		return err
++	}
++	defer res.Body.Close()
++	if res.StatusCode != http.StatusOK {
++		return fmt.Errorf("Postmark answered %s", res.Status)
++	}
++
++	return nil
++}
++```
++
++The transport receives an email that Laravel has already rendered and checked. For a provider that takes a raw message, `email.MIME(ctx)` returns the email as one, with its attachments read. Return the provider's error from `Send`, and the mailer returns it to the code that sent the email.
++
++Add the transport as a mailer in `Options.Mailers`, under the name `MAIL_MAILER` selects:
++
++```go
++// bootstrap/app.go
++return laravel.Options{
++	Mailers: map[string]mail.Transport{
++		"postmark": mails.Postmark{Token: env.String("POSTMARK_TOKEN", "")},
++	},
++	// ...
++}
++```
++
++```ini
++MAIL_MAILER=postmark
++```
++
++A [package](packages.md) adds a mailer of its own from its `Register` method, with `app.Mailer("postmark", transport)`. A mailer in `Options.Mailers` with the same name replaces it, and so does one with the name of Laravel's own, such as `smtp`.
++
++<a name="testing"></a>
++## Testing
++
++When you test code that sends email, you want to know which email it sent and to whom, without reaching a provider. `mailtest.New` returns a fake transport that records each email, and `Options.Mail` sends every email through it. The fake records the rendered email, so your assertions cover the views, and a view that fails to render fails the test:
++
++```go
++package routes_test
++
++import (
++	"strings"
++	"testing"
++
++	"github.com/laravel/go-framework/laraveltest"
++	"github.com/laravel/go-framework/mail"
++	"github.com/laravel/go-framework/mailtest"
++
++	"app/bootstrap"
++	"app/mails"
++)
++
++func TestShippingAnOrderEmailsTheCustomer(t *testing.T) {
++	fake := mailtest.New(t)
++	options := bootstrap.Options()
++	options.Mail = fake
++	client := laraveltest.New(t, options, laraveltest.RefreshDatabase)
++
++	// Create the user and the order...
++
++	client.Post("/orders/42/ship", nil).AssertRedirect("/orders/42")
++
++	mailtest.AssertSent(fake, func(m mails.OrderShipped, email *mail.Email) bool {
++		return m.Order.ID == 42 && email.HasTo("taylor@laravel.com") && strings.Contains(email.HTML, "Track your order")
++	})
++}
++```
++
++The assertions take the mailable's type, and an optional function that receives the mailable and its rendered email:
++
++| Function | Asserts or returns |
++| --- | --- |
++| `mailtest.AssertSent[T](fake, match...)` | A mailable of type `T` was sent, and matches when you pass `match` |
++| `mailtest.AssertSentTimes[T](fake, count)` | Exactly `count` mailables of type `T` were sent |
++| `mailtest.AssertNotSent[T](fake)` | No mailable of type `T` was sent |
++| `fake.AssertNothingSent()` | No email was sent |
++| `mailtest.Sent[T](fake)` | Each sent mailable of type `T` with its email, in order |
++| `fake.Emails()` | Every email that was sent, in order |
++
++The email has the fields a transport reads, such as `Subject`, `HTML`, `Text`, and `Attachments`, and `HasTo`, `HasCC`, and `HasBCC` to check recipients. When an assertion fails, the test shows each email that was sent.
++
++To test a mailable on its own, render it with `Render`, as in [Previewing mail](#previewing-mail), and check the email it returns.
+diff --git a/docs/notifications.md b/docs/notifications.md
+index c1da2aa..d2e511a 100644
+--- a/docs/notifications.md
++++ b/docs/notifications.md
+@@ -67,7 +67,7 @@ Laravel calls `Messages` once for each notifiable, in the code that sends the no
+ 
+ `Mail` holds the email one notifiable receives. It may be a `mail.Message` or any mailable of your own, which [Mail](mail.md) describes along with views, subjects, and attachments. Laravel addresses the email to the notifiable's [mail address](#notifiables), so the message doesn't name a recipient.
+ 
+-A `mail.Message` with a subject and text is enough for a short notice. For an email with a view, such as one that uses Laravel's mail layout and a button, return a mailable of your own. `InvoicePaidEmail` renders a templ component of the application's views:
++A `mail.Message` with a subject and text is enough for a short notice. For an email with a view, such as one that uses Laravel's mail layout and a button, return a [mailable](mail.md#writing-mailables) of your own:
+ 
+ ```go
+ // mails/invoice_paid.go
+@@ -77,8 +77,6 @@ import (
+ 	"fmt"
+ 
+ 	"github.com/laravel/go-framework/mail"
+-
+-	"app/resources/views"
+ )
+ 
+ type InvoicePaidEmail struct {
+@@ -89,12 +87,12 @@ type InvoicePaidEmail struct {
+ func (m InvoicePaidEmail) Build() mail.Message {
+ 	return mail.Message{
+ 		Subject: fmt.Sprintf("Invoice #%d is paid", m.InvoiceID),
+-		View:    views.InvoicePaidEmail(m.Name, m.InvoiceID),
++		View:    invoicePaid(m.Name, m.InvoiceID),
+ 	}
+ }
+ ```
+ 
+-The notification then returns it as its `Mail`, as in `Mail: mails.InvoicePaidEmail{Name: user.Name, InvoiceID: n.Invoice.ID}`.
++`invoicePaid` is a templ component in the same package, as [Mail views](mail.md#mail-views) describes. The notification returns the mailable as its `Mail`, as in `Mail: mails.InvoicePaidEmail{Name: user.Name, InvoiceID: n.Invoice.ID}`.
+ 
+ <a name="choosing-channels"></a>
+ ### Choosing channels for each notifiable
+@@ -119,7 +117,7 @@ func (n InvoicePaid) Messages(user *models.User) (notification.Messages, error)
+ <a name="notifiables"></a>
+ ## Notifiables
+ 
+-A notifiable is a type that receives notifications, such as `*models.User` or `*models.Team`. To receive email, it is a `mail.Recipient`: it has the `MailAddress` method that [mail](mail.md) sends to. Give the user model one:
++A notifiable is a type that receives notifications, such as `*models.User` or `*models.Team`. To receive email, it has the `MailAddress` method that [mail recipients](mail.md#recipients) have, so a user model that mail already sends to needs nothing more:
+ 
+ ```go
+ // models/user.go
+diff --git a/docs/templates.md b/docs/templates.md
+index 471f131..da60df1 100644
+--- a/docs/templates.md
++++ b/docs/templates.md
+@@ -335,7 +335,7 @@ The `view` package has functions for the work most pages share, such as loading
+ | `@view.Vite("resources/js/app.tsx")` | The tags that load Vite entry points |
+ | `@view.ViteReactRefresh()` | React Fast Refresh, while Vite's development server runs |
+ 
+-The helpers work in views that `web.View` and `r.RenderView` render. Called in a view that renders without a request, they panic with a message that says so.
++The helpers work in views that `web.View` and `r.RenderView` render. In a [mail view](mail.md#mail-views), which renders without a request, `view.Config`, `view.URL`, and `view.Route` read the application, and the other helpers panic with a message that says so, as they do in any view that renders without a request.
+ 
+ <a name="assets-with-vite"></a>
+ ### Assets with Vite
+diff --git a/laravel.go b/laravel.go
+index 54a7fbf..b57246c 100644
+--- a/laravel.go
++++ b/laravel.go
+@@ -220,7 +220,7 @@ func New(options Options) (*App, error) {
+ 	}
+ 
+ 	handler, routesErr := router.Handler()
+-	mailer, mailErr := newMailer(cfg, logger, router, options)
++	mailer, mailErr := newMailer(cfg, logger, router, packages.mailers, options)
+ 	notifier, notifierErr := notification.New(notification.Options{
+ 		Mailer:   mailer,
+ 		Channels: slices.Concat(packages.notificationChannels, options.NotificationChannels),
+diff --git a/mail/attachment.go b/mail/attachment.go
+index bda0cce..fadb7df 100644
+--- a/mail/attachment.go
++++ b/mail/attachment.go
+@@ -192,8 +192,8 @@ func (a Attachment) check() error {
+ 	if err := checkLine(a.Name(), "an attachment's file name"); err != nil {
+ 		return err
+ 	}
+-	if err := checkLine(a.ContentType(), "an attachment's content type"); err != nil {
+-		return err
++	if _, _, err := mime.ParseMediaType(a.ContentType()); err != nil {
++		return fmt.Errorf("mail: the attachment %s has the content type %q, which isn't valid: %w", a.Name(), a.ContentType(), err)
+ 	}
+ 	if a.contentID != "" {
+ 		if err := checkToken(a.contentID, "an inline image's content ID"); err != nil {
+diff --git a/mail/decode_test.go b/mail/decode_test.go
+new file mode 100644
+index 0000000..ec35bf7
+--- /dev/null
++++ b/mail/decode_test.go
+@@ -0,0 +1,16 @@
++package mail_test
++
++import (
++	"encoding/base64"
++	"io"
++	"mime/quotedprintable"
++	"strings"
++)
++
++func base64Reader(s string) io.Reader {
++	return base64.NewDecoder(base64.StdEncoding, strings.NewReader(strings.NewReplacer("\r", "", "\n", "").Replace(s)))
++}
++
++func qpReader(s string) io.Reader {
++	return quotedprintable.NewReader(strings.NewReader(s))
++}
+diff --git a/mail/email.go b/mail/email.go
+index 6215800..b06a5d1 100644
+--- a/mail/email.go
++++ b/mail/email.go
+@@ -42,7 +42,8 @@ type Email struct {
+ 	Options []any
+ }
+ 
+-// HasTo reports whether email is among the recipients, ignoring case.
++// HasTo reports whether email is among the recipients, ignoring case. A
++// domain such as bücher.de matches in either form, as xn--bcher-kva.de too.
+ func (e *Email) HasTo(email string) bool {
+ 	return contains(e.To, email)
+ }
+@@ -60,6 +61,7 @@ func (e *Email) HasBCC(email string) bool {
+ }
+ 
+ func contains(addresses []Address, email string) bool {
++	email = Address{Email: email}.ascii().Email
+ 	return slices.ContainsFunc(addresses, func(a Address) bool { return strings.EqualFold(a.Email, email) })
+ }
+ 
+@@ -173,8 +175,12 @@ func textPart(contentType, text string) part {
+ }
+ 
+ func file(attachment Attachment, data []byte, disposition string) part {
++	// check has parsed the content type, which may carry parameters of
++	// its own, such as text/csv; charset=utf-8.
++	mediaType, params, _ := mime.ParseMediaType(attachment.ContentType())
++	params["name"] = attachment.Name()
+ 	header := textproto.MIMEHeader{
+-		"Content-Type":              {mime.FormatMediaType(attachment.ContentType(), map[string]string{"name": attachment.Name()})},
++		"Content-Type":              {mime.FormatMediaType(mediaType, params)},
+ 		"Content-Disposition":       {mime.FormatMediaType(disposition, map[string]string{"filename": attachment.Name()})},
+ 		"Content-Transfer-Encoding": {"base64"},
+ 	}
+diff --git a/mail/email_test.go b/mail/email_test.go
+new file mode 100644
+index 0000000..c3bf1be
+--- /dev/null
++++ b/mail/email_test.go
+@@ -0,0 +1,169 @@
++package mail_test
++
++import (
++	"context"
++	"io"
++	"mime"
++	"mime/multipart"
++	netmail "net/mail"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"testing/fstest"
++
++	"github.com/a-h/templ"
++
++	laravel "github.com/laravel/go-framework"
++	"github.com/laravel/go-framework/mail"
++)
++
++// part is a MIME part as a mail client reads it.
++type part struct {
++	contentType, disposition, contentID, body string
++	parts                                     []part
++}
++
++func readPart(t *testing.T, header map[string][]string, body io.Reader) part {
++	t.Helper()
++	get := func(name string) string {
++		if values := header[name]; len(values) > 0 {
++			return values[0]
++		}
++		return ""
++	}
++	mediaType, params, err := mime.ParseMediaType(get("Content-Type"))
++	if err != nil {
++		t.Fatalf("%v: %v", err, header)
++	}
++	p := part{contentType: mediaType, disposition: get("Content-Disposition"), contentID: get("Content-Id")}
++	if strings.HasPrefix(mediaType, "multipart/") {
++		r := multipart.NewReader(body, params["boundary"])
++		for {
++			child, err := r.NextRawPart()
++			if err == io.EOF {
++				break
++			}
++			if err != nil {
++				t.Fatal(err)
++			}
++			raw, _ := io.ReadAll(child)
++			p.parts = append(p.parts, decodePart(t, child.Header, raw))
++		}
++		return p
++	}
++	raw, _ := io.ReadAll(body)
++	p.body = string(raw)
++	return p
++}
++
++func decodePart(t *testing.T, header map[string][]string, raw []byte) part {
++	t.Helper()
++	p := readPart(t, header, strings.NewReader(string(raw)))
++	if p.parts != nil {
++		return p
++	}
++	switch strings.Join(header["Content-Transfer-Encoding"], "") {
++	case "base64":
++		decoded, err := io.ReadAll(base64Reader(p.body))
++		if err != nil {
++			t.Fatal(err)
++		}
++		p.body = string(decoded)
++	case "quoted-printable":
++		decoded, err := io.ReadAll(qpReader(p.body))
++		if err != nil {
++			t.Fatal(err)
++		}
++		p.body = string(decoded)
++	}
++	return p
++}
++
++func TestMIMEHoldsTheBodiesAttachmentsAndInlineImages(t *testing.T) {
++	base := t.TempDir()
++	if err := os.WriteFile(filepath.Join(base, "terms.pdf"), []byte("%PDF terms"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	disk := fstest.MapFS{"invoices/1234.pdf": {Data: []byte("%PDF invoice")}, "logo.png": {Data: []byte("PNG")}}
++	mailer := newMailer(t, func(o *laravel.Options) { o.Config.App.BasePath = base })
++
++	email, err := mailer.To(mail.Address{Name: "Taylor Otwell", Email: "taylor@laravel.com"}).
++		BCC(mail.Address{Email: "audit@acme.test"}).
++		Render(context.Background(), mail.Message{
++			Subject: "Invoice ✓",
++			View:    templ.Raw(`<p>Thanks</p><img src="cid:logo" alt="Acme">`),
++			Headers: map[string]string{"List-Unsubscribe": "<https://acme.test/unsubscribe>"},
++			Attachments: []mail.Attachment{
++				mail.AttachData([]byte("a,b"), "report.csv"),
++				mail.AttachFile("terms.pdf"),
++				mail.AttachFS(disk, "invoices/1234.pdf").As("Invoice.pdf"),
++			},
++			Inline: map[string]mail.Attachment{"logo": mail.AttachFS(disk, "logo.png")},
++		})
++	if err != nil {
++		t.Fatal(err)
++	}
++	raw, err := email.MIME(context.Background())
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	message, err := netmail.ReadMessage(strings.NewReader(string(raw)))
++	if err != nil {
++		t.Fatal(err)
++	}
++	subject, _ := new(mime.WordDecoder).DecodeHeader(message.Header.Get("Subject"))
++	if subject != "Invoice ✓" || message.Header.Get("To") != `"Taylor Otwell" <taylor@laravel.com>` {
++		t.Errorf("subject %q, to %q", subject, message.Header.Get("To"))
++	}
++	if message.Header.Get("Bcc") != "" || strings.Contains(string(raw), "audit@acme.test") {
++		t.Error("the message shows its blind carbon copy recipient")
++	}
++	if message.Header.Get("List-Unsubscribe") != "<https://acme.test/unsubscribe>" {
++		t.Errorf("List-Unsubscribe is %q", message.Header.Get("List-Unsubscribe"))
++	}
++	if id := message.Header.Get("Message-Id"); id != "<"+email.ID+"@example.com>" {
++		t.Errorf("Message-ID is %q", id)
++	}
++
++	mixed := readPart(t, message.Header, message.Body)
++	if mixed.contentType != "multipart/mixed" || len(mixed.parts) != 4 {
++		t.Fatalf("got %s with %d parts", mixed.contentType, len(mixed.parts))
++	}
++	related := mixed.parts[0]
++	if related.contentType != "multipart/related" || len(related.parts) != 2 {
++		t.Fatalf("got %s with %d parts", related.contentType, len(related.parts))
++	}
++	alternative, logo := related.parts[0], related.parts[1]
++	if alternative.contentType != "multipart/alternative" || alternative.parts[0].body != "Thanks\r\n\r\nAcme" || alternative.parts[1].body != `<p>Thanks</p><img src="cid:logo" alt="Acme">` {
++		t.Errorf("bodies %+v", alternative.parts)
++	}
++	if logo.contentID != "<logo>" || logo.body != "PNG" || !strings.HasPrefix(logo.disposition, "inline") {
++		t.Errorf("inline image %+v", logo)
++	}
++
++	want := []struct{ name, contentType, body string }{
++		{"report.csv", "text/csv", "a,b"},
++		{"terms.pdf", "application/pdf", "%PDF terms"},
++		{"Invoice.pdf", "application/pdf", "%PDF invoice"},
++	}
++	for i, file := range mixed.parts[1:] {
++		_, params, _ := mime.ParseMediaType(file.disposition)
++		if params["filename"] != want[i].name || file.contentType != want[i].contentType || file.body != want[i].body {
++			t.Errorf("attachment %d is %s %s %q, want %+v", i, params["filename"], file.contentType, file.body, want[i])
++		}
++	}
++}
++
++func TestAMissingAttachmentFailsTheSend(t *testing.T) {
++	mailer := newMailer(t, nil).To(mail.Address{Email: "taylor@laravel.com"})
++	email, err := mailer.Render(context.Background(), mail.Message{Text: "Hi", Attachments: []mail.Attachment{mail.AttachFS(fstest.MapFS{}, "gone.pdf")}})
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	if _, err := email.MIME(context.Background()); err == nil || !strings.Contains(err.Error(), "couldn't read the attachment gone.pdf") {
++		t.Errorf("got %v", err)
++	}
++}
+diff --git a/mail/layout.templ b/mail/layout.templ
+index 083aab0..82953c7 100644
+--- a/mail/layout.templ
++++ b/mail/layout.templ
+@@ -106,7 +106,7 @@ templ Button(label, url string, style ...ButtonStyle) {
+ 		<p><a href={ templ.SafeURL(url) }>{ label }</a></p>
+ 	} else {
+ 		{{ s := buttonStyle(style) }}
+-		<table class="action" align={ s.Align } cellpadding="0" cellspacing="0" role="presentation" style="margin: 8px 0 24px;">
++		<table class="action" align={ s.Align } cellpadding="0" cellspacing="0" role="presentation" style={ s.tableStyle() }>
+ 			<tr>
+ 				<td class="button-cell" align="center" bgcolor={ s.background() } style={ s.cellStyle() }>
+ 					<a href={ templ.SafeURL(url) } class={ "button", "button-" + s.color() } target="_blank" rel="noopener" style={ s.linkStyle() }>{ label }</a>
+diff --git a/mail/layout_templ.go b/mail/layout_templ.go
+index 4af32a7..4b8378e 100644
+--- a/mail/layout_templ.go
++++ b/mail/layout_templ.go
+@@ -276,33 +276,46 @@ func Button(label, url string, style ...ButtonStyle) templ.Component {
+ 			if templ_7745c5c3_Err != nil {
+ 				return templ_7745c5c3_Err
+ 			}
+-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 13, "\" cellpadding=\"0\" cellspacing=\"0\" role=\"presentation\" style=\"margin: 8px 0 24px;\"><tr><td class=\"button-cell\" align=\"center\" bgcolor=\"")
++			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 13, "\" cellpadding=\"0\" cellspacing=\"0\" role=\"presentation\" style=\"")
+ 			if templ_7745c5c3_Err != nil {
+ 				return templ_7745c5c3_Err
+ 			}
+ 			var templ_7745c5c3_Var11 string
+-			templ_7745c5c3_Var11, templ_7745c5c3_Err = templruntime.NewAttributeExpression(s.background()).Resolve(ctx)
++			templ_7745c5c3_Var11, templ_7745c5c3_Err = templruntime.SanitizeStyleAttributeValues(s.tableStyle())
+ 			if templ_7745c5c3_Err != nil {
+-				return templ.Error{Err: templ_7745c5c3_Err, FileName: `layout.templ`, Line: 111, Col: 67}
++				return templ.Error{Err: templ_7745c5c3_Err, FileName: `layout.templ`, Line: 109, Col: 116}
+ 			}
+-			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var11)
++			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var11))
+ 			if templ_7745c5c3_Err != nil {
+ 				return templ_7745c5c3_Err
+ 			}
+-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 14, "\" style=\"")
++			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 14, "\"><tr><td class=\"button-cell\" align=\"center\" bgcolor=\"")
+ 			if templ_7745c5c3_Err != nil {
+ 				return templ_7745c5c3_Err
+ 			}
+ 			var templ_7745c5c3_Var12 string
+-			templ_7745c5c3_Var12, templ_7745c5c3_Err = templruntime.SanitizeStyleAttributeValues(s.cellStyle())
++			templ_7745c5c3_Var12, templ_7745c5c3_Err = templruntime.NewAttributeExpression(s.background()).Resolve(ctx)
++			if templ_7745c5c3_Err != nil {
++				return templ.Error{Err: templ_7745c5c3_Err, FileName: `layout.templ`, Line: 111, Col: 67}
++			}
++			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var12)
++			if templ_7745c5c3_Err != nil {
++				return templ_7745c5c3_Err
++			}
++			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 15, "\" style=\"")
++			if templ_7745c5c3_Err != nil {
++				return templ_7745c5c3_Err
++			}
++			var templ_7745c5c3_Var13 string
++			templ_7745c5c3_Var13, templ_7745c5c3_Err = templruntime.SanitizeStyleAttributeValues(s.cellStyle())
+ 			if templ_7745c5c3_Err != nil {
+ 				return templ.Error{Err: templ_7745c5c3_Err, FileName: `layout.templ`, Line: 111, Col: 91}
+ 			}
+-			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var12))
++			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var13))
+ 			if templ_7745c5c3_Err != nil {
+ 				return templ_7745c5c3_Err
+ 			}
+-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 15, "\">")
++			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 16, "\">")
+ 			if templ_7745c5c3_Err != nil {
+ 				return templ_7745c5c3_Err
+ 			}
+@@ -310,51 +323,51 @@ func Button(label, url string, style ...ButtonStyle) templ.Component {
+ 				templ_7745c5c3_ElementWriter := templ_7745c5c3_Buffer
+ 				templ_7745c5c3_Buffer := templ.GetBuffer()
+ 				var templ_7745c5c3_ElementScripts []templ.ComponentScript
+-				templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 16, "<a href=\"")
++				templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 17, "<a href=\"")
+ 				if templ_7745c5c3_Err != nil {
+ 					return templ_7745c5c3_Err
+ 				}
+-				var templ_7745c5c3_Var13 string
+-				templ_7745c5c3_Var13, templ_7745c5c3_Err = templruntime.NewAttributeExpression(templ.SafeURL(url)).ResolveURL(ctx)
++				var templ_7745c5c3_Var14 string
++				templ_7745c5c3_Var14, templ_7745c5c3_Err = templruntime.NewAttributeExpression(templ.SafeURL(url)).ResolveURL(ctx)
+ 				if templ_7745c5c3_Err != nil {
+ 					return templ.Error{Err: templ_7745c5c3_Err, FileName: `layout.templ`, Line: 112, Col: 33}
+ 				}
+-				_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var13)
++				_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var14)
+ 				if templ_7745c5c3_Err != nil {
+ 					return templ_7745c5c3_Err
+ 				}
+-				templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 17, "\" class=\"")
++				templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 18, "\" class=\"")
+ 				if templ_7745c5c3_Err != nil {
+ 					return templ_7745c5c3_Err
+ 				}
+-				var templ_7745c5c3_Var14 = []any{"button", "button-" + s.color()}
+-				templ_7745c5c3_Err = templ.RenderCSSItems(ctx, templ_7745c5c3_ElementWriter, templ_7745c5c3_Var14...)
++				var templ_7745c5c3_Var15 = []any{"button", "button-" + s.color()}
++				templ_7745c5c3_Err = templ.RenderCSSItems(ctx, templ_7745c5c3_ElementWriter, templ_7745c5c3_Var15...)
+ 				if templ_7745c5c3_Err != nil {
+ 					return templ_7745c5c3_Err
+ 				}
+-				var templ_7745c5c3_Var15 string
+-				templ_7745c5c3_Var15, templ_7745c5c3_Err = templruntime.NewAttributeExpression(templ.CSSClasses(templ_7745c5c3_Var14).String()).Resolve(ctx)
++				var templ_7745c5c3_Var16 string
++				templ_7745c5c3_Var16, templ_7745c5c3_Err = templruntime.NewAttributeExpression(templ.CSSClasses(templ_7745c5c3_Var15).String()).Resolve(ctx)
+ 				if templ_7745c5c3_Err != nil {
+ 					return templ.Error{Err: templ_7745c5c3_Err, FileName: `layout.templ`, Line: 1, Col: 0}
+ 				}
+-				_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var15)
++				_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var16)
+ 				if templ_7745c5c3_Err != nil {
+ 					return templ_7745c5c3_Err
+ 				}
+-				templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 18, "\" target=\"_blank\" rel=\"noopener\" style=\"")
++				templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 19, "\" target=\"_blank\" rel=\"noopener\" style=\"")
+ 				if templ_7745c5c3_Err != nil {
+ 					return templ_7745c5c3_Err
+ 				}
+-				var templ_7745c5c3_Var16 string
+-				templ_7745c5c3_Var16, templ_7745c5c3_Err = templruntime.SanitizeStyleAttributeValues(s.linkStyle())
++				var templ_7745c5c3_Var17 string
++				templ_7745c5c3_Var17, templ_7745c5c3_Err = templruntime.SanitizeStyleAttributeValues(s.linkStyle())
+ 				if templ_7745c5c3_Err != nil {
+ 					return templ.Error{Err: templ_7745c5c3_Err, FileName: `layout.templ`, Line: 112, Col: 130}
+ 				}
+-				_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var16))
++				_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var17))
+ 				if templ_7745c5c3_Err != nil {
+ 					return templ_7745c5c3_Err
+ 				}
+-				templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 19, "\"")
++				templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 20, "\"")
+ 				if templ_7745c5c3_Err != nil {
+ 					return templ_7745c5c3_Err
+ 				}
+@@ -368,20 +381,20 @@ func Button(label, url string, style ...ButtonStyle) templ.Component {
+ 				}
+ 				templ.ReleaseBuffer(templ_7745c5c3_Buffer)
+ 			}
+-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 20, ">")
++			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 21, ">")
+ 			if templ_7745c5c3_Err != nil {
+ 				return templ_7745c5c3_Err
+ 			}
+-			var templ_7745c5c3_Var17 string
+-			templ_7745c5c3_Var17, templ_7745c5c3_Err = templ.JoinStringErrs(label)
++			var templ_7745c5c3_Var18 string
++			templ_7745c5c3_Var18, templ_7745c5c3_Err = templ.JoinStringErrs(label)
+ 			if templ_7745c5c3_Err != nil {
+ 				return templ.Error{Err: templ_7745c5c3_Err, FileName: `layout.templ`, Line: 112, Col: 140}
+ 			}
+-			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var17))
++			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var18))
+ 			if templ_7745c5c3_Err != nil {
+ 				return templ_7745c5c3_Err
+ 			}
+-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 21, "</a></td></tr></table><div style=\"clear: both; line-height: 0; font-size: 0;\">&nbsp;</div>")
++			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 22, "</a></td></tr></table><div style=\"clear: both; line-height: 0; font-size: 0;\">&nbsp;</div>")
+ 			if templ_7745c5c3_Err != nil {
+ 				return templ_7745c5c3_Err
+ 			}
+@@ -408,31 +421,31 @@ func Panel() templ.Component {
+ 			}()
+ 		}
+ 		ctx = templ.InitializeContext(ctx)
+-		templ_7745c5c3_Var18 := templ.GetChildren(ctx)
++		templ_7745c5c3_Var19 := templ.GetChildren(ctx)
+ 		ctx = templ.ClearChildren(ctx)
+ 		if IsText(ctx) {
+-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 22, "<blockquote>")
++			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 23, "<blockquote>")
+ 			if templ_7745c5c3_Err != nil {
+ 				return templ_7745c5c3_Err
+ 			}
+-			templ_7745c5c3_Err = templ_7745c5c3_Var18.Render(ctx, templ_7745c5c3_Buffer)
++			templ_7745c5c3_Err = templ_7745c5c3_Var19.Render(ctx, templ_7745c5c3_Buffer)
+ 			if templ_7745c5c3_Err != nil {
+ 				return templ_7745c5c3_Err
+ 			}
+-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 23, "</blockquote>")
++			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 24, "</blockquote>")
+ 			if templ_7745c5c3_Err != nil {
+ 				return templ_7745c5c3_Err
+ 			}
+ 		} else {
+-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 24, "<table class=\"panel\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" role=\"presentation\" style=\"margin: 0 0 24px;\"><tr><td class=\"panel-content\" bgcolor=\"#fafafa\" style=\"padding: 16px 20px; border: 1px solid #e4e4e7; border-radius: 8px; background-color: #fafafa; color: #18181b; font-size: 15px; line-height: 1.6;\">")
++			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 25, "<table class=\"panel\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" role=\"presentation\" style=\"margin: 0 0 24px;\"><tr><td class=\"panel-content\" bgcolor=\"#fafafa\" style=\"padding: 16px 20px; border: 1px solid #e4e4e7; border-radius: 8px; background-color: #fafafa; color: #18181b; font-size: 15px; line-height: 1.6;\">")
+ 			if templ_7745c5c3_Err != nil {
+ 				return templ_7745c5c3_Err
+ 			}
+-			templ_7745c5c3_Err = templ_7745c5c3_Var18.Render(ctx, templ_7745c5c3_Buffer)
++			templ_7745c5c3_Err = templ_7745c5c3_Var19.Render(ctx, templ_7745c5c3_Buffer)
+ 			if templ_7745c5c3_Err != nil {
+ 				return templ_7745c5c3_Err
+ 			}
+-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 25, "</td></tr></table>")
++			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 26, "</td></tr></table>")
+ 			if templ_7745c5c3_Err != nil {
+ 				return templ_7745c5c3_Err
+ 			}
+@@ -458,17 +471,17 @@ func Table() templ.Component {
+ 			}()
+ 		}
+ 		ctx = templ.InitializeContext(ctx)
+-		templ_7745c5c3_Var19 := templ.GetChildren(ctx)
++		templ_7745c5c3_Var20 := templ.GetChildren(ctx)
+ 		ctx = templ.ClearChildren(ctx)
+-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 26, "<div class=\"table\" style=\"margin: 0 0 24px;\">")
++		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 27, "<div class=\"table\" style=\"margin: 0 0 24px;\">")
+ 		if templ_7745c5c3_Err != nil {
+ 			return templ_7745c5c3_Err
+ 		}
+-		templ_7745c5c3_Err = templ_7745c5c3_Var19.Render(ctx, templ_7745c5c3_Buffer)
++		templ_7745c5c3_Err = templ_7745c5c3_Var20.Render(ctx, templ_7745c5c3_Buffer)
+ 		if templ_7745c5c3_Err != nil {
+ 			return templ_7745c5c3_Err
+ 		}
+-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 27, "</div>")
++		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 28, "</div>")
+ 		if templ_7745c5c3_Err != nil {
+ 			return templ_7745c5c3_Err
+ 		}
+@@ -493,17 +506,17 @@ func Subcopy() templ.Component {
+ 			}()
+ 		}
+ 		ctx = templ.InitializeContext(ctx)
+-		templ_7745c5c3_Var20 := templ.GetChildren(ctx)
++		templ_7745c5c3_Var21 := templ.GetChildren(ctx)
+ 		ctx = templ.ClearChildren(ctx)
+-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 28, "<div class=\"subcopy\" style=\"margin: 0 0 16px; color: #71717b; font-size: 14px; line-height: 1.6; word-break: break-word;\">")
++		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 29, "<div class=\"subcopy\" style=\"margin: 0 0 16px; color: #71717b; font-size: 14px; line-height: 1.6; word-break: break-word;\">")
+ 		if templ_7745c5c3_Err != nil {
+ 			return templ_7745c5c3_Err
+ 		}
+-		templ_7745c5c3_Err = templ_7745c5c3_Var20.Render(ctx, templ_7745c5c3_Buffer)
++		templ_7745c5c3_Err = templ_7745c5c3_Var21.Render(ctx, templ_7745c5c3_Buffer)
+ 		if templ_7745c5c3_Err != nil {
+ 			return templ_7745c5c3_Err
+ 		}
+-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 29, "</div>")
++		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 30, "</div>")
+ 		if templ_7745c5c3_Err != nil {
+ 			return templ_7745c5c3_Err
+ 		}
+@@ -530,66 +543,66 @@ func Header(name, url, logo string) templ.Component {
+ 		}
+ 		ctx = templ.InitializeContext(ctx)
+ 		ctx = templ.ClearChildren(ctx)
+-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 30, "<tr><td class=\"header\" style=\"padding: 0 0 40px;\"><a href=\"")
++		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 31, "<tr><td class=\"header\" style=\"padding: 0 0 40px;\"><a href=\"")
+ 		if templ_7745c5c3_Err != nil {
+ 			return templ_7745c5c3_Err
+ 		}
+-		var templ_7745c5c3_Var22 string
+-		templ_7745c5c3_Var22, templ_7745c5c3_Err = templruntime.NewAttributeExpression(templ.SafeURL(url)).ResolveURL(ctx)
++		var templ_7745c5c3_Var23 string
++		templ_7745c5c3_Var23, templ_7745c5c3_Err = templruntime.NewAttributeExpression(templ.SafeURL(url)).ResolveURL(ctx)
+ 		if templ_7745c5c3_Err != nil {
+ 			return templ.Error{Err: templ_7745c5c3_Err, FileName: `layout.templ`, Line: 157, Col: 31}
+ 		}
+-		_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var22)
++		_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var23)
+ 		if templ_7745c5c3_Err != nil {
+ 			return templ_7745c5c3_Err
+ 		}
+-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 31, "\" style=\"color: #09090b; font-size: 18px; font-weight: 600; letter-spacing: -0.01em; text-decoration: none;\">")
++		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 32, "\" style=\"color: #09090b; font-size: 18px; font-weight: 600; letter-spacing: -0.01em; text-decoration: none;\">")
+ 		if templ_7745c5c3_Err != nil {
+ 			return templ_7745c5c3_Err
+ 		}
+ 		if logo != "" {
+-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 32, "<img src=\"")
++			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 33, "<img src=\"")
+ 			if templ_7745c5c3_Err != nil {
+ 				return templ_7745c5c3_Err
+ 			}
+-			var templ_7745c5c3_Var23 string
+-			templ_7745c5c3_Var23, templ_7745c5c3_Err = templruntime.NewAttributeExpression(logo).ResolveURL(ctx)
++			var templ_7745c5c3_Var24 string
++			templ_7745c5c3_Var24, templ_7745c5c3_Err = templruntime.NewAttributeExpression(logo).ResolveURL(ctx)
+ 			if templ_7745c5c3_Err != nil {
+ 				return templ.Error{Err: templ_7745c5c3_Err, FileName: `layout.templ`, Line: 159, Col: 20}
+ 			}
+-			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var23)
++			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var24)
+ 			if templ_7745c5c3_Err != nil {
+ 				return templ_7745c5c3_Err
+ 			}
+-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 33, "\" alt=\"")
++			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 34, "\" alt=\"")
+ 			if templ_7745c5c3_Err != nil {
+ 				return templ_7745c5c3_Err
+ 			}
+-			var templ_7745c5c3_Var24 string
+-			templ_7745c5c3_Var24, templ_7745c5c3_Err = templruntime.NewAttributeExpression(name).Resolve(ctx)
++			var templ_7745c5c3_Var25 string
++			templ_7745c5c3_Var25, templ_7745c5c3_Err = templruntime.NewAttributeExpression(name).Resolve(ctx)
+ 			if templ_7745c5c3_Err != nil {
+ 				return templ.Error{Err: templ_7745c5c3_Err, FileName: `layout.templ`, Line: 159, Col: 33}
+ 			}
+-			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var24)
++			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var25)
+ 			if templ_7745c5c3_Err != nil {
+ 				return templ_7745c5c3_Err
+ 			}
+-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 34, "\" height=\"32\" style=\"display: block; height: 32px; width: auto; border: 0;\">")
++			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 35, "\" height=\"32\" style=\"display: block; height: 32px; width: auto; border: 0;\">")
+ 			if templ_7745c5c3_Err != nil {
+ 				return templ_7745c5c3_Err
+ 			}
+ 		} else {
+-			var templ_7745c5c3_Var25 string
+-			templ_7745c5c3_Var25, templ_7745c5c3_Err = templ.JoinStringErrs(name)
++			var templ_7745c5c3_Var26 string
++			templ_7745c5c3_Var26, templ_7745c5c3_Err = templ.JoinStringErrs(name)
+ 			if templ_7745c5c3_Err != nil {
+ 				return templ.Error{Err: templ_7745c5c3_Err, FileName: `layout.templ`, Line: 161, Col: 11}
+ 			}
+-			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var25))
++			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var26))
+ 			if templ_7745c5c3_Err != nil {
+ 				return templ_7745c5c3_Err
+ 			}
+ 		}
+-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 35, "</a></td></tr>")
++		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 36, "</a></td></tr>")
+ 		if templ_7745c5c3_Err != nil {
+ 			return templ_7745c5c3_Err
+ 		}
+@@ -614,17 +627,17 @@ func Footer() templ.Component {
+ 			}()
+ 		}
+ 		ctx = templ.InitializeContext(ctx)
+-		templ_7745c5c3_Var26 := templ.GetChildren(ctx)
++		templ_7745c5c3_Var27 := templ.GetChildren(ctx)
+ 		ctx = templ.ClearChildren(ctx)
+-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 36, "<div class=\"footer\" style=\"color: #9f9fa9; font-size: 13px; line-height: 1.6;\">")
++		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 37, "<div class=\"footer\" style=\"color: #9f9fa9; font-size: 13px; line-height: 1.6;\">")
+ 		if templ_7745c5c3_Err != nil {
+ 			return templ_7745c5c3_Err
+ 		}
+-		templ_7745c5c3_Err = templ_7745c5c3_Var26.Render(ctx, templ_7745c5c3_Buffer)
++		templ_7745c5c3_Err = templ_7745c5c3_Var27.Render(ctx, templ_7745c5c3_Buffer)
+ 		if templ_7745c5c3_Err != nil {
+ 			return templ_7745c5c3_Err
+ 		}
+-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 37, "</div>")
++		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 38, "</div>")
+ 		if templ_7745c5c3_Err != nil {
+ 			return templ_7745c5c3_Err
+ 		}
+diff --git a/mail/mail.go b/mail/mail.go
+index 382ba96..c4012ad 100644
+--- a/mail/mail.go
++++ b/mail/mail.go
+@@ -235,7 +235,7 @@ func (m *Mailer) Render(ctx context.Context, mailable Mailable) (*Email, error)
+ 		ID:          uuid.NewV7().String(),
+ 		Mailable:    mailable,
+ 		From:        message.From,
+-		ReplyTo:     message.ReplyTo,
++		ReplyTo:     slices.Clone(message.ReplyTo),
+ 		To:          slices.Concat(message.To, m.to),
+ 		CC:          slices.Concat(message.CC, m.cc),
+ 		BCC:         slices.Concat(message.BCC, m.bcc),
+@@ -260,6 +260,12 @@ func (m *Mailer) Render(ctx context.Context, mailable Mailable) (*Email, error)
+ 	if err := email.check(); err != nil {
+ 		return nil, err
+ 	}
++	email.From = email.From.ascii()
++	for _, list := range [][]Address{email.ReplyTo, email.To, email.CC, email.BCC} {
++		for i := range list {
++			list[i] = list[i].ascii()
++		}
++	}
+ 
+ 	if message.View != nil {
+ 		html, err := m.render(ctx, message, false)
+diff --git a/mail/mail_test.go b/mail/mail_test.go
+index e196b8f..3221bf8 100644
+--- a/mail/mail_test.go
++++ b/mail/mail_test.go
+@@ -7,6 +7,7 @@ import (
+ 	"strings"
+ 	"testing"
+ 
++	"github.com/a-h/templ"
+ 	"github.com/google/go-cmp/cmp"
+ 
+ 	laravel "github.com/laravel/go-framework"
+@@ -163,6 +164,17 @@ func TestMailViewsReadTheApplicationWithoutARequest(t *testing.T) {
+ 	_, _ = mailer.Render(context.Background(), mail.Message{View: testviews.CSRFMail()})
+ }
+ 
++func TestInternationalDomainsSendInTheirASCIIForm(t *testing.T) {
++	email, err := newMailer(t, nil).To(mail.Address{Email: "jürgen@bücher.de"}).Render(context.Background(), mail.Message{Text: "Hallo"})
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	if email.To[0].Email != "jürgen@xn--bcher-kva.de" || !email.HasTo("JÜRGEN@bücher.de") || !email.HasTo("jürgen@xn--bcher-kva.de") {
++		t.Errorf("to %v", email.To)
++	}
++}
++
+ func TestAnInvalidEmailFailsBeforeReachingTheTransport(t *testing.T) {
+ 	fake := mailtest.New(t)
+ 	mailer := newMailer(t, func(o *laravel.Options) { o.Mail = fake })
+@@ -180,6 +192,7 @@ func TestAnInvalidEmailFailsBeforeReachingTheTransport(t *testing.T) {
+ 		"a header on two lines":  {mailer.To(to), mail.Message{Headers: map[string]string{"X-Campaign": "a\nb"}}, "X-Campaign header"},
+ 		"a tag with spaces":      {mailer.To(to), mail.Message{Tags: map[string]string{"category": "order shipped"}}, "category tag's value"},
+ 		"an HTTP attachment":     {mailer.To(to), mail.Message{Attachments: []mail.Attachment{mail.AttachURL("http://acme.test/a.pdf")}}, "must use HTTPS"},
++		"a bad content type":     {mailer.To(to), mail.Message{Attachments: []mail.Attachment{mail.AttachData(nil, "a.pdf").WithMime("application/pdf\r\nBcc: x")}}, "isn't valid"},
+ 		"too much attached": {mailer.To(to), mail.Message{Attachments: []mail.Attachment{
+ 			mail.AttachData(make([]byte, mail.AttachmentLimit), "a.bin"),
+ 			mail.AttachData([]byte("x"), "b.bin"),
+@@ -217,6 +230,37 @@ func TestUseSendsThroughAnotherMailer(t *testing.T) {
+ 	mailer.Use("sse")
+ }
+ 
++type postmarkPackage struct{ transport mail.Transport }
++
++func (p postmarkPackage) Register(app *laravel.Registrar) error {
++	app.Mailer("postmark", p.transport)
++	return nil
++}
++
++func TestAPackageAddsAMailer(t *testing.T) {
++	fromPackage, own := mailtest.New(t), mailtest.New(t)
++	to := mail.Address{Email: "taylor@laravel.com"}
++	mailer := newMailer(t, func(o *laravel.Options) {
++		o.Config.Mail.Mailer = "postmark"
++		o.Packages = []laravel.Package{postmarkPackage{fromPackage}}
++	})
++	if err := mailer.To(to).Send(context.Background(), mail.Message{Text: "Hi"}); err != nil {
++		t.Fatal(err)
++	}
++	mailtest.AssertSentTimes[mail.Message](fromPackage, 1)
++
++	mailer = newMailer(t, func(o *laravel.Options) {
++		o.Config.Mail.Mailer = "postmark"
++		o.Packages = []laravel.Package{postmarkPackage{fromPackage}}
++		o.Mailers = map[string]mail.Transport{"postmark": own}
++	})
++	if err := mailer.To(to).Send(context.Background(), mail.Message{Text: "Hi"}); err != nil {
++		t.Fatal(err)
++	}
++	mailtest.AssertSentTimes[mail.Message](own, 1)
++	mailtest.AssertSentTimes[mail.Message](fromPackage, 1)
++}
++
+ type failing struct{}
+ 
+ func (failing) Send(context.Context, *mail.Email) error { return errors.New("Resend is down") }
+@@ -253,3 +297,60 @@ func TestAnUnknownMailerFailsTheApplication(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestTheTextVersionFollowsTheHTMLStructure(t *testing.T) {
++	cases := map[string]struct{ html, want string }{
++		"paragraphs, links, and headings": {
++			"<h1>Your order\n shipped</h1><p>Hi <b>Taylor</b>,\n   order #42 is on its way.</p>" +
++				`<p><a href="https://acme.test/track">Track your order</a></p>` +
++				`<p>Questions? <a href="mailto:help@acme.test">help@acme.test</a> or <a href="https://acme.test">https://acme.test</a></p>`,
++			"Your order shipped\n==================\n\nHi Taylor, order #42 is on its way.\n\nTrack your order: https://acme.test/track\n\nQuestions? help@acme.test or https://acme.test",
++		},
++		"entities decode once": {
++			"<p>Q&amp;A with &lt;b&gt;Ann&lt;/b&gt; &copy; Acme&nbsp;Inc &amp;amp; &#x1F600;</p>",
++			"Q&A with <b>Ann</b> © Acme Inc &amp; 😀",
++		},
++		"layout tables are blocks and data tables are rows": {
++			`<table role="presentation"><tr><td>Acme</td></tr><tr><td>Body</td></tr></table>` +
++				`<table><thead><tr><th>Item</th><th>Price</th></tr></thead><tbody><tr><td>Mug<td>$12</tr><tr><td>Tee</td><td>$20</td></tr></tbody></table>`,
++			"Acme\n\nBody\n\nItem | Price\nMug | $12\nTee | $20",
++		},
++		"quotes, lists, breaks, and preformatted text": {
++			"<blockquote><p>Arriving Friday</p><p>Signed for</p></blockquote>" +
++				"<ul><li>One<li>Two</ul><ol><li>First</li><li><p>Second</p><p>more</p></li></ol>" +
++				"<p>Line one<br>Line two</p><pre>  keep\n    this</pre><hr>",
++			"    Arriving Friday\n\n    Signed for\n\n- One\n- Two\n\n1. First\n2. Second\n   more\n\nLine one\nLine two\n\n  keep\n    this\n\n---",
++		},
++		"heads, styles, scripts, comments, and images without alt text disappear": {
++			`<!DOCTYPE html><html><head><title>Acme</title><style>p { color: red; }</style></head>` +
++				`<body><!-- hidden --><script>alert(1)</script><img src="a.png"><img src="b.png" alt="Logo"><p>Shown</p></body></html>`,
++			"Logo\n\nShown",
++		},
++		"broken markup still gives its text": {
++			"<p>Open <b>bold</p><p>Next</i> 3 < 4 <",
++			"Open bold\n\nNext 3 < 4 <",
++		},
++	}
++	mailer := newMailer(t, nil)
++	for name, tc := range cases {
++		t.Run(name, func(t *testing.T) {
++			email, err := mailer.Render(context.Background(), mail.Message{View: templ.Raw(tc.html)})
++			if err != nil {
++				t.Fatal(err)
++			}
++			if diff := cmp.Diff(tc.want, email.Text); diff != "" {
++				t.Errorf("text body (-want +got):\n%s", diff)
++			}
++		})
++	}
++}
++
++func TestTextReplacesTheGeneratedVersion(t *testing.T) {
++	email, err := newMailer(t, nil).Render(context.Background(), mail.Message{View: templ.Raw("<p>Hi</p>"), Text: "Written by hand"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if email.HTML != "<p>Hi</p>" || email.Text != "Written by hand" {
++		t.Errorf("html %q, text %q", email.HTML, email.Text)
++	}
++}
+diff --git a/mail/message.go b/mail/message.go
+index 552cda6..994d273 100644
+--- a/mail/message.go
++++ b/mail/message.go
+@@ -9,6 +9,7 @@ import (
+ 	"unicode"
+ 
+ 	"github.com/a-h/templ"
++	"golang.org/x/net/idna"
+ )
+ 
+ // An Address is an email address, with the name its owner goes by.
+@@ -32,6 +33,18 @@ func (a Address) String() string {
+ 	return (&mail.Address{Name: a.Name, Address: a.Email}).String()
+ }
+ 
++// ascii returns the address with an international domain in its ASCII
++// form, as in user@xn--bcher-kva.de, which providers and MIME headers
++// accept.
++func (a Address) ascii() Address {
++	local, domain, ok := strings.Cut(a.Email, "@")
++	if ascii, err := idna.Lookup.ToASCII(domain); ok && err == nil {
++		a.Email = local + "@" + ascii
++	}
++
++	return a
++}
++
+ func (a Address) check(role string) error {
+ 	parsed, err := mail.ParseAddress(a.Email)
+ 	if err != nil || parsed.Address != a.Email {
+diff --git a/mail/resend/resend_test.go b/mail/resend/resend_test.go
+new file mode 100644
+index 0000000..182af28
+--- /dev/null
++++ b/mail/resend/resend_test.go
+@@ -0,0 +1,121 @@
++package resend_test
++
++import (
++	"context"
++	"encoding/json/v2"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/google/go-cmp/cmp"
++
++	"github.com/laravel/go-framework/config"
++	"github.com/laravel/go-framework/mail"
++	"github.com/laravel/go-framework/mail/resend"
++)
++
++func render(t *testing.T, message mail.Message) *mail.Email {
++	t.Helper()
++	mailer, err := mail.New(mail.Options{Config: config.Default(), Transports: map[string]mail.Transport{"log": mail.LogTransport{}}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	email, err := mailer.To(mail.Address{Name: "Taylor", Email: "taylor@laravel.com"}).Render(context.Background(), message)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	return email
++}
++
++type received struct {
++	header http.Header
++	path   string
++	body   map[string]any
++}
++
++func server(t *testing.T, status int, answer string) (*httptest.Server, *received) {
++	t.Helper()
++	got := &received{}
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		got.header, got.path = r.Header, r.URL.Path
++		data, _ := io.ReadAll(r.Body)
++		if err := json.Unmarshal(data, &got.body); err != nil {
++			t.Error(err)
++		}
++		w.WriteHeader(status)
++		_, _ = io.WriteString(w, answer)
++	}))
++	t.Cleanup(srv.Close)
++
++	return srv, got
++}
++
++func TestSendPostsTheEmailToResend(t *testing.T) {
++	srv, got := server(t, http.StatusOK, `{"id":"re_1"}`)
++	email := render(t, mail.Message{
++		Subject:     "Welcome",
++		Text:        "Hi",
++		BCC:         []mail.Address{{Email: "audit@acme.test"}},
++		Tags:        map[string]string{"category": "welcome"},
++		Headers:     map[string]string{"X-Campaign": "fall"},
++		Attachments: []mail.Attachment{mail.AttachData([]byte("PDF"), "a.pdf"), mail.AttachURL("https://acme.test/b.pdf")},
++		Options:     []any{resend.Topic{ID: "product-updates"}},
++	})
++
++	if err := (&resend.Transport{Key: "re_123", Endpoint: srv.URL}).Send(context.Background(), email); err != nil {
++		t.Fatal(err)
++	}
++
++	if got.path != "/emails" || got.header.Get("Authorization") != "Bearer re_123" || got.header.Get("Idempotency-Key") != email.ID {
++		t.Errorf("path %s, headers %v", got.path, got.header)
++	}
++	want := map[string]any{
++		"from":     `"Laravel" <hello@example.com>`,
++		"to":       []any{`"Taylor" <taylor@laravel.com>`},
++		"bcc":      []any{"audit@acme.test"},
++		"subject":  "Welcome",
++		"text":     "Hi",
++		"headers":  map[string]any{"X-Campaign": "fall"},
++		"tags":     []any{map[string]any{"name": "category", "value": "welcome"}},
++		"topic_id": "product-updates",
++		"attachments": []any{
++			map[string]any{"filename": "a.pdf", "content_type": "application/pdf", "content": "UERG"},
++			map[string]any{"filename": "b.pdf", "content_type": "application/pdf", "path": "https://acme.test/b.pdf"},
++		},
++	}
++	if diff := cmp.Diff(want, got.body); diff != "" {
++		t.Errorf("payload (-want +got):\n%s", diff)
++	}
++}
++
++func TestATemplateSuppliesTheBody(t *testing.T) {
++	srv, got := server(t, http.StatusOK, `{"id":"re_1"}`)
++	template := resend.Template{ID: "welcome", Variables: map[string]any{"CTA_LINK": "https://acme.test/start"}}
++
++	if err := (&resend.Transport{Key: "re_123", Endpoint: srv.URL}).Send(context.Background(), render(t, mail.Message{Options: []any{template}})); err != nil {
++		t.Fatal(err)
++	}
++	if diff := cmp.Diff(map[string]any{"id": "welcome", "variables": map[string]any{"CTA_LINK": "https://acme.test/start"}}, got.body["template"]); diff != "" {
++		t.Errorf("template (-want +got):\n%s", diff)
++	}
++
++	err := (&resend.Transport{Key: "re_123", Endpoint: srv.URL}).Send(context.Background(), render(t, mail.Message{Text: "Hi", Options: []any{template}}))
++	if err == nil || !strings.Contains(err.Error(), "can't set View or Text") {
++		t.Errorf("a template with a body sent: %v", err)
++	}
++}
++
++func TestAResendRejectionShowsItsMessage(t *testing.T) {
++	srv, _ := server(t, http.StatusUnprocessableEntity, `{"statusCode":422,"message":"Invalid to field."}`)
++
++	err := (&resend.Transport{Key: "re_123", Endpoint: srv.URL}).Send(context.Background(), render(t, mail.Message{Text: "Hi"}))
++	if err == nil || !strings.Contains(err.Error(), "HTTP 422: Invalid to field.") {
++		t.Errorf("got %v", err)
++	}
++	if err := (&resend.Transport{Endpoint: srv.URL}).Send(context.Background(), render(t, mail.Message{Text: "Hi"})); err == nil || !strings.Contains(err.Error(), "set RESEND_KEY") {
++		t.Errorf("without a key: %v", err)
++	}
++}
+diff --git a/mail/ses/ses_test.go b/mail/ses/ses_test.go
+new file mode 100644
+index 0000000..27db0a6
+--- /dev/null
++++ b/mail/ses/ses_test.go
+@@ -0,0 +1,88 @@
++package ses_test
++
++import (
++	"context"
++	"encoding/json/v2"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/google/go-cmp/cmp"
++
++	"github.com/laravel/go-framework/config"
++	"github.com/laravel/go-framework/mail"
++	"github.com/laravel/go-framework/mail/ses"
++)
++
++func render(t *testing.T, message mail.Message) *mail.Email {
++	t.Helper()
++	mailer, err := mail.New(mail.Options{Config: config.Default(), Transports: map[string]mail.Transport{"log": mail.LogTransport{}}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	email, err := mailer.To(mail.Address{Email: "taylor@laravel.com"}).Render(context.Background(), message)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	return email
++}
++
++func TestSendPostsARawMessageToSES(t *testing.T) {
++	var path, authorization string
++	var body struct {
++		FromEmailAddress     string
++		Destination          map[string][]string
++		Content              struct{ Raw struct{ Data []byte } }
++		EmailTags            []map[string]string
++		ConfigurationSetName string
++	}
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		path, authorization = r.URL.Path, r.Header.Get("Authorization")
++		data, _ := io.ReadAll(r.Body)
++		if err := json.Unmarshal(data, &body); err != nil {
++			t.Error(err)
++		}
++		_, _ = io.WriteString(w, `{"MessageId":"ses-1"}`)
++	}))
++	defer srv.Close()
++	transport := &ses.Transport{Region: "eu-west-1", AccessKeyID: "AKID", SecretAccessKey: "secret", ConfigurationSet: "transactional", Endpoint: srv.URL}
++
++	err := transport.Send(context.Background(), render(t, mail.Message{
++		Subject: "Receipt",
++		Text:    "Thanks",
++		BCC:     []mail.Address{{Email: "audit@acme.test"}},
++		Tags:    map[string]string{"category": "receipts"},
++	}))
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	if path != "/v2/email/outbound-emails" || !strings.HasPrefix(authorization, "AWS4-HMAC-SHA256 Credential=AKID/") || !strings.Contains(authorization, "/eu-west-1/ses/aws4_request") {
++		t.Errorf("path %s, authorization %s", path, authorization)
++	}
++	if diff := cmp.Diff(map[string][]string{"ToAddresses": {"taylor@laravel.com"}, "BccAddresses": {"audit@acme.test"}}, body.Destination); diff != "" {
++		t.Errorf("destination (-want +got):\n%s", diff)
++	}
++	if body.FromEmailAddress != "hello@example.com" || body.ConfigurationSetName != "transactional" || body.EmailTags[0]["Name"] != "category" {
++		t.Errorf("body %+v", body)
++	}
++	if raw := string(body.Content.Raw.Data); !strings.Contains(raw, "Subject: Receipt\r\n") || strings.Contains(raw, "audit@acme.test") {
++		t.Errorf("raw message:\n%s", raw)
++	}
++}
++
++func TestASESRejectionShowsItsMessage(t *testing.T) {
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.WriteHeader(http.StatusBadRequest)
++		_, _ = io.WriteString(w, `{"message":"Email address is not verified."}`)
++	}))
++	defer srv.Close()
++
++	err := (&ses.Transport{Region: "us-east-1", AccessKeyID: "AKID", SecretAccessKey: "secret", Endpoint: srv.URL}).Send(context.Background(), render(t, mail.Message{Text: "Hi"}))
++	if err == nil || !strings.Contains(err.Error(), "HTTP 400: Email address is not verified.") {
++		t.Errorf("got %v", err)
++	}
++}
+diff --git a/mail/ses/sign_test.go b/mail/ses/sign_test.go
+new file mode 100644
+index 0000000..45fb69c
+--- /dev/null
++++ b/mail/ses/sign_test.go
+@@ -0,0 +1,36 @@
++package ses
++
++import (
++	"net/http"
++	"strings"
++	"testing"
++	"time"
++)
++
++// The cases are from AWS's Signature Version 4 test suite.
++func TestSignMatchesAWSTestSuite(t *testing.T) {
++	cases := map[string]struct{ url, signature string }{
++		"get-vanilla":                      {"https://example.amazonaws.com/", "5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31"},
++		"get-vanilla-query-order-key-case": {"https://example.amazonaws.com/?Param2=value2&Param1=value1", "b97d918cfa904a5beff61c982a1b6f458b799221646efd99d3219ec94cdf2500"},
++	}
++	for name, tc := range cases {
++		t.Run(name, func(t *testing.T) {
++			req, _ := http.NewRequest(http.MethodGet, tc.url, nil)
++			sign(req, nil, "AKIDEXAMPLE", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", "", "us-east-1", "service", time.Date(2015, 8, 30, 12, 36, 0, 0, time.UTC))
++
++			want := "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;x-amz-date, Signature=" + tc.signature
++			if got := req.Header.Get("Authorization"); got != want {
++				t.Errorf("got  %s\nwant %s", got, want)
++			}
++		})
++	}
++}
++
++func TestSignIncludesTheSessionToken(t *testing.T) {
++	req, _ := http.NewRequest(http.MethodPost, "https://email.us-east-1.amazonaws.com/v2/email/outbound-emails", nil)
++	sign(req, []byte("{}"), "AKID", "secret", "token", "us-east-1", "ses", time.Now())
++
++	if req.Header.Get("X-Amz-Security-Token") != "token" || !strings.Contains(req.Header.Get("Authorization"), "SignedHeaders=host;x-amz-date;x-amz-security-token,") {
++		t.Errorf("headers %v", req.Header)
++	}
++}
+diff --git a/mail/smtp/smtp_test.go b/mail/smtp/smtp_test.go
+new file mode 100644
+index 0000000..6705039
+--- /dev/null
++++ b/mail/smtp/smtp_test.go
+@@ -0,0 +1,131 @@
++package smtp_test
++
++import (
++	"bufio"
++	"context"
++	"net"
++	"net/textproto"
++	"strconv"
++	"strings"
++	"testing"
++
++	"github.com/google/go-cmp/cmp"
++
++	"github.com/laravel/go-framework/config"
++	"github.com/laravel/go-framework/mail"
++	"github.com/laravel/go-framework/mail/smtp"
++)
++
++// session is what an SMTP server received in one session.
++type session struct {
++	commands []string
++	data     string
++}
++
++// listen serves one SMTP session, replying with reject to the command
++// that starts with rejected.
++func listen(t *testing.T, rejected string) (port int, done <-chan session) {
++	t.Helper()
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = ln.Close() })
++	result := make(chan session, 1)
++
++	go func() {
++		var s session
++		defer func() { result <- s }()
++		conn, err := ln.Accept()
++		if err != nil {
++			return
++		}
++		defer conn.Close()
++		text := textproto.NewConn(conn)
++		reply := func(lines string) { _ = text.PrintfLine("%s", lines) }
++
++		reply("220 test ESMTP")
++		for {
++			line, err := text.ReadLine()
++			if err != nil {
++				return
++			}
++			s.commands = append(s.commands, line)
++			if rejected != "" && strings.HasPrefix(line, rejected) {
++				reply("550 5.1.1 No such user")
++				continue
++			}
++			switch verb, _, _ := strings.Cut(line, " "); strings.ToUpper(verb) {
++			case "EHLO":
++				reply("250-test\r\n250 AUTH PLAIN")
++			case "AUTH":
++				reply("235 2.7.0 Authenticated")
++			case "DATA":
++				reply("354 Go ahead")
++				data, _ := bufio.NewReader(text.DotReader()).Peek(1 << 20)
++				s.data = string(data)
++				reply("250 2.0.0 Queued")
++			case "QUIT":
++				reply("221 Bye")
++				return
++			default:
++				reply("250 OK")
++			}
++		}
++	}()
++
++	return ln.Addr().(*net.TCPAddr).Port, result
++}
++
++func render(t *testing.T) *mail.Email {
++	t.Helper()
++	mailer, err := mail.New(mail.Options{Config: config.Default(), Transports: map[string]mail.Transport{"log": mail.LogTransport{}}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	email, err := mailer.To(mail.Address{Email: "taylor@laravel.com"}).BCC(mail.Address{Email: "audit@acme.test"}).
++		Render(context.Background(), mail.Message{Subject: "Receipt", Text: "Thanks"})
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	return email
++}
++
++func TestSendDeliversToEveryRecipient(t *testing.T) {
++	port, done := listen(t, "")
++	transport := &smtp.Transport{Host: "127.0.0.1", Port: port, Username: "app", Password: "secret", LocalDomain: "acme.test"}
++
++	if err := transport.Send(context.Background(), render(t)); err != nil {
++		t.Fatal(err)
++	}
++
++	s := <-done
++	want := []string{"EHLO acme.test", "AUTH PLAIN AGFwcABzZWNyZXQ=", "MAIL FROM:<hello@example.com>", "RCPT TO:<taylor@laravel.com>", "RCPT TO:<audit@acme.test>", "DATA", "QUIT"}
++	if diff := cmp.Diff(want, s.commands); diff != "" {
++		t.Errorf("commands (-want +got):\n%s", diff)
++	}
++	if !strings.Contains(s.data, "Subject: Receipt\n") || !strings.HasSuffix(strings.TrimSpace(s.data), "Thanks") || strings.Contains(s.data, "audit@acme.test") {
++		t.Errorf("data:\n%s", s.data)
++	}
++}
++
++func TestARefusedRecipientFailsTheSend(t *testing.T) {
++	port, _ := listen(t, "RCPT TO:<audit@acme.test>")
++
++	err := (&smtp.Transport{Host: "127.0.0.1", Port: port}).Send(context.Background(), render(t))
++	if err == nil || !strings.Contains(err.Error(), "refused the recipient audit@acme.test: 550") {
++		t.Errorf("got %v", err)
++	}
++}
++
++func TestAServerThatIsntListeningFailsTheSend(t *testing.T) {
++	ln, _ := net.Listen("tcp", "127.0.0.1:0")
++	port := ln.Addr().(*net.TCPAddr).Port
++	_ = ln.Close()
++
++	err := (&smtp.Transport{Host: "127.0.0.1", Port: port}).Send(context.Background(), render(t))
++	if err == nil || !strings.Contains(err.Error(), "couldn't connect to 127.0.0.1:"+strconv.Itoa(port)) {
++		t.Errorf("got %v", err)
++	}
++}
+diff --git a/mail/style.go b/mail/style.go
+index 053534b..359ebea 100644
+--- a/mail/style.go
++++ b/mail/style.go
+@@ -43,6 +43,19 @@ func (s ButtonStyle) background() string {
+ 	return "#09090b"
+ }
+ 
++// tableStyle sets the margins that align the button, since a margin of 0
++// on either side would override the table's align attribute in browsers.
++func (s ButtonStyle) tableStyle() string {
++	switch s.Align {
++	case "center":
++		return "margin: 8px auto 24px;"
++	case "right":
++		return "margin: 8px 0 24px auto;"
++	}
++
++	return "margin: 8px 0 24px;"
++}
++
+ func (s ButtonStyle) cellStyle() string {
+ 	style := "border-radius: 6px; background-color: " + s.background() + ";"
+ 	if s.Secondary {
+diff --git a/mailers.go b/mailers.go
+index 8296c00..d6980cd 100644
+--- a/mailers.go
++++ b/mailers.go
+@@ -14,8 +14,8 @@ import (
+ )
+ 
+ // newMailer returns the application's mailer, with Laravel's mailers and
+-// the application's own. Options.Mail replaces every one of them.
+-func newMailer(cfg *config.Config, logger *slog.Logger, router *routing.Router, options Options) (*mail.Mailer, error) {
++// those of its packages, and its own. Options.Mail replaces every one of them.
++func newMailer(cfg *config.Config, logger *slog.Logger, router *routing.Router, packages map[string]mail.Transport, options Options) (*mail.Mailer, error) {
+ 	transports := map[string]mail.Transport{
+ 		"log":    mail.LogTransport{Logger: logger},
+ 		"resend": &resend.Transport{Key: cfg.Mail.Resend.Key},
+@@ -36,6 +36,7 @@ func newMailer(cfg *config.Config, logger *slog.Logger, router *routing.Router,
+ 			LocalDomain: cfg.Mail.SMTP.LocalDomain,
+ 		},
+ 	}
++	maps.Copy(transports, packages)
+ 	maps.Copy(transports, options.Mailers)
+ 	if options.Mail != nil {
+ 		for name := range transports {
+diff --git a/mailtest/mailtest_test.go b/mailtest/mailtest_test.go
+new file mode 100644
+index 0000000..9efd90f
+--- /dev/null
++++ b/mailtest/mailtest_test.go
+@@ -0,0 +1,85 @@
++package mailtest_test
++
++import (
++	"context"
++	"fmt"
++	"strings"
++	"testing"
++
++	"github.com/laravel/go-framework/mail"
++	"github.com/laravel/go-framework/mailtest"
++)
++
++// recorder is a testing.TB that keeps the failures reported to it.
++type recorder struct {
++	testing.TB
++	failures []string
++}
++
++func (r *recorder) Errorf(format string, args ...any) {
++	r.failures = append(r.failures, fmt.Sprintf(format, args...))
++}
++
++type welcome struct{ name string }
++
++func (w welcome) Build() mail.Message { return mail.Message{Subject: "Welcome, " + w.name} }
++
++type receipt struct{}
++
++func (receipt) Build() mail.Message { return mail.Message{Subject: "Receipt"} }
++
++func send(t *testing.T, fake *mailtest.Fake, mailables ...mail.Mailable) {
++	t.Helper()
++	mailer, err := mail.New(mail.Options{Transports: map[string]mail.Transport{"log": fake}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, m := range mailables {
++		if err := mailer.To(mail.Address{Email: "taylor@laravel.com"}).Send(context.Background(), m); err != nil {
++			t.Fatal(err)
++		}
++	}
++}
++
++func TestAssertionsPassForWhatWasSent(t *testing.T) {
++	fake := mailtest.New(t)
++	send(t, fake, welcome{"Taylor"}, welcome{"Abigail"})
++
++	mailtest.AssertSent[welcome](fake)
++	mailtest.AssertSent(fake, func(m welcome, email *mail.Email) bool {
++		return m.name == "Abigail" && email.Subject == "Welcome, Abigail" && email.HasTo("taylor@laravel.com")
++	})
++	mailtest.AssertSentTimes[welcome](fake, 2)
++	mailtest.AssertNotSent[receipt](fake)
++	if sent := mailtest.Sent[welcome](fake); len(sent) != 2 || sent[1].Mailable.name != "Abigail" {
++		t.Errorf("Sent returned %+v", sent)
++	}
++}
++
++func TestAssertionsFailWithWhatWasSent(t *testing.T) {
++	failing := &recorder{TB: t}
++	fake := mailtest.New(failing)
++	send(t, fake, welcome{"Taylor"})
++
++	mailtest.AssertSent[receipt](fake)
++	mailtest.AssertSent(fake, func(m welcome, _ *mail.Email) bool { return m.name == "Abigail" })
++	mailtest.AssertSentTimes[welcome](fake, 2)
++	mailtest.AssertNotSent[welcome](fake)
++	fake.AssertNothingSent()
++
++	want := []string{
++		"expected a mailtest_test.receipt to be sent, but none was",
++		"expected a matching mailtest_test.welcome to be sent",
++		"expected mailtest_test.welcome to be sent 2 times, but it was sent 1 times",
++		"expected no mailtest_test.welcome to be sent, but 1 were",
++		"expected no email, but 1 were sent",
++	}
++	if len(failing.failures) != len(want) {
++		t.Fatalf("got %d failures, want %d: %q", len(failing.failures), len(want), failing.failures)
++	}
++	for i, failure := range failing.failures {
++		if !strings.Contains(failure, want[i]) || (i != 3 && !strings.Contains(failure, `mailtest_test.welcome to taylor@laravel.com: "Welcome, Taylor"`)) {
++			t.Errorf("failure %d is %q, want it to contain %q and the sent email", i, failure, want[i])
++		}
++	}
++}
+diff --git a/package.go b/package.go
+index 9ae7237..a1a88d2 100644
+--- a/package.go
++++ b/package.go
+@@ -8,6 +8,7 @@ import (
+ 
+ 	"github.com/laravel/go-framework/config"
+ 	"github.com/laravel/go-framework/db"
++	"github.com/laravel/go-framework/mail"
+ 	"github.com/laravel/go-framework/notification"
+ 	"github.com/laravel/go-framework/routing"
+ )
+@@ -45,6 +46,8 @@ type Registrar struct {
+ 	assets     map[string]fs.FS
+ 	commands   []Command
+ 
++	mailers map[string]mail.Transport
++
+ 	notificationChannels []notification.Channel
+ 
+ 	// problems are the mistakes found while the current package
+@@ -104,6 +107,16 @@ func (r *Registrar) Commands(commands ...Command) {
+ 	r.commands = append(r.commands, commands...)
+ }
+ 
++// Mailer adds a mailer that sends through transport, such as one for
++// another provider. MAIL_MAILER may then name it. A mailer of the
++// application's own, in [Options.Mailers], replaces one with the same name.
++func (r *Registrar) Mailer(name string, transport mail.Transport) {
++	if r.mailers == nil {
++		r.mailers = map[string]mail.Transport{}
++	}
++	r.mailers[name] = transport
++}
++
+ // NotificationChannels adds notification channels, such as one for
+ // Discord, alongside [Options.NotificationChannels]. See
+ // [notification.NewChannel].
