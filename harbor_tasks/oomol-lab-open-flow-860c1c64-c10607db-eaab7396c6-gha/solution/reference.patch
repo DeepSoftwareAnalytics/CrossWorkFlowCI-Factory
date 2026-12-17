@@ -1,0 +1,644 @@
+diff --git a/apps/server/node/deployment/workflow-contract.ts b/apps/server/node/deployment/workflow-contract.ts
+index 7c04e03..f1f4d94 100644
+--- a/apps/server/node/deployment/workflow-contract.ts
++++ b/apps/server/node/deployment/workflow-contract.ts
+@@ -1,4 +1,5 @@
+ export class WorkflowToolError extends Error {
++  readonly code: 'workflow.failed' | 'workflow.canceled' | 'workflow.indeterminate' | 'workflow.unavailable'
+   readonly retryable = false
+   get catchable(): boolean {
+     return !this.indeterminate
+@@ -6,11 +7,9 @@ export class WorkflowToolError extends Error {
+   get indeterminate(): boolean {
+     return this.code == 'workflow.indeterminate'
+   }
+-  constructor(
+-    readonly code: 'workflow.failed' | 'workflow.canceled' | 'workflow.indeterminate' | 'workflow.unavailable',
+-    message: string,
+-  ) {
++  constructor(code: WorkflowToolError['code'], message: string) {
+     super(message)
++    this.code = code
+     this.name = 'WorkflowToolError'
+   }
+ }
+diff --git a/apps/server/test/workflowInterfaceMigration.test.ts b/apps/server/test/workflowInterfaceMigration.test.ts
+index b577184..196685c 100644
+--- a/apps/server/test/workflowInterfaceMigration.test.ts
++++ b/apps/server/test/workflowInterfaceMigration.test.ts
+@@ -176,7 +176,7 @@ it('upgrades full and delta Revisions, preserves identities and Live history, an
+   })
+   await closeService(service)
+   const reopened = Database.open(file)
+-  expect(reopened.connection.prepare('PRAGMA user_version').get()).toEqual({ user_version: 54 })
++  expect(reopened.connection.prepare('PRAGMA user_version').get()).toEqual({ user_version: 55 })
+   reopened.close()
+ })
+ 
+diff --git a/docs/control/contracts/control-api.md b/docs/control/contracts/control-api.md
+index 0e3facd..d3bdc34 100644
+--- a/docs/control/contracts/control-api.md
++++ b/docs/control/contracts/control-api.md
+@@ -417,7 +417,7 @@ interface FlowCheck {
+ }
+ ```
+ 
+-Check bodies use `{ engineContract: 'open-flow-engine/v7', version: 1 }` and always validate the Flow Revision pinned in the path. `message` is a stable canonical English fallback. Workbench may localize using `code`, optional `values.variant`, and other `values`. Unknown codes or variants must fall back to `message`.
++Check bodies use `{ engineContract: 'open-flow-engine/v8', version: 1 }` and always validate the Flow Revision pinned in the path. `message` is a stable canonical English fallback. Workbench may localize using `code`, optional `values.variant`, and other `values`. Unknown codes or variants must fall back to `message`.
+ 
+ Publication `liveEnd` records enabled state and end time when a new Live replaces that version. The ordinary publish/rollback transaction writes it atomically. Asynchronous preparation does not write it; failure and idempotent replay do not rewrite it. A new rollback Publication does not inherit its source’s end state. Current Publications and older records without history omit it. It does not indicate Trigger health.
+ 
+@@ -1225,7 +1225,7 @@ Flow terminal results use `{ kind: 'node-results', nodes }`. `nodes` contains on
+ 
+ ## 10. Code Action contract
+ 
+-The script contract is `open-flow-engine/v7`, with bounded Task retries, dependency joins, repeated loop iterations, and cumulative per-node execution limits. Scheduler checkpoints use version 6; old development checkpoint shapes are rejected without conversion. Earlier Engine-pinned Publications/Runs require republication or a matching execution environment. `context.actions` replaces v1 `context.connector` without aliases. v1-pinned Publications/Runs require their matching Engine; current Server explicitly rejects v1. New Code node Revisions store account mode. Only independent mode stores a node Action allowlist. Deployment Provider Access Bindings or implicit Connector authority remain the final authorization source.
++The script contract is `open-flow-engine/v8`, with bounded Task retries, dependency joins, repeated loop iterations, and cumulative per-node execution limits. Scheduler checkpoints use version 6; old development checkpoint shapes are rejected without conversion. Earlier Engine-pinned Publications/Runs require republication or a matching execution environment. `context.workflows.call(name, input)` calls a declared workflow tool and returns its business outputs. `context.actions` replaces v1 `context.connector` without aliases. v1-pinned Publications/Runs require their matching Engine; current Server explicitly rejects v1. New Code node Revisions store account mode. Only independent mode stores a node Action allowlist. Deployment Provider Access Bindings or implicit Connector authority remain the final authorization source.
+ 
+ ### Revision and edit operations
+ 
+@@ -1341,7 +1341,7 @@ Agent uses a Managed Task with `executor.kind: "agent"`, stored directly in `nod
+ }
+ ```
+ 
+-`model` is a deployment model-gateway ID with no fallback. `maxRounds` is an integer from 1–100. There are at most 64 Connector tools; tools and code computation are optional. Tool `id` is nonempty and unique within the Task. `name` is unique and matches `[A-Za-z][A-Za-z0-9_-]{0,63}`. Final output `jsonSchema` and `description` go to the model. If final JSON parsing or schema validation fails, the model receives the specific error and corrects its answer without tools or replaying executed operations.
++`model` is a deployment model-gateway ID with no fallback. `maxRounds` is an integer from 1–100. There are at most 64 declared Agent tools in total, including Connector and workflow tools; tools and code computation are optional. Tool `id` is nonempty and unique within the Task. `name` is unique and matches `[A-Za-z][A-Za-z0-9_-]{0,63}`. Final output `jsonSchema` and `description` go to the model. If final JSON parsing or schema validation fails, the model receives the specific error and corrects its answer without tools or replaying executed operations.
+ 
+ Corrections count toward `maxRounds`. `read_result` and `run_code` are reserved. Optional `executor.code` defaults to false and is pinned in Revision. Action/Connection are pinned; unauthenticated Actions may omit `connectionId`. Tool inputs cannot declare port `value`; their `source` must be `{ kind: "value", value }`, `{ kind: "input", input }`, or `{ kind: "model" }`. `prompt` is a string template using `{{inputName}}` for node inputs. Strings insert unchanged; other JSON serializes.
+ 
+@@ -1390,7 +1390,7 @@ Each retained result belongs to one Run and invocation. `resultId` is an opaque
+ - `GET /v1/runs/:runId/results/:resultId?pointer=&offset=0&limit=20&maxBytes=15000` returns `{ version: 1, runId, result, page }`. `pointer` is a JSON Pointer up to 4096 characters, defaulting to root. `offset` is a nonnegative integer. `limit` is 1–100 for object/array members. `maxBytes` is 1–1,048,576, default 15,000, limiting complete UTF-8 `page` JSON; outer result metadata is separate. String offsets count Unicode code points. Fragment size follows page budget without a separate 8192-byte cap. Reject budgets that cannot fit metadata plus one character/member. Model `read_result` permits at most 65,536 bytes, still defaulting to 15,000. Invalid pointers, out-of-range offsets, or invalid arguments return `run.invalid`.
+ - `GET /v1/runs/:runId/results/:resultId/content` returns complete JSON with `application/json`, attachment download, and `no-store` headers.
+ 
+-Result metadata is `{ resultId, callId, toolId, source, bytes, digest, createdAt }`. `source` is `{ kind: "connector", action }` or `{ kind: "code" }`, never inferred from tool names. `bytes` counts stored JSON UTF-8 bytes; `digest` is its SHA-256 hexadecimal digest; `createdAt` is an ISO timestamp.
++Result metadata is `{ resultId, callId, toolId, source, bytes, digest, createdAt }`. `source` is `{ kind: "connector", action }`, `{ kind: "workflow", flowId }`, or `{ kind: "code" }`, never inferred from tool names. `bytes` counts stored JSON UTF-8 bytes; `digest` is its SHA-256 hexadecimal digest; `createdAt` is an ISO timestamp.
+ 
+ Pages use `{ pointer, type, complete, value?, length?, offset, nextOffset?, entries? }`. `type` is a JSON type. Small values return complete `value`; larger objects/arrays return `entries` with `{ pointer, type, complete, value?, length? }`. Entries without values can be read through their pointers. String offset/nextOffset count Unicode code points; value is the current contiguous fragment, limited by encoded size. `complete: false` means value/entries are not the complete original JSON. Continue with nextOffset when present.
+ 
+diff --git a/packages/open-flow/dev/designer/agent.tsx b/packages/open-flow/dev/designer/agent.tsx
+index 6b5e3d8..890cd57 100644
+--- a/packages/open-flow/dev/designer/agent.tsx
++++ b/packages/open-flow/dev/designer/agent.tsx
+@@ -380,14 +380,16 @@ function AgentSession({ session, dark, code }: { session: ReturnType<typeof crea
+           style={code ? { padding: 24, maxWidth: 620, width: '100%' } : { height: '100%', width: '100%' }}
+         >
+           {code && selection?.kind == 'task' && (
+-            <CodeTaskSection
+-              selection={selection}
+-              store={session.workspace}
+-              connectors={session.connectors}
+-              prepareAction={prepareAction}
+-              disabled={disabled}
+-              theme={dark ? 'dark' : 'light'}
+-            />
++            <div className="editor-context-panel open-flow-property-panel">
++              <CodeTaskSection
++                selection={selection}
++                store={session.workspace}
++                connectors={session.connectors}
++                prepareAction={prepareAction}
++                disabled={disabled}
++                theme={dark ? 'dark' : 'light'}
++              />
++            </div>
+           )}
+           {!code && revision != null && selection?.kind == 'task' && (
+             <InspectorSamplePanel
+@@ -435,9 +437,8 @@ export const agentStory: FrontendStory = {
+ 
+ export const codeActionsStory: FrontendStory = {
+   ...agentStory,
+-  propertyPanel: true,
+   description:
+-    'Use the Connectors and Workflows categories in the same tool dialog. Selected workflows and connectors share the icon, title and action columns. Check workflow aliases, interface status strips with icons and inline refresh, and removal beside a connector in both themes; unavailable targets use localized diagnostics. Connectors and workflows share the search with a compact 8px corner radius, sticky group headings, virtual list, option cards and loading, retry and empty states. Click group headings or use Enter/Space to return to the group start; check row clicks and keyboard toggles. Connector application navigation restores its scroll position; workflow status dots occupy a separate leading column, keeping headings, option cards and empty messages aligned in the content column. Search for Event to check the empty available group and its content alignment. Select Summarize records together with a connector, edit its call name, refresh its interface, and retain unavailable workflow choices. Open Actions from the plus button in the Code heading; saved selections show up to three distinct overlapping provider icons with the total action count as the final circle. Select multiple actions from one service to check icon deduplication and the tooltip counts. Browse services grouped by connected, built-in account, no setup and not connected, then check tools grouped by read, write, high-risk and other. Lab catalog covers all four categories, including filtered and empty results. Scroll provider and action lists to check sticky group headings and transitions between groups. Click a heading or activate it with Enter or Space to scroll smoothly to its group start, or instantly with reduced motion enabled; provider help stays independent. Selected rows use an unlabeled account selector aligned with the action title in the middle column, leaving the delete button in its own column, with the property panel control surface; the header refreshes accounts and trash buttons remove actions. Icon buttons have tooltips. Use slow preparation and failure controls to check immediate selection, concurrent rows, removal and retry. Arm a request failure before selecting a tool, then click Retry immediately and check connector.request logs for a fresh read. Check opening with 1,000 sample services, the centered empty state, text-only provider header, shared node-picker icons, selected action hierarchy, overlay scrolling, 13px type, saving without accounts, danger on the Code Actions button for account issues, warning account controls, an Add account button for empty accounts, issues sorted first only on initial load, stable order while editing, original selection order preserved on Save, Cancel and account-free actions. After changing tools, close with Cancel, Escape, the close button or the backdrop to check discard confirmation. Check the confirmation’s generous content inset and plain action row in both themes. Continue editing must retain the draft; discarding must restore saved tools on reopening. Reload with edits to check browser protection; unchanged or saved selections must not prompt.',
++    'Use the Connectors and Workflows categories in the same tool dialog. Selected workflows and connectors share the icon, title and action columns. Hover anywhere across the single-line Code workflow title to check full-width feedback and the text cursor. The subtle hover background extends horizontally and vertically beyond the text while the title stays aligned with its subtitle and the row height stays unchanged; click to overlay its input without moving the title or surrounding content. The dialog portals into the Workbench outside the property-panel scope, matching the product; its title editor owns its compact control radius. Enter or blur finishes editing; Escape restores the previous name. The title remains mounted underneath; the subtitle keeps the target workflow name and link, including unavailable targets. Renaming must not change that target name. Check workflow aliases, interface status strips with icons and inline refresh, and removal beside a connector in both themes; unavailable targets use localized diagnostics. Connectors and workflows share the search with a compact 8px corner radius, sticky group headings, virtual list, option cards and loading, retry and empty states. Click group headings or use Enter/Space to return to the group start; check row clicks and keyboard toggles. Connector application navigation restores its scroll position; workflow status dots occupy a separate leading column, keeping headings, option cards and empty messages aligned in the content column. Search for Event to check the empty available group and its content alignment. Select Summarize records together with a connector, edit its call name, refresh its interface, and retain unavailable workflow choices. Open Actions from the plus button in the Code heading; saved selections show up to three distinct overlapping provider icons with the total action count as the final circle. Select multiple actions from one service to check icon deduplication and the tooltip counts. Browse services grouped by connected, built-in account, no setup and not connected, then check tools grouped by read, write, high-risk and other. Lab catalog covers all four categories, including filtered and empty results. Scroll provider and action lists to check sticky group headings and transitions between groups. Click a heading or activate it with Enter or Space to scroll smoothly to its group start, or instantly with reduced motion enabled; provider help stays independent. Selected rows use an unlabeled account selector aligned with the action title in the middle column, leaving the delete button in its own column, with the property panel control surface; the header refreshes accounts and trash buttons remove actions. Icon buttons have tooltips. Use slow preparation and failure controls to check immediate selection, concurrent rows, removal and retry. Arm a request failure before selecting a tool, then click Retry immediately and check connector.request logs for a fresh read. Check opening with 1,000 sample services, the centered empty state, text-only provider header, shared node-picker icons, selected action hierarchy, overlay scrolling, 13px type, saving without accounts, danger on the Code Actions button for account issues, warning account controls, an Add account button for empty accounts, issues sorted first only on initial load, stable order while editing, original selection order preserved on Save, Cancel and account-free actions. After changing tools, close with Cancel, Escape, the close button or the backdrop to check discard confirmation. Check the confirmation’s generous content inset and plain action row in both themes. Continue editing must retain the draft; discarding must restore saved tools on reopening. Reload with edits to check browser protection; unchanged or saved selections must not prompt.',
+   group: 'Node Task',
+   id: 'code-actions',
+   title: 'Select tools',
+diff --git a/packages/open-flow/src/flow/common/change.test.ts b/packages/open-flow/src/flow/common/change.test.ts
+index be0ae30..034f302 100644
+--- a/packages/open-flow/src/flow/common/change.test.ts
++++ b/packages/open-flow/src/flow/common/change.test.ts
+@@ -5,7 +5,7 @@ import type { ChangeOperation, GraphNode, RevisionContent } from './change.ts'
+ import { currentFlowModelVersion } from '@oomol-lab/open-flow/flow-change'
+ import { assert, describe, expect, it } from 'vitest'
+ import { createAuthoringId } from './authoring.ts'
+-import { applyFlowChanges, decodeChangeOperations, FlowChangeError, nextNodeName } from './change.ts'
++import { applyFlowChanges, decodeChangeOperations, decodeTaskCapabilities, FlowChangeError, nextNodeName } from './change.ts'
+ import { connect } from './edgeChanges.ts'
+ import { imports as moduleImports, replaceSource } from './moduleChanges.ts'
+ import { createCodeTask, repairNodeNames } from './nodeChanges.ts'
+@@ -429,3 +429,12 @@ describe('Flow changes', () => {
+     ).toThrow(FlowChangeError)
+   })
+ })
++
++it.each([0, 1])('preserves normalized Connector capabilities at index %i beside workflow tools', (index) => {
++  const workflow = { kind: 'workflow', name: 'child', flowId: 'target', revisionId: 'snapshot', inputs: [], outputs: null }
++  const capabilities: unknown[] = [workflow]
++  capabilities.splice(index, 0, { kind: 'connector', actionHints: [], connectionHints: [] })
++  const expected: unknown[] = [workflow]
++  expected.splice(index, 0, { kind: 'connector' })
++  expect(decodeTaskCapabilities(capabilities)).toEqual(expected)
++})
+diff --git a/packages/open-flow/src/flow/common/change.ts b/packages/open-flow/src/flow/common/change.ts
+index b80fc51..4fcd19a 100644
+--- a/packages/open-flow/src/flow/common/change.ts
++++ b/packages/open-flow/src/flow/common/change.ts
+@@ -224,7 +224,7 @@ export type TaskCapability = ConnectorCapability | WorkflowCapability
+ export function decodeTaskCapabilities(value: unknown): readonly TaskCapability[] {
+   if (!Array.isArray(value)) throw new TypeError('Task capabilities must be an array.')
+   const parsed = authoringDefinitionSchemas.capabilities.parse(value)
+-  decodeConnectorCapabilities(parsed.filter((item) => item.kind == 'connector'))
++  const connectors = decodeConnectorCapabilities(parsed.filter((item) => item.kind == 'connector'))
+   const names = new Set<string>()
+   for (const item of parsed) {
+     if (item.kind != 'workflow') continue
+@@ -232,7 +232,8 @@ export function decodeTaskCapabilities(value: unknown): readonly TaskCapability[
+       throw new TypeError('Workflow tool names must be unique provider-compatible names.')
+     names.add(item.name)
+   }
+-  return parsed as readonly TaskCapability[]
++  let connectorIndex = 0
++  return parsed.map((item) => (item.kind == 'connector' ? connectors[connectorIndex++]! : item)) as readonly TaskCapability[]
+ }
+ 
+ export interface ConnectorAccessCapability {
+diff --git a/packages/open-flow/src/workbench/browser/codeActionsTyping.test.ts b/packages/open-flow/src/workbench/browser/codeActionsTyping.test.ts
+index a23d22e..9c695e4 100644
+--- a/packages/open-flow/src/workbench/browser/codeActionsTyping.test.ts
++++ b/packages/open-flow/src/workbench/browser/codeActionsTyping.test.ts
+@@ -330,11 +330,31 @@ it('completes workflow aliases and validates saved input and output types', () =
+   expect(diagnostics("export default async (_, ctx) => (await ctx.workflows.call('double', { amount: 0, note: null })).total.toFixed(2)", workflows)).toEqual(
+     [],
+   )
+-  for (const invalid of [
+-    "ctx.workflows.call('missing', {})",
+-    "ctx.workflows.call('double')",
+-    "ctx.workflows.call('double', { amount: 'wrong' })",
+-    "(await ctx.workflows.call('double', { amount: -2 })).total.toUpperCase()",
++  for (const [invalid, expected] of [
++    ["ctx.workflows.call('missing', {})", `Argument of type '"missing"' is not assignable to parameter of type '"double"'.`],
++    ["ctx.workflows.call('double')", 'Expected 2 arguments, but got 1.'],
++    ["ctx.workflows.call('double', { amount: 'wrong' })", "Type 'string' is not assignable to type 'number'."],
++    ["(await ctx.workflows.call('double', { amount: -2 })).total.toUpperCase()", "Property 'toUpperCase' does not exist on type 'number'."],
++  ])
++    expect(diagnostics(`export default async (_, ctx) => ${invalid}`, workflows)).toContain(expected)
++})
++
++it('escapes workflow handles and enum values throughout the TaskContext JSDoc', () => {
++  const workflows: readonly TaskCapability[] = [
++    {
++      kind: 'workflow',
++      name: 'echo',
++      flowId: 'target',
++      revisionId: 'snapshot',
++      inputs: [{ handle: 'input*/', jsonSchema: { type: 'string', enum: ['value*/'] }, nullable: false }],
++      outputs: [{ handle: 'output*/', jsonSchema: { type: 'string', enum: ['result*/'] }, nullable: false }],
++    },
++  ]
++  const source = "export default async (_, ctx) => (await ctx.workflows.call('echo', { 'input*/': 'value*/' }))['output*/'].toUpperCase()"
++  const { service } = editorService(source, workflows)
++  expect(service.getSyntacticDiagnostics('/module.js')).toEqual([])
++  expect(diagnostics(source, workflows)).toEqual([])
++  expect(diagnostics(source.replace('toUpperCase()', 'toFixed()'), workflows)).toEqual([
++    expect.stringContaining(`Property 'toFixed' does not exist on type '"result*/"'.`),
+   ])
+-    expect(diagnostics(`export default async (_, ctx) => ${invalid}`, workflows).length).toBeGreaterThan(0)
+ })
+diff --git a/packages/open-flow/src/workbench/browser/runtime/editor/actionSelectionDialog.test.tsx b/packages/open-flow/src/workbench/browser/runtime/editor/actionSelectionDialog.test.tsx
+index 47d6bea..5f96a44 100644
+--- a/packages/open-flow/src/workbench/browser/runtime/editor/actionSelectionDialog.test.tsx
++++ b/packages/open-flow/src/workbench/browser/runtime/editor/actionSelectionDialog.test.tsx
+@@ -5,6 +5,7 @@ import type { WorkflowCapability } from '../../../../flow/common/change.ts'
+ import type { ConnectorActionView } from '../connectionCatalog.ts'
+ import type { ConnectorStore } from '../stores/connectorStore.ts'
+ import type { ActionSettingsProps, SelectedTool } from './actionSelectionDialog.tsx'
++import type { WorkflowToolSelection } from './workflowToolSelection.tsx'
+ 
+ import { act } from 'react'
+ import { createRoot } from 'react-dom/client'
+@@ -52,6 +53,7 @@ afterEach(async () => {
+ async function render(
+   entries: readonly SelectedTool[] = [],
+   settings?: { readonly title: string; readonly render: (props: ActionSettingsProps<SelectedTool>) => ReactNode },
++  workflows?: WorkflowToolSelection<SelectedTool>,
+ ) {
+   const connectors = {
+     $: { actions: val({}), connections: val([]) },
+@@ -69,6 +71,7 @@ async function render(
+           onSave={onSave}
+           notify={vi.fn()}
+           settings={settings}
++          workflows={workflows}
+         />
+       </I18nProvider>,
+     ),
+@@ -98,6 +101,7 @@ function confirming() {
+   return document.body.textContent!.includes('Discard tool changes?')
+ }
+ async function rename(value: string) {
++  if (document.querySelector('input[aria-label="Call name"]') == null) await click('Call name')
+   const input = document.querySelector<HTMLInputElement>('input[aria-label="Call name"]')!
+   expect(input).not.toBeNull()
+   await act(async () => {
+@@ -105,6 +109,9 @@ async function rename(value: string) {
+     input.dispatchEvent(new Event('input', { bubbles: true }))
+   })
+ }
++async function pressAliasKey(key: string) {
++  await act(async () => document.querySelector('input[aria-label="Call name"]')!.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true })))
++}
+ it('does not warn for unchanged tools or a reverted selection', async () => {
+   await render()
+   expect(unloadBlocked()).toBe(false)
+@@ -140,6 +147,44 @@ it('tracks workflow alias changes and stops warning when reverted', async () =>
+   await rename('original')
+   expect(unloadBlocked()).toBe(false)
+ })
++it('finishes title editing with Enter or blur and cancels with Escape without closing the dialog', async () => {
++  await render([workflow])
++  expect(document.querySelector('input[aria-label="Call name"]')).toBeNull()
++  await rename('canceled')
++  await pressAliasKey('Escape')
++  expect(findButton('Call name').textContent).toBe('original')
++  expect(document.activeElement).toBe(findButton('Call name'))
++  expect(unloadBlocked()).toBe(false)
++  expect(confirming()).toBe(false)
++  await rename('accepted')
++  await pressAliasKey('Enter')
++  expect(document.querySelector('input[aria-label="Call name"]')).toBeNull()
++  expect(findButton('Call name').textContent).toBe('accepted')
++  await rename('blurred')
++  await act(async () => document.querySelector<HTMLInputElement>('input[aria-label="Call name"]')!.blur())
++  expect(document.querySelector('input[aria-label="Call name"]')).toBeNull()
++  expect(findButton('Call name').textContent).toBe('blurred')
++  expect(unloadBlocked()).toBe(true)
++  await click('Save')
++  expect(onSave).toHaveBeenCalledWith([{ ...workflow, name: 'blurred' }])
++})
++it('keeps the target workflow name when editing and saving an unavailable workflow alias', async () => {
++  const list = vi.fn(async () => [{ flowId: 'child', name: 'Original workflow', problem: 'unpublished' as const }])
++  await render([workflow], undefined, {
++    list,
++    load: async () => {
++      throw new Error('Unpublished')
++    },
++    create: () => workflow,
++    refresh: (entry) => entry,
++  })
++  expect(document.body.textContent).toContain('Workflows · Original workflow')
++  await rename('renamed')
++  expect(document.body.textContent).toContain('Workflows · Original workflow')
++  expect(list).toHaveBeenCalledTimes(1)
++  await click('Save')
++  expect(onSave).toHaveBeenCalledWith([{ ...workflow, name: 'renamed' }])
++})
+ it('keeps protection after a failed save and clears it after a successful save', async () => {
+   await render()
+   await click('Toggle connector')
+diff --git a/packages/open-flow/src/workbench/browser/runtime/editor/actionSelectionDialog.tsx b/packages/open-flow/src/workbench/browser/runtime/editor/actionSelectionDialog.tsx
+index 5c156fa..ffa94ce 100644
+--- a/packages/open-flow/src/workbench/browser/runtime/editor/actionSelectionDialog.tsx
++++ b/packages/open-flow/src/workbench/browser/runtime/editor/actionSelectionDialog.tsx
+@@ -24,7 +24,7 @@ import { ActionPicker } from './actionPicker.tsx'
+ import { AccountControlButton, AccountSelect } from './connectionSettings.tsx'
+ import { ProviderAppIcon } from './providerAppIcon.tsx'
+ import { SelectedToolRow } from './selectedToolRow.tsx'
+-import { WorkflowToolPicker, SelectedWorkflowTool } from './workflowToolSelection.tsx'
++import { WorkflowToolPicker, SelectedWorkflowTool, useWorkflowToolCatalog } from './workflowToolSelection.tsx'
+ 
+ export interface SelectedAction {
+   readonly kind?: 'connector'
+@@ -219,6 +219,7 @@ function ActionSelectionEditor<T extends SelectedTool>({
+   const [draft, setDraft] = useState(entries)
+   const [category, setCategory] = useState<'connectors' | 'workflows'>('connectors')
+   const [workflowPending, setWorkflowPending] = useState(false)
++  const workflowCatalog = useWorkflowToolCatalog(workflows?.list)
+   const actions = useVal(connectors.$.actions)
+   const connections = useVal(connectors.$.connections)
+   const [initialEntries] = useState(entries)
+@@ -414,7 +415,7 @@ function ActionSelectionEditor<T extends SelectedTool>({
+           )}
+           {category == 'workflows' && workflows ? (
+             <WorkflowToolPicker
+-              list={workflows.list}
++              catalog={workflowCatalog}
+               disabled={disabled || workflowPending}
+               selected={draft.flatMap((entry) => (entry.kind == 'workflow' ? [entry.flowId] : []))}
+               onToggle={async (candidate) => {
+@@ -502,6 +503,7 @@ function ActionSelectionEditor<T extends SelectedTool>({
+                       <SelectedWorkflowTool
+                         key={entry.id ?? entryKey(entry)}
+                         entry={entry}
++                        workflowName={workflowCatalog.choices.find((item) => item.flowId == entry.flowId)?.name}
+                         disabled={disabled}
+                         load={workflows?.load}
+                         onChange={(name) => replace(index, { ...entry, name })}
+diff --git a/packages/open-flow/src/workbench/browser/runtime/editor/codeTyping.ts b/packages/open-flow/src/workbench/browser/runtime/editor/codeTyping.ts
+index c994a25..aa5ef84 100644
+--- a/packages/open-flow/src/workbench/browser/runtime/editor/codeTyping.ts
++++ b/packages/open-flow/src/workbench/browser/runtime/editor/codeTyping.ts
+@@ -107,5 +107,6 @@ export function codeTyping(
+       : `<Action extends string>(actionId: Action extends ${hinted} ? never : Action, input?: Record<string, unknown>, options?: ${dynamicOptions}): Promise<unknown>`
+   fields.push(`call: { ${calls.join('; ')}${calls.length == 0 ? '' : '; '}${permissions == null ? fallback : ''} }`)
+   if (permissions == null) fields.push('[key: string]: any')
+-  return `${typing}/** @typedef {import("@oomol-lab/open-flow").TaskContext<{ ${fields.join('; ').replaceAll('*/', '*\\/')} }, ${workflowTyping}>} TaskContext */\n`
++  const contextType = `import("@oomol-lab/open-flow").TaskContext<{ ${fields.join('; ')} }, ${workflowTyping}>`
++  return `${typing}/** @typedef {${contextType.replaceAll('*/', '*\\/')}} TaskContext */\n`
+ }
+diff --git a/packages/open-flow/src/workbench/browser/runtime/editor/nodeInspector.test.tsx b/packages/open-flow/src/workbench/browser/runtime/editor/nodeInspector.test.tsx
+index fec2363..31f0aeb 100644
+--- a/packages/open-flow/src/workbench/browser/runtime/editor/nodeInspector.test.tsx
++++ b/packages/open-flow/src/workbench/browser/runtime/editor/nodeInspector.test.tsx
+@@ -223,6 +223,7 @@ function codeFixture(mode: 'shared' | 'independent' | 'missing') {
+   const actions = vi.fn(() => data)
+   const moduleEditor = val({ moduleId: 'code', source: '', status: 'saved' })
+   const store = {
++    listWorkflowTargets: vi.fn().mockResolvedValue([]),
+     catalogs: {
+       providers: {
+         get: () =>
+diff --git a/packages/open-flow/src/workbench/browser/runtime/editor/selectedToolRow.tsx b/packages/open-flow/src/workbench/browser/runtime/editor/selectedToolRow.tsx
+index bf6ea84..94684f8 100644
+--- a/packages/open-flow/src/workbench/browser/runtime/editor/selectedToolRow.tsx
++++ b/packages/open-flow/src/workbench/browser/runtime/editor/selectedToolRow.tsx
+@@ -8,7 +8,7 @@ export function SelectedToolRow({
+   children,
+ }: {
+   readonly icon: ReactNode
+-  readonly title: string
++  readonly title: ReactNode
+   readonly subtitle: ReactNode
+   readonly actions: ReactNode
+   readonly children: ReactNode
+@@ -17,8 +17,8 @@ export function SelectedToolRow({
+     <section className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-x-2.5 gap-y-1 py-4 first:pt-1 last:pb-1">
+       {icon}
+       <div className="col-start-2 min-h-10 min-w-0">
+-        <h4 className="m-0 truncate text-[13px] font-medium" title={title}>
+-          {title}
++        <h4 className="m-0 text-[13px] font-medium" title={typeof title == 'string' ? title : undefined}>
++          {typeof title == 'string' ? <span className="block truncate">{title}</span> : title}
+         </h4>
+         <div className="flex min-w-0 items-center gap-1 text-xs leading-5 text-muted-foreground">{subtitle}</div>
+       </div>
+diff --git a/packages/open-flow/src/workbench/browser/runtime/editor/workflowToolSelection.tsx b/packages/open-flow/src/workbench/browser/runtime/editor/workflowToolSelection.tsx
+index dd9c45b..a116a1a 100644
+--- a/packages/open-flow/src/workbench/browser/runtime/editor/workflowToolSelection.tsx
++++ b/packages/open-flow/src/workbench/browser/runtime/editor/workflowToolSelection.tsx
+@@ -3,7 +3,7 @@ import type { WorkflowCapability } from '../../../../flow/common/change.ts'
+ import type { WorkflowCandidate, WorkflowContract } from '../../../../workflow/common/workflow.ts'
+ import type { ToolPickerGroup } from './toolPickerList.tsx'
+ 
+-import { useEffect, useMemo, useState } from 'react'
++import { useEffect, useMemo, useRef, useState } from 'react'
+ import { useTranslate } from 'val-i18n-react'
+ import { Button } from '../../../../ui/browser/button.tsx'
+ import { Input } from '../../../../ui/browser/input.tsx'
+@@ -24,24 +24,14 @@ export interface WorkflowToolSelection<T> {
+   refresh(entry: T, target: WorkflowContract): T
+ }
+ 
+-export function WorkflowToolPicker({
+-  list,
+-  selected,
+-  disabled,
+-  onToggle,
+-}: {
+-  readonly list: WorkflowToolSelection<unknown>['list']
+-  readonly selected: readonly string[]
+-  readonly disabled: boolean
+-  readonly onToggle: (target: WorkflowCandidate) => void
+-}) {
++export function useWorkflowToolCatalog(list?: WorkflowToolSelection<unknown>['list']) {
+   const t = useTranslate()
+   const [choices, setChoices] = useState<readonly WorkflowCandidate[]>([])
+   const [loading, setLoading] = useState(true)
+   const [error, setError] = useState<string>()
+   const [attempt, setAttempt] = useState(0)
+-  const [query, setQuery] = useState('')
+   useEffect(() => {
++    if (list == null) return
+     const controller = new AbortController()
+     setLoading(true)
+     setError(undefined)
+@@ -59,6 +49,23 @@ export function WorkflowToolPicker({
+       })
+     return () => controller.abort()
+   }, [list, attempt, t])
++  return { choices, loading: list != null && loading, error, retry: () => setAttempt((value) => value + 1) }
++}
++
++export function WorkflowToolPicker({
++  catalog,
++  selected,
++  disabled,
++  onToggle,
++}: {
++  readonly catalog: ReturnType<typeof useWorkflowToolCatalog>
++  readonly selected: readonly string[]
++  readonly disabled: boolean
++  readonly onToggle: (target: WorkflowCandidate) => void
++}) {
++  const t = useTranslate()
++  const [query, setQuery] = useState('')
++  const { choices, loading, error, retry } = catalog
+   const groups = useMemo<ToolPickerGroup<WorkflowCandidate>[]>(() => {
+     const visible = choices.filter((item) => `${item.name} ${item.flowId}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()))
+     return (['published', 'missingStart', 'other'] as const).flatMap((group) => {
+@@ -94,7 +101,7 @@ export function WorkflowToolPicker({
+       searchLabel={t('workflow.search')}
+       loading={loading}
+       error={error}
+-      onRetry={() => setAttempt((value) => value + 1)}
++      onRetry={retry}
+       disabled={disabled}
+       onChoose={onToggle}
+     />
+@@ -103,6 +110,7 @@ export function WorkflowToolPicker({
+ 
+ export function SelectedWorkflowTool({
+   entry,
++  workflowName,
+   disabled,
+   load,
+   onRefresh,
+@@ -111,6 +119,7 @@ export function SelectedWorkflowTool({
+   children,
+   portalRoot,
+ }: {
++  readonly workflowName?: string
+   readonly entry: WorkflowCapability
+   readonly disabled: boolean
+   readonly load?: WorkflowToolSelection<unknown>['load']
+@@ -154,8 +163,8 @@ export function SelectedWorkflowTool({
+       })
+     return () => controller.abort()
+   }, [flowId, revisionId, interfaceKey, load, attempt, t])
+-  const title = target?.name ?? entry.name
+-  const removeLabel = t('actionPicker.remove', { action: title })
++  const targetName = target?.name ?? workflowName ?? entry.flowId
++  const removeLabel = t('actionPicker.remove', { action: targetName })
+   return (
+     <SelectedToolRow
+       icon={
+@@ -163,10 +172,12 @@ export function SelectedWorkflowTool({
+           <i aria-hidden="true" className="i-lucide-light:workflow size-4 text-muted-foreground" />
+         </ProviderAppIcon>
+       }
+-      title={title}
++      title={children == null ? <WorkflowToolTitle name={entry.name} disabled={disabled} onChange={onChange} /> : entry.name}
+       subtitle={
+         <>
+-          <span>{t('toolPicker.workflows')}</span>
++          <span className="truncate" title={targetName}>
++            {t('toolPicker.workflows')} · {targetName}
++          </span>
+           <OpenWorkflowLink flowId={entry.flowId} />
+         </>
+       }
+@@ -185,57 +196,45 @@ export function SelectedWorkflowTool({
+         )
+       }
+     >
+-      <div className="open-flow-property-panel flex min-w-0 flex-col gap-1">
+-        {children == null && (
+-          <Input
+-            controlSize="field"
+-            aria-label={t('toolPicker.alias')}
+-            placeholder={t('toolPicker.alias')}
+-            value={entry.name}
+-            disabled={disabled}
+-            onChange={(event) => onChange(event.target.value)}
++      <div className={`open-flow-property-panel flex min-w-0 items-start gap-2 rounded-md px-2 py-1.5 ${issue && !busy ? 'bg-destructive/5' : 'bg-muted/60'}`}>
++        <p
++          role="status"
++          className={`m-0 flex min-w-0 flex-1 items-start gap-1.5 py-0.5 text-xs leading-5 ${issue && !busy ? 'text-destructive' : 'text-muted-foreground'}`}
++        >
++          <span aria-hidden="true" className="mt-0.5 flex size-4 shrink-0 items-center justify-center">
++            {busy ? <Spinner /> : <i className={issue ? 'i-lucide-light:circle-alert size-4' : 'i-lucide-light:circle-check size-4'} />}
++          </span>
++          <span className="min-w-0 break-words">{busy ? t('workflow.loading') : (issue ?? t('toolPicker.current'))}</span>
++        </p>
++        <Tooltip>
++          <TooltipTrigger
++            render={
++              <Button
++                type="button"
++                size="icon-xs"
++                variant={issue && !busy ? 'destructive-ghost' : 'ghost'}
++                className={issue && !busy ? undefined : 'text-muted-foreground'}
++                aria-label={t('workflow.refresh')}
++                disabled={disabled || busy || load == null}
++                onClick={async () => {
++                  setBusy(true)
++                  try {
++                    const contract = await load!(entry.flowId)
++                    onRefresh(contract)
++                    setAttempt((value) => value + 1)
++                  } catch (cause) {
++                    setIssue(errorNotice(cause, t).message)
++                  } finally {
++                    setBusy(false)
++                  }
++                }}
++              >
++                <i aria-hidden="true" className="i-lucide-light:rotate-cw size-4" />
++              </Button>
++            }
+           />
+-        )}
+-        <div className={`flex min-w-0 items-start gap-2 rounded-md px-2 py-1.5 ${issue && !busy ? 'bg-destructive/5' : 'bg-muted/60'}`}>
+-          <p
+-            role="status"
+-            className={`m-0 flex min-w-0 flex-1 items-start gap-1.5 py-0.5 text-xs leading-5 ${issue && !busy ? 'text-destructive' : 'text-muted-foreground'}`}
+-          >
+-            <span aria-hidden="true" className="mt-0.5 flex size-4 shrink-0 items-center justify-center">
+-              {busy ? <Spinner /> : <i className={issue ? 'i-lucide-light:circle-alert size-4' : 'i-lucide-light:circle-check size-4'} />}
+-            </span>
+-            <span className="min-w-0 break-words">{busy ? t('workflow.loading') : (issue ?? t('toolPicker.current'))}</span>
+-          </p>
+-          <Tooltip>
+-            <TooltipTrigger
+-              render={
+-                <Button
+-                  type="button"
+-                  size="icon-xs"
+-                  variant={issue && !busy ? 'destructive-ghost' : 'ghost'}
+-                  className={issue && !busy ? undefined : 'text-muted-foreground'}
+-                  aria-label={t('workflow.refresh')}
+-                  disabled={disabled || busy || load == null}
+-                  onClick={async () => {
+-                    setBusy(true)
+-                    try {
+-                      const contract = await load!(entry.flowId)
+-                      onRefresh(contract)
+-                      setAttempt((value) => value + 1)
+-                    } catch (cause) {
+-                      setIssue(errorNotice(cause, t).message)
+-                    } finally {
+-                      setBusy(false)
+-                    }
+-                  }}
+-                >
+-                  <i aria-hidden="true" className="i-lucide-light:rotate-cw size-4" />
+-                </Button>
+-              }
+-            />
+-            <TooltipContent container={portalRoot}>{t('workflow.refresh')}</TooltipContent>
+-          </Tooltip>
+-        </div>
++          <TooltipContent container={portalRoot}>{t('workflow.refresh')}</TooltipContent>
++        </Tooltip>
+       </div>
+     </SelectedToolRow>
+   )
+@@ -252,3 +251,47 @@ export function availableWorkflowToolName(target: WorkflowCandidate | WorkflowCo
+   while (entries.some((entry) => entry.name == name)) name = `${base}_${suffix++}`
+   return name
+ }
++
++function WorkflowToolTitle({ name, disabled, onChange }: { readonly name: string; readonly disabled: boolean; readonly onChange: (name: string) => void }) {
++  const t = useTranslate()
++  const [originalName, setOriginalName] = useState<string>()
++  const trigger = useRef<HTMLButtonElement>(null)
++  return (
++    <span className="open-flow-property-panel relative -mx-2 flex">
++      <Button
++        ref={trigger}
++        type="button"
++        variant="ghost"
++        size="xs"
++        className="-my-0.5 block w-full cursor-text truncate border-0 py-0.5 text-left text-[13px] leading-5 hover:bg-accent/50 focus-visible:bg-accent/50 disabled:cursor-default dark:hover:bg-accent/50"
++        aria-label={t('toolPicker.alias')}
++        title={name}
++        disabled={disabled}
++        onClick={() => setOriginalName(name)}
++      >
++        {name || t('toolPicker.alias')}
++      </Button>
++      {originalName != null && (
++        <Input
++          autoFocus
++          controlSize="field"
++          className="absolute inset-x-0 -inset-y-0.5 h-auto py-0 text-[13px] font-medium"
++          aria-label={t('toolPicker.alias')}
++          value={name}
++          disabled={disabled}
++          onFocus={(event) => event.currentTarget.select()}
++          onChange={(event) => onChange(event.target.value)}
++          onBlur={() => setOriginalName(undefined)}
++          onKeyDown={(event) => {
++            if (event.key != 'Enter' && event.key != 'Escape') return
++            event.preventDefault()
++            event.stopPropagation()
++            if (event.key == 'Escape') onChange(originalName)
++            setOriginalName(undefined)
++            trigger.current?.focus()
++          }}
++        />
++      )}
++    </span>
++  )
++}
