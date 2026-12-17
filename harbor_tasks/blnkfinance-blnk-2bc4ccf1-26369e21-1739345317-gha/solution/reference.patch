@@ -1,0 +1,445 @@
+diff --git a/api/model/transaction.go b/api/model/transaction.go
+index 1e3ee50..849a319 100644
+--- a/api/model/transaction.go
++++ b/api/model/transaction.go
+@@ -100,6 +100,12 @@ type InflightUpdate struct {
+ 	// through the inflight-commit queue (the default).
+ 	SkipQueue bool `json:"skip_queue"`
+ 
++	// Reference is an optional idempotency key for this commit or void.
++	// Repeating a request with the same reference returns the original result
++	// instead of applying it again; reusing it with a different amount is a
++	// conflict.
++	Reference string `json:"reference"`
++
+ 	// DryRun projects the commit or void and returns the resulting balances
+ 	// without settling anything: no settlement transaction is recorded and the
+ 	// hold stays in place.
+diff --git a/api/transactions.go b/api/transactions.go
+index 8062aec..44acc9e 100644
+--- a/api/transactions.go
++++ b/api/transactions.go
+@@ -469,7 +469,6 @@ func (a Api) FilterTransactions(c *gin.Context) {
+ // - 400 Bad Request: If there's an error in updating the status or if the ID or status is missing or unsupported.
+ // - 200 OK: If the inflight transaction status is successfully updated.
+ func (a Api) UpdateInflightStatus(c *gin.Context) {
+-	var resp *model.Transaction
+ 	id, passed := c.Params.Get("txID")
+ 	var req model2.InflightUpdate
+ 	if !passed {
+@@ -532,7 +531,7 @@ func (a Api) UpdateInflightStatus(c *gin.Context) {
+ 	// Default: route the action through the inflight-commit queue. The response
+ 	// is the still-inflight parent plus a queued marker; the worker applies it.
+ 	if !req.SkipQueue {
+-		parent, err := a.blnk.QueueInflightAction(c.Request.Context(), id, amount, status)
++		txn, queued, err := a.blnk.QueueInflightAction(c.Request.Context(), id, amount, status, req.Reference)
+ 		if err != nil {
+ 			if errors.Is(err, blnk.ErrInflightActionQueued) {
+ 				respondCode(c, apierror.ErrGenConflict, "a commit or void is already queued for this transaction", nil)
+@@ -541,36 +540,26 @@ func (a Api) UpdateInflightStatus(c *gin.Context) {
+ 			respondError(c, err, withUpgrade(apierror.ErrGenNotFound, apierror.ErrTxnNotFound), withDefault(apierror.ErrGenBadRequest))
+ 			return
+ 		}
+-		c.JSON(http.StatusOK, queuedInflightResponse{Transaction: transformTransaction(parent), Queued: true})
++		if !queued {
++			c.JSON(http.StatusOK, transformTransaction(txn))
++			return
++		}
++		c.JSON(http.StatusOK, queuedInflightResponse{Transaction: transformTransaction(txn), Queued: true})
+ 		return
+ 	}
+ 
+ 	// skip_queue: process synchronously (legacy behavior).
+-	if status == blnk.InflightActionCommit {
+-		transaction, err := a.blnk.ProcessTransactionInBatches(c.Request.Context(), id, amount, 1, false, a.blnk.GetInflightTransactionsByParentID, a.blnk.CommitWorker)
+-		if err != nil {
+-			respondError(c, err, withUpgrade(apierror.ErrGenNotFound, apierror.ErrTxnNotFound), withDefault(apierror.ErrGenBadRequest))
+-			return
+-		}
+-		if len(transaction) == 0 {
+-			respondCode(c, apierror.ErrTxnNotInflight, "no transaction to commit", nil)
+-			return
+-		}
+-		resp = transformTransaction(transaction[0])
+-	} else {
+-		transaction, err := a.blnk.ProcessTransactionInBatches(c.Request.Context(), id, amount, 1, false, a.blnk.GetInflightTransactionsByParentID, a.blnk.VoidWorker)
+-		if err != nil {
+-			respondError(c, err, withUpgrade(apierror.ErrGenNotFound, apierror.ErrTxnNotFound), withDefault(apierror.ErrGenBadRequest))
+-			return
+-		}
+-		if len(transaction) == 0 {
+-			respondCode(c, apierror.ErrTxnNotInflight, "no transaction to void", nil)
+-			return
+-		}
+-		resp = transformTransaction(transaction[0])
++	transaction, err := a.blnk.ProcessTransactionInBatches(c.Request.Context(), id, amount, 1, false, a.blnk.GetInflightTransactionsByParentID, a.blnk.InflightWorker(status, req.Reference))
++	if err != nil {
++		respondError(c, err, withUpgrade(apierror.ErrGenNotFound, apierror.ErrTxnNotFound), withDefault(apierror.ErrGenBadRequest))
++		return
++	}
++	if len(transaction) == 0 {
++		respondCode(c, apierror.ErrTxnNotInflight, "no transaction to "+status, nil)
++		return
+ 	}
+ 
+-	c.JSON(http.StatusOK, resp)
++	c.JSON(http.StatusOK, transformTransaction(transaction[0]))
+ }
+ 
+ // queuedInflightResponse is the body returned when a commit/void is queued. The
+@@ -894,7 +883,7 @@ func (a Api) BulkVoidInflight(c *gin.Context) {
+ func (a Api) queueBulkInflight(ctx context.Context, action string, items []blnk.BulkInflightItem) model2.BulkInflightResponse {
+ 	resp := model2.BulkInflightResponse{Results: make([]model2.BulkInflightResult, 0, len(items))}
+ 	for _, it := range items {
+-		_, err := a.blnk.QueueInflightAction(ctx, it.TransactionID, it.Amount, action)
++		_, _, err := a.blnk.QueueInflightAction(ctx, it.TransactionID, it.Amount, action, "")
+ 		switch {
+ 		case err == nil:
+ 			resp.Results = append(resp.Results, model2.BulkInflightResult{TransactionID: it.TransactionID, Status: "queued", Code: "QUEUED"})
+diff --git a/database/identity_test.go b/database/identity_test.go
+index a62171d..9af0e79 100644
+--- a/database/identity_test.go
++++ b/database/identity_test.go
+@@ -145,8 +145,8 @@ func TestCreateIdentity_CallerSuppliedID_BadUUID(t *testing.T) {
+ 	ds := Datasource{Conn: db}
+ 
+ 	cases := []string{
+-		"idt_",                                       // empty suffix
+-		"idt_not-a-uuid",                             // non-UUID suffix
++		"idt_",           // empty suffix
++		"idt_not-a-uuid", // non-UUID suffix
+ 		"idt_8c5a8e2f-3f1d-5a9b-9c3e-4d8f1e5a7b2",    // truncated UUID
+ 		"idt_8c5a8e2f-3f1d-5a9b-9c3e-4d8f1e5a7b2cZZ", // trailing garbage
+ 		"idt_xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",   // non-hex chars
+diff --git a/database/repository.go b/database/repository.go
+index 85f058a..1a96061 100644
+--- a/database/repository.go
++++ b/database/repository.go
+@@ -200,13 +200,13 @@ type lineage interface {
+ 	MarkOutboxFailed(ctx context.Context, id int64, errMsg string) error                                                     // Marks an outbox entry as failed
+ 	GetOutboxByTransactionID(ctx context.Context, transactionID string) (*model.LineageOutbox, error)                        // Gets outbox entry by transaction ID
+ 	HasPendingCreditOutbox(ctx context.Context, balanceID string) (bool, error)                                              // Checks if there are pending credit outbox entries for a balance
+-	GetPendingShadowCommitOutbox(ctx context.Context, parentTransactionID string) ([]model.LineageOutbox, error) // Lists unfinished shadow commit outbox entries of a parent transaction
++	GetPendingShadowCommitOutbox(ctx context.Context, parentTransactionID string) ([]model.LineageOutbox, error)             // Lists unfinished shadow commit outbox entries of a parent transaction
+ }
+ 
+ // chain defines the hash-chain (tamper-evidence) operations.
+ type chain interface {
+-	ChainPendingTransactions(ctx context.Context, cutoff time.Time, batchSize int) (int, error)           // Seals the next batch of unchained transactions
+-	GetChainState(ctx context.Context) (*model.ChainState, error)                                         // Returns the global chain bookmark
++	ChainPendingTransactions(ctx context.Context, cutoff time.Time, batchSize int) (int, error)                     // Seals the next batch of unchained transactions
++	GetChainState(ctx context.Context) (*model.ChainState, error)                                                   // Returns the global chain bookmark
+ 	GetChainedTransactionsAfter(ctx context.Context, afterSeq int64, limit int) ([]model.ChainedTransaction, error) // Pages chained transactions in chain order
+-	CountUnchainedTransactions(ctx context.Context, cutoff time.Time) (int64, error)                      // Counts the chainer backlog
++	CountUnchainedTransactions(ctx context.Context, cutoff time.Time) (int64, error)                                // Counts the chainer backlog
+ }
+diff --git a/internal/filter/validation.go b/internal/filter/validation.go
+index 49bb33c..d814330 100644
+--- a/internal/filter/validation.go
++++ b/internal/filter/validation.go
+@@ -71,21 +71,21 @@ func GetValidFieldsForTable(table string) map[string]bool {
+ 	switch table {
+ 	case "transactions":
+ 		return map[string]bool{
+-			"transaction_id":       true,
+-			"parent_transaction":   true,
+-			"amount":               true,
+-			"currency":             true,
+-			"source":               true,
+-			"destination":          true,
+-			"balance_id":           true,
+-			"reference":            true,
+-			"status":               true,
+-			"created_at":           true,
+-			"effective_date":       true,
+-			"indicator":            true,
+-			"description":          true,
+-			"precision":            true,
+-			"meta_data":            true,
++			"transaction_id":     true,
++			"parent_transaction": true,
++			"amount":             true,
++			"currency":           true,
++			"source":             true,
++			"destination":        true,
++			"balance_id":         true,
++			"reference":          true,
++			"status":             true,
++			"created_at":         true,
++			"effective_date":     true,
++			"indicator":          true,
++			"description":        true,
++			"precision":          true,
++			"meta_data":          true,
+ 		}
+ 	case "balances":
+ 		return map[string]bool{
+diff --git a/internal/pg-conn/pg_conn_test.go b/internal/pg-conn/pg_conn_test.go
+index 867dcd5..4df13eb 100644
+--- a/internal/pg-conn/pg_conn_test.go
++++ b/internal/pg-conn/pg_conn_test.go
+@@ -50,4 +50,3 @@ func TestConnectDB_UnreachableHost(t *testing.T) {
+ 	assert.Error(t, err)
+ 	assert.Nil(t, db)
+ }
+-
+diff --git a/lineage_test.go b/lineage_test.go
+index 1d7cc74..4df86af 100644
+--- a/lineage_test.go
++++ b/lineage_test.go
+@@ -2069,6 +2069,7 @@ func TestCommitShadowAmounts(t *testing.T) {
+ 		// pot15 was committed by the first attempt, so committing it again under
+ 		// the same reference hits the unique index; pot20 still fails.
+ 		duplicate := &pq.Error{Code: "23505", Constraint: "transactions_reference_key"}
++		mockDS.On("TransactionExistsByRef", mock.Anything, mock.Anything).Return(false, nil)
+ 		mockDS.On("GetTransaction", mock.Anything, "pot15").Return((*model.Transaction)(nil), duplicate)
+ 		mockDS.On("GetTransaction", mock.Anything, "pot20").Return((*model.Transaction)(nil), fmt.Errorf("db down"))
+ 
+diff --git a/transaction_inflight.go b/transaction_inflight.go
+index 52aad53..84c239f 100644
+--- a/transaction_inflight.go
++++ b/transaction_inflight.go
+@@ -104,26 +104,7 @@ func clearTerminalInflightMetadata(transaction *model.Transaction) {
+ // - wg *sync.WaitGroup: A wait group to synchronize the completion of the worker.
+ // - amount *big.Int: The amount to be processed in the transaction.
+ func (l *Blnk) CommitWorker(ctx context.Context, jobs <-chan *model.Transaction, results chan<- BatchJobResult, wg *sync.WaitGroup, amount *big.Int) {
+-	ctx, span := tracer.Start(ctx, "CommitWorker")
+-	defer span.End()
+-
+-	defer wg.Done()
+-	for originalTxn := range jobs {
+-		if !IsInflightTransaction(originalTxn) {
+-			err := fmt.Errorf("transaction is not in inflight status")
+-			results <- BatchJobResult{Error: err}
+-			span.RecordError(err)
+-			continue
+-		}
+-		queuedCommitTxn, err := l.CommitInflightTransaction(ctx, originalTxn.TransactionID, amount)
+-		if err != nil {
+-			results <- BatchJobResult{Error: err}
+-			span.RecordError(err)
+-			continue
+-		}
+-		results <- BatchJobResult{Txn: queuedCommitTxn}
+-		span.AddEvent("Commit processed", trace.WithAttributes(attribute.String("transaction.id", queuedCommitTxn.TransactionID)))
+-	}
++	l.InflightWorker(InflightActionCommit, "")(ctx, jobs, results, wg, amount)
+ }
+ 
+ // VoidWorker processes void transactions from the jobs channel and sends the results to the results channel.
+@@ -136,25 +117,38 @@ func (l *Blnk) CommitWorker(ctx context.Context, jobs <-chan *model.Transaction,
+ // - wg *sync.WaitGroup: A wait group to synchronize the completion of the worker.
+ // - amount *big.Int: The amount to be processed in the transaction.
+ func (l *Blnk) VoidWorker(ctx context.Context, jobs <-chan *model.Transaction, results chan<- BatchJobResult, wg *sync.WaitGroup, amount *big.Int) {
+-	ctx, span := tracer.Start(ctx, "VoidWorker")
+-	defer span.End()
++	l.InflightWorker(InflightActionVoid, "")(ctx, jobs, results, wg, amount)
++}
+ 
+-	defer wg.Done()
+-	for originalTxn := range jobs {
+-		if !IsInflightTransaction(originalTxn) {
+-			err := fmt.Errorf("transaction is not in inflight status")
+-			results <- BatchJobResult{Error: err}
+-			span.RecordError(err)
+-			continue
+-		}
+-		queuedVoidTxn, err := l.VoidInflightTransaction(ctx, originalTxn.TransactionID)
+-		if err != nil {
+-			results <- BatchJobResult{Error: err}
+-			span.RecordError(err)
+-			continue
++// InflightWorker returns a worker that commits or voids every inflight leg it
++// receives. A non-empty actionID gives each leg a deterministic reference, so
++// repeating the same action replays the original result instead of applying
++// it again.
++func (l *Blnk) InflightWorker(action, actionID string) transactionWorker {
++	return func(ctx context.Context, jobs <-chan *model.Transaction, results chan<- BatchJobResult, wg *sync.WaitGroup, amount *big.Int) {
++		ctx, span := tracer.Start(ctx, "InflightWorker")
++		defer span.End()
++
++		defer wg.Done()
++		for leg := range jobs {
++			if !IsInflightTransaction(leg) {
++				err := fmt.Errorf("transaction is not in inflight status")
++				results <- BatchJobResult{Error: err}
++				span.RecordError(err)
++				continue
++			}
++			txn, err := l.applyInflightActionToLeg(ctx, leg, action, amount, actionID)
++			if err != nil {
++				results <- BatchJobResult{Error: err}
++				span.RecordError(err)
++				continue
++			}
++			results <- BatchJobResult{Txn: txn}
++			span.AddEvent("Inflight action processed", trace.WithAttributes(
++				attribute.String("action", action),
++				attribute.String("transaction.id", txn.TransactionID),
++			))
+ 		}
+-		results <- BatchJobResult{Txn: queuedVoidTxn}
+-		span.AddEvent("Void processed", trace.WithAttributes(attribute.String("transaction.id", queuedVoidTxn.TransactionID)))
+ 	}
+ }
+ 
+@@ -209,6 +203,10 @@ func (l *Blnk) CommitInflightTransactionWithRef(ctx context.Context, transaction
+ 	}
+ 	defer l.releaseSingleLock(ctx, locker)
+ 
++	if existing, err := l.findInflightActionByRef(ctx, transactionID, InflightActionCommit, amount, reference); err != nil || existing != nil {
++		return existing, err
++	}
++
+ 	transaction, err := l.fetchAndValidateInflightTransaction(ctx, transactionID)
+ 	if err != nil {
+ 		span.RecordError(err)
+@@ -472,6 +470,10 @@ func (l *Blnk) VoidInflightTransactionWithRef(ctx context.Context, transactionID
+ 	}
+ 	defer l.releaseSingleLock(ctx, locker)
+ 
++	if existing, err := l.findInflightActionByRef(ctx, transactionID, InflightActionVoid, nil, reference); err != nil || existing != nil {
++		return existing, err
++	}
++
+ 	transaction, err := l.fetchAndValidateInflightTransaction(ctx, transactionID)
+ 	if err != nil {
+ 		span.RecordError(err)
+@@ -681,17 +683,66 @@ func (l *Blnk) collectInflightLegs(ctx context.Context, parentTransactionID stri
+ 	}
+ }
+ 
++// findInflightActionByRef returns the child that an earlier commit or void of
++// transactionID recorded under reference, or nil if the reference is unused.
++// Reusing the reference for another transaction, action or amount is a
++// duplicate-reference error. A zero or nil amount means "the full remaining
++// amount" and matches any earlier commit.
++func (l *Blnk) findInflightActionByRef(ctx context.Context, transactionID, action string, amount *big.Int, reference string) (*model.Transaction, error) {
++	if reference == "" {
++		return nil, nil
++	}
++	exists, err := l.datasource.TransactionExistsByRef(ctx, reference)
++	if err != nil || !exists {
++		return nil, err
++	}
++	byRef, err := l.datasource.GetTransactionByRef(ctx, reference)
++	if err != nil {
++		return nil, err
++	}
++
++	status := StatusApplied
++	if action == InflightActionVoid {
++		status = StatusVoid
++	}
++	sameAmount := action == InflightActionVoid || amount == nil || amount.Sign() == 0 || amount.Cmp(byRef.PreciseAmount) == 0
++	if byRef.ParentTransaction != transactionID || byRef.Status != status || !sameAmount {
++		return nil, fmt.Errorf("reference %s has already been used", reference)
++	}
++	return l.datasource.GetTransaction(ctx, byRef.TransactionID)
++}
++
+ // applyInflightActionToLeg commits or voids a single inflight leg using the
+-// deterministic reference (derived from actionID) that makes asynq retries
+-// idempotent.
+-func (l *Blnk) applyInflightActionToLeg(ctx context.Context, leg *model.Transaction, action string, amount *big.Int, actionID string) error {
++// deterministic reference derived from actionID, so repeating the same action
++// replays the leg's original child instead of applying it again.
++func (l *Blnk) applyInflightActionToLeg(ctx context.Context, leg *model.Transaction, action string, amount *big.Int, actionID string) (*model.Transaction, error) {
+ 	ref := inflightActionReference(leg.TransactionID, action, actionID)
+ 	if action == InflightActionVoid {
+-		_, err := l.VoidInflightTransactionWithRef(ctx, leg.TransactionID, ref)
+-		return err
++		return l.VoidInflightTransactionWithRef(ctx, leg.TransactionID, ref)
+ 	}
+-	_, err := l.CommitInflightTransactionWithRef(ctx, leg.TransactionID, amount, ref)
+-	return err
++	return l.CommitInflightTransactionWithRef(ctx, leg.TransactionID, amount, ref)
++}
++
++// replayInflightAction returns the first leg's child when an earlier action
++// with actionID already processed every leg under transactionID, and nil when
++// any leg is still pending.
++func (l *Blnk) replayInflightAction(ctx context.Context, transactionID, action string, amount *big.Int, actionID string) (*model.Transaction, error) {
++	legs, err := l.collectInflightLegs(ctx, transactionID)
++	if err != nil {
++		return nil, err
++	}
++	var first *model.Transaction
++	for _, leg := range legs {
++		ref := inflightActionReference(leg.TransactionID, action, actionID)
++		txn, err := l.findInflightActionByRef(ctx, leg.TransactionID, action, amount, ref)
++		if err != nil || txn == nil {
++			return nil, err
++		}
++		if first == nil {
++			first = txn
++		}
++	}
++	return first, nil
+ }
+ 
+ // RunInflightActionByParent commits or voids every inflight leg under a parent
+@@ -719,7 +770,7 @@ func (l *Blnk) RunInflightActionByParent(ctx context.Context, parentTransactionI
+ 	var applied, skipped int
+ 	var lastTransientErr error
+ 	for _, leg := range legs {
+-		switch err := l.applyInflightActionToLeg(ctx, leg, action, amount, actionID); {
++		switch _, err := l.applyInflightActionToLeg(ctx, leg, action, amount, actionID); {
+ 		case err == nil:
+ 			applied++
+ 		case l.isTerminalInflightError(err):
+@@ -847,16 +898,32 @@ func (l *Blnk) validateInflightActionAmount(ctx context.Context, transaction *mo
+ }
+ 
+ // QueueInflightAction pre-validates a commit/void and enqueues it for the worker.
+-// It returns the still-inflight parent transaction (for the API response) and
+-// ErrInflightActionQueued if an action for the same transaction is already queued.
+-func (l *Blnk) QueueInflightAction(ctx context.Context, transactionID string, amount *big.Int, action string) (*model.Transaction, error) {
++// It returns the still-inflight parent transaction (for the API response) with
++// queued set, and ErrInflightActionQueued if an action for the same transaction
++// is already queued.
++//
++// A non-empty reference is the action's idempotency key. When an earlier action
++// with that reference already processed every leg, nothing is queued and the
++// original child is returned with queued unset; reusing it for a different
++// action or amount is a duplicate-reference error.
++func (l *Blnk) QueueInflightAction(ctx context.Context, transactionID string, amount *big.Int, action, reference string) (txn *model.Transaction, queued bool, err error) {
+ 	ctx, span := tracer.Start(ctx, "QueueInflightAction")
+ 	defer span.End()
+ 
++	actionID := reference
++	if actionID != "" {
++		replayed, err := l.replayInflightAction(ctx, transactionID, action, amount, actionID)
++		if err != nil || replayed != nil {
++			return replayed, false, err
++		}
++	} else {
++		actionID = model.GenerateUUIDWithSuffix("act")
++	}
++
+ 	transaction, err := l.preValidateInflightAction(ctx, transactionID, action, amount)
+ 	if err != nil {
+ 		span.RecordError(err)
+-		return nil, err
++		return nil, false, err
+ 	}
+ 
+ 	preciseAmount := "0"
+@@ -868,14 +935,14 @@ func (l *Blnk) QueueInflightAction(ctx context.Context, transactionID string, am
+ 		TransactionID: transactionID,
+ 		Action:        action,
+ 		PreciseAmount: preciseAmount,
+-		ActionID:      model.GenerateUUIDWithSuffix("act"),
++		ActionID:      actionID,
+ 	}
+ 	if err := l.queue.EnqueueInflightAction(ctx, payload); err != nil {
+ 		span.RecordError(err)
+-		return nil, err
++		return nil, false, err
+ 	}
+ 
+-	return transaction, nil
++	return transaction, true, nil
+ }
+ 
+ // BulkInflightAction discriminates between the two operations supported by
