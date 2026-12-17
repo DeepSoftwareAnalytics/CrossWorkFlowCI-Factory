@@ -533,6 +533,14 @@ def _ge50_199_deep_orthogonal_queries(pushed_cutoff: str) -> list[tuple[str, str
             for st in wave_p_stars:
                 queries.append((f'language:"{lg}" stars:{st} size:100..6000000 fork:false archived:false is:public pushed:>={recent_28h}', "updated", "desc", pg))
 
+    # Wave Q (DAYS 2..6 AGO pushed:2026-12-11..2026-12-15 >=50* CORE FAST REPOS — 1-WINDOW fast15-0 DELTA REFRESH, protected by publisher same-PR endpoint gate!):
+    q_end = (datetime.now(timezone.utc).date() - timedelta(days=2)).isoformat()
+    q_start = (datetime.now(timezone.utc).date() - timedelta(days=6)).isoformat()
+    for pg in (1, 2, 3, 4, 5):
+        for lg in ("Go", "Python", "TypeScript", "JavaScript", "PHP", "Ruby", "C"):
+            for st in wave_p_stars:
+                queries.append((f'language:"{lg}" stars:{st} size:100..6000000 fork:false archived:false is:public pushed:{q_start}..{q_end}', "updated", "desc", pg))
+
     # Wave J2 (BACKFALL RUST 50..199* PAGES 2..3 & UPDATED-ASC <=220MB, strictly behind fast languages):
     for lo in range(50, 200, 2):
         hi = min(199, lo + 1)
@@ -870,7 +878,7 @@ def run_cycle(*, force: bool = False) -> None:
     ok_cnt = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
         for q_tuple, (ok, items) in zip(batch, ex.map(fetch_one, enumerate(batch))):
-            is_live_delta_q = f"pushed:>={recent_28h}" in q_tuple[0]
+            is_live_delta_q = (f"pushed:>={recent_28h}" in q_tuple[0]) or ("pushed:2026-12-" in q_tuple[0] and "size:100..6000000" in q_tuple[0])
             if ok:
                 ok_cnt += 1
                 if len(items) < 95:
