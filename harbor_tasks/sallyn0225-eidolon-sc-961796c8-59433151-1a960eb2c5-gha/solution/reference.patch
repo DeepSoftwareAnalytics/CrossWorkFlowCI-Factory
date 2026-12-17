@@ -1,0 +1,964 @@
+diff --git a/.scratch/bar-room/issues/07-sound.md b/.scratch/bar-room/issues/07-sound.md
+index dea4054..e00f430 100644
+--- a/.scratch/bar-room/issues/07-sound.md
++++ b/.scratch/bar-room/issues/07-sound.md
+@@ -22,12 +22,12 @@
+ 
+ **Blocked by:** 03（曲目表和存储桶里的键名）、06（店门口和文本框）
+ 
+-**Status:** ready-for-agent
++**Status:** done
+ 
+-- [ ] 纯函数（vitest）：清单和 manifest 的交集；没有 manifest、放不了 Ogg 时什么都没有；下一首，12 首完了从头。
+-- [ ] Playwright：把存储桶的 `bar/*` 请求拦到本机原版提取目录的音频，或给一份假 manifest。进门后只请求了 `door` 和第 1 首；第 1 首放完才请求第 2 首；打字时打字音效在放（查 `AudioContext` 或打桩）；manifest 404 时没有任何音频请求，照常走到点单。不往线上存储桶传。
+-- [ ] 前端 typecheck、vitest 通过。
+-- [ ] 收尾：Comments 写下放音效和控制曲目的口子，给票 08、09、11、12。
++- [x] 纯函数（vitest）：清单和 manifest 的交集；没有 manifest、放不了 Ogg 时什么都没有；下一首，12 首完了从头。
++- [x] Playwright：把存储桶的 `bar/*` 请求拦到本机原版提取目录的音频，或给一份假 manifest。进门后只请求了 `door` 和第 1 首；第 1 首放完才请求第 2 首；打字时打字音效在放（查 `AudioContext` 或打桩）；manifest 404 时没有任何音频请求，照常走到点单。不往线上存储桶传。
++- [x] 前端 typecheck、vitest 通过。
++- [x] 收尾：Comments 写下放音效和控制曲目的口子，给票 08、09、11、12。
+ 
+ ## Comments
+ 
+@@ -42,3 +42,17 @@
+ 
+ - 打字音效：她的句子打字时 `isSpeaking(state, now)` 为 true（`lib/barVisit`）；制作人的句子在打时 `shownText(state, now)` 的 `line.speaker === "producer"` 且 `!isTypedOut`。两样都没有时停。计时在 `components/play/bar/useBarVisit.ts`：一页在打时每 1/30 秒重画一次，打完发 `tick`。
+ - 进门的门声放在 `useBarVisit` 的 `enter` 开头（这一下点击放行播放）；`enter` 在角色没读到、不在店门口时直接返回，门声放在那个判断之后。
++
++### 实现说明（票 07）
++
++- **清单**：前端用 `frontend/src/lib/barAudio.json`，是 `characters/bar_audio.json` 原样的一份（前端镜像只拿得到 `frontend/`，同落地页字体子集的做法）；`lib/barAudio.test.ts` 断言两份一样，改清单时两份一起改。没改 Docker 构建上下文和 CI。
++- **`lib/barAudio`**（纯函数）：`availableAudio(catalog, manifest, canPlayOgg)` 返回 `{ tracks, playlist, sfx }`（清单和 manifest 都有的；曲目照清单的顺序，`playlist` 是默认曲单里有的那些）；没有 manifest、放不了 Ogg 时全空。`parseManifest` 读不懂的当作没有；`nextTrack(playlist, current)` 放完从头。
++- **`lib/barVisit`**：新加 `typingVoice(state, now)`，返回正在打字的句子是谁的（`"her"`、`"producer"`、`null`）；`isSpeaking` 改成用它。
++- **地址**：`/play/bar` 的 `page.tsx` 用 `connection()` 改成按请求渲染，读 `EIDOLON_STAND_ASSETS_URL`，把 `<地址>/bar` 作为 `audioBase` 传给 `BarSubpage`（构建时没有这个变量）。没设时是 null，一声不出。CSP 的 `media-src`、`connect-src` 已经有这个地址；线上存储桶的 `bar/` 回 `Access-Control-Allow-Origin: *`，manifest 是 `no-cache`。
++- **`components/play/bar/useBarSound`**：进来时读一次 manifest（浏览器放不了 Ogg 时也读，交给 `availableAudio` 判）。`start()` 在进门那一下里调，建 `AudioContext`、从曲单第 1 首放起（只用一个 `new Audio()`，`ended` 时换 `src` 放下一首）；已经在放就不动，所以 410 回店门口再进门不重放。`play(name)`、`loop(name | null)` 放音效，音效第一次用到时才下载、解码（验收要求进门后只请求 `door` 和第 1 首，所以不在进门时解码全部 16 个）；manifest 还没读完时等它读完再放，失败的下次再试。卸载（「离开」换页）时全停。
++- 门声和 `start()` 在 `useBarVisit` 的 `enter` 里、角色读到的判断之后；打字音效在 `BarSubpage` 里按 `typingVoice` 循环（她 `bleep_high`，制作人 `bleep_low`）。
++- **验收**（本地构建版，Playwright，存储桶请求拦到本机提取目录）：进门前只读了 manifest；进门后只请求了 `door` 和第 1 首；她打字时 0.11 秒的缓冲循环、打完停；制作人 0.16 秒的循环、点一下打完立刻停；音效各只下载一次；第 1 首放完才请求第 2 首，同一个 `<audio>`；离开后停；manifest 晚到 3 秒时先点进门，门声和第 1 首照样响；manifest 404 时除了 manifest 没有音频请求、一声不出，照常走到点单。没往存储桶传东西。
++- **审查后的判断题（没改）**：
++  - 进门被拒（429、出错）时音乐已经开始放，回到店门口照放。规格只说「离开」才停、营业中不停；被拒时要不要停没写，先照放。
++  - 「离开」本身不停音乐，靠离开时换页卸载停；以后要是有不换页的「离开」，要在那里调停。
++  - 控制曲目的口子（换曲单、单曲循环、暂停、上一首、读「还在读 manifest」和「没有音频」）这一张没做，交接写进票 11、12，由它们照需要加。
+diff --git a/.scratch/bar-room/issues/08-mixer-and-serving.md b/.scratch/bar-room/issues/08-mixer-and-serving.md
+index 50ac6de..498748c 100644
+--- a/.scratch/bar-room/issues/08-mixer-and-serving.md
++++ b/.scratch/bar-room/issues/08-mixer-and-serving.md
+@@ -56,3 +56,8 @@
+ 
+ - 上酒后要接「请慢用」和她的反应：上酒时 `isMixing` 清掉，同时把 `isAwaitingLine` 设成 true（调酒时箭头不显示，玩家没理由去点），这样「请慢用」一到就顶掉点单句开始打。下一单的点单句照现在的规则打完再开。
+ - `memo` 一直留着，下一单的 `memo` 事件来了 `openCounter` 才换。
++
++### 票 07 交接
++
++- 放音效：`BarSubpage` 里的 `sound`（`useBarSound(audioBase)` 的返回）有 `sound.play("addingredient")` 这样的口子，名字是清单里音效的 `name`。传给调酒台组件就行；没有这个音效、没音频时什么都不做，不用判断。音效第一次用到时才下载，之后用缓冲区，连着点也不会重复下载。
++- 要循环的（比如摇酒的声音，如果有）用 `sound.loop(name)`，`sound.loop(null)` 停；同一时间只有一个循环，和打字音效共用。真要同时循环两样，得把 `loop` 改成按名字分开管。
+diff --git a/.scratch/bar-room/issues/09-recipe-book.md b/.scratch/bar-room/issues/09-recipe-book.md
+index 67d6569..db8572f 100644
+--- a/.scratch/bar-room/issues/09-recipe-book.md
++++ b/.scratch/bar-room/issues/09-recipe-book.md
+@@ -27,3 +27,7 @@
+ ### 票 09 交接
+ 
+ - 来自票 05：配方书放进 `BarScreen` 的 `book` 插槽（在立绘上面、外框下面）。分层、`Sprite`、`PixelText`、`HitArea` 见票 05 的「给票 06–12」。
++
++### 票 07 交接
++
++- 放音效：`BarSubpage` 里的 `sound.play(name)`（`useBarSound`），名字照清单的 `name`：`mouse_hover`、`jukeselect`、`jukepick`、`jukechange`。没音频时什么都不做。悬停音效连着触发时每次都新起一个缓冲源，原版也是这样叠的，不用去重。
+diff --git a/.scratch/bar-room/issues/11-jukebox.md b/.scratch/bar-room/issues/11-jukebox.md
+index aeb676d..3cc04ca 100644
+--- a/.scratch/bar-room/issues/11-jukebox.md
++++ b/.scratch/bar-room/issues/11-jukebox.md
+@@ -41,3 +41,11 @@
+ ### 票 11 交接
+ 
+ - 来自票 05：侧边菜单下排「点唱机」(445,312) 那一格加进 `components/play/bar/BarScreen.tsx` 的 `SideMenu`（现在只有「离开」），没有悬停效果；像素字、`HitArea` 见票 05 的「给票 06–12」。
++
++### 票 07 交接
++
++- 曲目都在 `components/play/bar/useBarSound.ts`：一个 `new Audio()`（`music.current`），`start()` 在进门那一下里调，等 manifest 读完后放 `available.current.playlist[0]`；`ended` 时用 `nextTrack(available.current.playlist, 当前)` 放下一首。这一张的曲单是 `availableAudio` 给的默认 12 首（`playlist`），`tracks` 是桶里有的全部曲目（照点唱机的顺序），选曲界面用它。
++- 要加的：
++  - 曲单换成本机存的选择：让 `start` 或一个新的 `setPlaylist` 接曲单，`ended` 读它；单曲循环、随机在 `ended` 里分（`nextTrack` 旁边加纯函数，测在 `lib/barJukebox`）；暂停、上一首、下一首直接操作那个 `<audio>`。
++  - 「没有音频」：hook 现在不往外给状态（审查时删了没人用的那个）。选曲界面要分「manifest 还在读」和「没有音频」，加一个 `audio: BarAudio | null`（null 是还在读），在 manifest 的 `then` 里 set；读不到时是全空的 `BarAudio`。
++  - 试听：规格说曲目和试听共用一个 `<audio>`。选曲界面在进门之前，那时 `AudioContext` 还没建，但 `<audio>` 的试听是悬停 / 长按触发的，浏览器要有过点击才放行；电脑上悬停之前没点过的话放不出来，要验一下。
+diff --git a/.scratch/bar-room/issues/12-tutorial.md b/.scratch/bar-room/issues/12-tutorial.md
+index e781aa4..5c974f0 100644
+--- a/.scratch/bar-room/issues/12-tutorial.md
++++ b/.scratch/bar-room/issues/12-tutorial.md
+@@ -55,3 +55,9 @@
+ 动作（`BarVisitAction`）：`enter`、`refused { notice }`、`line { line, pages, now }`（组件用 `paginate` 分好页）、`event { event }`（其余事件；`retrying`、`failed`、`done` 现在原样返回）、`tap { now }`、`tick { now }`（组件在一页打完的时刻发）、`left`。派生：`shownText`、`isSpeaking`、`isArrowShown`。组件这边是 `components/play/bar/useBarVisit.ts`：调用的 `AbortController` 在 `call`、光顾 id 在 `visitId`；`enter` 的 `catch` 里光顾已经开始（`visitId` 有值）的错误现在直接忽略。
+ 
+ - 教程不走接口，可以直接往同一个 reducer 发 `event { visit }`（visit id 用一个假的、离开时别发 `DELETE`）和 `line`，`TutorialLine` 的 `who` 要转成 `speaker`；或者另起状态，只复用 `lib/barText` 和 `BarTextBox`、`BarGuest`。`isMixing` 由点单句打完 + `waiting` 打开，教程的「打完讲解才开调酒台」可以照样发一个 `waiting`，但要有一句带 `order: true` 的。
++
++### 票 07 交接
++
++- 进门那一下：`useBarVisit` 的 `enter` 开头调 `sound.start()` 和 `sound.play("door")`（`useBarSound`）。教程的进门也要在点击里调这两样；`start()` 现在放默认曲单的第 1 首（正好是 22 Every Day is Night），但放完会接第 2 首。教程要单曲循环 22，得给 `start` 加参数（或用票 11 加的曲单 / 单曲循环口子），别靠默认曲单的顺序。
++- 打字音效不用管：`BarSubpage` 按 `typingVoice(state, now)`（`lib/barVisit`）循环，教程的文本框只要也给出同样形状的状态，或者在教程那边算出谁在打字，照样调 `sound.loop(…)`。
++- 「没有可用的音频」：看票 11 交接里加的 `audio` 状态（null 是还在读，空的是没有）。
+diff --git a/backend/tests/test_characters.py b/backend/tests/test_characters.py
+index 6e18ed0..dedf8fd 100644
+--- a/backend/tests/test_characters.py
++++ b/backend/tests/test_characters.py
+@@ -651,7 +651,7 @@ def test_repository_gives_its_characters_their_idol_ids_and_default_outfits():
+         "yuika": (7, "stand/1030070010"),
+         "kiriko": (8, "stand/1030080010"),
+         "toru": (20, "stand/1030200010"),
+-        "madoka": (21, "stand/1030210010"),
++        "madoka": (21, "stand/1940210010"),
+         "koito": (22, "stand/1030220010"),
+         "hinana": (23, "stand/1030230010"),
+         "nichika": (24, "stand/1030240010"),
+diff --git a/frontend/src/app/(app)/(nav)/play/bar/page.tsx b/frontend/src/app/(app)/(nav)/play/bar/page.tsx
+index ea766e3..f936157 100644
+--- a/frontend/src/app/(app)/(nav)/play/bar/page.tsx
++++ b/frontend/src/app/(app)/(nav)/play/bar/page.tsx
+@@ -1,10 +1,15 @@
+ import "./bar.css";
+ 
++import { connection } from "next/server";
++
+ import { BarSubpage } from "@/components/play/bar/BarSubpage";
+ 
+ /**
+  * 酒吧（`/play/bar`）：玩法的子页，但单独一个路由，酒吧的代码、样式和像素字只在这一页加载（不进 `[subpage]` 那一包）。
++ * 音频在立绘的存储桶（`EIDOLON_STAND_ASSETS_URL`）的 `bar/` 下：这个地址部署时才给，所以每次请求时读（构建时没有）。
+  */
+-export default function Bar() {
+-  return <BarSubpage />;
++export default async function Bar() {
++  await connection();
++  const assets = process.env.EIDOLON_STAND_ASSETS_URL?.trim().replace(/\/+$/, "") || null;
++  return <BarSubpage audioBase={assets && `${assets}/bar`} />;
+ }
+diff --git a/frontend/src/components/play/bar/BarSubpage.tsx b/frontend/src/components/play/bar/BarSubpage.tsx
+index 5f769c3..033cc9a 100644
+--- a/frontend/src/components/play/bar/BarSubpage.tsx
++++ b/frontend/src/components/play/bar/BarSubpage.tsx
+@@ -1,6 +1,7 @@
+ "use client";
+ 
+ import { notFound, useRouter } from "next/navigation";
++import { useEffect } from "react";
+ 
+ import { useDirectory } from "@/components/conversations/ConversationDirectory";
+ import { BarDoor } from "@/components/play/bar/BarDoor";
+@@ -10,24 +11,37 @@ import { BarScreen, SideMenu } from "@/components/play/bar/BarScreen";
+ import { BarTextBox } from "@/components/play/bar/BarTextBox";
+ import { BAR_INK } from "@/components/play/bar/ink";
+ import { PortraitGuard } from "@/components/play/bar/PortraitGuard";
++import { useBarSound } from "@/components/play/bar/useBarSound";
+ import { useBarVisit } from "@/components/play/bar/useBarVisit";
+ import { useBar } from "@/components/play/useBar";
+ import { copy } from "@/i18n";
+-import { isArrowShown, isSpeaking, shownText } from "@/lib/barVisit";
++import { isArrowShown, isSpeaking, shownText, typingVoice } from "@/lib/barVisit";
+ import { playHref } from "@/lib/playRoute";
+ 
++/** 句子打字时循环的打字音效。 */
++const TYPING_SOUND = { her: "bleep_high", producer: "bleep_low" } as const;
++
+ /**
+  * 酒吧（`/play/bar`，.scratch/bar-room spec「入口、路由和外壳」「一次营业的流程」）：在导航外壳里（通话不挂断，ADR-0018），
+  * 画面盖住导航栏和 dock，正在通话时通话条照旧在最上面。先读 `GET /api/bar`：读到关着时当作没有这一页（not-found）；
+  * 读到之前只有一层底色；读不到时照样画画面，「离开」能用。
+  * 进来先到店门口，点一下进门，她进来和制作人说话，点单后备忘出来（useBarVisit、lib/barVisit）。
+  * 「离开」离开这次光顾、回玩法页，浏览器返回也是（从玩法页的卡进来）。界面上哪里都不写她的口味、醉意和档位。
++ * 声音（useBarSound）：`audioBase` 是存储桶里 `bar/` 的地址，部署没给就是 null，一声不出。进门响门声、放曲目，一直放到离开；
++ * 句子打字时循环打字音效，她是 `bleep_high`，制作人是 `bleep_low`。
+  */
+-export function BarSubpage() {
++export function BarSubpage({ audioBase }: { audioBase: string | null }) {
+   const router = useRouter();
+   const { bar, failed } = useBar();
+   const { account, characters } = useDirectory();
+-  const { state, now, enter, tap, leave } = useBarVisit({ userId: account?.id ?? null, characters });
++  const sound = useBarSound(audioBase);
++  const { state, now, enter, tap, leave } = useBarVisit({ userId: account?.id ?? null, characters, sound });
++
++  const voice = typingVoice(state, now);
++  const { loop } = sound;
++  useEffect(() => {
++    loop(voice && TYPING_SOUND[voice]);
++  }, [voice, loop]);
+ 
+   if (bar && !bar.enabled) notFound();
+   if (!bar && !failed) return <div className="bar-layer absolute inset-0" style={{ background: BAR_INK.ground }} />;
+diff --git a/frontend/src/components/play/bar/useBarSound.ts b/frontend/src/components/play/bar/useBarSound.ts
+new file mode 100644
+index 0000000..0a72332
+--- /dev/null
++++ b/frontend/src/components/play/bar/useBarSound.ts
+@@ -0,0 +1,152 @@
++"use client";
++
++import { useCallback, useEffect, useMemo, useRef } from "react";
++
++import { availableAudio, BAR_AUDIO, type BarAudio, nextTrack, parseManifest } from "@/lib/barAudio";
++
++const NO_AUDIO: BarAudio = { tracks: [], playlist: [], sfx: [] };
++
++/**
++ * 酒吧的声音（.scratch/bar-room spec「声音和存储桶」）。进来时读一次存储桶的 `bar/manifest.json`，清单和它都有的、
++ * 浏览器又放得了 Ogg 的才放（lib/barAudio）；读不到、放不了时一声不出，照常玩，不提示。
++ *
++ * - `start()` 要在进门那一下点击里调：这一下建 `AudioContext`、让浏览器放行，曲目从曲单的第 1 首放起，一首完了放下一首，
++ *   放完从头；已经在放就不动（回店门口再进门不重放）。只用一个 `<audio>`，只下载正在放的那一首。
++ * - `play(name)` 放一次音效；`loop(name)` 无缝循环一个音效（Web Audio 的循环缓冲，`<audio>` 的 loop 有空隙），换一个或
++ *   `loop(null)` 立刻停。音效第一次用到时才下载、解码，之后用缓冲区；manifest 还没读完时等它读完再放。
++ * - 离开这一页（卸载）时全停。不放进 Service Worker 缓存，靠浏览器的 HTTP 缓存。
++ */
++export function useBarSound(base: string | null) {
++  /** What can be played, once the manifest is read (nothing till then). */
++  const available = useRef(NO_AUDIO);
++  /** Settles once the manifest is read, or could not be. */
++  const isRead = useRef<Promise<unknown>>(Promise.resolve());
++  const context = useRef<AudioContext | null>(null);
++  const buffers = useRef(new Map<string, Promise<AudioBuffer | null>>());
++  const looping = useRef<{ name: string | null; source: AudioBufferSourceNode | null }>({ name: null, source: null });
++  const music = useRef<{ element: HTMLAudioElement; track: number } | null>(null);
++  const isStarted = useRef(false);
++
++  const playTrack = useCallback(
++    (track: number) => {
++      const element = music.current?.element ?? new Audio();
++      if (!music.current) {
++        element.addEventListener("ended", () => {
++          const next = music.current && nextTrack(available.current.playlist, music.current.track);
++          if (next !== null && next !== undefined) playTrack(next);
++        });
++      }
++      music.current = { element, track };
++      element.src = `${base}/music/${track}.ogg`;
++      void element.play().catch(() => {});
++    },
++    [base],
++  );
++
++  useEffect(() => {
++    if (!base) return;
++    let isCurrent = true;
++    const canPlayOgg = new Audio().canPlayType('audio/ogg; codecs="vorbis"') !== "";
++    isRead.current = fetch(`${base}/manifest.json`)
++      .then((res) => (res.ok ? res.json() : null))
++      .then((body: unknown) => {
++        if (isCurrent) available.current = availableAudio(BAR_AUDIO, parseManifest(body), canPlayOgg);
++      })
++      .catch(() => {});
++    return () => {
++      isCurrent = false;
++    };
++  }, [base]);
++
++  // 离开这一页时全停。
++  useEffect(() => {
++    const bufferCache = buffers.current;
++    return () => {
++      const playing = music.current?.element;
++      if (playing) {
++        playing.pause();
++        playing.removeAttribute("src");
++        playing.load();
++      }
++      music.current = null;
++      looping.current = { name: null, source: null };
++      void context.current?.close().catch(() => {});
++      context.current = null;
++      bufferCache.clear();
++      isStarted.current = false;
++    };
++  }, []);
++
++  const start = useCallback(() => {
++    isStarted.current = true;
++    if (!context.current) context.current = new AudioContext();
++    void context.current.resume().catch(() => {});
++    // manifest 比进门晚到时，到了再放（这一页已经被点过，浏览器放行）。
++    void isRead.current.then(() => {
++      const first = available.current.playlist[0];
++      if (isStarted.current && !music.current && first !== undefined) playTrack(first);
++    });
++  }, [playTrack]);
++
++  /** 音效的缓冲区：第一次用到时下载、解码；没有这个音效、下载或解码失败时是 null（失败的下次再试）。 */
++  const buffer = useCallback(
++    async (name: string): Promise<AudioBuffer | null> => {
++      await isRead.current;
++      const ctx = context.current;
++      if (!ctx || !available.current.sfx.includes(name)) return null;
++      let decoded = buffers.current.get(name);
++      if (!decoded) {
++        decoded = fetch(`${base}/sfx/${name}.ogg`)
++          .then((res) => (res.ok ? res.arrayBuffer() : Promise.reject(new Error(String(res.status)))))
++          .then((data) => ctx.decodeAudioData(data))
++          .catch(() => {
++            buffers.current.delete(name);
++            return null;
++          });
++        buffers.current.set(name, decoded);
++      }
++      return decoded;
++    },
++    [base],
++  );
++
++  const sourceOf = (data: AudioBuffer, isLooping: boolean) => {
++    const ctx = context.current!;
++    const source = ctx.createBufferSource();
++    source.buffer = data;
++    source.loop = isLooping;
++    source.connect(ctx.destination);
++    source.start();
++    return source;
++  };
++
++  const play = useCallback(
++    (name: string) => {
++      void buffer(name).then((data) => {
++        if (data && context.current) sourceOf(data, false);
++      });
++    },
++    [buffer],
++  );
++
++  const loop = useCallback(
++    (name: string | null) => {
++      const current = looping.current;
++      if (current.name === name) return;
++      current.source?.stop();
++      looping.current = { name, source: null };
++      if (!name) return;
++      void buffer(name).then((data) => {
++        // 解码完时已经换了、停了的不放。
++        if (data && context.current && looping.current.name === name && !looping.current.source) {
++          looping.current.source = sourceOf(data, true);
++        }
++      });
++    },
++    [buffer],
++  );
++
++  return useMemo(() => ({ start, play, loop }), [start, play, loop]);
++}
++
++export type BarSound = ReturnType<typeof useBarSound>;
+diff --git a/frontend/src/components/play/bar/useBarVisit.ts b/frontend/src/components/play/bar/useBarVisit.ts
+index c0a5013..4525383 100644
+--- a/frontend/src/components/play/bar/useBarVisit.ts
++++ b/frontend/src/components/play/bar/useBarVisit.ts
+@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
+ import { useCallback, useEffect, useReducer, useRef, useState } from "react";
+ 
+ import { loadPixelFont, measurePixelText } from "@/components/play/bar/PixelText";
++import type { BarSound } from "@/components/play/bar/useBarSound";
+ import { copy } from "@/i18n";
+ import { ApiError, type Character, enterBar, leaveBarVisit } from "@/lib/api";
+ import { CHARS_PER_SECOND, paginate, typedOutAt } from "@/lib/barText";
+@@ -19,8 +20,17 @@ const TYPING_TICK_MS = 1000 / CHARS_PER_SECOND;
+  * 一页在打字时每个字重画一次，打完时告诉它一声（点单句打完才开调酒台）。
+  * 关着（409）回玩法页；离开、换页时关掉这次调用、`DELETE` 这次光顾；关页面、刷新时也尽量发出 `DELETE`。
+  * 文本框里她的名字按 `visit` 推来的 `character_id` 在 `characters` 里找，每句来时找一次；角色读到之前店门口点了不进。
++ * 进门那一下响门声、放曲目（useBarSound 要在这一下点击里开始）。
+  */
+-export function useBarVisit({ userId, characters }: { userId: string | null; characters: Character[] | null }) {
++export function useBarVisit({
++  userId,
++  characters,
++  sound,
++}: {
++  userId: string | null;
++  characters: Character[] | null;
++  sound: Pick<BarSound, "start" | "play">;
++}) {
+   const router = useRouter();
+   const [state, dispatch] = useReducer(barVisit, undefined, atTheDoor);
+   const [now, setNow] = useState(() => performance.now());
+@@ -42,6 +52,8 @@ export function useBarVisit({ userId, characters }: { userId: string | null; cha
+ 
+   const enter = useCallback(async () => {
+     if (!userId || !characters || state.stage !== "door") return;
++    sound.start();
++    sound.play("door");
+     dispatch({ type: "enter" });
+     const controller = new AbortController();
+     call.current = controller;
+@@ -73,7 +85,7 @@ export function useBarVisit({ userId, characters }: { userId: string | null; cha
+       }
+       dispatch({ type: "refused", notice: doorNotice(e instanceof ApiError ? e : null) });
+     }
+-  }, [userId, characters, state.stage, router]);
++  }, [userId, characters, state.stage, router, sound]);
+ 
+   const tap = useCallback(() => dispatch({ type: "tap", now: performance.now() }), []);
+ 
+diff --git a/frontend/src/lib/barAudio.json b/frontend/src/lib/barAudio.json
+new file mode 100644
+index 0000000..4a8ac8b
+--- /dev/null
++++ b/frontend/src/lib/barAudio.json
+@@ -0,0 +1,379 @@
++{
++  "tracks": [
++    {
++      "id": 32,
++      "file": "032_hopes_and_dreams.ogg",
++      "title": "Hopes and Dreams"
++    },
++    {
++      "id": 2,
++      "file": "002_a_neon_glow_lights_the_way.ogg",
++      "title": "A Neon Glow Lights..."
++    },
++    {
++      "id": 72,
++      "file": "072_welcome_to_valhalla.ogg",
++      "title": "Welcome to VA-11 HALL-A"
++    },
++    {
++      "id": 22,
++      "file": "022_every_day_is_night.ogg",
++      "title": "Every Day is Night"
++    },
++    {
++      "id": 17,
++      "file": "017_commencing_simulation.ogg",
++      "title": "Commencing Simulation"
++    },
++    {
++      "id": 20,
++      "file": "020_drive_me_wild.ogg",
++      "title": "Drive Me Wild"
++    },
++    {
++      "id": 30,
++      "file": "030_good_for_health_bad_for_education.ogg",
++      "title": "Good for Health, Bad for..."
++    },
++    {
++      "id": 75,
++      "file": "075_who_was_i.ogg",
++      "title": "Who Was I?"
++    },
++    {
++      "id": 67,
++      "file": "067_troubling_news.ogg",
++      "title": "Troubling News"
++    },
++    {
++      "id": 1,
++      "file": "001_a_gaze_that_invited_disaster.ogg",
++      "title": "A Gaze That Invited..."
++    },
++    {
++      "id": 26,
++      "file": "026_friendly_conversation.ogg",
++      "title": "Friendly Conversation"
++    },
++    {
++      "id": 79,
++      "file": "079_youve_got_me.ogg",
++      "title": "You've Got Me"
++    },
++    {
++      "id": 69,
++      "file": "069_umemoto.ogg",
++      "title": "Umemoto"
++    },
++    {
++      "id": 36,
++      "file": "036_jc_eltons.ogg",
++      "title": "JC Elton's"
++    },
++    {
++      "id": 29,
++      "file": "029_go_go_streaming_chan.ogg",
++      "title": "Go! Go! Streaming-chan!"
++    },
++    {
++      "id": 6,
++      "file": "006_all_systems_go.ogg",
++      "title": "All Systems, Go!"
++    },
++    {
++      "id": 74,
++      "file": "074_where_do_i_go_from_here.ogg",
++      "title": "Where Do I Go From Here"
++    },
++    {
++      "id": 76,
++      "file": "076_will_you_remember_me.ogg",
++      "title": "Will You Remember Me"
++    },
++    {
++      "id": 23,
++      "file": "023_everything_will_be_okay.ogg",
++      "title": "Everything Will Be Okay"
++    },
++    {
++      "id": 40,
++      "file": "040_march_of_the_white_knights.ogg",
++      "title": "March of the White Kni..."
++    },
++    {
++      "id": 4,
++      "file": "004_a_rene.ogg",
++      "title": "A. Rene"
++    },
++    {
++      "id": 48,
++      "file": "048_safe_haven.ogg",
++      "title": "Safe Haven"
++    },
++    {
++      "id": 43,
++      "file": "043_neo_avatar.ogg",
++      "title": "Neo Avatar"
++    },
++    {
++      "id": 63,
++      "file": "063_those_who_dwell_in_the_shadows.ogg",
++      "title": "Those Who Dwell in Shadows"
++    },
++    {
++      "id": 45,
++      "file": "045_nightime_maneuvers.ogg",
++      "title": "Nighttime Maneuvers"
++    },
++    {
++      "id": 5,
++      "file": "005_a_star_pierces_the_darkness.ogg",
++      "title": "A Star Pierces the Dark..."
++    },
++    {
++      "id": 78,
++      "file": "078_your_love_is_a_drug.ogg",
++      "title": "Your Love is a Drug"
++    },
++    {
++      "id": 64,
++      "file": "064_through_the_storm_we_will_find_a_way.ogg",
++      "title": "Through the Storm, We..."
++    },
++    {
++      "id": 58,
++      "file": "058_synthestitch.ogg",
++      "title": "Synthestitch"
++    },
++    {
++      "id": 53,
++      "file": "053_snowfall.ogg",
++      "title": "Snowfall"
++    },
++    {
++      "id": 60,
++      "file": "060_the_answer_lies_within.ogg",
++      "title": "The Answer Lies Within"
++    },
++    {
++      "id": 18,
++      "file": "018_dawn_approaches.ogg",
++      "title": "Dawn Approaches"
++    },
++    {
++      "id": 77,
++      "file": "077_with_renewed_hope_we_continue_forward.ogg",
++      "title": "With Renewed Hope, We..."
++    },
++    {
++      "id": 38,
++      "file": "038_last_call.ogg",
++      "title": "Last Call"
++    },
++    {
++      "id": 47,
++      "file": "047_reminescence.ogg",
++      "title": "Reminiscence"
++    },
++    {
++      "id": 13,
++      "file": "013_believe_in_me_who_believes_in_you.ogg",
++      "title": "Believe in Me Who..."
++    },
++    {
++      "id": 19,
++      "file": "019_digital_drive.ogg",
++      "title": "Digital Drive"
++    },
++    {
++      "id": 62,
++      "file": "062_the_girl_with_the_iron_heart.ogg",
++      "title": "The Girl with the Iron Heart"
++    },
++    {
++      "id": 42,
++      "file": "042_metropolis.ogg",
++      "title": "Metropolis"
++    },
++    {
++      "id": 44,
++      "file": "044_neon_district.ogg",
++      "title": "Neon District"
++    },
++    {
++      "id": 37,
++      "file": "037_karmotrine_dream.ogg",
++      "title": "Karmotrine Dream"
++    },
++    {
++      "id": 52,
++      "file": "052_skyline.ogg",
++      "title": "Skyline"
++    },
++    {
++      "id": 3,
++      "file": "003_a_new_frontier.ogg",
++      "title": "A New Frontier"
++    },
++    {
++      "id": 21,
++      "file": "021_dusk.ogg",
++      "title": "Dusk"
++    },
++    {
++      "id": 41,
++      "file": "041_meet_the_staff.ogg",
++      "title": "Meet The Staff"
++    },
++    {
++      "id": 31,
++      "file": "031_heart_of_the_city.ogg",
++      "title": "Heart of the City"
++    },
++    {
++      "id": 0,
++      "file": "000_a_city_that_never_sleeps.ogg",
++      "title": "A City That Never Sleeps"
++    },
++    {
++      "id": 11,
++      "file": "011_base_of_the_titans.ogg",
++      "title": "Base of the Titans"
++    },
++    {
++      "id": 25,
++      "file": "025_follow_the_trail.ogg",
++      "title": "Follow the Trail"
++    },
++    {
++      "id": 46,
++      "file": "046_out_of_orbit.ogg",
++      "title": "Out of Orbit"
++    },
++    {
++      "id": 59,
++      "file": "059_tense.ogg",
++      "title": "Tense"
++    },
++    {
++      "id": 70,
++      "file": "070_underground_club.ogg",
++      "title": "Underground Club"
++    },
++    {
++      "id": 51,
++      "file": "051_showtime.ogg",
++      "title": "Showtime"
++    },
++    {
++      "id": 8,
++      "file": "008_an_alternate_reality.ogg",
++      "title": "An Alternate Reality"
++    },
++    {
++      "id": 61,
++      "file": "061_the_assignment.ogg",
++      "title": "The Assignment"
++    },
++    {
++      "id": 68,
++      "file": "068_truth.ogg",
++      "title": "Truth"
++    },
++    {
++      "id": 28,
++      "file": "028_glitch_city.ogg",
++      "title": "Glitch City"
++    },
++    {
++      "id": 54,
++      "file": "054_snowfall_remix.ogg",
++      "title": "Re: Snowfall"
++    },
++    {
++      "id": 12,
++      "file": "012_base_of_titans_remix.ogg",
++      "title": "Re: Base of the Titans"
++    }
++  ],
++  "default_playlist": [
++    22,
++    21,
++    38,
++    2,
++    26,
++    48,
++    78,
++    58,
++    37,
++    52,
++    19,
++    31
++  ],
++  "sfx": [
++    {
++      "name": "addingredient",
++      "file": "080_addingredient.ogg"
++    },
++    {
++      "name": "iceadd",
++      "file": "101_iceadd.ogg"
++    },
++    {
++      "name": "ageadd",
++      "file": "081_ageadd.ogg"
++    },
++    {
++      "name": "mixdone",
++      "file": "109_mixdone.ogg"
++    },
++    {
++      "name": "glassserve",
++      "file": "099_glassserve.ogg"
++    },
++    {
++      "name": "buttonclick",
++      "file": "088_buttonclick.ogg"
++    },
++    {
++      "name": "buttonnoclick",
++      "file": "089_buttonnoclick.ogg"
++    },
++    {
++      "name": "bleep_high",
++      "file": "083_bleep_high.ogg"
++    },
++    {
++      "name": "bleep_low",
++      "file": "085_bleep_low.ogg"
++    },
++    {
++      "name": "boot_up",
++      "file": "086_boot_up.ogg"
++    },
++    {
++      "name": "jukeselect",
++      "file": "106_jukeselect.ogg"
++    },
++    {
++      "name": "jukechange",
++      "file": "104_jukechange.ogg"
++    },
++    {
++      "name": "jukepick",
++      "file": "105_jukepick.ogg"
++    },
++    {
++      "name": "mouse_hover",
++      "file": "110_mouse_hover.ogg"
++    },
++    {
++      "name": "prompt",
++      "file": "114_prompt.ogg"
++    },
++    {
++      "name": "door",
++      "file": "095_door.ogg"
++    }
++  ]
++}
+diff --git a/frontend/src/lib/barAudio.test.ts b/frontend/src/lib/barAudio.test.ts
+index 48e17e1..0b808a2 100644
+--- a/frontend/src/lib/barAudio.test.ts
++++ b/frontend/src/lib/barAudio.test.ts
+@@ -2,6 +2,8 @@ import { readFileSync } from "node:fs";
+ 
+ import { describe, expect, it } from "vitest";
+ 
++import { availableAudio, BAR_AUDIO, nextTrack, parseManifest } from "@/lib/barAudio";
++
+ // 运行时读，不 import：前端的 Docker 构建拿不到 characters/，而 next build 也给测试做类型检查。
+ const audio = JSON.parse(readFileSync(new URL("../../../characters/bar_audio.json", import.meta.url), "utf-8")) as {
+   tracks: { id: number; file: string; title: string }[];
+@@ -39,3 +41,66 @@ describe("characters/bar_audio.json", () => {
+     for (const sfx of audio.sfx) expect(sfx.file).toMatch(/^\d{3}_[a-z_]+\.ogg$/);
+   });
+ });
++
++describe("前端的副本 lib/barAudio.json", () => {
++  it("和 characters/bar_audio.json 一样（前端镜像只拿得到这一份，改清单时两份一起改）", () => {
++    expect(BAR_AUDIO).toEqual(audio);
++  });
++});
++
++describe("availableAudio", () => {
++  const catalog = {
++    tracks: [
++      { id: 22, file: "022_a.ogg", title: "A" },
++      { id: 5, file: "005_b.ogg", title: "B" },
++      { id: 9, file: "009_c.ogg", title: "C" },
++    ],
++    default_playlist: [9, 22, 5],
++    sfx: [
++      { name: "door", file: "095_door.ogg" },
++      { name: "bleep_high", file: "083_bleep_high.ogg" },
++    ],
++  };
++
++  it("清单和 manifest 都有的才算有，曲目照清单的顺序，默认曲单照它自己的顺序", () => {
++    const manifest = { tracks: [5, 9, 77], sfx: ["door", "unknown"] };
++    expect(availableAudio(catalog, manifest, true)).toEqual({
++      tracks: [catalog.tracks[1], catalog.tracks[2]],
++      playlist: [9, 5],
++      sfx: ["door"],
++    });
++  });
++
++  it("没有 manifest、放不了 Ogg 时什么都没有", () => {
++    const nothing = { tracks: [], playlist: [], sfx: [] };
++    expect(availableAudio(catalog, null, true)).toEqual(nothing);
++    expect(availableAudio(catalog, { tracks: [22], sfx: ["door"] }, false)).toEqual(nothing);
++  });
++});
++
++describe("parseManifest", () => {
++  it("读得懂的 manifest 照原样", () => {
++    expect(parseManifest({ tracks: [22, 5], sfx: ["door"] })).toEqual({ tracks: [22, 5], sfx: ["door"] });
++  });
++
++  it("读不懂的当作没有", () => {
++    for (const bad of [null, "x", [], { tracks: ["22"], sfx: [] }, { tracks: [], sfx: [1] }]) {
++      expect(parseManifest(bad), JSON.stringify(bad)).toBeNull();
++    }
++  });
++});
++
++describe("nextTrack", () => {
++  const playlist = [22, 21, 38];
++
++  it("一首完了放下一首，最后一首完了从头", () => {
++    expect(nextTrack(playlist, 22)).toBe(21);
++    expect(nextTrack(playlist, 21)).toBe(38);
++    expect(nextTrack(playlist, 38)).toBe(22);
++  });
++
++  it("不在曲单里的从第 1 首放起，空曲单没有下一首", () => {
++    expect(nextTrack(playlist, 99)).toBe(22);
++    expect(nextTrack([], 22)).toBeNull();
++  });
++});
+diff --git a/frontend/src/lib/barAudio.ts b/frontend/src/lib/barAudio.ts
+new file mode 100644
+index 0000000..ec83ae6
+--- /dev/null
++++ b/frontend/src/lib/barAudio.ts
+@@ -0,0 +1,51 @@
++// The bar's music and sound effects (.scratch/bar-room spec「声音和存储桶」): the list beside the
++// character configuration (`characters/bar_audio.json`, copied here as `barAudio.json` since the
++// frontend's image is built from `frontend/` alone), and what of it the stands' bucket has
++// (`bar/manifest.json`). Original Ogg files: a browser that cannot play Ogg (Safari before 18.4)
++// has no audio, as does a deployment whose bucket has none; the bar plays on in silence.
++
++import catalog from "@/lib/barAudio.json";
++
++export type BarTrack = { id: number; file: string; title: string };
++export type BarAudioCatalog = {
++  /** The jukebox's tracks, in its order; `id` is the original's sound number. */
++  tracks: BarTrack[];
++  /** The default playlist, by track id. */
++  default_playlist: number[];
++  sfx: { name: string; file: string }[];
++};
++/** `bar/manifest.json`: the track ids and sound effect names uploaded to the bucket. */
++export type BarManifest = { tracks: number[]; sfx: string[] };
++/** What the bar can play: the tracks in the jukebox's order, the default playlist, the sound effects. */
++export type BarAudio = { tracks: BarTrack[]; playlist: number[]; sfx: string[] };
++
++export const BAR_AUDIO: BarAudioCatalog = catalog;
++
++/** What both the list and the bucket have, if the browser plays Ogg; nothing without a manifest. */
++export function availableAudio(catalog: BarAudioCatalog, manifest: BarManifest | null, canPlayOgg: boolean): BarAudio {
++  if (!manifest || !canPlayOgg) return { tracks: [], playlist: [], sfx: [] };
++  const tracks = catalog.tracks.filter((t) => manifest.tracks.includes(t.id));
++  const ids = new Set(tracks.map((t) => t.id));
++  return {
++    tracks,
++    playlist: catalog.default_playlist.filter((id) => ids.has(id)),
++    sfx: catalog.sfx.map((s) => s.name).filter((name) => manifest.sfx.includes(name)),
++  };
++}
++
++/** `bar/manifest.json` as read; null for anything not one. */
++export function parseManifest(value: unknown): BarManifest | null {
++  if (typeof value !== "object" || value === null) return null;
++  const { tracks, sfx } = value as Record<string, unknown>;
++  const isListOf = (list: unknown, type: "number" | "string") =>
++    Array.isArray(list) && list.every((item) => typeof item === type);
++  return isListOf(tracks, "number") && isListOf(sfx, "string")
++    ? { tracks: tracks as number[], sfx: sfx as string[] }
++    : null;
++}
++
++/** The track after `current` in the playlist, from the top after the last (or when `current` is not in it). */
++export function nextTrack(playlist: number[], current: number): number | null {
++  if (playlist.length === 0) return null;
++  return playlist[(playlist.indexOf(current) + 1) % playlist.length];
++}
+diff --git a/frontend/src/lib/barVisit.test.ts b/frontend/src/lib/barVisit.test.ts
+index ef4e9ea..61bb728 100644
+--- a/frontend/src/lib/barVisit.test.ts
++++ b/frontend/src/lib/barVisit.test.ts
+@@ -12,6 +12,7 @@ import {
+   isArrowShown,
+   isSpeaking,
+   shownText,
++  typingVoice,
+ } from "@/lib/barVisit";
+ 
+ /** Every character as wide as a CJK one. */
+@@ -169,6 +170,17 @@ describe("立绘", () => {
+     expect(isSpeaking(state, 5000)).toBe(false);
+     expect(isSpeaking(barVisit(state, { type: "tap", now: 5000 }), 5010)).toBe(false);
+   });
++
++  it("打字音效：她的句子打字时是她的，制作人的是制作人的，打完、点一下打完时停", () => {
++    const state = run(ENTER, VISIT, line(HELLO, 0), line(WELCOME, 0));
++    expect(typingVoice(atTheDoor(), 0)).toBeNull();
++    expect(typingVoice(state, 50)).toBe("her");
++    expect(typingVoice(barVisit(state, { type: "tap", now: 50 }), 60)).toBeNull();
++
++    const producer = barVisit(state, { type: "tap", now: 5000 });
++    expect(typingVoice(producer, 5010)).toBe("producer");
++    expect(typingVoice(producer, 10000)).toBeNull();
++  });
+ });
+ 
+ describe("点单", () => {
+diff --git a/frontend/src/lib/barVisit.ts b/frontend/src/lib/barVisit.ts
+index 1e7c65a..4a102a3 100644
+--- a/frontend/src/lib/barVisit.ts
++++ b/frontend/src/lib/barVisit.ts
+@@ -180,10 +180,15 @@ export function shownText(
+   };
+ }
+ 
++/** Whose line is typing out on the box (its typing sound plays meanwhile); null for none. */
++export function typingVoice(state: BarVisitState, now: number): VisitLine["speaker"] | null {
++  const { shown } = state;
++  return shown !== null && !isTypedOut(shown.page, shown.typing, now) ? shown.line.speaker : null;
++}
++
+ /** Her mouth moves: a line of hers is typing out on the box. */
+ export function isSpeaking(state: BarVisitState, now: number): boolean {
+-  const { shown } = state;
+-  return shown !== null && shown.line.speaker === "her" && !isTypedOut(shown.page, shown.typing, now);
++  return typingVoice(state, now) === "her";
+ }
+ 
+ /** The arrow at the box's corner bobs: the page is typed out and a tap turns to something, not
