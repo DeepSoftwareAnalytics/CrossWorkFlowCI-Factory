@@ -1,0 +1,687 @@
+diff --git a/src/DB/DBManager.js b/src/DB/DBManager.js
+index 55bbf97..694b4c0 100644
+--- a/src/DB/DBManager.js
++++ b/src/DB/DBManager.js
+@@ -36,7 +36,8 @@ import WorldMap from './Map/WorldMap.js';
+ import {
+ 	applyNavigationDistanceEra,
+ 	applyNavigationLinkEra,
+-	applyNavigationMapEra
++	applyNavigationMapEra,
++	getIncomingNavigationMapPoint
+ } from './Map/NavigationEra.js';
+ import SKID from './Skills/SkillConst.js';
+ import SkillInfo from './Skills/SkillInfo.js';
+@@ -180,6 +181,7 @@ const NaviMapTable = [];
+  * @const {Array} NaviMob Table
+  */
+ const NaviMobTable = [];
++let navigationMobRowsByMap = new Map();
+ 
+ /**
+  * @const {Array} NaviNpc Table
+@@ -214,6 +216,17 @@ function fillNaviTable(table, json) {
+ 	if (json) {
+ 		Object.assign(table, normalizeLuaTable(json));
+ 	}
++	if (table === NaviMobTable) {
++		navigationMobRowsByMap = new Map();
++		for (const mob of table) {
++			if (!mob) continue;
++			const mapName = normalizeNaviMapName(mob[0]);
++			if (!mapName) continue;
++			let rows = navigationMobRowsByMap.get(mapName);
++			if (!rows) navigationMobRowsByMap.set(mapName, (rows = []));
++			rows.push(mob);
++		}
++	}
+ }
+ 
+ 
+@@ -241,12 +254,13 @@ function normalizeLuaTable(value) {
+ 		}
+ 
+ 		if (keys.every(isNumericLuaKey)) {
+-			return keys
+-				.sort((a, b) => Number(a) - Number(b))
+-				.map(key => normalizeLuaTable(value[key]));
++			const sorted = keys.sort((a, b) => Number(a) - Number(b));
++			if (sorted.every((key, index) => Number(key) === index + 1)) {
++				return sorted.map(key => normalizeLuaTable(value[key]));
++			}
+ 		}
+ 
+-		const normalized = {};
++		const normalized = Object.create(null);
+ 		for (let i = 0; i < keys.length; i++) {
+ 			const key = keys[i];
+ 			normalized[key] = normalizeLuaTable(value[key]);
+@@ -263,25 +277,11 @@ function normalizeNaviMapName(mapName) {
+ 
+ function getDefaultNaviMapPoint(mapName) {
+ 	const targetMap = normalizeNaviMapName(mapName);
+-	const maps = applyNavigationMapEra(
+-		normalizeLuaTable(NaviMapTable),
++	const links = applyNavigationLinkEra(
++		normalizeLuaTable(NaviLinkTable),
+ 		Configs.get('worldMapSettings', { episode: 98 })
+ 	);
+-
+-	for (let i = 0; i < maps.length; i++) {
+-		const map = maps[i];
+-		if (!map || normalizeNaviMapName(map[0]) !== targetMap) {
+-			continue;
+-		}
+-
+-		const x = Number(map[3]);
+-		const y = Number(map[4]);
+-		if (Number.isFinite(x) && Number.isFinite(y)) {
+-			return { x: x, y: y };
+-		}
+-	}
+-
+-	return null;
++	return getIncomingNavigationMapPoint(targetMap, links);
+ }
+ 
+ function normalizeSearchText(value) {
+@@ -553,6 +553,7 @@ class DB {
+ 		]) {
+ 			table.length = 0;
+ 		}
++		navigationMobRowsByMap.clear();
+ 
+ 		// Callback
+ 		let index = 0,
+@@ -3838,8 +3839,9 @@ class DB {
+ 			return [];
+ 		}
+ 
+-		const mobTable = normalizeLuaTable(NaviMobTable);
++		const mobTable = navigationMobRowsByMap.get(mapName) || [];
+ 		const grouped = {};
++		const point = getDefaultNaviMapPoint(mapName) || { x: 0, y: 0 };
+ 
+ 		for (let i = 0; i < mobTable.length; i++) {
+ 			const mob = mobTable[i];
+@@ -3847,11 +3849,6 @@ class DB {
+ 				continue;
+ 			}
+ 
+-			const entryMap = normalizeNaviMapName(mob[0]);
+-			if (entryMap !== mapName) {
+-				continue;
+-			}
+-
+ 			const mobName = mob[4] || '';
+ 			if (!mobName) {
+ 				continue;
+@@ -3860,13 +3857,15 @@ class DB {
+ 			const mobClass = decodeNavigationMobClass(mob[3]);
+ 			const amount = getNavigationMobAmount(mob[3]);
+ 			const key = [mobClass, mobName].join(':');
+-
+-			const point = getDefaultNaviMapPoint(mapName) || { x: 0, y: 0 };
++			const mobLevel = Number(mob[6]);
++			const mobType = Number(mob[2]);
+ 
+ 			if (!grouped[key]) {
+ 				grouped[key] = {
+ 					type: 'MOB',
+ 					id: mobClass,
++					mobType: mobType,
++					levels: Number.isFinite(mobLevel) && mobLevel > 0 ? [mobLevel] : [],
+ 					name: mobName,
+ 					mapName: mapName,
+ 					x: point.x,
+@@ -3878,6 +3877,7 @@ class DB {
+ 				grouped[key].amount = amount;
+ 				grouped[key].rateLabel = getNavigationSpawnRateLabel(amount);
+ 			}
++			if (Number.isFinite(mobLevel) && mobLevel > 0 && !grouped[key].levels.includes(mobLevel)) grouped[key].levels.push(mobLevel);
+ 		}
+ 
+ 		return Object.keys(grouped)
+@@ -3957,7 +3957,8 @@ class DB {
+ 					continue;
+ 				}
+ 
+-				const point = getDefaultNaviMapPoint(mapName) || { x: map[3], y: map[4] };
++				const point = getDefaultNaviMapPoint(mapName);
++				if (!point) continue;
+ 				pushResult({
+ 					type: 'MAP',
+ 					id: mapName,
+@@ -3993,7 +3994,8 @@ class DB {
+ 						continue;
+ 					}
+ 
+-					const point = getDefaultNaviMapPoint(mapName) || { x: 0, y: 0 };
++					const point = getDefaultNaviMapPoint(mapName);
++					if (!point) continue;
+ 					pushResult({
+ 						type: 'MAP',
+ 						id: mapName,
+diff --git a/src/DB/Map/NavigationEra.js b/src/DB/Map/NavigationEra.js
+index 24f6c96..d0d71ef 100644
+--- a/src/DB/Map/NavigationEra.js
++++ b/src/DB/Map/NavigationEra.js
+@@ -91,6 +91,19 @@ export function isEpisodeInRange(entry, episode) {
+ 	return episode >= entry.ep_from && episode < entry.ep_to;
+ }
+ 
++export function getIncomingNavigationMapPoint(mapName, links) {
++	const target = String(mapName || '').replace(/\.gat$/i, '').toLowerCase();
++	const incoming = (Array.isArray(links) ? links : []).filter(link =>
++		link && String(link[8] || '').replace(/\.gat$/i, '').toLowerCase() === target
++	);
++	const link = incoming.find(candidate => Number(candidate[2]) === 200) || incoming[0];
++	if (!link) return null;
++
++	const x = Number(link[9]);
++	const y = Number(link[10]);
++	return Number.isFinite(x) && Number.isFinite(y) && x >= 0 && y >= 0 ? { x, y } : null;
++}
++
+ export function applyNavigationMapEra(maps, settings) {
+ 	if (!isPreSatanMorroc(settings)) {
+ 		return maps;
+diff --git a/src/Renderer/Effects/NavigationFootstep.js b/src/Renderer/Effects/NavigationFootstep.js
+index 1c8fb4e..749a4c9 100644
+--- a/src/Renderer/Effects/NavigationFootstep.js
++++ b/src/Renderer/Effects/NavigationFootstep.js
+@@ -282,6 +282,10 @@ class NavigationFootstep {
+ 	}
+ }
+ 
++NavigationFootstep.usesTexture = function usesTexture() {
++	return !!(_useTexture && _texture);
++};
++
+ NavigationFootstep.color = new Float32Array([1.0, 0.86, 0.10, 1.0]);
+ NavigationFootstep.renderBeforeEntities = true;
+ 
+diff --git a/src/UI/AGENTS.md b/src/UI/AGENTS.md
+index 2788655..34bf014 100644
+--- a/src/UI/AGENTS.md
++++ b/src/UI/AGENTS.md
+@@ -97,6 +97,6 @@ Before modifying or creating UI components, read the applicable reference guides
+ - **Communication:** `ChatBox`, `ChatBoxSettings`, `ChatRoom`, `ChatRoomCreate`, `WhisperBox`, `Emoticons`, `Announce`.
+ - **NPC, Quests & Commerce:** `NpcBox`, `NpcStore`, `NpcMenu`, `Quest`, `Trade`, `Vending`, `VendingShop`, `VendingReport`, `Mail`, `Rodex`, `RodexIcon`, `Roulette`, `SlotMachine`.
+ - **Social & Companions:** `PartyFriends`, `Guild`, `Clan`, `EntityRoom`, `HomunInformations`, `MercenaryInformations`, `PetInformations`, `PetEvolution`.
+-- **Navigation:** `MiniMap`, `WorldMap`, `Navigation`, `PrivateAirship` (payment window for the Navigation window's airship Move button), `MapName`.
++- **Navigation:** `MiniMap`, `WorldMap`, `Navigation` (Navi map routing, map path worker, route state), `NavigationRouteState.js` (module-scoped route snapshot shared with WorldMap), `PathFindingWorker.js` (same-map walk and portal paths), `MapPathFinder.js` (map-level route graph), `WorldMapMonsterTooltip.js` (monster detail and level badges), `WorldMapServiceOverlay.js` (Kafra and airship overlays), `PrivateAirship` (payment window for the Navigation window's airship Move button), `MapName`.
+ - **System, Settings & Overlays:** `GraphicsOption`, `SoundOption`, `FPS`, `Escape`, `Error`, `WinPopup`, `WinPrompt`, `Captcha`, `CheckAttendance`, `Reputation`, `PvPCount`, `PvPTimer`, `PCGoldTimer`, `ContextMenu`, `EntitySignboard`, `JoystickUI`, `MobileUI`.
+ - **Asset Viewers:** `GrfViewer`, `ModelViewer`, `StrViewer`, `EffectViewer`, `GrannyModelViewer`.
+diff --git a/src/UI/Components/Navigation/Navigation.js b/src/UI/Components/Navigation/Navigation.js
+index 6ee2acb..3755be5 100644
+--- a/src/UI/Components/Navigation/Navigation.js
++++ b/src/UI/Components/Navigation/Navigation.js
+@@ -28,6 +28,7 @@ import cssText from './Navigation.css?raw';
+ import MapPathFinder from './MapPathFinder.js';
+ import PrivateAirship from 'UI/Components/PrivateAirship/PrivateAirship.js';
+ import PACKETVER from 'Network/PacketVerManager.js';
++import { getNavigationRoute, setNavigationRoute } from './NavigationRouteState.js';
+ 
+ /**
+  * First client date with the Private Airship request (CZ_PRIVATE_AIRSHIP_REQUEST)
+@@ -1388,7 +1389,7 @@ function clearWorldFootsteps() {
+ /**
+  * Calculate the map-direction angle for a footstep marker.
+  */
+-function getFootstepAngle(previousPoint, currentPoint, nextPoint) {
++function getFootstepAngle(previousPoint, currentPoint, nextPoint, useTexture = false) {
+ 	const fromPoint = previousPoint || currentPoint;
+ 	const toPoint = nextPoint || currentPoint;
+ 	let dx = Number(toPoint.x) - Number(fromPoint.x);
+@@ -1407,7 +1408,9 @@ function getFootstepAngle(previousPoint, currentPoint, nextPoint) {
+ 	// opposite direction compared with the original procedural arrow. Rotate
+ 	// the marker by 180 degrees so each footprint points toward the next
+ 	// route cell / destination instead of back to the previous location.
+-	return Math.atan2(dy, dx) + Math.PI / 2;
++	// Procedural geometry points along local +Y. Official textures use a
++	// different authored orientation and retain their client rotation.
++	return Math.atan2(dy, dx) + (useTexture ? Math.PI / 2 : -Math.PI / 2);
+ }
+ 
+ /**
+@@ -2001,7 +2004,7 @@ function clearWorldMapMonsterSearchMarkers() {
+ 		return;
+ 	}
+ 
+-	const current = window.__RO_BROWSER_NAVIGATION_ROUTE__ || null;
++	const current = getNavigationRoute();
+ 	if (!current || !current.active) {
+ 		return;
+ 	}
+@@ -2021,7 +2024,7 @@ function clearWorldMapMonsterSearchMarkers() {
+ 	}
+ 
+ 	_lastPublishedNavigationRouteKey = '';
+-	window.__RO_BROWSER_NAVIGATION_ROUTE__ = detail;
++	setNavigationRoute(detail);
+ 	document.dispatchEvent(
+ 		new CustomEvent('roBrowserNavigationRouteChanged', {
+ 			detail: detail
+@@ -2062,9 +2065,7 @@ function publishWorldMapSearchResult(result, allResults) {
+ 			points: []
+ 		};
+ 
+-		if (typeof window !== 'undefined') {
+-			window.__RO_BROWSER_NAVIGATION_ROUTE__ = detail;
+-		}
++		setNavigationRoute(detail);
+ 
+ 		document.dispatchEvent(
+ 			new CustomEvent('roBrowserNavigationRouteChanged', {
+@@ -2121,9 +2122,7 @@ function publishWorldMapSearchResult(result, allResults) {
+ 			points: []
+ 		};
+ 
+-		if (typeof window !== 'undefined') {
+-			window.__RO_BROWSER_NAVIGATION_ROUTE__ = detail;
+-		}
++		setNavigationRoute(detail);
+ 
+ 		document.dispatchEvent(
+ 			new CustomEvent('roBrowserNavigationRouteChanged', {
+@@ -2206,9 +2205,7 @@ function publishNavigationRoute(active, routePath, startMap, endMap, displayName
+ 		points: points
+ 	};
+ 
+-	if (typeof window !== 'undefined') {
+-		window.__RO_BROWSER_NAVIGATION_ROUTE__ = detail;
+-	}
++	setNavigationRoute(detail);
+ 
+ 	document.dispatchEvent(
+ 		new CustomEvent('roBrowserNavigationRouteChanged', {
+@@ -2392,7 +2389,7 @@ function spawnWorldFootsteps(currentMap) {
+ 			effectID: getFootstepEffectID(footstepIndex),
+ 			markerIndex: footstepIndex,
+ 			position: new Float32Array([x, y, z]),
+-			angle: getFootstepAngle(previousPoint, point, nextPoint),
++			angle: getFootstepAngle(previousPoint, point, nextPoint, NavigationFootstep.usesTexture()),
+ 			alpha: 0.95,
+ 			x: x,
+ 			y: y,
+@@ -3242,7 +3239,7 @@ Navigation.navigateToMap = function navigateToMap(mapName, displayName) {
+ 		return;
+ 	}
+ 
+-	const point = DB.getNaviMapPoint(mapName) || { x: 0, y: 0 };
++	const point = DB.getNaviMapPoint(mapName) || { x: -1, y: -1 };
+ 	const currentMap = getCurrentMap();
+ 	const currentPos = getPlayerPosition();
+ 
+@@ -3415,6 +3412,9 @@ Navigation.loadMap = function loadMap(mapName, displayName) {
+ 
+ 			_mapData.cellTypes = cellTypes;
+ 			_mapData.map = mapBaseName;
++			_mapData.warps = DB.getNaviLinkTable()
++				.filter(link => normalizeMapName(link[0]) === mapBaseName && normalizeMapName(link[8]) === mapBaseName && getAllowedWarpTypes().includes(Number(link[2])))
++				.map(link => ({ srcX: Number(link[6]), srcY: Number(link[7]), destX: Number(link[9]), destY: Number(link[10]), id: link[1] }));
+ 		}
+ 
+ 		if (_loadingMapName === mapBaseName) {
+@@ -4002,12 +4002,15 @@ Navigation.hide = function hide() {
+ };
+ 
+ Navigation.onKeyDown = function onKeyDown(event) {
++	if (this.isEditableFocused()) return;
+ 	const hostDisplay = this._host ? getComputedStyle(this._host).display : 'none';
+ 	if ((event.which === KEYS.ESCAPE || event.key === 'Escape') && hostDisplay !== 'none') {
+ 		this.hide();
+ 	}
+ };
+ 
++Navigation.captureKeyEvents = true;
++
+ /**
+  * Handle mouse movement over the map to display coordinates
+  */
+@@ -4204,7 +4207,31 @@ Navigation.navigateTo = function navigateTo(options) {
+ 		const target = path[0];
+ 
+ 		this.waitForMapData(function () {
+-			const walkableCell = this.findClosestWalkableCell(target.x, target.y);
++			if (target.map === _mapData.map && (
++				target.x < 0 || target.y < 0 || target.x >= _mapData.width || target.y >= _mapData.height
++			)) {
++				this.clear();
++				return;
++			}
++
++			let walkableCell;
++			if (target.x < 0 || target.y < 0) {
++				const centerX = Math.floor(_mapData.width / 2);
++				const centerY = Math.floor(_mapData.height / 2);
++				let bestDistance = Infinity;
++				for (let y = 0; y < _mapData.height; y++) {
++					for (let x = 0; x < _mapData.width; x++) {
++						if (!(_mapData.cellTypes[x + y * _mapData.width] & _mapData.walkableType)) continue;
++						const distance = (x - centerX) ** 2 + (y - centerY) ** 2;
++						if (distance < bestDistance) {
++							bestDistance = distance;
++							walkableCell = { x, y };
++						}
++					}
++				}
++			} else {
++				walkableCell = this.findClosestWalkableCell(target.x, target.y);
++			}
+ 
+ 			if (walkableCell) {
+ 				_targetData = {
+@@ -4221,6 +4248,7 @@ Navigation.navigateTo = function navigateTo(options) {
+ 	} else {
+ 		_currentSegmentRequestKey = requestKey;
+ 		_pendingSegmentRequestKey = '';
++		_targetData = null;
+ 		publishNavigationRoute(false);
+ 		clearWorldFootsteps();
+ 		this.updateTargetText(true);
+diff --git a/src/UI/Components/Navigation/NavigationRouteState.js b/src/UI/Components/Navigation/NavigationRouteState.js
+new file mode 100644
+index 0000000..3c8d4f9
+--- /dev/null
++++ b/src/UI/Components/Navigation/NavigationRouteState.js
+@@ -0,0 +1,9 @@
++let currentRoute = null;
++
++export function getNavigationRoute() {
++	return currentRoute;
++}
++
++export function setNavigationRoute(route) {
++	currentRoute = route;
++}
+diff --git a/src/UI/Components/WorldMap/WorldMap.css b/src/UI/Components/WorldMap/WorldMap.css
+index f365e1f..27a6e96 100644
+--- a/src/UI/Components/WorldMap/WorldMap.css
++++ b/src/UI/Components/WorldMap/WorldMap.css
+@@ -271,6 +271,10 @@
+ 	text-align: center;
+ }
+ 
++#WorldMap .worldmap.show-lvls .section:not(.is-dungeon):not(.is-dungeon-stacked) .displayname {
++	display: block;
++}
++
+ #WorldMap .worldmap .section.currentmap .displayname {
+ 	display: block;
+ 	position: absolute;
+diff --git a/src/UI/Components/WorldMap/WorldMap.js b/src/UI/Components/WorldMap/WorldMap.js
+index 10d73f7..33d6b10 100644
+--- a/src/UI/Components/WorldMap/WorldMap.js
++++ b/src/UI/Components/WorldMap/WorldMap.js
+@@ -27,6 +27,7 @@ import {
+ 	createWorldMapMonsterLevelRange
+ } from './WorldMapMonsterTooltip.js';
+ import { renderWorldMapServiceOverlay, clearWorldMapServiceOverlay } from './WorldMapServiceOverlay.js';
++import { getNavigationRoute } from '../Navigation/NavigationRouteState.js';
+ 
+ /**
+  * Create Component
+@@ -58,6 +59,7 @@ let _hoveredSection = null;
+ 
+ let _activeWorldMapData = null;
+ let _navigationRoute = null;
++let _routeListenerAttached = false;
+ const _worldRouteIconURI = {};
+ 
+ // Sizing params
+@@ -96,7 +98,6 @@ WorldMap.init = function init() {
+ 	}
+ 
+ 	WorldMap.showLVLMode = false;
+-	document.addEventListener('roBrowserNavigationRouteChanged', onNavigationRouteChanged);
+ };
+ 
+ /**
+@@ -595,8 +596,8 @@ function renderNavigationRouteOverlay(mapView, worldMapData) {
+ 	mapView = mapView || root.querySelector('.worldmap .map-view');
+ 	worldMapData = worldMapData || _activeWorldMapData;
+ 
+-	if (!_navigationRoute && typeof window !== 'undefined' && window.__RO_BROWSER_NAVIGATION_ROUTE__) {
+-		const savedRoute = window.__RO_BROWSER_NAVIGATION_ROUTE__;
++	if (!_navigationRoute && getNavigationRoute()) {
++		const savedRoute = getNavigationRoute();
+ 		_navigationRoute = savedRoute.active ? savedRoute : null;
+ 	}
+ 
+@@ -1070,6 +1071,11 @@ function _adjustImageTransparency(img) {
+  * Apply preferences once append to body
+  */
+ WorldMap.onAppend = function onAppend() {
++	if (!_routeListenerAttached) {
++		document.addEventListener('roBrowserNavigationRouteChanged', onNavigationRouteChanged);
++		_routeListenerAttached = true;
++	}
++
+ 	// Apply preferences
+ 	if (!_preferences.show) {
+ 		this._host.style.display = 'none';
+@@ -1104,13 +1110,18 @@ WorldMap.onAppend = function onAppend() {
+ 	setMapList();
+ 
+ 	// resize map container & add sections
+-	selectMap();
++	if (this._host.style.display !== 'none') selectMap();
+ 
+ 	this._host.style.top = '0px';
+ 	this._host.style.left = '0px';
+ };
+ 
+ WorldMap.onRemove = function onRemove() {
++	if (_routeListenerAttached) {
++		document.removeEventListener('roBrowserNavigationRouteChanged', onNavigationRouteChanged);
++		_routeListenerAttached = false;
++	}
++	_navigationRoute = null;
+ 	clearWorldMapServiceState();
+ 	hideTooltip();
+ 
+diff --git a/src/UI/Components/WorldMap/WorldMapMonsterTooltip.js b/src/UI/Components/WorldMap/WorldMapMonsterTooltip.js
+index 2425ada..fef4365 100644
+--- a/src/UI/Components/WorldMap/WorldMapMonsterTooltip.js
++++ b/src/UI/Components/WorldMap/WorldMapMonsterTooltip.js
+@@ -19,9 +19,10 @@ export function createWorldMapRecommendedLevelBadge(section) {
+ 
+ export function createWorldMapMonsterLevelRange(monsters) {
+ 	const levels = (Array.isArray(monsters) ? monsters : []).flatMap(monster => {
+-		if ([1, 2].includes(Number(monster?.mobType))) return [];
++		if ([1, 2].includes(Number(monster?.mobType ?? monster?.mobtype))) return [];
+ 		if (Array.isArray(monster?.baseLevels)) return monster.baseLevels;
+-		return [monster?.baseLevel];
++		if (Array.isArray(monster?.levels)) return monster.levels;
++		return [monster?.baseLevel ?? monster?.level];
+ 	});
+ 	const validLevels = levels.map(Number).filter(level => Number.isFinite(level) && level > 0);
+ 	if (!validLevels.length) return null;
+diff --git a/src/UI/Components/WorldMap/WorldMapServiceOverlay.js b/src/UI/Components/WorldMap/WorldMapServiceOverlay.js
+index cc28bf9..8bca509 100644
+--- a/src/UI/Components/WorldMap/WorldMapServiceOverlay.js
++++ b/src/UI/Components/WorldMap/WorldMapServiceOverlay.js
+@@ -348,7 +348,8 @@ export function renderWorldMapServiceOverlay({
+ 	const origin = sectionsById.get(normalizedHoveredId);
+ 	if (!origin) return null;
+ 
+-	const kafraDestinationIds = getKafraDestinationIds(normalizedHoveredId);
++	const hasKafra = getKafraEntries(getTownInfo(normalizedHoveredId)).length > 0;
++	const kafraDestinationIds = hasKafra ? getKafraDestinationIds(normalizedHoveredId) : [];
+ 	const destinations = kafraDestinationIds.map(mapId => sectionsById.get(mapId)).filter(Boolean);
+ 	const airshipRoutes = getAirshipRoutes(normalizedHoveredId)
+ 		.map(route => ({ route, sections: resolveAirshipRouteSections(route, sectionsById) }))
+diff --git a/tests/db/NavigationEra.test.js b/tests/db/NavigationEra.test.js
+new file mode 100644
+index 0000000..eae65e7
+--- /dev/null
++++ b/tests/db/NavigationEra.test.js
+@@ -0,0 +1,33 @@
++import { describe, expect, it } from 'vitest';
++import {
++	applyNavigationDistanceEra,
++	applyNavigationLinkEra,
++	applyNavigationMapEra,
++	getIncomingNavigationMapPoint,
++	isPreSatanMorroc
++} from 'DB/Map/NavigationEra.js';
++
++describe('navigation era compatibility', () => {
++	it('switches topology only before Episode 12', () => {
++		const maps = [['moc_fild20'], ['prontera']];
++		expect(isPreSatanMorroc({ episode: 11 })).toBe(true);
++		expect(isPreSatanMorroc({ episode: 12 })).toBe(false);
++		expect(applyNavigationMapEra(maps, { episode: 12 })).toBe(maps);
++		expect(applyNavigationMapEra(maps, { episode: 11 }).some(map => map[0] === 'moc_fild20')).toBe(false);
++	});
++
++	it('filters post-Satan endpoints and disables the incompatible distance closure', () => {
++		const links = [['prontera', 1, 200, 0, '', '', 0, 0, 'moc_fild20', 0, 0]];
++		expect(applyNavigationLinkEra(links, { episode: 11 }).some(link => link[8] === 'moc_fild20')).toBe(false);
++		expect(applyNavigationLinkEra(links, { episode: 12 })).toBe(links);
++		expect(applyNavigationDistanceEra([[1]], { episode: 11 })).toEqual([]);
++	});
++
++	it('uses an incoming portal cell instead of map dimensions as the destination', () => {
++		const naviMapRow = ['moc_fild04', 'moc_fild04', 5001, 400, 400];
++		const links = [['prontera', 7, 200, 0, '', '', 50, 60, 'moc_fild04', 123, 234]];
++		expect(naviMapRow.slice(3)).toEqual([400, 400]);
++		expect(getIncomingNavigationMapPoint('moc_fild04', links)).toEqual({ x: 123, y: 234 });
++		expect(getIncomingNavigationMapPoint('unknown', links)).toBeNull();
++	});
++});
+diff --git a/tests/db/NavigationTables.test.js b/tests/db/NavigationTables.test.js
+index 404296e..a3cee1f 100644
+--- a/tests/db/NavigationTables.test.js
++++ b/tests/db/NavigationTables.test.js
+@@ -36,6 +36,7 @@ describe('navigation tables', () => {
+ 	];
+ 
+ 	afterEach(() => {
++		vi.restoreAllMocks();
+ 		for (const table of tables) {
+ 			table.length = 0;
+ 		}
+@@ -45,15 +46,16 @@ describe('navigation tables', () => {
+ 		for (const table of tables) {
+ 			expect(Array.isArray(table)).toBe(true);
+ 		}
+-		Object.assign(DB.getNaviLinkTable(), [['a'], ['b']]);
++		vi.spyOn(DB, 'getNaviLinkTable').mockReturnValue([['a'], ['b']]);
+ 		expect(DB.getNaviLinkTable().length).toBe(2);
+ 	});
+ 
+ 	it('route between maps over the loaded portals', () => {
+-		Object.assign(DB.getNaviLinkTable(), [
++		vi.spyOn(DB, 'getNaviLinkTable').mockReturnValue([
+ 			['prontera', 1, 200, 45, '', '', 156, 22, 'prt_fild08', 170, 375],
+ 			['prt_fild08', 2, 200, 45, '', '', 170, 378, 'prontera', 156, 26]
+ 		]);
++		vi.spyOn(DB, 'getNaviLinkDistanceTable').mockReturnValue([]);
+ 
+ 		expect(MapPathFinder.findPathBetweenMaps('prontera', 150, 150, 'prt_fild08', 170, 300)).toEqual([
+ 			{ map: 'prontera', x: 156, y: 22, warpId: 1 },
+@@ -62,7 +64,6 @@ describe('navigation tables', () => {
+ 	});
+ 
+ 	it('are emptied when an older client, which loads none, is loaded after a server switch', () => {
+-		Object.assign(DB.getNaviLinkTable(), [['prontera', 1, 200, 45, '', '', 156, 22, 'prt_fild08', 170, 375]]);
+ 		const packetver = PACKETVER.value;
+ 		PACKETVER.value = 20100101;
+ 		try {
+diff --git a/tests/ui/MapPathFinder.services.test.js b/tests/ui/MapPathFinder.services.test.js
+new file mode 100644
+index 0000000..edb22ec
+--- /dev/null
++++ b/tests/ui/MapPathFinder.services.test.js
+@@ -0,0 +1,20 @@
++import { afterEach, describe, expect, it, vi } from 'vitest';
++import DB from 'DB/DBManager.js';
++import MapPathFinder from 'UI/Components/Navigation/MapPathFinder.js';
++
++describe('MapPathFinder service routes', () => {
++	afterEach(() => vi.restoreAllMocks());
++
++	it('keeps service links opt-in and returns the selected transport path', () => {
++		vi.spyOn(DB, 'getNaviLinkTable').mockReturnValue([
++			['prontera', 1, 201, 0, 'Kafra', '', 10, 10, 'izlude', 20, 20]
++		]);
++		vi.spyOn(DB, 'getNaviLinkDistanceTable').mockReturnValue([]);
++		expect(MapPathFinder.findPathBetweenMaps('prontera', 1, 1, 'izlude', 30, 30)).toBeNull();
++		const route = MapPathFinder.findPathBetweenMaps('prontera', 1, 1, 'izlude', 30, 30, { allowServices: true });
++		expect(route).toEqual([
++			{ map: 'prontera', x: 10, y: 10, warpId: 1, destX: 20, destY: 20, destMap: 'izlude', service: true, type: 201, name: 'Kafra' },
++			{ map: 'izlude', x: 30, y: 30, warpId: null, service: false, type: null, name: '' }
++		]);
++	});
++});
+diff --git a/tests/ui/WorldMapNavigationHelpers.test.js b/tests/ui/WorldMapNavigationHelpers.test.js
+new file mode 100644
+index 0000000..9f49426
+--- /dev/null
++++ b/tests/ui/WorldMapNavigationHelpers.test.js
+@@ -0,0 +1,23 @@
++import { describe, expect, it } from 'vitest';
++import { createWorldMapMonsterLevelRange } from 'UI/Components/WorldMap/WorldMapMonsterTooltip.js';
++import { renderWorldMapServiceOverlay } from 'UI/Components/WorldMap/WorldMapServiceOverlay.js';
++
++describe('world map navigation helpers', () => {
++	it('renders all distinct spawn levels as a range', () => {
++		const badge = createWorldMapMonsterLevelRange([{ levels: [20, 30], mobType: 0 }]);
++		expect(badge.textContent).toBe('Lv. 20-30');
++	});
++
++	it('does not show Kafra travel routes when the hovered map has no Kafra', () => {
++		const mapView = document.createElement('div');
++		const sections = [{ id: 'prontera', left: 0, top: 0, width: 20, height: 20 }, { id: 'izlude', left: 30, top: 0, width: 20, height: 20 }];
++		const overlay = renderWorldMapServiceOverlay({
++			mapView,
++			hoveredMapId: 'prontera',
++			sections,
++			getTownInfo: () => [{ Type: 1, Name: 'Inn' }]
++		});
++		expect(overlay).toBeNull();
++		expect(mapView.querySelector('.worldmap-service-overlay')).toBeNull();
++	});
++});
+diff --git a/tests/ui/WorldMapParty.test.js b/tests/ui/WorldMapParty.test.js
+index 1667c0b..8c126b3 100644
+--- a/tests/ui/WorldMapParty.test.js
++++ b/tests/ui/WorldMapParty.test.js
+@@ -16,7 +16,7 @@ vi.mock('Core/Client.js', () => ({
+ 	}
+ }));
+ vi.mock('DB/DBManager.js', () => ({
+-	default: { INTERFACE_PATH: '', getMessage: () => '', getMapInfo: () => null }
++	default: { INTERFACE_PATH: '', getMessage: () => '', getMapInfo: () => null, getNavigationMapMonsters: () => [] }
+ }));
+ vi.mock('DB/Map/WorldMap.js', () => ({
+ 	default: [
+@@ -50,6 +50,25 @@ const { default: WorldMap } = await import('UI/Components/WorldMap/WorldMap.js')
+ await new Promise(r => setTimeout(r, 20));
+ 
+ describe('WorldMap party markers', () => {
++	it('releases the route listener on removal and reattaches it once on append', () => {
++		const addListener = vi.spyOn(document, 'addEventListener');
++		const removeListener = vi.spyOn(document, 'removeEventListener');
++		const routeAdds = () => addListener.mock.calls.filter(([type]) => type === 'roBrowserNavigationRouteChanged').length;
++		const routeRemoves = () => removeListener.mock.calls.filter(([type]) => type === 'roBrowserNavigationRouteChanged').length;
++
++		WorldMap.append();
++		expect(routeAdds()).toBe(1);
++		WorldMap.remove();
++		expect(routeRemoves()).toBe(1);
++		WorldMap.append();
++		expect(routeAdds()).toBe(2);
++		WorldMap.remove();
++		expect(routeRemoves()).toBe(2);
++
++		addListener.mockRestore();
++		removeListener.mockRestore();
++	});
++
+ 	it('marks members reported while the map was hidden when it is first shown', () => {
+ 		vi.spyOn(console, 'log').mockImplementation(() => {});
+ 		WorldMap.append();
