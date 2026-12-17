@@ -2007,13 +2007,13 @@ def fast_repo_scan(repo, *, chunk=None, chunk_days=15, include_fix_prs=False, in
     prefer_first = bool(mining_cfg.get("prefer_first_fail_on_streak", True))
     repo_stars_cnt = int(md.get("stargazers_count", 0) or 0)
     base_max_inspect = int(mining_cfg.get("max_pairs_to_inspect_per_repo", 16) or 16)
-    max_inspect = max(base_max_inspect, 32) if repo_stars_cnt >= 100 else base_max_inspect
+    max_inspect = max(base_max_inspect, 48) if repo_stars_cnt >= 300 else (max(base_max_inspect, 32) if repo_stars_cnt >= 100 else base_max_inspect)
     events = list(mining_cfg.get("events") or ["pull_request"])
     want_push = mining_cfg.get("include_non_default_branch_push", True) if include_push is None else bool(include_push)
     if want_push and "push" not in events:
         events.append("push")
 
-    default_pr_pages = 10 if repo_stars_cnt >= 100 else max(5, int(mining_cfg.get("pages_per_event", 3) or 3))
+    default_pr_pages = 15 if repo_stars_cnt >= 300 else (10 if repo_stars_cnt >= 100 else max(5, int(mining_cfg.get("pages_per_event", 3) or 3)))
     max_pr_pages = max(
         1,
         int(pages_per_event if pages_per_event is not None else default_pr_pages),
@@ -3103,10 +3103,11 @@ def schedule(progress, now, polling):
 
     def _enqueue_fast15(repos_list, chunks=range(6), refresh_sec=fast_refresh_sec):
         chunk_set = set(chunks)
-        # Pass 1: Strictly prioritize NEVER-SCANNED 15-day slices (offsets 0..5 = full 90 days) BEFORE
+        max_offset = max(chunk_set) + 1 if chunk_set else 6
+        # Pass 1: Strictly prioritize NEVER-SCANNED 15-day slices BEFORE
         # spending worker slots re-polling already-done chunk-0 slices after 4h refresh!
         for allow_refresh in (False, True):
-            for offset in range(6):
+            for offset in range(max_offset):
                 if allow_refresh and offset > 0:
                     break
                 for repo in repos_list:
@@ -3165,8 +3166,8 @@ def schedule(progress, now, polling):
         flagship_repos = [r for r in flagship_repos if not _skip_repo_for_fast_scan(r, _repo_cached_lang(r))]
         other_seed_repos = [r for r in other_seed_repos if not _skip_repo_for_fast_scan(r, _repo_cached_lang(r))]
 
-    # Priority 1: Full 88-day repo-level excavation across fast-buildable flagship 0/0/0-gene repos.
-    _enqueue_fast15(flagship_repos, chunks=range(6))
+    # Priority 1: Full 180-day repo-level excavation across fast-buildable flagship 0/0/0-gene repos.
+    _enqueue_fast15(flagship_repos, chunks=range(12))
 
     # Priority 2 (when fast-pool mode active): Search-discovered active Go/Python/TS 0/0/0-gene repos
     # BEFORE generic systems_60d fallback seeds so newly discovered repos enter intake immediately!
@@ -3179,7 +3180,7 @@ def schedule(progress, now, polling):
 
     # Priority 3: Remaining curated seeds (filtered for fast-buildable languages when heavy slots == 0).
     if len(prioritized_jobs) < WORKERS * 6:
-        _enqueue_fast15(other_seed_repos, chunks=range(6))
+        _enqueue_fast15(other_seed_repos, chunks=range(12))
 
     if not _is_fast_pool_only_scan() and discovered_limit and len(prioritized_jobs) < WORKERS * 6:
         raw_discovered = [r for r in read(HARVEST_STORE / "repositories.json", {}).get("repos", [])
