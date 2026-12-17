@@ -1,0 +1,604 @@
+diff --git a/api/internal/hostedsvc/ephemeral.go b/api/internal/hostedsvc/ephemeral.go
+index 2cdf8e3..b1dbc98 100644
+--- a/api/internal/hostedsvc/ephemeral.go
++++ b/api/internal/hostedsvc/ephemeral.go
+@@ -152,6 +152,8 @@ func (p *EphemeralProvisioner) ProvisionPass(ctx context.Context) (int64, error)
+ 		MaxRows:        ephemeralProvisionBatch,
+ 		MaxPerUser:     int32(p.cfg.MaxPerUser), //nolint:gosec // small configured cap, never near int32 range
+ 		EphemeralLease: workersvc.LeaseInterval(p.cfg.Lease),
++		// PRD #2006: the lease arm mirrors ClaimRun's custom-Codex-model gate.
++		CodexCuratedModels: workersvc.CodexCuratedModels(),
+ 	})
+ 	if err != nil {
+ 		return 0, fmt.Errorf("hostedsvc: list unplaceable queued runs: %w", err)
+@@ -161,6 +163,8 @@ func (p *EphemeralProvisioner) ProvisionPass(ctx context.Context) (int64, error)
+ 		MaxRows:         ephemeralProvisionBatch,
+ 		MaxPerUser:      int32(p.cfg.MaxPerUser), //nolint:gosec // small configured cap, never near int32 range
+ 		EphemeralLease:  workersvc.LeaseInterval(p.cfg.Lease),
++		// PRD #2006: the lease arm mirrors ClaimRun's custom-Codex-model gate.
++		CodexCuratedModels: workersvc.CodexCuratedModels(),
+ 	})
+ 	if err != nil {
+ 		return 0, fmt.Errorf("hostedsvc: list saturation queued runs: %w", err)
+diff --git a/api/internal/store/ephemeral_lease_protocol_livedb_test.go b/api/internal/store/ephemeral_lease_protocol_livedb_test.go
+new file mode 100644
+index 0000000..ee02e7d
+--- /dev/null
++++ b/api/internal/store/ephemeral_lease_protocol_livedb_test.go
+@@ -0,0 +1,115 @@
++package store_test
++
++import (
++	"testing"
++
++	"github.com/google/uuid"
++	"github.com/jackc/pgx/v5/pgtype"
++
++	"github.com/vtmocanu/uzi/api/internal/store"
++)
++
++// TestEphemeralLeasePlacementProtocolMirrorLiveDB (PRD #2006, review finding): the lease arm of the
++// two provisioning triggers must apply the protocol requirements ClaimRun enforces, or a leased
++// worker that matches a run's repository and branch but cannot claim it (no codex_harness_v1 for a
++// Codex run) reads as a placement and no replacement is provisioned until the lease ends.
++// CountOnlineWorkersClaimableForRun already applies them to every worker; it is asserted here too.
++func TestEphemeralLeasePlacementProtocolMirrorLiveDB(t *testing.T) {
++	iv := leaseInterval(leaseTwoHours)
++	docker := []string{"docker"}
++
++	// seed makes a leased worker plus a same-branch queued Codex run, the worker advertising
++	// `protos`. withBusy adds a saturated persistent worker that could otherwise take the run, which
++	// the saturation trigger needs and the capability-gap trigger must not have.
++	seed := func(t *testing.T, iid int64, protos []string, withBusy bool) (*fleetFixture, uuid.UUID) {
++		fx := newFleetFixture(t)
++		optInEphemeral(fx)
++		if withBusy {
++			busy := fx.worker("persistent", capOf(1), true)
++			fx.holdActive(busy, 1)
++		}
++		w := seedLeasedWorker(fx, leaseRun{iid: i64p(iid)}, 0)
++		run := insertLeaseRun(fx, leaseRun{iid: i64p(iid)})
++		mustExec(fx.ctx, fx.t, fx.pool,
++			`UPDATE runs SET harness = 'codex', status_since = now() - interval '1 hour', required_capabilities = $2 WHERE id = $1`, run, docker)
++		mustExec(fx.ctx, fx.t, fx.pool, `UPDATE workers SET protocol_capabilities = $2 WHERE id = $1`, w.id, protos)
++		return fx, run
++	}
++
++	for _, tc := range []struct {
++		name   string
++		protos []string
++		placed bool
++	}{
++		{"without codex_harness_v1 is not a placement", []string{}, false},
++		{"with codex_harness_v1 is a placement", []string{"codex_harness_v1"}, true},
++	} {
++		t.Run("a leased worker "+tc.name+" for a Codex run", func(t *testing.T) {
++			fx, run := seed(t, 190, tc.protos, false)
++			if got := listedUnplaceable(fx, 1000, iv); got[run] == tc.placed {
++				t.Fatalf("gap trigger: listed %v; run %s provisioned-for = %v, want %v", got, run, got[run], !tc.placed)
++			}
++			want := int64(0)
++			if tc.placed {
++				want = 1
++			}
++			if n := claimableCount(fx, run, iv); n != want {
++				t.Fatalf("claimable = %d, want %d", n, want)
++			}
++			fx2, run2 := seed(t, 191, tc.protos, true)
++			if got := listedSaturation(fx2, 1000, iv); got[run2] == tc.placed {
++				t.Fatalf("saturation trigger: listed %v; run %s provisioned-for = %v, want %v", got, run2, got[run2], !tc.placed)
++			}
++		})
++	}
++
++	// The custom-Codex-model gate: a run whose effective Codex model (the owner's lane model, since the
++	// run carries no curated one) is not curated needs
++	// codex_custom_model_v1 as well. The trigger helpers above pass no curated list (the clause then
++	// fails open), so these calls pass it explicitly, as hostedsvc does.
++	curated := []string{"gpt-6-sol"}
++	listed := func(fx *fleetFixture) (gap, sat map[uuid.UUID]bool) {
++		fx.t.Helper()
++		gap, sat = map[uuid.UUID]bool{}, map[uuid.UUID]bool{}
++		g, err := fx.q.ListUnplaceableQueuedRunsForEphemeral(fx.ctx, store.ListUnplaceableQueuedRunsForEphemeralParams{
++			EphemeralLease: iv, MaxPerUser: 1000, MaxRows: 50, CodexCuratedModels: curated})
++		if err != nil {
++			fx.t.Fatalf("ListUnplaceableQueuedRunsForEphemeral: %v", err)
++		}
++		for _, r := range g {
++			gap[r.ID] = true
++		}
++		sr, err := fx.q.ListSaturationQueuedRunsForEphemeral(fx.ctx, store.ListSaturationQueuedRunsForEphemeralParams{
++			SaturationDelay: pgtype.Interval{Valid: true}, EphemeralLease: iv, MaxPerUser: 1000, MaxRows: 50, CodexCuratedModels: curated})
++		if err != nil {
++			fx.t.Fatalf("ListSaturationQueuedRunsForEphemeral: %v", err)
++		}
++		for _, r := range sr {
++			sat[r.ID] = true
++		}
++		return gap, sat
++	}
++	for _, tc := range []struct {
++		name   string
++		protos []string
++		placed bool
++	}{
++		{"without codex_custom_model_v1", []string{"codex_harness_v1"}, false},
++		{"with codex_custom_model_v1", []string{"codex_harness_v1", "codex_custom_model_v1"}, true},
++	} {
++		t.Run("a leased worker "+tc.name+" and a Codex run on a custom-model lane", func(t *testing.T) {
++			fx, run := seed(t, 192, tc.protos, false)
++			mustExec(fx.ctx, fx.t, fx.pool, `UPDATE users SET default_codex_model = 'custom-lane-model' WHERE id = $1`, fx.userID)
++			gap, _ := listed(fx)
++			fx2, run2 := seed(t, 193, tc.protos, true)
++			mustExec(fx2.ctx, fx2.t, fx2.pool, `UPDATE users SET default_codex_model = 'custom-lane-model' WHERE id = $1`, fx2.userID)
++			_, sat := listed(fx2)
++			if gap[run] == tc.placed {
++				t.Fatalf("gap trigger: provisioned-for = %v, want %v", gap[run], !tc.placed)
++			}
++			if sat[run2] == tc.placed {
++				t.Fatalf("saturation trigger: provisioned-for = %v, want %v", sat[run2], !tc.placed)
++			}
++		})
++	}
++}
+diff --git a/api/internal/store/queries/runtime.sql b/api/internal/store/queries/runtime.sql
+index 0db9e86..5c54c49 100644
+--- a/api/internal/store/queries/runtime.sql
++++ b/api/internal/store/queries/runtime.sql
+@@ -7140,10 +7140,35 @@ WHERE r.status = 'queued'
+              -- PRD #2006: a LEASED ephemeral worker that may claim r through its lease is capable
+              -- and placeable too (advisory mirror of ClaimRun's lease arm, so now()), so r is not
+              -- provisioned for.
+-             OR fn_ephemeral_lease_admits(
++             OR (fn_ephemeral_lease_admits(
+                     w.lease_since, w.lease_repo_id, w.lease_branch, w.draining_since IS NOT NULL,
+                     @ephemeral_lease::interval, now(),
+-                    r.repo_id, r.kind, r.branch, r.pipeline_ref, r.issue_iid, r.failure_snapshot, r.egress_profile_id))
++                    r.repo_id, r.kind, r.branch, r.pipeline_ref, r.issue_iid, r.failure_snapshot, r.egress_profile_id)
++                 -- ...and only when the leased worker also meets the non-bypassable protocol clauses
++                 -- ClaimRun enforces, written as in CountOnlineWorkersClaimableForRun (a leased worker
++                 -- that cannot claim r must not read as a placement). The lane half is
++                 -- NOT w.isolated_lane: the lease only admits a run with no egress profile.
++                 AND NOT w.isolated_lane
++                 AND (r.completion_contract_version IS NULL
++                      OR 'completion_interlock_v1' = ANY(w.protocol_capabilities))
++                 AND (NOT (r.harness = 'codex' OR r.codex_material_revision IS NOT NULL OR r.codex_secret_id IS NOT NULL)
++                      OR 'codex_harness_v1' = ANY(w.protocol_capabilities))
++                 AND (r.completion_contract_version IS NULL
++                      OR NOT (r.harness = 'codex' OR r.codex_material_revision IS NOT NULL OR r.codex_secret_id IS NOT NULL)
++                      OR 'codex_completion_interlock_v1' = ANY(w.protocol_capabilities))
++                 AND (
++                     NOT (
++                         r.harness = 'codex'
++                         AND r.kind NOT IN ('judge', 'chat')
++                         AND r.review_target_run_id IS NULL
++                         AND COALESCE(
++                             NOT ((CASE WHEN r.model = ANY(@codex_curated_models::text[]) THEN r.model
++                                        ELSE (SELECT u2.default_codex_model FROM users u2 WHERE u2.id = r.user_id) END)
++                                  = ANY(@codex_curated_models::text[])),
++                             false)
++                     )
++                     OR 'codex_custom_model_v1' = ANY(w.protocol_capabilities)
++                 )))
+         AND r.required_capabilities <@ (COALESCE(w.capabilities, '{}') || CASE WHEN COALESCE(w.docker_enabled, false) THEN ARRAY['docker'] ELSE ARRAY[]::text[] END)
+   )
+   -- The job arm: a job is placeable ONLY on an online, non-draining, non-ephemeral, NON-docker
+@@ -7265,10 +7290,35 @@ WHERE r.status = 'queued'
+              -- PRD #2006: a LEASED ephemeral worker that may claim r through its lease is capable
+              -- and placeable too (advisory mirror of ClaimRun's lease arm, so now()), so r is not
+              -- provisioned for.
+-             OR fn_ephemeral_lease_admits(
++             OR (fn_ephemeral_lease_admits(
+                     w.lease_since, w.lease_repo_id, w.lease_branch, w.draining_since IS NOT NULL,
+                     @ephemeral_lease::interval, now(),
+-                    r.repo_id, r.kind, r.branch, r.pipeline_ref, r.issue_iid, r.failure_snapshot, r.egress_profile_id))
++                    r.repo_id, r.kind, r.branch, r.pipeline_ref, r.issue_iid, r.failure_snapshot, r.egress_profile_id)
++                 -- ...and only when the leased worker also meets the non-bypassable protocol clauses
++                 -- ClaimRun enforces, written as in CountOnlineWorkersClaimableForRun (a leased worker
++                 -- that cannot claim r must not read as a placement). The lane half is
++                 -- NOT w.isolated_lane: the lease only admits a run with no egress profile.
++                 AND NOT w.isolated_lane
++                 AND (r.completion_contract_version IS NULL
++                      OR 'completion_interlock_v1' = ANY(w.protocol_capabilities))
++                 AND (NOT (r.harness = 'codex' OR r.codex_material_revision IS NOT NULL OR r.codex_secret_id IS NOT NULL)
++                      OR 'codex_harness_v1' = ANY(w.protocol_capabilities))
++                 AND (r.completion_contract_version IS NULL
++                      OR NOT (r.harness = 'codex' OR r.codex_material_revision IS NOT NULL OR r.codex_secret_id IS NOT NULL)
++                      OR 'codex_completion_interlock_v1' = ANY(w.protocol_capabilities))
++                 AND (
++                     NOT (
++                         r.harness = 'codex'
++                         AND r.kind NOT IN ('judge', 'chat')
++                         AND r.review_target_run_id IS NULL
++                         AND COALESCE(
++                             NOT ((CASE WHEN r.model = ANY(@codex_curated_models::text[]) THEN r.model
++                                        ELSE (SELECT u2.default_codex_model FROM users u2 WHERE u2.id = r.user_id) END)
++                                  = ANY(@codex_curated_models::text[])),
++                             false)
++                     )
++                     OR 'codex_custom_model_v1' = ANY(w.protocol_capabilities)
++                 )))
+         AND r.required_capabilities <@ fn_effective_worker_caps(w.capabilities, COALESCE(w.docker_enabled, false))
+         -- PRD #1908 (D-A): for a 'job' the capable set is the job-runner set (non-docker AND
+         -- 'job_runner_v1'), ClaimRun's non-bypassable clause; the same arm sits in the free-slot test.
+@@ -7285,10 +7335,35 @@ WHERE r.status = 'queued'
+              -- PRD #2006: a LEASED ephemeral worker that may claim r through its lease is capable
+              -- and placeable too (advisory mirror of ClaimRun's lease arm, so now()), so r is not
+              -- provisioned for.
+-             OR fn_ephemeral_lease_admits(
++             OR (fn_ephemeral_lease_admits(
+                     w.lease_since, w.lease_repo_id, w.lease_branch, w.draining_since IS NOT NULL,
+                     @ephemeral_lease::interval, now(),
+-                    r.repo_id, r.kind, r.branch, r.pipeline_ref, r.issue_iid, r.failure_snapshot, r.egress_profile_id))
++                    r.repo_id, r.kind, r.branch, r.pipeline_ref, r.issue_iid, r.failure_snapshot, r.egress_profile_id)
++                 -- ...and only when the leased worker also meets the non-bypassable protocol clauses
++                 -- ClaimRun enforces, written as in CountOnlineWorkersClaimableForRun (a leased worker
++                 -- that cannot claim r must not read as a placement). The lane half is
++                 -- NOT w.isolated_lane: the lease only admits a run with no egress profile.
++                 AND NOT w.isolated_lane
++                 AND (r.completion_contract_version IS NULL
++                      OR 'completion_interlock_v1' = ANY(w.protocol_capabilities))
++                 AND (NOT (r.harness = 'codex' OR r.codex_material_revision IS NOT NULL OR r.codex_secret_id IS NOT NULL)
++                      OR 'codex_harness_v1' = ANY(w.protocol_capabilities))
++                 AND (r.completion_contract_version IS NULL
++                      OR NOT (r.harness = 'codex' OR r.codex_material_revision IS NOT NULL OR r.codex_secret_id IS NOT NULL)
++                      OR 'codex_completion_interlock_v1' = ANY(w.protocol_capabilities))
++                 AND (
++                     NOT (
++                         r.harness = 'codex'
++                         AND r.kind NOT IN ('judge', 'chat')
++                         AND r.review_target_run_id IS NULL
++                         AND COALESCE(
++                             NOT ((CASE WHEN r.model = ANY(@codex_curated_models::text[]) THEN r.model
++                                        ELSE (SELECT u2.default_codex_model FROM users u2 WHERE u2.id = r.user_id) END)
++                                  = ANY(@codex_curated_models::text[])),
++                             false)
++                     )
++                     OR 'codex_custom_model_v1' = ANY(w.protocol_capabilities)
++                 )))
+         AND r.required_capabilities <@ fn_effective_worker_caps(w.capabilities, COALESCE(w.docker_enabled, false))
+         AND (r.kind <> 'job' OR (NOT COALESCE(w.docker_enabled, false) AND 'job_runner_v1' = ANY(w.protocol_capabilities)
+                                  AND (r.job_protocol IS NULL OR 'job_files_v1' = ANY(w.protocol_capabilities))
+diff --git a/api/internal/store/run_first_started_at_livedb_test.go b/api/internal/store/run_first_started_at_livedb_test.go
+index 956fdd9..a71f859 100644
+--- a/api/internal/store/run_first_started_at_livedb_test.go
++++ b/api/internal/store/run_first_started_at_livedb_test.go
+@@ -426,6 +426,13 @@ func TestRunFirstStartedAtBackfillLiveDB(t *testing.T) {
+ 		}
+ 	}
+ 
++	// The generated queries target the CURRENT schema (CreateWorker returns every column a later
++	// migration added), so finish migrating to head before using them; the 280 backfill assertions
++	// above already ran against the at-280 database.
++	if err := store.Migrate(ctx, newDSN); err != nil {
++		t.Fatalf("Migrate to head: %v", err)
++	}
++
+ 	// The seeded running row keeps its value across a heartbeat and a later reset + reclaim.
+ 	q := store.New(pool)
+ 	var userID uuid.UUID
+diff --git a/api/internal/store/runtime.sql.go b/api/internal/store/runtime.sql.go
+index 2bdd950..54b451d 100644
+--- a/api/internal/store/runtime.sql.go
++++ b/api/internal/store/runtime.sql.go
+@@ -8897,10 +8897,35 @@ WHERE r.status = 'queued'
+              -- PRD #2006: a LEASED ephemeral worker that may claim r through its lease is capable
+              -- and placeable too (advisory mirror of ClaimRun's lease arm, so now()), so r is not
+              -- provisioned for.
+-             OR fn_ephemeral_lease_admits(
++             OR (fn_ephemeral_lease_admits(
+                     w.lease_since, w.lease_repo_id, w.lease_branch, w.draining_since IS NOT NULL,
+                     $2::interval, now(),
+-                    r.repo_id, r.kind, r.branch, r.pipeline_ref, r.issue_iid, r.failure_snapshot, r.egress_profile_id))
++                    r.repo_id, r.kind, r.branch, r.pipeline_ref, r.issue_iid, r.failure_snapshot, r.egress_profile_id)
++                 -- ...and only when the leased worker also meets the non-bypassable protocol clauses
++                 -- ClaimRun enforces, written as in CountOnlineWorkersClaimableForRun (a leased worker
++                 -- that cannot claim r must not read as a placement). The lane half is
++                 -- NOT w.isolated_lane: the lease only admits a run with no egress profile.
++                 AND NOT w.isolated_lane
++                 AND (r.completion_contract_version IS NULL
++                      OR 'completion_interlock_v1' = ANY(w.protocol_capabilities))
++                 AND (NOT (r.harness = 'codex' OR r.codex_material_revision IS NOT NULL OR r.codex_secret_id IS NOT NULL)
++                      OR 'codex_harness_v1' = ANY(w.protocol_capabilities))
++                 AND (r.completion_contract_version IS NULL
++                      OR NOT (r.harness = 'codex' OR r.codex_material_revision IS NOT NULL OR r.codex_secret_id IS NOT NULL)
++                      OR 'codex_completion_interlock_v1' = ANY(w.protocol_capabilities))
++                 AND (
++                     NOT (
++                         r.harness = 'codex'
++                         AND r.kind NOT IN ('judge', 'chat')
++                         AND r.review_target_run_id IS NULL
++                         AND COALESCE(
++                             NOT ((CASE WHEN r.model = ANY($3::text[]) THEN r.model
++                                        ELSE (SELECT u2.default_codex_model FROM users u2 WHERE u2.id = r.user_id) END)
++                                  = ANY($3::text[])),
++                             false)
++                     )
++                     OR 'codex_custom_model_v1' = ANY(w.protocol_capabilities)
++                 )))
+         AND r.required_capabilities <@ fn_effective_worker_caps(w.capabilities, COALESCE(w.docker_enabled, false))
+         -- PRD #1908 (D-A): for a 'job' the capable set is the job-runner set (non-docker AND
+         -- 'job_runner_v1'), ClaimRun's non-bypassable clause; the same arm sits in the free-slot test.
+@@ -8917,10 +8942,35 @@ WHERE r.status = 'queued'
+              -- PRD #2006: a LEASED ephemeral worker that may claim r through its lease is capable
+              -- and placeable too (advisory mirror of ClaimRun's lease arm, so now()), so r is not
+              -- provisioned for.
+-             OR fn_ephemeral_lease_admits(
++             OR (fn_ephemeral_lease_admits(
+                     w.lease_since, w.lease_repo_id, w.lease_branch, w.draining_since IS NOT NULL,
+                     $2::interval, now(),
+-                    r.repo_id, r.kind, r.branch, r.pipeline_ref, r.issue_iid, r.failure_snapshot, r.egress_profile_id))
++                    r.repo_id, r.kind, r.branch, r.pipeline_ref, r.issue_iid, r.failure_snapshot, r.egress_profile_id)
++                 -- ...and only when the leased worker also meets the non-bypassable protocol clauses
++                 -- ClaimRun enforces, written as in CountOnlineWorkersClaimableForRun (a leased worker
++                 -- that cannot claim r must not read as a placement). The lane half is
++                 -- NOT w.isolated_lane: the lease only admits a run with no egress profile.
++                 AND NOT w.isolated_lane
++                 AND (r.completion_contract_version IS NULL
++                      OR 'completion_interlock_v1' = ANY(w.protocol_capabilities))
++                 AND (NOT (r.harness = 'codex' OR r.codex_material_revision IS NOT NULL OR r.codex_secret_id IS NOT NULL)
++                      OR 'codex_harness_v1' = ANY(w.protocol_capabilities))
++                 AND (r.completion_contract_version IS NULL
++                      OR NOT (r.harness = 'codex' OR r.codex_material_revision IS NOT NULL OR r.codex_secret_id IS NOT NULL)
++                      OR 'codex_completion_interlock_v1' = ANY(w.protocol_capabilities))
++                 AND (
++                     NOT (
++                         r.harness = 'codex'
++                         AND r.kind NOT IN ('judge', 'chat')
++                         AND r.review_target_run_id IS NULL
++                         AND COALESCE(
++                             NOT ((CASE WHEN r.model = ANY($3::text[]) THEN r.model
++                                        ELSE (SELECT u2.default_codex_model FROM users u2 WHERE u2.id = r.user_id) END)
++                                  = ANY($3::text[])),
++                             false)
++                     )
++                     OR 'codex_custom_model_v1' = ANY(w.protocol_capabilities)
++                 )))
+         AND r.required_capabilities <@ fn_effective_worker_caps(w.capabilities, COALESCE(w.docker_enabled, false))
+         AND (r.kind <> 'job' OR (NOT COALESCE(w.docker_enabled, false) AND 'job_runner_v1' = ANY(w.protocol_capabilities)
+                                  AND (r.job_protocol IS NULL OR 'job_files_v1' = ANY(w.protocol_capabilities))
+@@ -8948,16 +8998,17 @@ WHERE r.status = 'queued'
+                                     AND lr.status NOT IN ('completed', 'failed', 'cancelled'))
+                   AND NOT EXISTS (SELECT 1 FROM recovery_custody_holds lh
+                                   WHERE lh.live_worker_id = wc.id AND lh.state = 'open'))
+-      ) < $3::int
++      ) < $4::int
+ ORDER BY r.status_since ASC
+-LIMIT $4
++LIMIT $5
+ `
+ 
+ type ListSaturationQueuedRunsForEphemeralParams struct {
+-	SaturationDelay pgtype.Interval `json:"saturation_delay"`
+-	EphemeralLease  pgtype.Interval `json:"ephemeral_lease"`
+-	MaxPerUser      int32           `json:"max_per_user"`
+-	MaxRows         int32           `json:"max_rows"`
++	SaturationDelay    pgtype.Interval `json:"saturation_delay"`
++	EphemeralLease     pgtype.Interval `json:"ephemeral_lease"`
++	CodexCuratedModels []string        `json:"codex_curated_models"`
++	MaxPerUser         int32           `json:"max_per_user"`
++	MaxRows            int32           `json:"max_rows"`
+ }
+ 
+ type ListSaturationQueuedRunsForEphemeralRow struct {
+@@ -9038,6 +9089,7 @@ func (q *Queries) ListSaturationQueuedRunsForEphemeral(ctx context.Context, arg
+ 	rows, err := q.db.Query(ctx, listSaturationQueuedRunsForEphemeral,
+ 		arg.SaturationDelay,
+ 		arg.EphemeralLease,
++		arg.CodexCuratedModels,
+ 		arg.MaxPerUser,
+ 		arg.MaxRows,
+ 	)
+@@ -9087,10 +9139,35 @@ WHERE r.status = 'queued'
+              -- PRD #2006: a LEASED ephemeral worker that may claim r through its lease is capable
+              -- and placeable too (advisory mirror of ClaimRun's lease arm, so now()), so r is not
+              -- provisioned for.
+-             OR fn_ephemeral_lease_admits(
++             OR (fn_ephemeral_lease_admits(
+                     w.lease_since, w.lease_repo_id, w.lease_branch, w.draining_since IS NOT NULL,
+                     $1::interval, now(),
+-                    r.repo_id, r.kind, r.branch, r.pipeline_ref, r.issue_iid, r.failure_snapshot, r.egress_profile_id))
++                    r.repo_id, r.kind, r.branch, r.pipeline_ref, r.issue_iid, r.failure_snapshot, r.egress_profile_id)
++                 -- ...and only when the leased worker also meets the non-bypassable protocol clauses
++                 -- ClaimRun enforces, written as in CountOnlineWorkersClaimableForRun (a leased worker
++                 -- that cannot claim r must not read as a placement). The lane half is
++                 -- NOT w.isolated_lane: the lease only admits a run with no egress profile.
++                 AND NOT w.isolated_lane
++                 AND (r.completion_contract_version IS NULL
++                      OR 'completion_interlock_v1' = ANY(w.protocol_capabilities))
++                 AND (NOT (r.harness = 'codex' OR r.codex_material_revision IS NOT NULL OR r.codex_secret_id IS NOT NULL)
++                      OR 'codex_harness_v1' = ANY(w.protocol_capabilities))
++                 AND (r.completion_contract_version IS NULL
++                      OR NOT (r.harness = 'codex' OR r.codex_material_revision IS NOT NULL OR r.codex_secret_id IS NOT NULL)
++                      OR 'codex_completion_interlock_v1' = ANY(w.protocol_capabilities))
++                 AND (
++                     NOT (
++                         r.harness = 'codex'
++                         AND r.kind NOT IN ('judge', 'chat')
++                         AND r.review_target_run_id IS NULL
++                         AND COALESCE(
++                             NOT ((CASE WHEN r.model = ANY($2::text[]) THEN r.model
++                                        ELSE (SELECT u2.default_codex_model FROM users u2 WHERE u2.id = r.user_id) END)
++                                  = ANY($2::text[])),
++                             false)
++                     )
++                     OR 'codex_custom_model_v1' = ANY(w.protocol_capabilities)
++                 )))
+         AND r.required_capabilities <@ (COALESCE(w.capabilities, '{}') || CASE WHEN COALESCE(w.docker_enabled, false) THEN ARRAY['docker'] ELSE ARRAY[]::text[] END)
+   )
+   -- The job arm: a job is placeable ONLY on an online, non-draining, non-ephemeral, NON-docker
+@@ -9127,15 +9204,16 @@ WHERE r.status = 'queued'
+                                     AND lr.status NOT IN ('completed', 'failed', 'cancelled'))
+                   AND NOT EXISTS (SELECT 1 FROM recovery_custody_holds lh
+                                   WHERE lh.live_worker_id = wc.id AND lh.state = 'open'))
+-      ) < $2::int
++      ) < $3::int
+ ORDER BY r.created_at ASC
+-LIMIT $3
++LIMIT $4
+ `
+ 
+ type ListUnplaceableQueuedRunsForEphemeralParams struct {
+-	EphemeralLease pgtype.Interval `json:"ephemeral_lease"`
+-	MaxPerUser     int32           `json:"max_per_user"`
+-	MaxRows        int32           `json:"max_rows"`
++	EphemeralLease     pgtype.Interval `json:"ephemeral_lease"`
++	CodexCuratedModels []string        `json:"codex_curated_models"`
++	MaxPerUser         int32           `json:"max_per_user"`
++	MaxRows            int32           `json:"max_rows"`
+ }
+ 
+ type ListUnplaceableQueuedRunsForEphemeralRow struct {
+@@ -9196,7 +9274,12 @@ type ListUnplaceableQueuedRunsForEphemeralRow struct {
+ // ORDER BY r.created_at ASC so the oldest waiting run is provisioned first; LIMIT
+ // @max_rows bounds the work per tick.
+ func (q *Queries) ListUnplaceableQueuedRunsForEphemeral(ctx context.Context, arg ListUnplaceableQueuedRunsForEphemeralParams) ([]ListUnplaceableQueuedRunsForEphemeralRow, error) {
+-	rows, err := q.db.Query(ctx, listUnplaceableQueuedRunsForEphemeral, arg.EphemeralLease, arg.MaxPerUser, arg.MaxRows)
++	rows, err := q.db.Query(ctx, listUnplaceableQueuedRunsForEphemeral,
++		arg.EphemeralLease,
++		arg.CodexCuratedModels,
++		arg.MaxPerUser,
++		arg.MaxRows,
++	)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/api/internal/workersvc/ephemeral_lease_callers_livedb_test.go b/api/internal/workersvc/ephemeral_lease_callers_livedb_test.go
+new file mode 100644
+index 0000000..a010c17
+--- /dev/null
++++ b/api/internal/workersvc/ephemeral_lease_callers_livedb_test.go
+@@ -0,0 +1,85 @@
++package workersvc
++
++import (
++	"testing"
++	"time"
++
++	"github.com/google/uuid"
++)
++
++// PRD #2006 reviewer finding: the lease interval reached ClaimRun and
++// CountOnlineWorkersClaimableForRun only from the leased claimant's own path, so every other caller
++// passed SQL NULL and a leased ephemeral worker was invisible to them. These tests go through the
++// real Service methods (never a fixture passing the interval itself), the seam the bug hid behind.
++
++// TestClaimSpreadDefersToLeasedEphemeralPeerLiveDB: a busy persistent worker claiming through
++// Service.Claim defers a fresh queued run to a LEASED, idle ephemeral peer that may claim it through
++// its lease (ClaimRun's spread-peer clause), so the claim is idle. With the lease off the peer is
++// not a deferral target and the same worker claims the run, which is the positive control.
++func TestClaimSpreadDefersToLeasedEphemeralPeerLiveDB(t *testing.T) {
++	e := newLeaseEnv(t)
++	peer, _, iid := e.seedLeasedWorker(t, 0)
++	e.exec(`UPDATE workers SET max_concurrent_runs = 2 WHERE id = $1`, peer)
++
++	// The claimant: persistent, cap 2, already running one run so that the idle peer is strictly
++	// less loaded (a minimum-loaded worker never defers).
++	claimant := uuid.New()
++	e.exec(`INSERT INTO workers (id, user_id, name, token_hash, status, last_heartbeat_at, max_concurrent_runs, snapshot_register_nonce)
++	        VALUES ($1, $2, 'persistent', $3, 'online', now(), 2, 'nonce-A')`, claimant, e.userID, claimant[:])
++	busy := uuid.New()
++	e.exec(`INSERT INTO runs (id, user_id, repo_id, kind, issue_iid, issue_title, issue_description, status, worker_id, claim_generation)
++	        VALUES ($1, $2, $3, 'issue', $4, 't', 'd', 'running', $5, 1)`, busy, e.userID, e.repoID, nextLeaseIID(), claimant)
++
++	follow := e.seedFollowUp(t, iid, agentIssueBranch(iid))
++
++	on := e.service(2*time.Hour, e.pool)
++	if r := awaitClaim(t, e.claimNoSnapshotAsync(on, claimant)); r.err != nil || r.payload != nil {
++		t.Fatalf("lease on: claim = (%+v, %v), want idle (deferred to the leased peer)", r.payload, r.err)
++	}
++	if s := e.runStatusOf(t, follow); s != "queued" {
++		t.Fatalf("lease on: follow-up = %q, want still queued", s)
++	}
++
++	off := e.service(0, e.pool)
++	r := awaitClaim(t, e.claimNoSnapshotAsync(off, claimant))
++	if r.err != nil || r.payload == nil || r.payload.RunID != follow.String() {
++		t.Fatalf("lease off: claim = (%+v, %v), want the follow-up %s", r.payload, r.err, follow)
++	}
++}
++
++// TestQueuedReasonCountsLeasedEphemeralWorkerLiveDB: the queued-health resolver's claimable count
++// includes a leased ephemeral worker that may claim the run, so a released-worker run is NOT told to
++// "restart worker". With the lease off the same state does name the released worker (control).
++func TestQueuedReasonCountsLeasedEphemeralWorkerLiveDB(t *testing.T) {
++	e := newLeaseEnv(t)
++	_, _, iid := e.seedLeasedWorker(t, 0)
++
++	released := uuid.New()
++	e.exec(`INSERT INTO workers (id, user_id, name, token_hash, status, last_heartbeat_at, snapshot_register_nonce)
++	        VALUES ($1, $2, 'the-released', $3, 'online', now(), 'nonce-A')`, released, e.userID, released[:])
++	follow := e.seedFollowUp(t, iid, agentIssueBranch(iid))
++	e.exec(`UPDATE runs SET released_worker_id = $2, released_worker_nonce = 'nonce-A', claim_generation = 2,
++	               started_at = now() - interval '2 hours', status_since = now() - interval '5 minutes' WHERE id = $1`, follow, released)
++
++	reason := func(svc *Service) string {
++		rows, err := svc.q.ListActiveRunsForHealth(e.ctx, nil)
++		if err != nil {
++			t.Fatalf("ListActiveRunsForHealth: %v", err)
++		}
++		for _, r := range rows {
++			if r.ID == follow {
++				return svc.queuedReason(e.ctx, time.Now(), r)
++			}
++		}
++		t.Fatalf("run %s not listed for health", follow)
++		return ""
++	}
++	restart := "waiting for another worker, or restart worker the-released (its previous process was released at the time limit)"
++
++	if got := reason(e.service(0, e.pool)); got != restart {
++		t.Fatalf("lease off: queuedReason = %q, want %q", got, restart)
++	}
++	if got := reason(e.service(2*time.Hour, e.pool)); got == restart {
++		t.Fatalf("lease on: queuedReason = %q, the leased worker must count as able to claim", got)
++	}
++}
+diff --git a/api/internal/workersvc/harness_create.go b/api/internal/workersvc/harness_create.go
+index 6539307..015d0ba 100644
+--- a/api/internal/workersvc/harness_create.go
++++ b/api/internal/workersvc/harness_create.go
+@@ -79,6 +79,10 @@ func codexCuratedModelsSlice() []string {
+ 	return out
+ }
+ 
++// CodexCuratedModels is codexCuratedModelsSlice for the provisioning triggers in hostedsvc, whose lease
++// arm mirrors the same custom-Codex-model gate.
++func CodexCuratedModels() []string { return codexCuratedModelsSlice() }
++
+ // harnessModelCompatible screens a FROZEN run.model value (a schedule/per-run pin) against harness
+ // h's closed vocabulary (PRD #1429 D6, narrowed by PRD #1551 M4). Since M4 the per-harness user
+ // lanes are read straight from GetUserHarnessModelDefaults and already carry their harness, so a
+diff --git a/api/internal/workersvc/health.go b/api/internal/workersvc/health.go
+index 27d5684..4b61cce 100644
+--- a/api/internal/workersvc/health.go
++++ b/api/internal/workersvc/health.go
+@@ -994,6 +994,7 @@ func (s *Service) queuedReason(ctx context.Context, now time.Time, r store.ListA
+ 			HeartbeatCutoff:     pgconv.Time(now.Add(-s.p.WorkerHeartbeatStale)),
+ 			DockerRepoAllowlist: allowlist,
+ 			CapabilityAware:     capAware,
++			EphemeralLease:      LeaseInterval(s.ephemeralLease),
+ 		}); cerr != nil {
+ 			slog.Error("health: count workers claimable for run", "run_id", r.ID, "error", cerr)
+ 		} else if claimable == 0 {
+diff --git a/api/internal/workersvc/service.go b/api/internal/workersvc/service.go
+index bb8aef6..ef6a7c4 100644
+--- a/api/internal/workersvc/service.go
++++ b/api/internal/workersvc/service.go
+@@ -2954,9 +2954,13 @@ func (s *Service) Claim(ctx context.Context, wkr store.Worker, snapshot *ActiveS
+ 		// provisioner writes, never from anything the worker sent.
+ 		WorkerIsolatedLane: wkr.IsolatedLane,
+ 		// PRD #529 Decision 4: an ephemeral worker may claim only its bound run.
+-		IsEphemeral:           wkr.Ephemeral,
+-		EphemeralRunID:        wkr.EphemeralRunID,
+-		SpreadCutoff:          pgconv.Time(s.now().Add(-s.p.WorkerSpreadGrace)),
++		IsEphemeral:    wkr.Ephemeral,
++		EphemeralRunID: wkr.EphemeralRunID,
++		SpreadCutoff:   pgconv.Time(s.now().Add(-s.p.WorkerSpreadGrace)),
++		// PRD #2006: the configured lease for EVERY claimant, read by ClaimRun's spread-peer mirror so a
++		// leased ephemeral peer is a deferral target. A claimant's own lease identity (LeaseSince,
++		// LeaseRepoID, LeaseBranch, LeaseAt) stays confined to claimRunInTx. Lease 0 yields a NULL interval.
++		EphemeralLease:        LeaseInterval(s.ephemeralLease),
+ 		BackgroundGraceCutoff: pgconv.Time(s.now().Add(-s.p.WorkerBackgroundGrace)),
+ 		HeartbeatCutoff:       pgconv.Time(s.now().Add(-s.p.WorkerHeartbeatStale)),
+ 		// PRD #1030 M2: a draining claimant is scoped to its own promoted run (see the
