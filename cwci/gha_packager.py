@@ -1569,7 +1569,7 @@ def detect_repo_ecosystems(
         if go_vers_found:
             go_vers_found.sort(key=lambda x: x[0])
             go_ver = go_vers_found[-1][1]
-        m_wf = re.search(r"go-version:\s*['\"]?(\d+\.\d+)", wf_blob)
+        m_wf = re.search(r"go-version[s]?:\s*(?:\[\s*|\n\s*-\s*)?['\"]?(\d+\.\d+)", wf_blob)
         if not go_ver and m_wf:
             go_ver = m_wf.group(1)
         tools["go"] = _pick_cached_or_pinned_version("go", go_ver, pins)
@@ -1585,9 +1585,19 @@ def detect_repo_ecosystems(
 
     if has_python:
         py_ver = None
-        m_wf = re.search(r"python-version:\s*['\"]?(3\.\d+)", wf_blob)
-        if m_wf:
-            py_ver = m_wf.group(1)
+        py_matches: list[str] = []
+        for _pm in re.finditer(r"python-version[s]?:\s*(?:\[([^\]]+)\]|((?:\n\s*-\s*['\"]?3\.\d+['\"]?)+)|['\"]?(3\.\d+))", wf_blob):
+            _seg = _pm.group(1) or _pm.group(2) or _pm.group(3) or ""
+            for _pv in re.findall(r"\b(3\.\d+)\b", _seg):
+                if _pv not in py_matches:
+                    py_matches.append(_pv)
+        if py_matches:
+            for _pref in ("3.12", "3.11", "3.13", "3.10"):
+                if _pref in py_matches:
+                    py_ver = _pref
+                    break
+            if not py_ver:
+                py_ver = py_matches[0]
         tools["python"] = _pick_cached_or_pinned_version("python", py_ver, pins)
 
     if has_node:
@@ -1597,7 +1607,7 @@ def detect_repo_ecosystems(
             m_eng = re.search(r'"engines"\s*:\s*\{[^}]*"node"\s*:\s*"[^"]*?(24|22|20|18)\b', pj_txt, re.S)
             if m_eng:
                 nd_ver = m_eng.group(1)
-        m_wf = re.search(r"node-version:\s*['\"]?(\d+)", wf_blob)
+        m_wf = re.search(r"node-version[s]?:\s*(?:\[\s*|\n\s*-\s*)?['\"]?(\d+)", wf_blob)
         if not nd_ver and m_wf:
             nd_ver = m_wf.group(1)
         tools["node"] = _pick_cached_or_pinned_version("node", nd_ver, pins)
@@ -12113,6 +12123,11 @@ def build_gha_image(
 
     matrix_pin = extract_auto_matrix_pin(dest, all_wfs, jobs_map, candidates)
     eco = detect_repo_ecosystems(dest / "source.git", row["wrong"], wf_texts, candidates)
+    for _mpk, _mpv in (matrix_pin or {}).items():
+        if re.match(r"^python(?:[-_]?version)?$", str(_mpk).strip(), re.I) and isinstance(_mpv, list) and _mpv:
+            _m_py = re.search(r"\b(3\.\d+)\b", str(_mpv[0]))
+            if _m_py and "python" in (eco.get("tools") or {}):
+                eco["tools"]["python"] = _pick_cached_or_pinned_version("python", _m_py.group(1), {})
     if repair_doc.get("extra_apt_packages"):
         eco["apt_packages"] = sorted(_resolve_apt_conflicts(set(eco.get("apt_packages") or []) | set(repair_doc["extra_apt_packages"])))
 
