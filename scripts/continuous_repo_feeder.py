@@ -577,6 +577,16 @@ def _ge50_199_deep_orthogonal_queries(pushed_cutoff: str) -> list[tuple[str, str
             for st in wave_p_stars:
                 queries.append((f'language:"{lg}" stars:{st} size:101..6000000 fork:false archived:false is:public pushed:{t2_start}..{t2_end}', "updated", od, pg))
 
+    # Wave U (DEEP PAGES pg 6..10 desc + pg 2..4 asc fast15-1..3 + fast15-4..5 DAYS 60..89 FOR ACTIVE DEC-PUSHED >=50* FAST REPOS!):
+    for pg, od in ((6, "desc"), (7, "desc"), (8, "desc"), (9, "desc"), (10, "desc"), (2, "asc"), (3, "asc"), (4, "asc")):
+        for lg in ("Python", "TypeScript", "JavaScript", "Go", "PHP", "Ruby", "C"):
+            for st in wave_p_stars:
+                queries.append((f'language:"{lg}" stars:{st} size:101..6000000 fork:false archived:false is:public pushed:>={t_dec_floor}', "updated", od, pg))
+    for pg, od in ((1, "desc"), (2, "desc"), (3, "desc"), (4, "desc"), (5, "desc"), (1, "asc"), (2, "asc")):
+        for lg in ("Go", "Python", "TypeScript", "JavaScript", "PHP", "Ruby", "C", "Vue", "Svelte", "Elixir", "HCL", "Shell"):
+            for st in wave_p_stars:
+                queries.append((f'language:"{lg}" stars:{st} size:102..6000000 fork:false archived:false is:public pushed:>={t_dec_floor}', "updated", od, pg))
+
     # Wave J2 (BACKFALL RUST 50..199* PAGES 2..3 & UPDATED-ASC <=220MB, strictly behind fast languages):
     for lo in range(50, 200, 2):
         hi = min(199, lo + 1)
@@ -915,7 +925,8 @@ def run_cycle(*, force: bool = False) -> None:
         for q_tuple, (ok, items) in zip(batch, ex.map(fetch_one, enumerate(batch))):
             is_wave_t1 = "size:101..6000000" in q_tuple[0] and "pushed:>=" in q_tuple[0]
             is_wave_t2 = "size:101..6000000" in q_tuple[0] and "pushed:2026-" in q_tuple[0] and ".." in q_tuple[0]
-            is_live_delta_q = (f"pushed:>={recent_28h}" in q_tuple[0]) or (("pushed:2026-12-" in q_tuple[0] or "pushed:2026-11-" in q_tuple[0]) and "size:100..6000000" in q_tuple[0]) or is_wave_t1 or is_wave_t2
+            is_wave_u2 = "size:102..6000000" in q_tuple[0] and "pushed:>=" in q_tuple[0]
+            is_live_delta_q = (f"pushed:>={recent_28h}" in q_tuple[0]) or (("pushed:2026-12-" in q_tuple[0] or "pushed:2026-11-" in q_tuple[0]) and "size:100..6000000" in q_tuple[0]) or is_wave_t1 or is_wave_t2 or is_wave_u2
             is_nov_delta_q = "pushed:2026-11-" in q_tuple[0] and "size:100..6000000" in q_tuple[0]
             if ok:
                 ok_cnt += 1
@@ -946,7 +957,7 @@ def run_cycle(*, force: bool = False) -> None:
                     "default_branch": it.get("default_branch") or "main",
                     "_live_delta": is_live_delta_q,
                     "_nov_delta": is_nov_delta_q,
-                    "_t_mode": 1 if is_wave_t1 else (2 if is_wave_t2 else 0),
+                    "_t_mode": 1 if is_wave_t1 else (2 if is_wave_t2 else (3 if is_wave_u2 else 0)),
                 }
                 if core.repo_in_shard(fn):
                     cp205 = STATE_205 / "harvest" / "coverage" / (fn.replace("/", "__") + ".json")
@@ -969,7 +980,7 @@ def run_cycle(*, force: bool = False) -> None:
             t_mode = int(md.pop("_t_mode", 0) or 0)
             write_upstream_md(up205, fn, md, force_update=is_ld)
             if is_ld:
-                _w_targets = (1, 2, 3) if t_mode == 1 else ((3, 4, 5) if t_mode == 2 else ((0, 1, 2) if is_nd else (0,)))
+                _w_targets = (1, 2, 3) if t_mode == 1 else ((3, 4, 5) if t_mode == 2 else ((4, 5) if t_mode == 3 else ((0, 1, 2) if is_nd else (0,))))
                 for _w_idx in _w_targets:
                     f0_p = STATE_205 / "harvest" / "windows" / (fn.strip().replace("/", "__") + f"-fast15-{_w_idx}.json")
                     if f0_p.is_file() and (now_205 - f0_p.stat().st_mtime >= 3 * 3600):
@@ -1037,7 +1048,7 @@ for fn, md in items:
     t.write_text(json.dumps(md))
     os.replace(t, mp)
     if is_ld:
-        _w_targets = (1, 2, 3) if t_mode == 1 else ((3, 4, 5) if t_mode == 2 else ((0, 1, 2) if is_nd else (0,)))
+        _w_targets = (1, 2, 3) if t_mode == 1 else ((3, 4, 5) if t_mode == 2 else ((4, 5) if t_mode == 3 else ((0, 1, 2) if is_nd else (0,))))
         for _w_idx in _w_targets:
             f0_p = wdir / (fn.strip().replace("/", "__") + f"-fast15-{_w_idx}.json")
             if f0_p.is_file() and (now_236 - f0_p.stat().st_mtime >= 3 * 3600):
