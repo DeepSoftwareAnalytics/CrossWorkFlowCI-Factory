@@ -2052,7 +2052,7 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
         )
     if eco.get("has_bun"):
         lines.append("echo '[cwci-gha-warm] Installing Bun and warming bun cache...'")
-        lines.append("mkdir -p /opt/npm-cache/bun /opt/eco-cache/bun && export BUN_INSTALL_CACHE_DIR=/opt/npm-cache/bun")
+        lines.append("mkdir -p /opt/npm-cache/bun /opt/eco-cache/bun && export BUN_INSTALL_CACHE_DIR=/opt/npm-cache/bun BUN_CONFIG_REGISTRY=https://registry.npmmirror.com && printf '[install]\\nregistry = \"https://registry.npmmirror.com\"\\n' > /root/.bunfig.toml")
         lines.append(
             "if [ ! -x /opt/eco-cache/bun/bun ]; then "
             "(env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 60 npm install -g --prefix /opt/eco-cache/bun-global --registry=https://registry.npmmirror.com bun && ln -sfn /opt/eco-cache/bun-global/bin/bun /opt/eco-cache/bun/bun && ln -sfn /opt/eco-cache/bun/bun /usr/local/bin/bun) || "
@@ -4779,6 +4779,9 @@ def _resolve_container_reachable_proxy(env: dict[str, str] | None = None) -> str
     """
     import socket
 
+    _lane_force = os.environ.get("CWCI_GHA_RECORD_PROXY_FORCE", "").strip()
+    if env is None and _lane_force:
+        return _lane_force
     if env is None:
         # Multi-upstream proxy pool (runtime file, re-read for every build): spread Record-Once
         # downloads across physically different airport nodes so one node's jitter/saturation
@@ -5293,6 +5296,7 @@ def record_once_freeze_image(
                 "YARN_NPM_REGISTRY_SERVER": "https://registry.npmmirror.com",
                 "COREPACK_NPM_REGISTRY": "https://registry.npmmirror.com",
                 "PRISMA_ENGINES_MIRROR": "https://registry.npmmirror.com/-/binary/prisma",
+            "BUN_CONFIG_REGISTRY": "https://registry.npmmirror.com",
                 "PIP_INDEX_URL": str(ms.get("pypi_index") or "https://mirrors.aliyun.com/pypi/simple/"),
                 "UV_DEFAULT_INDEX": str(ms.get("pypi_index") or "https://mirrors.aliyun.com/pypi/simple/"),
                 "npm_config_store_dir": "/opt/npm-cache/pnpm-store",
@@ -5332,6 +5336,7 @@ def record_once_freeze_image(
             "YARN_NPM_REGISTRY_SERVER": "https://registry.npmmirror.com",
             "COREPACK_NPM_REGISTRY": "https://registry.npmmirror.com",
             "PRISMA_ENGINES_MIRROR": "https://registry.npmmirror.com/-/binary/prisma",
+            "BUN_CONFIG_REGISTRY": "https://registry.npmmirror.com",
             "PNPM_CONFIG_OFFLINE": "false",
             "pnpm_config_offline": "false",
             "YARN_ENABLE_NETWORK": "true",
@@ -5535,6 +5540,7 @@ def record_once_freeze_image(
             "-e", "YARN_NPM_REGISTRY_SERVER=https://registry.npmmirror.com",
             "-e", "COREPACK_NPM_REGISTRY=https://registry.npmmirror.com",
             "-e", "PRISMA_ENGINES_MIRROR=https://registry.npmmirror.com/-/binary/prisma",
+            "-e", "BUN_CONFIG_REGISTRY=https://registry.npmmirror.com",
         ])
 
         docker_cmd.extend([base_tag, "sleep", str(max(10800, int(timeout_sec) + 1800))])
