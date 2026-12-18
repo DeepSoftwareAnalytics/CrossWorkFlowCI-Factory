@@ -1,0 +1,343 @@
+diff --git a/config/arm9/delinks.txt b/config/arm9/delinks.txt
+index ee0da19..1645bc2 100644
+--- a/config/arm9/delinks.txt
++++ b/config/arm9/delinks.txt
+@@ -1341,7 +1341,7 @@ src/engine/fs/FS_Overlay.c:
+     .text start:0x0205db88 end:0x0205e0f4
+     .rodata start:0x0208677c end:0x020867bc
+ 
+-src/engine/dgt/hmac.c:
++src/engine/dgt/DGT_Hash2CalcHmac.c:
+     complete
+     .text start:0x0205e0f4 end:0x0205e280
+ 
+diff --git a/config/dead-reference-baseline.json b/config/dead-reference-baseline.json
+index 1cfb89a..1a103a3 100644
+--- a/config/dead-reference-baseline.json
++++ b/config/dead-reference-baseline.json
+@@ -421,6 +421,14 @@
+    "file": "notes/handoff-sphereclsn-detectclsn.md",
+    "ref": "src/_ZN7dBgW_Kc10DetectClsnER12dBgCh_SphCrr.cpp"
+   },
++  {
++   "file": "notes/libspl-tu-structure.md",
++   "ref": "lib/spl/meson.build"
++  },
++  {
++   "file": "notes/libspl-tu-structure.md",
++   "ref": "src/cstd.cpp"
++  },
+   {
+    "file": "notes/matching-style.md",
+    "ref": "src/func_ov006_020e0068.c"
+diff --git a/include/private/spl_internal.h b/include/private/spl_internal.h
+index c70795b..b59d844 100644
+--- a/include/private/spl_internal.h
++++ b/include/private/spl_internal.h
+@@ -23,25 +23,29 @@ struct ParticleAlphaView {
+ };
+ 
+ /* ---- shared types, hoisted from the merged sources ---- */
+-typedef struct Node {
+-    struct Node *next;
+-    struct Node *prev;
+-} Node;
++/* SPLNode/SPLList and SPLTexture/SPLTextureParam are the library's own names
++   (pokeplatinum's spl_list.h and spl_texture.h). This older SDK's list is two
++   words -- head and count -- where the newer one adds a last pointer, and the
++   texture parameter bits are the older, smaller layout. */
++typedef struct SPLNode {
++    struct SPLNode *next;
++    struct SPLNode *prev;
++} SPLNode;
+ 
+-typedef struct List {
+-    Node *head;
++typedef struct SPLList {
++    SPLNode *head;
+     int count;
+-} List;
++} SPLList;
+ 
+ /* Particle::System (include/Particle__System.h) as the child spawn reads it:
+    the second particle list holds the children. */
+ typedef struct SystemListView {
+     u8 pad_00[0x10];
+-    List children;        /* 0x10 */
++    SPLList children;     /* 0x10 */
+     PtclDef *mDefinition; /* 0x18 */
+ } SystemListView;
+ 
+-struct TexParam {
++struct SPLTextureParam {
+     u32 fmt : 4;
+     u32 sizeS : 4;
+     u32 sizeT : 4;
+@@ -50,11 +54,11 @@ struct TexParam {
+     u32 color0 : 1;
+ };
+ 
+-struct Tex {
++struct SPLTexture {
+     int f0;
+     u32 texAddr;
+     u32 pltAddr;
+-    struct TexParam param;
++    struct SPLTextureParam param;
+     u16 width;
+     u16 height;
+ };
+@@ -89,9 +93,9 @@ struct TexAnim {
+ extern VecFx16 sUpVector;
+ extern void (*sRotationFunctions[])(int, int, void *);
+ extern void (*sPlaneDrawingFunctions[])(u8, u8);
+-extern Node *SPLList_PopFront(List *list);
+-extern void SPLList_PushFront(List *list, Node *node);
+-extern Node *SPLList_Erase(List *listHead, Node *node);
++extern SPLNode *SPLList_PopFront(SPLList *list);
++extern void SPLList_PushFront(SPLList *list, SPLNode *node);
++extern SPLNode *SPLList_Erase(SPLList *listHead, SPLNode *node);
+ extern void SPLRandom_VecFx32(VecFx32 *out);
+ extern void SPLRandom_VecFx32_XY(VecFx32 *out);
+ extern void MTX_Scale43_(Matrix4x3 *m, int sx, int sy, int sz);
+@@ -104,8 +108,8 @@ void SPLAnim_Alpha(struct ParticleAlphaView *ptcl, PtclDef *def, int lifeRate);
+ void SPLAnim_Texture(ParticleElement *ptcl, PtclDef *def, int lifeRate);
+ void SPLAnim_ChildScale(ParticleElement *ptcl, PtclDef *def, int lifeRate);
+ void SPLAnim_ChildAlpha(struct ParticleAlphaView *ptcl, void *def, int lifeRate);
+-void SPLEmitter_EmitParticles(ParticleSystem *sys, List *list);
+-void SPLEmitter_EmitChildren(ParticleElement *self, SystemListView *sys, List *freelist);
++void SPLEmitter_EmitParticles(ParticleSystem *sys, SPLList *list);
++void SPLEmitter_EmitChildren(ParticleElement *self, SystemListView *sys, SPLList *freelist);
+ void SPLUtil_DrawXYPlane(int tileS, int tileT);
+ void SPLUtil_DrawXZPlane(int tileS, int tileT);
+ void SPLUtil_RotateXYZ(int sin, int cos, MtxFx43 *mat);
+@@ -116,7 +120,7 @@ void SPLDraw_DirectionalBillboard(ManagerView *mgr, ParticleElement *ptcl);
+ void SPLDraw_Child_DirectionalBillboard(ManagerView *mgr, ParticleElement *ptcl);
+ void SPLDraw_Polygon(ManagerView *mgr, ParticleElement *ptcl);
+ void SPLDraw_Child_Polygon(ManagerView *mgr, ParticleElement *ptcl);
+-void SPLUtil_SetTexture(struct Tex *self);
++void SPLUtil_SetTexture(struct SPLTexture *self);
+ void SPLUtil_SetTexture_Stub(void *texture);
+ void SPLEmitter_Init(ParticleSystem *o, void *p18, struct Vector3 *src3);
+ void SPLEmitter_Update(void *manager, void *self);
+diff --git a/notes/libspl-tu-structure.md b/notes/libspl-tu-structure.md
+index 581ca31..e298cb7 100644
+--- a/notes/libspl-tu-structure.md
++++ b/notes/libspl-tu-structure.md
+@@ -38,10 +38,14 @@ The range now left in `Particle_Manager.cpp` (`0x02049d60..0x0204a5bc`) has exac
+ 
+ ## DGT `hmac.c`
+ 
+-`DGT_Hash2CalcHmac` is split into `src/engine/dgt/hmac.c`, leaving the RFC 3174
+-SHA-1 core and `DGT_SetOverlayTableMode` in `DGT_Hash2.c`. This follows the
+-three-file DGT layout (`hash1.c`, `hash2.c`, `hmac.c`) and the fact that the
+-HMAC helper is a self-contained consumer of the SHA-1 public functions.
++`DGT_Hash2CalcHmac` is split out of `DGT_Hash2.c`, leaving the RFC 3174 SHA-1
++core and `DGT_SetOverlayTableMode` behind. This follows the three-file DGT
++layout (`hash1.c`, `hash2.c`, `hmac.c`) and the fact that the HMAC helper is a
++self-contained consumer of the SHA-1 public functions. The file is
++`src/engine/dgt/DGT_Hash2CalcHmac.c`, not `hmac.c`: it enrols exactly one
++symbol, and this tree names a one-symbol source after its symbol (the srcpath
++filename fallback), so the SDK spelling survives as the provenance hypothesis
++in the file's header comment.
+ 
+ The evidence is version-dependent rather than decisive. Current ntrtwl/NitroSDK
+ `libraries/dgt/src/hmac.c` contains the later generic `HmacCalc`, while current
+diff --git a/notes/real-cpp-migration-runbook.md b/notes/real-cpp-migration-runbook.md
+index c39e5ce..1ac82b1 100644
+--- a/notes/real-cpp-migration-runbook.md
++++ b/notes/real-cpp-migration-runbook.md
+@@ -151,7 +151,7 @@ before adopting any row; do not expand a small slice into a whole-tree header pa
+ | --- | --- | --- |
+ | Current | `src/runtime/graphics/fader/d_fader.cpp` | Remove avoidable field-access casts, use native helper declarations where proved, and correct stale leftover comments. |
+ | Next | `Matrix4x3_FromTranslation.c`, `Matrix4x3_ApplyInPlaceToScale.c`, `Matrix4x3_ApplyInPlaceToRotationX.c` under `src/` | Can the tiny helpers share an evidenced trivial matrix view and agree with their callers? `common.h` and `math/Matrix.h` have different source shapes; the latter contains a nontrivial `Vector3`, so changing the include can change lifetime output. |
+-| Next | `src/cstd.cpp` / `src/ApproachAngle.cpp` caller boundary | Establish narrowly shared declarations if useful. The current integer `ApproachLinear` definition returns `int`; do not preserve a caller's `void` declaration merely because its result is ignored. |
++| Next | `src/engine/fx/FX_cp.c` / `src/ApproachAngle.cpp` caller boundary | Establish narrowly shared declarations if useful. The current integer `ApproachLinear` definition returns `int`; do not preserve a caller's `void` declaration merely because its result is ignored. |
+ | Next | CP15 and GX/GXS cache/palette upload boundary | Replace avoidable manually mangled calls using the existing native definitions; add only declarations supported by this consumer scope. Preserve hardware-required assembly. |
+ | Later | `src/runtime/graphics/fader/d_wipe.cpp` | Review the separate IRQ/scanline-table implementation as its own slice, after the smaller fader work. |
+ 
+diff --git a/src/engine/dgt/DGT_Hash2.c b/src/engine/dgt/DGT_Hash2.c
+index dbcb3f9..378ab33 100644
+--- a/src/engine/dgt/DGT_Hash2.c
++++ b/src/engine/dgt/DGT_Hash2.c
+@@ -1,6 +1,7 @@
+ /* NitroSDK dgt hash2.c as linked by this older SDK: the RFC 3174 SHA-1
+  * implementation and the overlay-table digest mode. The keyed-hash helper is
+- * hmac.c. mwccarm emits the bodies in reverse source order. */
++ * the SDK's hmac.c, filed here as DGT_Hash2CalcHmac.c. mwccarm emits the bodies
++ * in reverse source order. */
+ #include "types.h"
+ #include "SHA1Context.h"
+ 
+diff --git a/src/engine/dgt/hmac.c b/src/engine/dgt/DGT_Hash2CalcHmac.c
+similarity index 100%
+rename from src/engine/dgt/hmac.c
+rename to src/engine/dgt/DGT_Hash2CalcHmac.c
+diff --git a/src/engine/particle/spl_emit.c b/src/engine/particle/spl_emit.c
+index 2aa552d..c71ff0e 100644
+--- a/src/engine/particle/spl_emit.c
++++ b/src/engine/particle/spl_emit.c
+@@ -64,7 +64,7 @@ void SPLUtil_TiltCoordinates(VecFx32 *out, VecFx32 *in, int sel, ParticleSystem
+     }
+ }
+ 
+-void SPLEmitter_EmitParticles(ParticleSystem *sys, List *list) {
++void SPLEmitter_EmitParticles(ParticleSystem *sys, SPLList *list) {
+     int i;
+     int count;
+     int mag1;
+@@ -98,7 +98,7 @@ void SPLEmitter_EmitParticles(ParticleSystem *sys, List *list) {
+         p = (ParticleElement *)SPLList_PopFront(list);
+         if (p == 0)
+             return;
+-        SPLList_PushFront((List *)&sys->particles, (Node *)p);
++        SPLList_PushFront((SPLList *)&sys->particles, (SPLNode *)p);
+         switch (def->emissionType) {
+         case 0:
+             p->offset.x = p->offset.y = p->offset.z = 0;
+@@ -241,7 +241,7 @@ void SPLEmitter_EmitParticles(ParticleSystem *sys, List *list) {
+    and offset, the parent velocity scaled by velocityRatio plus a random
+    spread, and the parent's animated scale times scaleRatio. The other fields
+    come from the child record or the parent. */
+-void SPLEmitter_EmitChildren(ParticleElement *self, SystemListView *sys, List *freelist) {
++void SPLEmitter_EmitChildren(ParticleElement *self, SystemListView *sys, SPLList *freelist) {
+     ParticleElement *p;
+     PtclChild *def;
+     int i;
+@@ -267,7 +267,7 @@ void SPLEmitter_EmitChildren(ParticleElement *self, SystemListView *sys, List *f
+         if (p == 0)
+             return;
+ 
+-        SPLList_PushFront(&sys->children, (Node *)p);
++        SPLList_PushFront(&sys->children, (SPLNode *)p);
+ 
+         p->offset = self->offset;
+ 
+diff --git a/src/engine/particle/spl_emitter.c b/src/engine/particle/spl_emitter.c
+index a9c1f70..e97f6cb 100644
+--- a/src/engine/particle/spl_emitter.c
++++ b/src/engine/particle/spl_emitter.c
+@@ -5,8 +5,8 @@
+    coordinates from the texcoord command, texGen 1), then load a texture
+    matrix that scales by its width and height. SPLManager_DoDraw binds the system's
+    texture with it, and each particle's own when the texture animates. */
+-void SPLUtil_SetTexture(struct Tex *self) {
+-    struct TexParam p = self->param;
++void SPLUtil_SetTexture(struct SPLTexture *self) {
++    struct SPLTextureParam p = self->param;
+     G3_TexImageParam(p.fmt, GX_TEXGEN_TEXCOORD, p.sizeS, p.sizeT, p.repeat, p.flip, p.color0,
+                      self->texAddr);
+     G3_TexPlttBase(self->pltAddr, p.fmt);
+@@ -263,7 +263,7 @@ void SPLEmitter_Update(void *manager, void *self) {
+     if (emitterLifeTime == 0 || sys->age < emitterLifeTime) {
+         if (sys->age % sys->emitInterval == 0) {
+             if (!sys->terminate && !sys->stopGenerate) {
+-                SPLEmitter_EmitParticles(self, (List *)&mgr->freeParticles);
++                SPLEmitter_EmitParticles(self, (SPLList *)&mgr->freeParticles);
+             }
+         }
+     }
+@@ -350,14 +350,15 @@ void SPLEmitter_Update(void *manager, void *self) {
+                 s32 r0 = (life << 12) - (r1 >> 8);
+                 if (life != 0 && r0 >= 0 && ((r0 >> 12) % cfg->emissionInterval) == 0) {
+                     SPLEmitter_EmitChildren((ParticleElement *)node, self,
+-                                            (List *)&mgr->freeParticles);
++                                            (SPLList *)&mgr->freeParticles);
+                 }
+             }
+ 
+             node->age++;
+             if (node->age > node->lifetime) {
+-                SPLList_PushFront((List *)&mgr->freeParticles,
+-                                  (Node *)SPLList_Erase((List *)&sys->particles, (Node *)node));
++                SPLList_PushFront(
++                    (SPLList *)&mgr->freeParticles,
++                    (SPLNode *)SPLList_Erase((SPLList *)&sys->particles, (SPLNode *)node));
+             }
+ 
+             node = next;
+@@ -434,8 +435,8 @@ void SPLEmitter_Update(void *manager, void *self) {
+ 
+                 if (child->age > child->lifetime) {
+                     SPLList_PushFront(
+-                        (List *)&mgr->freeParticles,
+-                        (Node *)SPLList_Erase((List *)&sys->particles2, (Node *)child));
++                        (SPLList *)&mgr->freeParticles,
++                        (SPLNode *)SPLList_Erase((SPLList *)&sys->particles2, (SPLNode *)child));
+                 }
+ 
+                 child = childNext;
+@@ -469,7 +470,7 @@ void SPLManager_DoDraw(char *self) {
+     void (*draw)(void *, void *) = 0;
+     void (*setTexture)(void *);
+ 
+-    SPLUtil_SetTexture((struct Tex *)&mgr->mTextures[data->texture]);
++    SPLUtil_SetTexture((struct SPLTexture *)&mgr->mTextures[data->texture]);
+ 
+     switch (data->drawType) {
+     case 0:
+@@ -497,7 +498,7 @@ void SPLManager_DoDraw(char *self) {
+     if (!data->hasChildResource)
+         return;
+ 
+-    SPLUtil_SetTexture((struct Tex *)&mgr->mTextures[def->child->texture]);
++    SPLUtil_SetTexture((struct SPLTexture *)&mgr->mTextures[def->child->texture]);
+ 
+     switch (def->child->flags.drawType) {
+     case 0:
+diff --git a/src/engine/particle/spl_list.c b/src/engine/particle/spl_list.c
+index 878b2c1..543645f 100644
+--- a/src/engine/particle/spl_list.c
++++ b/src/engine/particle/spl_list.c
+@@ -1,26 +1,9 @@
+ /* libspl spl_list.c: the intrusive two-word list. mwccarm emits reverse source order. */
+-#include "nitro/fx/fx.h"
+-#include "nitro/fx/fx_cp.h"
+-#include "nitro/fx/fx_vec.h"
+-#include "private/spl_particle_views.h"
+-#include "types.h"
+-
+-extern u32 gSPLRandomState;
+-
+-/* The particle engine's intrusive list; see SPLList_Erase. */
+-typedef struct Node {
+-    struct Node *next; /* 0x0 */
+-    struct Node *prev; /* 0x4 */
+-} Node;
+-
+-typedef struct List {
+-    Node *head; /* 0x0 */
+-    int count;  /* 0x4 */
+-} List;
++#include "private/spl_internal.h"
+ 
+ /* Push node onto the front of list. */
+-void SPLList_PushFront(List *list, Node *node) {
+-    Node *old = list->head;
++void SPLList_PushFront(SPLList *list, SPLNode *node) {
++    SPLNode *old = list->head;
+     if (old == 0) {
+         list->head = node;
+         node->prev = node->next = 0;
+@@ -36,9 +19,9 @@ void SPLList_PushFront(List *list, Node *node) {
+ /* The particle engine's intrusive list; see SPLList_Erase. */
+ 
+ /* Pop the head of list, or 0 when it is empty. */
+-Node *SPLList_PopFront(List *list) {
+-    Node *popped = 0;
+-    Node *head = list->head;
++SPLNode *SPLList_PopFront(SPLList *list) {
++    SPLNode *popped = 0;
++    SPLNode *head = list->head;
+     if (head != 0) {
+         popped = head;
+         list->head = head->next;
+@@ -55,7 +38,7 @@ Node *SPLList_PopFront(List *list) {
+    its type (Particle::System, ParticleNode, a free-pool node). */
+ 
+ /* Unlink n from l and return it. */
+-Node *SPLList_Erase(List *l, Node *n) {
++SPLNode *SPLList_Erase(SPLList *l, SPLNode *n) {
+     if (n->next == 0) {
+         if (l->head == n)
+             l->head = 0;
