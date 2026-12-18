@@ -1,0 +1,483 @@
+diff --git a/src/core/indexer.ts b/src/core/indexer.ts
+index 1a49b42..80794b0 100644
+--- a/src/core/indexer.ts
++++ b/src/core/indexer.ts
+@@ -79,6 +79,7 @@ class SourceSnapshotChangedError extends Error {}
+ import {
+   computeFileHashes,
+   hashFileContent,
++  readIndexingManifest,
+   readReferenceManifest,
+   writeManifest,
+   diffManifest,
+@@ -90,7 +91,8 @@ import {
+   readIndexMetaFromFile,
+   checkEmbeddingMismatch,
+   resolveSkipEmbedding,
+-  validateIndexArtifacts
++  validateIndexArtifacts,
++  type IndexMeta
+ } from './index-meta.js';
+ import {
+   withIndexWriter,
+@@ -445,6 +447,70 @@ export class CodebaseIndexer {
+     return this.config.parsing.maxFileSize || DEFAULT_MAX_FILE_SIZE;
+   }
+ 
++  private get indexingInputs() {
++    return {
++      maxChunks: this.config.parsing.maxChunks ?? DEFAULT_MAX_CHUNKS,
++      maxFileSize: this.maxFileSize,
++      patternSnippetVersion: PATTERN_SNIPPET_VERSION
++    };
++  }
++
++  private getSettingsMismatch(meta: IndexMeta, skipEmbedding: boolean): string | undefined {
++    const currentProvider = this.config.embedding?.provider ?? 'transformers';
++    const currentModel = this.config.embedding?.model ?? DEFAULT_MODEL;
++    if (checkEmbeddingMismatch(meta, currentProvider, currentModel, !skipEmbedding)) {
++      const vector = meta.artifacts.vectorDb;
++      const stored =
++        vector.embeddingEnabled === false
++          ? 'disabled'
++          : `${vector.embeddingProvider ?? 'unknown'}:${vector.embeddingModel ?? 'unknown'}`;
++      const current = skipEmbedding ? 'disabled' : `${currentProvider}:${currentModel}`;
++      return `Embedding configuration changed (stored: ${stored}, current: ${current})`;
++    }
++
++    const stored = meta.indexingInputs;
++    const current = this.indexingInputs;
++    if (
++      stored &&
++      (stored.maxChunks !== current.maxChunks ||
++        stored.maxFileSize !== current.maxFileSize ||
++        stored.patternSnippetVersion !== current.patternSnippetVersion)
++    ) {
++      return 'Parsing limits or pattern snippet format changed';
++    }
++  }
++
++  /** Compare startup inputs against a pinned publication without acquiring the writer lease. */
++  async hasStoredInputChanges(meta: IndexMeta): Promise<boolean> {
++    const storedSkipEmbedding = meta.artifacts.vectorDb.embeddingEnabled === false;
++    const skipEmbedding = this.explicitSkipEmbedding ?? storedSkipEmbedding;
++    if (this.getSettingsMismatch(meta, skipEmbedding)) return true;
++
++    const manifest = await readReferenceManifest(this.rootPath, meta).catch(() => null);
++    if (!manifest) return false;
++
++    const scan = await this.scanFiles(false);
++    const { selected } = selectFilesForIndex(scan.files);
++    const hashes = await computeFileHashes(selected, this.rootPath);
++    const diff = diffManifest(manifest, hashes);
++    if (diff.added.length || diff.changed.length) return true;
++    if (!diff.deleted.length) return false;
++
++    const selectedPaths = new Set(selected);
++    for (const relativePath of diff.deleted) {
++      const sourcePath = path.join(this.rootPath, relativePath);
++      // Hashing can skip an unreadable file. Non-file replacements are source integrity errors.
++      if (selectedPaths.has(sourcePath)) continue;
++      try {
++        if ((await fs.lstat(sourcePath)).isFile()) return true; // Newly excluded from the scan.
++      } catch (error) {
++        const code = (error as NodeJS.ErrnoException).code;
++        if (code === 'ENOENT' || code === 'ENOTDIR') return true;
++      }
++    }
++    return false;
++  }
++
+   async index(): Promise<IndexingStats> {
+     return withIndexWriter(this.rootPath, () => this.indexLocked());
+   }
+@@ -497,12 +563,8 @@ export class CodebaseIndexer {
+         this.rootPath,
+         this.explicitSkipEmbedding
+       );
+-      const maxChunks = this.config.parsing.maxChunks ?? DEFAULT_MAX_CHUNKS;
+-      const indexingInputs = {
+-        maxChunks,
+-        maxFileSize: this.maxFileSize,
+-        patternSnippetVersion: PATTERN_SNIPPET_VERSION
+-      };
++      const indexingInputs = this.indexingInputs;
++      const { maxChunks } = indexingInputs;
+ 
+       // Phase 1: Scanning
+       this.updateProgress('scanning', 0);
+@@ -537,29 +599,12 @@ export class CodebaseIndexer {
+         : contextDir;
+       let incremental = this.incrementalOnly;
+       if (baselineMeta) {
+-        const stored = baselineMeta.indexingInputs;
+-        const currentProvider = this.config.embedding?.provider ?? 'transformers';
+-        const currentModel = this.config.embedding?.model ?? DEFAULT_MODEL;
+-        if (
+-          checkEmbeddingMismatch(
+-            baselineMeta,
+-            currentProvider,
+-            currentModel,
+-            !this.config.skipEmbedding
+-          )
+-        ) {
+-          const vector = baselineMeta.artifacts.vectorDb;
++        const mismatch = this.getSettingsMismatch(baselineMeta, this.config.skipEmbedding);
++        if (mismatch || !baselineMeta.indexingInputs) {
+           console.error(
+-            `Embedding configuration changed (stored: ${vector.embeddingEnabled === false ? 'disabled' : `${vector.embeddingProvider ?? 'unknown'}:${vector.embeddingModel ?? 'unknown'}`}, current: ${this.config.skipEmbedding ? 'disabled' : `${currentProvider}:${currentModel}`}); forcing full rebuild`
++            `${mismatch ?? 'Stored parsing limits or pattern snippet format missing'}; forcing full rebuild`
+           );
+           incremental = false;
+-        } else if (
+-          stored?.maxChunks !== indexingInputs.maxChunks ||
+-          stored.maxFileSize !== indexingInputs.maxFileSize ||
+-          stored.patternSnippetVersion !== indexingInputs.patternSnippetVersion
+-        ) {
+-          console.error('Parsing limits or pattern snippet format changed; forcing full rebuild');
+-          incremental = false;
+         }
+       }
+       let diff: ManifestDiff | null = null;
+@@ -571,7 +616,7 @@ export class CodebaseIndexer {
+         currentHashes = await computeFileHashes(files, this.rootPath);
+ 
+         const previousManifest = baselineMeta
+-          ? await readReferenceManifest(this.rootPath, baselineMeta).catch(() => null)
++          ? await readIndexingManifest(this.rootPath, baselineMeta).catch(() => null)
+           : null;
+         diff = diffManifest(previousManifest, currentHashes);
+ 
+@@ -659,6 +704,12 @@ export class CodebaseIndexer {
+ 
+           return stats;
+         }
++
++        // Headerless hashes can prove a no-op, but cannot tie reused chunks to this build.
++        if (diff && !previousManifest?.header) {
++          console.error('Previous index manifest has no build identity; forcing full rebuild');
++          diff = null;
++        }
+       }
+ 
+       if (!this.config.skipEmbedding) {
+@@ -1388,9 +1439,13 @@ export class CodebaseIndexer {
+           continue;
+         }
+ 
+-        // Check file size
++        // Check file type and size
+         try {
+           const stats = await fs.stat(sourcePath.path);
++          if (!stats.isFile()) {
++            addSkippedFile(scan, file, 'not a regular file', this.rootPath);
++            continue;
++          }
+           if (stats.size > this.maxFileSize) {
+             if (warnOnLargeFiles)
+               console.warn(`Skipping large file: ${file} (${stats.size} bytes)`);
+diff --git a/src/core/manifest.ts b/src/core/manifest.ts
+index fdadd27..960ba05 100644
+--- a/src/core/manifest.ts
++++ b/src/core/manifest.ts
+@@ -34,6 +34,7 @@ const ReferenceManifestSchema = z
+     files: z.record(z.string(), z.string().regex(/^[a-f0-9]{16}$/i))
+   })
+   .strict();
++const IndexingManifestSchema = ReferenceManifestSchema.partial({ header: true });
+ 
+ export interface ManifestDiff {
+   added: string[]; // new files (not in old manifest)
+@@ -90,6 +91,22 @@ function isSafeManifestSourcePath(rootPath: string, relativePath: string): boole
+ export async function readReferenceManifest(
+   rootPath: string,
+   meta: IndexMeta
++): Promise<FileManifest> {
++  return readBuildManifest(rootPath, meta, false);
++}
++
++/** Indexing can compare legacy hashes for a no-op even if the build header is absent. */
++export async function readIndexingManifest(
++  rootPath: string,
++  meta: IndexMeta
++): Promise<FileManifest> {
++  return readBuildManifest(rootPath, meta, true);
++}
++
++async function readBuildManifest(
++  rootPath: string,
++  meta: IndexMeta,
++  allowHeaderless: boolean
+ ): Promise<FileManifest> {
+   if (!meta.artifacts.manifest?.path) {
+     throw fullReindexError('Reference manifest path is missing or invalid.');
+@@ -134,7 +151,9 @@ export async function readReferenceManifest(
+     );
+   }
+ 
+-  const parsed = ReferenceManifestSchema.safeParse(json);
++  const parsed = (allowHeaderless ? IndexingManifestSchema : ReferenceManifestSchema).safeParse(
++    json
++  );
+   if (!parsed.success) {
+     const details = parsed.error.issues.some((issue) => issue.path[0] === 'header')
+       ? 'The source manifest is legacy or has an invalid build header.'
+@@ -142,18 +161,20 @@ export async function readReferenceManifest(
+     throw fullReindexError('Reference manifest is invalid.', details);
+   }
+ 
+-  try {
+-    validateArtifactBuildIdentity(
+-      parsed.data.header,
+-      meta,
+-      'Reference manifest',
+-      MANIFEST_FILENAME
+-    );
+-  } catch (error) {
+-    throw fullReindexError(
+-      'Reference manifest build identity does not match index metadata.',
+-      error instanceof Error ? error.message : String(error)
+-    );
++  if (parsed.data.header) {
++    try {
++      validateArtifactBuildIdentity(
++        parsed.data.header,
++        meta,
++        'Reference manifest',
++        MANIFEST_FILENAME
++      );
++    } catch (error) {
++      throw fullReindexError(
++        'Reference manifest build identity does not match index metadata.',
++        error instanceof Error ? error.message : String(error)
++      );
++    }
+   }
+ 
+   for (const relativePath of Object.keys(parsed.data.files)) {
+diff --git a/src/index.ts b/src/index.ts
+index e24b8ac..944a2a9 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -1,5 +1,9 @@
+ #!/usr/bin/env node
+-import { withAvailableIndexSnapshot, resolveIndexArtifact } from './core/index-generation.js';
++import {
++  currentIndexSnapshot,
++  resolveIndexArtifact,
++  withAvailableIndexSnapshot
++} from './core/index-generation.js';
+ 
+ /**
+  * MCP Server for Codebase Context
+@@ -13,7 +17,11 @@ import { fileURLToPath } from 'url';
+ import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
+ import type { ProjectConfig } from './server/config.js';
+ import type { Resource } from '@modelcontextprotocol/sdk/types.js';
+-import { CodebaseIndexer, formatIndexingCompleteLine } from './core/indexer.js';
++import {
++  CodebaseIndexer,
++  formatIndexingCompleteLine,
++  type IndexerOptions
++} from './core/indexer.js';
+ 
+ import { analyzerRegistry } from './core/analyzer-registry.js';
+ import { AngularAnalyzer } from './analyzers/angular/index.js';
+@@ -43,7 +51,7 @@ import {
+   generateCodebaseIntelligence,
+   generateFullCodebaseIntelligence
+ } from './resources/codebase-intelligence.js';
+-import { EXCLUDED_GLOB_PATTERNS } from './constants/codebase-context.js';
++import { EXCLUDED_GLOB_PATTERNS, KEYWORD_INDEX_FILENAME } from './constants/codebase-context.js';
+ import {
+   discoverProjectsWithinRoot,
+   findNearestProjectBoundary,
+@@ -1347,6 +1355,29 @@ async function extractGitMemories(rootPath: string, memoryPath: string): Promise
+   return added;
+ }
+ 
++function createProjectIndexer(
++  project: ProjectState,
++  options: Pick<IndexerOptions, 'incrementalOnly' | 'onProgress'> = {}
++): CodebaseIndexer {
++  const { runtimeOverrides } = project;
++  const skipEmbedding = runtimeOverrides.skipEmbedding ?? bootstrapSkipEmbedding;
++  return new CodebaseIndexer({
++    rootPath: project.rootPath,
++    config: {
++      ...(runtimeOverrides.extraExcludePatterns?.length
++        ? { exclude: [...EXCLUDED_GLOB_PATTERNS, ...runtimeOverrides.extraExcludePatterns] }
++        : {}),
++      ...(runtimeOverrides.parsing ? { parsing: runtimeOverrides.parsing } : {}),
++      ...(skipEmbedding !== undefined ? { skipEmbedding } : {})
++    },
++    projectOptions: {
++      preferredAnalyzer: runtimeOverrides.preferredAnalyzer,
++      extraFileExtensions: runtimeOverrides.extraSourceExtensions
++    },
++    ...options
++  });
++}
++
+ async function performIndexingOnce(
+   project: ProjectState,
+   incrementalOnly?: boolean
+@@ -1358,28 +1389,7 @@ async function performIndexingOnce(
+ 
+   try {
+     let lastLoggedProgress = { phase: '', percentage: -1 };
+-    const indexer = new CodebaseIndexer({
+-      rootPath: project.rootPath,
+-      config: {
+-        ...(project.runtimeOverrides.extraExcludePatterns?.length
+-          ? {
+-              exclude: [...EXCLUDED_GLOB_PATTERNS, ...project.runtimeOverrides.extraExcludePatterns]
+-            }
+-          : {}),
+-        ...(project.runtimeOverrides.parsing ? { parsing: project.runtimeOverrides.parsing } : {}),
+-        ...((project.runtimeOverrides.skipEmbedding ?? bootstrapSkipEmbedding) !== undefined
+-          ? { skipEmbedding: project.runtimeOverrides.skipEmbedding ?? bootstrapSkipEmbedding }
+-          : {})
+-      },
+-      ...(project.runtimeOverrides.preferredAnalyzer ||
+-      project.runtimeOverrides.extraSourceExtensions?.length
+-        ? {
+-            projectOptions: {
+-              preferredAnalyzer: project.runtimeOverrides.preferredAnalyzer,
+-              extraFileExtensions: project.runtimeOverrides.extraSourceExtensions
+-            }
+-          }
+-        : {}),
++    const indexer = createProjectIndexer(project, {
+       incrementalOnly,
+       onProgress: (progress) => {
+         // Only log when phase or percentage actually changes (prevents duplicate logs)
+@@ -1663,9 +1673,31 @@ async function ensureProjectInitialized(project: ProjectState): Promise<void> {
+       // Non-fatal
+     }
+ 
+-    const hasStoredIndex = !(await shouldReindex(project.paths));
+-    if (hasStoredIndex) project.startupReconciliationPending = true;
+-    void performIndexing(project, hasStoredIndex);
++    if (await shouldReindex(project.paths)) {
++      void performIndexing(project);
++      return;
++    }
++
++    const hasInputChanges = await withAvailableIndexSnapshot(project.rootPath, async () => {
++      const meta = currentIndexSnapshot(project.rootPath)?.meta;
++      // Flat legacy indexes keep the existing tool-level validation and recovery path.
++      if (!meta || meta.artifacts.keywordIndex.path === KEYWORD_INDEX_FILENAME) return false;
++      return createProjectIndexer(project).hasStoredInputChanges(meta);
++    }).catch((error: unknown) => {
++      if (process.env.CODEBASE_CONTEXT_DEBUG) {
++        console.error('[Index] Startup input comparison unavailable:', error);
++      }
++      return false;
++    });
++
++    if (hasInputChanges) {
++      project.startupReconciliationPending = true;
++      void performIndexing(project, true);
++      return;
++    }
++
++    project.indexState.status = 'ready';
++    project.indexState.lastIndexed = new Date();
+   })().finally(() => {
+     project.initPromise = undefined;
+   });
+diff --git a/tests/search-recovery-sdk.test.ts b/tests/search-recovery-sdk.test.ts
+index d06354f..a808d63 100644
+--- a/tests/search-recovery-sdk.test.ts
++++ b/tests/search-recovery-sdk.test.ts
+@@ -1,7 +1,7 @@
+ import { promises as fs } from 'node:fs';
+ import os from 'node:os';
+ import path from 'node:path';
+-import { fork, type ChildProcess } from 'node:child_process';
++import { execFileSync, fork, type ChildProcess } from 'node:child_process';
+ import { fileURLToPath } from 'node:url';
+ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+@@ -10,6 +10,7 @@ import { IndexSignalSchema } from '../src/core/index-signal.js';
+ import { afterEach, expect, it } from 'vitest';
+ import { CodebaseIndexer } from '../src/core/indexer.js';
+ import { resolveIndexArtifact } from '../src/core/index-generation.js';
++import { readManifest } from '../src/core/manifest.js';
+ import { makePaths } from '../src/project-state.js';
+ import { handle as searchTool } from '../src/tools/search-codebase.js';
+ import type { ToolContext } from '../src/tools/types.js';
+@@ -198,6 +199,29 @@ it('indexes addedWhileClosed.ts before a restarted SDK session reports ready', a
+   );
+ }, 30000);
+ 
++it.skipIf(process.platform === 'win32')(
++  'reports ready after restarting with a source-named FIFO and leaves it out of the index',
++  async () => {
++    await fixture();
++    const first = await server();
++    await status(first.client, 'ready');
++    await first.client.close();
++
++    execFileSync('mkfifo', [path.join(root, 'dormant.ts')]);
++
++    const restarted = await server();
++    const response = await restarted.client.callTool(
++      { name: 'get_indexing_status', arguments: {} },
++      undefined,
++      { timeout: 15000 }
++    );
++    expect(decode(response)).toMatchObject({ status: 'ready', project: { indexStatus: 'ready' } });
++    const manifest = await readManifest(await resolveIndexArtifact(root, 'manifest.json'));
++    expect(manifest?.files).toEqual({ 'route.ts': expect.any(String) });
++  },
++  30000
++);
++
+ it('withholds localOnly.ts when .gitignore changes while the SDK session is closed', async () => {
+   const source = 'export function deliberatelyLocalNote() { return 2; }';
+   await fixture('localOnly.ts', source);
+@@ -355,6 +379,42 @@ it('reuses an unchanged index at startup and abstains when a source changes afte
+   expect(result.project.indexStatus).toBe('ready');
+   expect(await fs.readFile(pointer)).toEqual(before);
+ }, 30000);
++
++it.each(['stored settings', 'older metadata without settings'])(
++  'serves the first search of an unchanged generation during a held writer (%s)',
++  async (metadata) => {
++    await fixture();
++    const pointer = path.join(root, '.codebase-context', 'index-meta.json');
++    if (metadata === 'older metadata without settings') {
++      const directory = path.dirname(await resolveIndexArtifact(root, 'index.json'));
++      for (const metaPath of [pointer, path.join(directory, 'index-meta.json')]) {
++        const meta = JSON.parse(await fs.readFile(metaPath, 'utf8')) as Record<string, unknown>;
++        delete meta.indexingInputs;
++        await fs.writeFile(metaPath, JSON.stringify(meta));
++      }
++    }
++    const before = await fs.readFile(pointer);
++    const writer = await holdWriter();
++
++    const restarted = await server();
++    const result = decode(
++      await restarted.client.callTool({ name: 'search_codebase', arguments: { query: 'route' } })
++    );
++
++    expect(result).toMatchObject({
++      status: 'success',
++      index: { status: 'ready', confidence: 'high', action: 'served' },
++      project: { indexStatus: 'ready' },
++      results: [expect.objectContaining({ file: expect.stringMatching(/(?:^|[/\\])route\.ts:/) })]
++    });
++    expect(writer.exitCode).toBeNull();
++    expect(writer.signalCode).toBeNull();
++    expect(await fs.readFile(pointer)).toEqual(before);
++    expect(restarted.stderr()).not.toContain('Indexing (incremental):');
++  },
++  30000
++);
++
+ it.each(['throw', 'reject'] as const)(
+   'reports an immediately %s launch without claiming indexing or ready',
+   async (kind) => {
