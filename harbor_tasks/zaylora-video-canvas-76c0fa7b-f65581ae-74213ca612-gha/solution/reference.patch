@@ -1,0 +1,1302 @@
+diff --git a/backend/internal/drama/prompts/asset_prompts_draft.md b/backend/internal/drama/prompts/asset_prompts_draft.md
+index 4654aa5..e07c245 100644
+--- a/backend/internal/drama/prompts/asset_prompts_draft.md
++++ b/backend/internal/drama/prompts/asset_prompts_draft.md
+@@ -2,7 +2,7 @@
+ 
+ ## 输入变量
+ 
+-输入来自开头 JSON 数据块：`assets` 只包含本次拆解新建的画布节点，含真实 `node_id`。资产字段可能直接位于每条对象上，也可能位于 `asset` 子对象中，例如 `{"node_id":"n_1","asset":{"type":"character","name":"林川","look":"童年","description":"短发少年","voice_prompt":"清亮声线","episodes":[1],"aliases":[]}}`。`style` 是项目画风的正向描述，`genre` 是题材；`characters_md` 与 `episodes` 可作为连续性背景。`validation_error` 为上次输出的校验反馈。
++输入来自开头 JSON 数据块：`assets` 只包含本次拆解新建的画布节点，含真实 `node_id`。资产字段可能直接位于每条对象上，也可能位于 `asset` 子对象中，例如 `{"node_id":"n_1","asset":{"type":"character","name":"林川","look":"童年","description":"短发少年","voice_prompt":"清亮声线","episodes":[1],"aliases":[]}}`。`style` 是项目画风的正向描述，`genre` 是题材；`characters_md`（人物设定）、`locations_md`（用户写的地点描述，场景图的画面依据，没有描述的地点不列）与 `episodes` 可作为连续性背景。`validation_error` 为上次输出的校验反馈。
+ 
+ ## 本步职责
+ 
+diff --git a/backend/internal/drama/prompts/breakdown_draft.md b/backend/internal/drama/prompts/breakdown_draft.md
+index 04f824a..627e983 100644
+--- a/backend/internal/drama/prompts/breakdown_draft.md
++++ b/backend/internal/drama/prompts/breakdown_draft.md
+@@ -2,7 +2,7 @@
+ 
+ ## 输入变量
+ 
+-输入来自开头 JSON 数据块：`episodes` 为本次选择的集号和已完成剧本，`characters_md` 是人物资料，`assets` 是短剧画布已有的资产，`genre`、`style`、`ratio` 为创作背景。`validation_error` 为上次输出的校验反馈。本次范围以 `episodes` 为准，不从未选择的集数推导新资产。
++输入来自开头 JSON 数据块：`episodes` 为本次选择的集号和已完成剧本，`characters_md` 是人物设定（每人一行，小传由用户维护，以它为准），`locations_md` 是用户写的地点描述（只列写了描述的地点，建场景设定时作为依据，与剧本冲突时以剧本为准），`assets` 是短剧画布已有的资产，`genre`、`style`、`ratio` 为创作背景。`validation_error` 为上次输出的校验反馈。本次范围以 `episodes` 为准，不从未选择的集数推导新资产。
+ 
+ ## 本步职责
+ 
+diff --git a/backend/internal/drama/prompts/storyboard_draft.md b/backend/internal/drama/prompts/storyboard_draft.md
+index 313f8c9..ad1cd4a 100644
+--- a/backend/internal/drama/prompts/storyboard_draft.md
++++ b/backend/internal/drama/prompts/storyboard_draft.md
+@@ -3,6 +3,7 @@
+ ## 输入变量
+ 
+ - `script_md`：该集已经锁定的完整剧本；`episode_no` 为集号。
++- `characters_md`、`locations_md`：人物设定和用户写的地点描述（只列写了描述的地点），写人物外貌、场景布局时与资产清单一起作为依据。
+ - `assets`：本集或全集可用的画布资产，包含 `node_id`、`type`、`name`、`look`、`prompt_summary`、`has_voice`（角色配了声音）。
+ - `max_seconds`：单个片段时长上限，取值4–60，来自所选视频模型的时长上限（未选模型时为15秒）。
+ - `max_audios`：单个片段最多出现几个 `has_voice` 为 true 的角色，来自所选视频模型的参考音频上限；0 表示不限。
+diff --git a/backend/internal/repository/drama_delivery.go b/backend/internal/repository/drama_delivery.go
+index 2dcb19a..6d88ae3 100644
+--- a/backend/internal/repository/drama_delivery.go
++++ b/backend/internal/repository/drama_delivery.go
+@@ -19,6 +19,11 @@ type DramaSnapshot struct {
+ 	Segments []model.DramaSegment
+ 	Tasks    []model.GenerationTask
+ 	Jobs     []model.DramaJob
++	// 结构化剧本（仅交付时读取）：复制或转移要把人物表、地点表、场次和元素一起带走
++	Characters []model.DramaScriptCharacter
++	Locations  []model.DramaScriptLocation
++	Scenes     []model.DramaScene
++	Elements   []model.DramaScriptElement
+ }
+ 
+ // LockSnapshot locks drama-owned rows so delivery cannot race concurrent edits.
+@@ -78,8 +83,15 @@ func (r *DramaShareRepository) Snapshot(ctx context.Context, user, id uint64, de
+ 	} else if err := belongs.Session(&gorm.Session{}).Where("status IN ?", []string{"queued", "running"}).Find(&snapshot.Jobs).Error; err != nil {
+ 		return nil, err
+ 	}
+-	err := tasks.Order("created_at,id").Find(&snapshot.Tasks).Error
+-	return &snapshot, err
++	if err := tasks.Order("created_at,id").Find(&snapshot.Tasks).Error; err != nil {
++		return nil, err
++	}
++	if delivery {
++		if err := r.loadScript(ctx, user, id, &snapshot); err != nil {
++			return nil, err
++		}
++	}
++	return &snapshot, nil
+ }
+ 
+ func (r *DramaShareRepository) deliveryReady(ctx context.Context, p *model.DramaProject) error {
+@@ -178,3 +190,18 @@ func (r *DramaShareRepository) Retire(ctx context.Context, user, id uint64) erro
+ 	}
+ 	return NewDramaRepository(r.db).DeleteProject(ctx, user, id)
+ }
++
++// loadScript 读这部短剧的结构化剧本：人物表、地点表、场次和元素，按各自的顺序。
++func (r *DramaShareRepository) loadScript(ctx context.Context, user, id uint64, snapshot *DramaSnapshot) error {
++	belongs := r.db.WithContext(ctx).Where("user_id = ? AND drama_id = ?", user, id)
++	if err := belongs.Session(&gorm.Session{}).Order("position,id").Find(&snapshot.Characters).Error; err != nil {
++		return err
++	}
++	if err := belongs.Session(&gorm.Session{}).Order("position,id").Find(&snapshot.Locations).Error; err != nil {
++		return err
++	}
++	if err := belongs.Session(&gorm.Session{}).Order("episode_id,position,id").Find(&snapshot.Scenes).Error; err != nil {
++		return err
++	}
++	return belongs.Session(&gorm.Session{}).Order("scene_id,position,id").Find(&snapshot.Elements).Error
++}
+diff --git a/backend/internal/service/drama_pipeline.go b/backend/internal/service/drama_pipeline.go
+index a56ca28..9d6bc1f 100644
+--- a/backend/internal/service/drama_pipeline.go
++++ b/backend/internal/service/drama_pipeline.go
+@@ -179,6 +179,13 @@ func (s *DramaService) executeDrama(ctx context.Context, run *dramaRun) (*dramaR
+ 	selected := selectedEpisodes(run.episodes, run.job.Episodes)
+ 	result := &dramaResult{}
+ 	var err error
++	// 拆解、资产图提示词、分镜以人物表、地点表为准：人物小传和地点描述是用户在卡片上维护的设定
++	switch run.job.Step {
++	case "breakdown", "asset_prompts", "storyboard":
++		if vars["characters_md"], vars["locations_md"], err = s.scriptSettings(ctx, run.project.UserID, run.project.ID); err != nil {
++			return nil, err
++		}
++	}
+ 	switch run.job.Step {
+ 	case "analyze":
+ 		result.output, result.cost, err = s.runAnalyze(ctx, run.project, run.job, &run.snapshot)
+diff --git a/backend/internal/service/drama_script_bios.go b/backend/internal/service/drama_script_bios.go
+index 17b94f4..d1efb16 100644
+--- a/backend/internal/service/drama_script_bios.go
++++ b/backend/internal/service/drama_script_bios.go
+@@ -93,10 +93,21 @@ func scriptCharactersMD(all []scriptEntity, fallback string) string {
+ 	return fallback
+ }
+ 
+-// scriptCharacters 在项目行锁内确保剧本已转成结构、传记已导入人物表，返回由人物表拼出的人物设定。
+-func (s *DramaService) scriptCharacters(ctx context.Context, userID, id uint64) (string, error) {
+-	var md string
+-	err := s.repo.WithTx(ctx, func(tx repository.DramaTx) error {
++// scriptLocationsMD 由地点表拼出场景设定：只列写了描述的地点（没描述的只有名字，不提供信息），每个一行「- **名字／别名**：描述」。
++func scriptLocationsMD(all []scriptEntity) string {
++	var bios []script.Bio
++	for _, e := range all {
++		if strings.TrimSpace(e.Note) != "" {
++			bios = append(bios, script.Bio{Name: e.Name, Aliases: e.Aliases, Text: e.Note})
++		}
++	}
++	return script.RenderBios(bios)
++}
++
++// scriptSettings 在项目行锁内确保剧本已转成结构、传记已导入人物表，返回由人物表、地点表拼出的人物设定和场景设定。
++// 写剧本读人物设定；拆解、资产图提示词、分镜两样都读，用户在卡片上改的小传、写的地点描述才会真正影响模型。
++func (s *DramaService) scriptSettings(ctx context.Context, userID, id uint64) (characters, locations string, err error) {
++	err = s.repo.WithTx(ctx, func(tx repository.DramaTx) error {
+ 		p, e := tx.Project(ctx, userID, id, true)
+ 		if e != nil {
+ 			return e
+@@ -107,12 +118,17 @@ func (s *DramaService) scriptCharacters(ctx context.Context, userID, id uint64)
+ 		if e = s.ensureBiosImported(ctx, tx, p); e != nil {
+ 			return e
+ 		}
+-		all, e := loadScriptEntities(ctx, tx, userID, id, scriptKindCharacter)
++		people, e := loadScriptEntities(ctx, tx, userID, id, scriptKindCharacter)
++		if e != nil {
++			return e
++		}
++		places, e := loadScriptEntities(ctx, tx, userID, id, scriptKindLocation)
+ 		if e != nil {
+ 			return e
+ 		}
+-		md = scriptCharactersMD(all, p.CharactersMD)
++		characters = scriptCharactersMD(people, p.CharactersMD)
++		locations = scriptLocationsMD(places)
+ 		return nil
+ 	})
+-	return md, err
++	return characters, locations, err
+ }
+diff --git a/backend/internal/service/drama_scripts.go b/backend/internal/service/drama_scripts.go
+index c0acf7d..5759fee 100644
+--- a/backend/internal/service/drama_scripts.go
++++ b/backend/internal/service/drama_scripts.go
+@@ -19,7 +19,7 @@ func (s *DramaService) runScripts(ctx context.Context, p *model.DramaProject, j
+ 	cost := 0
+ 	outputs := []map[string]any{}
+ 	// 人物设定以人物表为准：写之前确保研读传记已导入，再由人物表拼出 characters_md。
+-	characters, err := s.scriptCharacters(ctx, p.UserID, p.ID)
++	characters, _, err := s.scriptSettings(ctx, p.UserID, p.ID)
+ 	if err != nil {
+ 		return nil, 0, err
+ 	}
+diff --git a/backend/internal/service/drama_share_clone.go b/backend/internal/service/drama_share_clone.go
+index 719d20a..8778b5f 100644
+--- a/backend/internal/service/drama_share_clone.go
++++ b/backend/internal/service/drama_share_clone.go
+@@ -42,6 +42,9 @@ func (c *shareClone) write(ctx context.Context, tx *repository.DramaShareReposit
+ 		}
+ 		c.episodeIDs[original] = episode.ID
+ 	}
++	if err := c.writeScript(ctx, tx, s); err != nil {
++		return err
++	}
+ 	if err := c.writeTakes(ctx, tx, s); err != nil {
+ 		return err
+ 	}
+@@ -119,3 +122,51 @@ func (c *shareClone) remapOutputs(source model.GenerationTask) ([]byte, error) {
+ 	}
+ 	return json.Marshal(outputs)
+ }
++
++// writeScript 复制结构化剧本：先写人物表、地点表，再写场次、元素，
++// 并把里面的集、人物、地点、场次引用换成新剧自己的行（引用不到的置 0，不留指向别人数据的 ID）。
++func (c *shareClone) writeScript(ctx context.Context, tx *repository.DramaShareRepository, s *repository.DramaSnapshot) error {
++	people := map[uint64]uint64{}
++	for _, row := range s.Characters {
++		original := row.ID
++		row.ID, row.UserID, row.DramaID, row.CreatedAt, row.UpdatedAt = 0, c.user, c.drama, time.Time{}, time.Time{}
++		if err := tx.SaveNew(ctx, &row); err != nil {
++			return err
++		}
++		people[original] = row.ID
++	}
++	places := map[uint64]uint64{}
++	for _, row := range s.Locations {
++		original := row.ID
++		row.ID, row.UserID, row.DramaID, row.CreatedAt, row.UpdatedAt = 0, c.user, c.drama, time.Time{}, time.Time{}
++		if err := tx.SaveNew(ctx, &row); err != nil {
++			return err
++		}
++		places[original] = row.ID
++	}
++	scenes := map[uint64]uint64{}
++	for _, row := range s.Scenes {
++		original := row.ID
++		row.ID, row.UserID, row.DramaID, row.CreatedAt, row.UpdatedAt = 0, c.user, c.drama, time.Time{}, time.Time{}
++		row.EpisodeID, row.LocationID = c.episodeIDs[row.EpisodeID], places[row.LocationID]
++		extra := make([]uint64, 0, len(row.ExtraCharacterIDs))
++		for _, id := range row.ExtraCharacterIDs {
++			if mapped := people[id]; mapped != 0 {
++				extra = append(extra, mapped)
++			}
++		}
++		row.ExtraCharacterIDs = extra
++		if err := tx.SaveNew(ctx, &row); err != nil {
++			return err
++		}
++		scenes[original] = row.ID
++	}
++	for _, row := range s.Elements {
++		row.ID, row.UserID, row.DramaID, row.CreatedAt, row.UpdatedAt = 0, c.user, c.drama, time.Time{}, time.Time{}
++		row.EpisodeID, row.SceneID, row.CharacterID = c.episodeIDs[row.EpisodeID], scenes[row.SceneID], people[row.CharacterID]
++		if err := tx.SaveNew(ctx, &row); err != nil {
++			return err
++		}
++	}
++	return nil
++}
+diff --git a/backend/internal/tests/drama/prompt_content_test.go b/backend/internal/tests/drama/prompt_content_test.go
+index 0adfb1d..7ee6644 100644
+--- a/backend/internal/tests/drama/prompt_content_test.go
++++ b/backend/internal/tests/drama/prompt_content_test.go
+@@ -36,3 +36,18 @@ func TestPromptContentRequirements(t *testing.T) {
+ 		})
+ 	}
+ }
++
++// 拆解、资产图提示词、分镜的输入说明里要讲清人物设定和地点描述怎么用。
++func TestPromptsMentionCharacterAndLocationSettings(t *testing.T) {
++	for _, step := range []string{"breakdown", "asset_prompts", "storyboard"} {
++		prompt, err := Prompt(step, map[string]any{})
++		if err != nil {
++			t.Fatal(err)
++		}
++		for _, w := range []string{"characters_md", "locations_md"} {
++			if !strings.Contains(prompt, w) {
++				t.Errorf("%s 提示词的输入说明缺少 %q", step, w)
++			}
++		}
++	}
++}
+diff --git a/backend/internal/tests/migration/drama_integration_test.go b/backend/internal/tests/migration/drama_integration_test.go
+index 660d7bb..4301102 100644
+--- a/backend/internal/tests/migration/drama_integration_test.go
++++ b/backend/internal/tests/migration/drama_integration_test.go
+@@ -40,7 +40,7 @@ next:
+ func TestDramaMigration_Upgrade(t *testing.T) {
+ 	db := isolatedDB(t)
+ 	// 短剧迁移（0017–0019）都留给升级步骤；0020 删表更晚，也不能提前跑；0042 给 0017 建的表加列，同样留到升级步骤
+-	before := migrationsExcept(t, "0017_", "0018_", "0019_", "0020_", "0025_", "0026_", "0027_", "0042_", "0047_", "0048_")
++	before := migrationsExcept(t, "0017_", "0018_", "0019_", "0020_", "0025_", "0026_", "0027_", "0042_", "0047_", "0048_", "0049_")
+ 	if err := migration.Run(context.Background(), db, migration.Options{FS: before, Logger: testLogger()}); err != nil {
+ 		t.Fatal(err)
+ 	}
+diff --git a/backend/internal/tests/repository/drama_delivery_test.go b/backend/internal/tests/repository/drama_delivery_test.go
+index 997aae2..33d07a7 100644
+--- a/backend/internal/tests/repository/drama_delivery_test.go
++++ b/backend/internal/tests/repository/drama_delivery_test.go
+@@ -70,7 +70,7 @@ func (a *deliveryAssets) FileURL(key string) string { return "/files/" + key }
+ 
+ func shareSeed(t *testing.T) (*gorm.DB, *service.DramaShareService, *deliveryAssets) {
+ 	t.Helper()
+-	db := isolatedDB(t, &model.User{}, &model.DramaProject{}, &model.CanvasProject{}, &model.DramaEpisode{}, &model.DramaUnit{}, &model.DramaSegment{}, &model.GenerationTask{}, &model.StoryboardSplitJob{}, &model.DramaJob{}, &model.DramaViewer{}, &model.DramaDelivery{}, &model.Asset{})
++	db := isolatedDB(t, &model.User{}, &model.DramaProject{}, &model.CanvasProject{}, &model.DramaEpisode{}, &model.DramaUnit{}, &model.DramaSegment{}, &model.GenerationTask{}, &model.StoryboardSplitJob{}, &model.DramaJob{}, &model.DramaViewer{}, &model.DramaDelivery{}, &model.Asset{}, &model.DramaScriptCharacter{}, &model.DramaScriptLocation{}, &model.DramaScene{}, &model.DramaScriptElement{})
+ 	user := uint64(42)
+ 	id := uint64(8)
+ 	canvas := uint64(9)
+@@ -78,7 +78,16 @@ func shareSeed(t *testing.T) (*gorm.DB, *service.DramaShareService, *deliveryAss
+ 	chosen := uint64(21)
+ 	seg := uint64(70)
+ 	graph := fmt.Sprintf(`{"nodes":[{"id":"board","type":"canvas","data":{"assetId":"10","src":"/files/old","drama":{"board":{"segmentId":"%s"}}}}],"edges":[]}`, idcodec.Encode(seg))
+-	rows := []any{&model.User{Username: "viewer", Email: "viewer@example.test"}, &model.DramaProject{BaseModel: model.BaseModel{ID: id}, UserID: user, CanvasID: canvas, Title: "剧"}, &model.CanvasProject{BaseModel: model.BaseModel{ID: canvas}, DramaID: &id, UserID: user, PayloadJSON: []byte(graph)}, &model.DramaEpisode{BaseModel: model.BaseModel{ID: 60}, UserID: user, DramaID: id, No: 1, ScriptMD: "正文", FinalAssetID: &final}, &model.DramaSegment{BaseModel: model.BaseModel{ID: seg}, UserID: user, EpisodeID: 60, ChosenTaskID: &chosen}}
++	rows := []any{&model.User{Username: "viewer", Email: "viewer@example.test"}, &model.DramaProject{BaseModel: model.BaseModel{ID: id}, UserID: user, CanvasID: canvas, Title: "剧", ScriptStructured: true, ScriptBiosImported: true}, &model.CanvasProject{BaseModel: model.BaseModel{ID: canvas}, DramaID: &id, UserID: user, PayloadJSON: []byte(graph)}, &model.DramaEpisode{BaseModel: model.BaseModel{ID: 60}, UserID: user, DramaID: id, No: 1, ScriptMD: "正文", FinalAssetID: &final}, &model.DramaSegment{BaseModel: model.BaseModel{ID: seg}, UserID: user, EpisodeID: 60, ChosenTaskID: &chosen}}
++	// 结构化剧本：一个人物、一个地点、一场（有地点、额外出场人物），三行元素（角色、对白、备注）
++	rows = append(rows,
++		&model.DramaScriptCharacter{ID: 500, UserID: user, DramaID: id, Name: "闰土", Aliases: []string{"少年闰土"}, Note: "忙月的儿子", Confirmed: true, Position: 1},
++		&model.DramaScriptLocation{ID: 600, UserID: user, DramaID: id, Name: "厨房", Note: "热气腾腾", Confirmed: true, Position: 1},
++		&model.DramaScene{ID: 700, UserID: user, DramaID: id, EpisodeID: 60, Position: 1, IntExt: "interior", TimeLabel: "日", LocationID: 600, Title: "初见", Emotions: []string{"紧张"}, ExtraCharacterIDs: []uint64{500}, Props: []string{}},
++		&model.DramaScriptElement{ID: 800, UserID: user, DramaID: id, EpisodeID: 60, SceneID: 700, Position: 1, Type: "character", CharacterID: 500, Extension: "VO"},
++		&model.DramaScriptElement{ID: 801, UserID: user, DramaID: id, EpisodeID: 60, SceneID: 700, Position: 2, Type: "dialogue", Text: "你好"},
++		&model.DramaScriptElement{ID: 802, UserID: user, DramaID: id, EpisodeID: 60, SceneID: 700, Position: 3, Type: "note", Text: "备注"},
++	)
+ 	for index := range 2 {
+ 		rows = append(rows, &model.GenerationTask{ID: uint64(20 + index), UserID: user, CanvasProjectID: &canvas, NodeID: "seg:" + idcodec.Encode(seg), Kind: "video", Status: "succeeded", InputJSON: []byte(`{}`), ConfigSnapshot: []byte(`{}`), OutputJSON: []byte(fmt.Sprintf(`[{"asset_id":%d,"media_type":"video"}]`, 10+index))})
+ 	}
+@@ -122,6 +131,7 @@ func TestDramaSharingDelivery(t *testing.T) {
+ 			if len(snapshot.Tasks) != 2 || len(snapshot.Segments) != 1 || snapshot.Segments[0].ChosenTaskID == nil || *snapshot.Segments[0].ChosenTaskID != snapshot.Tasks[1].ID || *snapshot.Episodes[0].FinalAssetID == 11 {
+ 				t.Fatalf("副本未保留独立版本: %+v", snapshot)
+ 			}
++			assertStructuredScriptCopied(t, db, projects[0], snapshot.Episodes[0].ID)
+ 			_, err = svc.Read(ctx, 1, 8)
+ 			if (mode == "transfer") != (err != nil) {
+ 				t.Fatalf("原授权: %v", err)
+@@ -184,3 +194,48 @@ func TestSharedWorkspaceGrant(t *testing.T) {
+ 		t.Fatal("撤销后仍有访问权")
+ 	}
+ }
++
++// 复制或转移要把结构化剧本一起带走：人物表、地点表、场次和元素都在新剧名下，
++// 里面的集、人物、地点、场次引用全部指向新剧自己的行；否则收到的人打开剧本是空的。
++func assertStructuredScriptCopied(t *testing.T, db *gorm.DB, project model.DramaProject, episodeID uint64) {
++	t.Helper()
++	if !project.ScriptStructured || !project.ScriptBiosImported {
++		t.Fatalf("副本应保留结构化标记：%+v", project)
++	}
++	var characters []model.DramaScriptCharacter
++	var locations []model.DramaScriptLocation
++	var scenes []model.DramaScene
++	var elements []model.DramaScriptElement
++	for _, load := range []error{
++		db.Where("user_id = 1").Find(&characters).Error,
++		db.Where("user_id = 1").Find(&locations).Error,
++		db.Where("user_id = 1").Find(&scenes).Error,
++		db.Where("user_id = 1").Order("position").Find(&elements).Error,
++	} {
++		if load != nil {
++			t.Fatal(load)
++		}
++	}
++	if len(characters) != 1 || len(locations) != 1 || len(scenes) != 1 || len(elements) != 3 {
++		t.Fatalf("结构化剧本没复制全：人物 %d 地点 %d 场次 %d 元素 %d", len(characters), len(locations), len(scenes), len(elements))
++	}
++	person, place, scene := characters[0], locations[0], scenes[0]
++	if person.DramaID != project.ID || person.ID == 500 || person.Name != "闰土" || person.Note != "忙月的儿子" || len(person.Aliases) != 1 || !person.Confirmed {
++		t.Fatalf("人物没带全：%+v", person)
++	}
++	if place.DramaID != project.ID || place.ID == 600 || place.Note != "热气腾腾" {
++		t.Fatalf("地点没带全：%+v", place)
++	}
++	if scene.DramaID != project.ID || scene.EpisodeID != episodeID || scene.LocationID != place.ID || scene.Title != "初见" ||
++		len(scene.ExtraCharacterIDs) != 1 || scene.ExtraCharacterIDs[0] != person.ID || len(scene.Emotions) != 1 {
++		t.Fatalf("场次的引用应指向新剧自己的行：%+v 地点 %d 人物 %d 集 %d", scene, place.ID, person.ID, episodeID)
++	}
++	for _, e := range elements {
++		if e.DramaID != project.ID || e.EpisodeID != episodeID || e.SceneID != scene.ID {
++			t.Fatalf("元素的归属应指向新剧：%+v", e)
++		}
++	}
++	if elements[0].Type != "character" || elements[0].CharacterID != person.ID || elements[0].Extension != "VO" || elements[1].Text != "你好" || elements[2].Type != "note" || elements[2].Text != "备注" {
++		t.Fatalf("元素内容或顺序不对：%+v", elements)
++	}
++}
+diff --git a/backend/internal/tests/service/drama_script_bios_test.go b/backend/internal/tests/service/drama_script_bios_test.go
+index c6d8ba6..e6e93dd 100644
+--- a/backend/internal/tests/service/drama_script_bios_test.go
++++ b/backend/internal/tests/service/drama_script_bios_test.go
+@@ -224,3 +224,57 @@ func promptCharacters(t *testing.T, prompt string) string {
+ 	v, _ := data["characters_md"].(string)
+ 	return v
+ }
++
++// promptVar 从提示词开头的 JSON 数据块里取出某个字符串变量。
++func promptVar(t *testing.T, prompt, key string) string {
++	t.Helper()
++	start := strings.Index(prompt, "{")
++	var data map[string]any
++	if err := json.NewDecoder(strings.NewReader(prompt[start:])).Decode(&data); err != nil {
++		t.Fatalf("提示词里没有 JSON 数据块：%v\n%s", err, prompt)
++	}
++	v, _ := data[key].(string)
++	return v
++}
++
++// 拆解（以及随后的资产图提示词）读人物表和地点描述，不再读研读生成的原始传记：
++// 用户在卡片上改的小传、写的地点描述才会影响角色、场景资产的设定。
++func TestDramaBreakdownPromptUsesCharacterAndLocationTables(t *testing.T) {
++	r := newDramaMemory()
++	r.project.Ratio = "9:16"
++	r.project.CharactersMD = "- **林骁**：研读时写的原始传记。\n"
++	dramaAddEpisode(r, 1, "第1集正文")
++	m := &dramaFakeModel{}
++	e := &dramaTextStreamer{respond: m.respond}
++	c := &dramaPipelineCanvas{mem: r}
++	s, _ := dramaTestService(r, e, c)
++	ctx := context.Background()
++	people, err := s.ListScriptEntities(ctx, 7, 1, "character")
++	if err != nil {
++		t.Fatal(err)
++	}
++	note := "表里改过的小传：左手有疤"
++	if _, err = s.UpdateScriptEntity(ctx, 7, 1, "character", idOf(entityByName(people, "林骁").ID), &service.UpdateDramaScriptEntityReq{Note: &note}); err != nil {
++		t.Fatal(err)
++	}
++	if _, err = s.CreateScriptEntity(ctx, 7, 1, "location", &service.CreateDramaScriptEntityReq{Name: "老码头", Note: "夜里潮湿阴冷，铁皮棚漏雨"}); err != nil {
++		t.Fatal(err)
++	}
++	// 没写描述的地点不进提示词
++	if _, err = s.CreateScriptEntity(ctx, 7, 1, "location", &service.CreateDramaScriptEntityReq{Name: "天台"}); err != nil {
++		t.Fatal(err)
++	}
++	j, err := s.CreateJob(ctx, 7, 1, &model.DramaJobReq{Step: "breakdown", Episodes: []int{1}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err = s.HandleDrama(ctx, 7, 1, uint64(j.ID)); err != nil {
++		t.Fatal(err)
++	}
++	if got := promptVar(t, e.prompts[0], "characters_md"); !strings.Contains(got, "表里改过的小传：左手有疤") || strings.Contains(got, "原始传记") {
++		t.Fatalf("拆解的人物资料应来自人物表：%q", got)
++	}
++	if got := promptVar(t, e.prompts[0], "locations_md"); got != "- **老码头**：夜里潮湿阴冷，铁皮棚漏雨" {
++		t.Fatalf("拆解应带上地点描述（没描述的不列）：%q", got)
++	}
++}
+diff --git "a/docs/design/\347\273\223\346\236\204\345\214\226\345\211\247\346\234\254\347\274\226\350\276\221\345\231\250/\347\273\223\346\236\204\345\214\226\345\211\247\346\234\254\347\274\226\350\276\221\345\231\250.md" "b/docs/design/\347\273\223\346\236\204\345\214\226\345\211\247\346\234\254\347\274\226\350\276\221\345\231\250/\347\273\223\346\236\204\345\214\226\345\211\247\346\234\254\347\274\226\350\276\221\345\231\250.md"
+index 407b42e..2f64541 100644
+--- "a/docs/design/\347\273\223\346\236\204\345\214\226\345\211\247\346\234\254\347\274\226\350\276\221\345\231\250/\347\273\223\346\236\204\345\214\226\345\211\247\346\234\254\347\274\226\350\276\221\345\231\250.md"
++++ "b/docs/design/\347\273\223\346\236\204\345\214\226\345\211\247\346\234\254\347\274\226\350\276\221\345\231\250/\347\273\223\346\236\204\345\214\226\345\211\247\346\234\254\347\274\226\350\276\221\345\231\250.md"
+@@ -164,6 +164,8 @@
+ - **解析剧本时自动登记**（我方决定）：模型产出的剧本解析出新说话人或新地点时，按名字和别名在表里查；查不到就新建，并标为「本次新增」，前端人物表里高亮提示用户确认。
+ - **资产拆解直接用这两张表建资产**（第⑤步，见 §7.6）：不再让模型从剧本里重新提取人物和地点，拆解建出的角色卡、场景节点 ID 回填到 `canvas_node_id`。第⑤步上线前，过渡做法是拆解照旧，写完画布后按名字和别名回填 `canvas_node_id`，对不上的保持为空、不报错。
+ - `characters_md`（人物小传）保持自由文本，不解析进人物表（推断：它是散文体，解析不可靠）。
++  - 2026-11-26 修订：人物小传以人物表的 `note` 为准。研读生成的 `characters_md` 按「- **名字／别名**：小传」「标题 + 字段」两种写法惰性拆进人物表（不覆盖已有小传），之后写分集剧本、拆解、资产图提示词、分镜读到的 `characters_md` 都由人物表拼出，没有已确认人物时退回原传记。
++  - 地点表同样有描述（`note`）：拆解、资产图提示词、分镜的 `locations_md` 由地点表拼出，只列写了描述的地点；与剧本冲突时以剧本为准。
+ 
+ ## 6. 接口（提案）
+ 
+@@ -273,7 +275,7 @@ Agent 审批预览显示「解析 + 合并 + 渲染」之后的文本，与实
+ ```
+ 
+ - 正文按剧本行业版式排：角色名居中、对白缩进、括号再缩进、动作通栏、转场右对齐。
+-- 版面用「稿纸」方案（2026-11-25 用户从三版原型 `剧本编辑器-三版原型.html` 里选定）：宋体正文、行高 2.05，没有常驻工具条；光标所在行的左侧页边亮出类型标签，点开类型菜单改类型（不合法的置灰，原因在悬停提示里）、插入闪回标记、新建一场；场次标题是一行纯文字，悬停出现虚线，点开半透明弹层改时间、内外景、地点（不加说明小字，遵守 `web/docs/coding-standards.md` 6.2）。
++- 版面用「稿纸」方案（2026-11-25 用户从三版原型 `剧本编辑器-三版原型.html` 里选定；11-26 按 reveric 的剧本编辑器调整）：宋体正文、行高 2.05，左对齐——动作前悬挂 △，角色名加粗带冒号，括号灰色缩进，对白缩进并带 └ 引线，转场靠右，字幕居中加粗；场次标题下一行是只读的「出场人物」。编辑区上方是一行元素类型条（图标在上、文字在下：场次、动作、角色、括号、对白、转场、字幕、空镜、备注、闪回、闪回结束），光标所在行的类型高亮，不合法的置灰（原因在悬停提示里）；光标所在行左侧有一根细的定位线。场次标题的时间、内外景、地点点开是半透明弹层（不加说明小字，遵守 `web/docs/coding-standards.md` 6.2）。
+ - 视觉沿用「清透」胶囊风格（同上 6.1）。
+ 
+ ### 8.2 键盘
+@@ -282,7 +284,7 @@ Agent 审批预览显示「解析 + 合并 + 渲染」之后的文本，与实
+ | --- | --- |
+ | Enter | 在行尾新起一行，类型按规则：`character`/`parenthetical` → `dialogue`；`dialogue` → `action`；其他 → 同类型（`action` 接 `action`） |
+ | Tab / Shift+Tab | 在当前行循环切换类型，跳过不合法的类型（我方决定，同主流剧本软件；离开编辑区用 Esc） |
+-| 空行上按 Enter | 同样新起一行，不切换类型（2026-11-25 用户决定：回车就是换行，切类型只用 Tab 和页边类型菜单） |
++| 空行上按 Enter | 同样新起一行，不切换类型（2026-11-25 用户决定：回车就是换行，切类型只用 Tab 和上方类型条） |
+ | 行首 Backspace | 空行删除；非空行与上一行合并（类型不同时保留上一行类型） |
+ | `Mod+Enter` | 新建一场 |
+ | 粘贴多行纯文本 | 调 `/script/parse`，结果插到光标处；单行粘贴直接作为文本 |
+@@ -378,7 +380,7 @@ Agent 审批预览显示「解析 + 合并 + 渲染」之后的文本，与实
+ ### 14.2 第 ②③④ 步（前端）：已实现，未提交
+ 
+ - **已实现**：
+-  - ②元素化编辑器：场次标题（时间、内外景、地点）、八类元素加闪回标记；Enter 按规则接下一种、Tab 循环切类型、空行 Enter 也是换行、Backspace 合并或删除、⌘/Ctrl+Enter 新建一场；角色行是人物选择（可搜索、可新建），OS/VO 标记；页边类型菜单里不合法的类型置灰并在悬停里写原因；多行粘贴走解析接口；整集自动保存，revision 冲突时「重新加载 / 覆盖」，保存前先做和后端一致的顺序校验，不合法时写明第几场第几行；人物与地点弹窗（确认、改名、删除、新增）。
++  - ②元素化编辑器：场次标题（时间、内外景、地点）、八类元素加闪回标记；Enter 按规则接下一种、Tab 循环切类型、空行 Enter 也是换行、Backspace 合并或删除、⌘/Ctrl+Enter 新建一场；角色行是人物选择（可搜索、可新建），OS/VO 标记；上方类型条里不合法的类型置灰并在悬停里写原因；多行粘贴走解析接口；整集自动保存，revision 冲突时「重新加载 / 覆盖」，保存前先做和后端一致的顺序校验，不合法时写明第几场第几行；人物与地点弹窗（确认、改名、删除、新增）。
+   - ③集统计条（场次数、字数、预估时长对单集目标，超出标红）；场次栏（场号、短标题、出场人物头像，点开写短标题、梗概、情绪标签，拖动调整顺序）。
+   - ④原著对照：右上角开关，打开后左边只读显示这一集对应的原文单元，和稿纸各自滚动。
+ - **与设计的出入**：
+diff --git a/web/src/pages/drama/workspace/script-area.tsx b/web/src/pages/drama/workspace/script-area.tsx
+index 94cc62c..9117e68 100644
+--- a/web/src/pages/drama/workspace/script-area.tsx
++++ b/web/src/pages/drama/workspace/script-area.tsx
+@@ -311,16 +311,7 @@ function EpisodeDoc({ no, onGenerate }: { no: number; onGenerate: (no: number) =
+                 </motion.div>
+               )}
+             </AnimatePresence>
+-            <div
+-              ref={paperRef}
+-              className={cn(
+-                // 稿纸：宋体正文、宽行距，左右留出页边给光标所在行的类型标签
+-                "bg-paper text-paper-foreground ring-border font-display relative min-w-0 flex-1 rounded-t-md rounded-b-[20px] px-[clamp(20px,7vw,88px)] pt-16 pb-24 text-[16px] leading-[2.05] shadow-[0_30px_60px_-30px_rgb(0_0_0/0.6)] ring-1 transition-[filter] duration-200",
+-                summary.locked && "saturate-[.7]",
+-              )}
+-            >
+-              <ScriptEditor editor={editor} no={no} />
+-            </div>
++            <ScriptEditor editor={editor} no={no} paperRef={paperRef} />
+           </div>
+         )}
+       </div>
+diff --git a/web/src/pages/drama/workspace/script-editor/element-bar.tsx b/web/src/pages/drama/workspace/script-editor/element-bar.tsx
+new file mode 100644
+index 0000000..b2437ae
+--- /dev/null
++++ b/web/src/pages/drama/workspace/script-editor/element-bar.tsx
+@@ -0,0 +1,123 @@
++import {
++  ArrowRight,
++  Clapperboard,
++  LayoutGrid,
++  MessageSquare,
++  NotebookPen,
++  Quote,
++  Rewind,
++  SkipForward,
++  Type,
++  User,
++  Waves,
++  type LucideIcon,
++} from "lucide-react";
++
++import type { ScriptElementType } from "@/api/drama/type";
++import { cn } from "@/lib/utils";
++import { CYCLE_TYPES, ELEMENT_LABEL, canType, type EditorElement } from "@/utils/drama/script-doc";
++
++/** 每种元素的图标：图标在上、文字在下 */
++const ICON: Record<ScriptElementType, LucideIcon> = {
++  action: Waves,
++  character: User,
++  parenthetical: Quote,
++  dialogue: MessageSquare,
++  transition: ArrowRight,
++  subtitle: Type,
++  shot: Clapperboard,
++  note: NotebookPen,
++  flashback_start: Rewind,
++  flashback_end: SkipForward,
++};
++
++const BUTTON =
++  "flex min-w-[52px] shrink-0 flex-col items-center gap-[3px] rounded-xl px-2 py-1.5 text-[11px] leading-none outline-none transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-35";
++
++/**
++ * 编辑区上方的元素类型条（参考 reveric 的剧本编辑器）：场次、动作、角色、括号、对白、转场、字幕、空镜、备注、闪回，
++ * 光标所在行的类型高亮；不合法的类型置灰，原因放在悬停提示里。窄了可以横向滑动，不显示滚动条。
++ * 按下时不抢走输入框的焦点，改完类型光标还在这一行。已锁定时整条不显示。
++ * @param els 光标所在场次的全部行
++ * @param index 光标所在行
++ * @param readOnly 已锁定
++ * @param onType 改当前行的类型
++ * @param onMarker 在当前行后插入闪回标记
++ * @param onNewScene 在当前场后新建一场
++ */
++export function ElementBar({
++  els,
++  index,
++  readOnly,
++  onType,
++  onMarker,
++  onNewScene,
++}: {
++  els: EditorElement[];
++  index: number;
++  readOnly: boolean;
++  onType: (type: ScriptElementType) => void;
++  onMarker: (type: ScriptElementType) => void;
++  onNewScene: () => void;
++}) {
++  if (readOnly) return null;
++  const current = els[index]?.type;
++  const keepFocus = (e: React.MouseEvent) => e.preventDefault();
++  const idle = "text-muted-foreground hover:bg-chrome-hover hover:text-foreground";
++  return (
++    <div
++      role="toolbar"
++      aria-label="剧本元素"
++      className="border-border bg-background/85 sticky top-0 z-20 flex justify-center gap-0.5 overflow-x-auto border-b px-2 py-1.5 backdrop-blur-xl [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
++    >
++      <button
++        type="button"
++        title="在这一场后新建一场（⌘/Ctrl + Enter）"
++        onMouseDown={keepFocus}
++        onClick={onNewScene}
++        className={cn(BUTTON, idle)}
++      >
++        <LayoutGrid className="size-4" />
++        场次
++      </button>
++      {CYCLE_TYPES.map((type) => {
++        const Icon = ICON[type];
++        const why = canType(els, index, type);
++        return (
++          <button
++            key={type}
++            type="button"
++            disabled={!!why}
++            title={why || ELEMENT_LABEL[type]}
++            aria-pressed={current === type}
++            onMouseDown={keepFocus}
++            onClick={() => onType(type)}
++            className={cn(
++              BUTTON,
++              current === type ? "bg-chrome-hover ring-chrome-border text-foreground ring-1" : idle,
++            )}
++          >
++            <Icon className="size-4" />
++            {ELEMENT_LABEL[type]}
++          </button>
++        );
++      })}
++      {(["flashback_start", "flashback_end"] as const).map((type) => {
++        const Icon = ICON[type];
++        return (
++          <button
++            key={type}
++            type="button"
++            title={`在这一行后插入「${ELEMENT_LABEL[type]}」`}
++            onMouseDown={keepFocus}
++            onClick={() => onMarker(type)}
++            className={cn(BUTTON, idle)}
++          >
++            <Icon className="size-4" />
++            {ELEMENT_LABEL[type]}
++          </button>
++        );
++      })}
++    </div>
++  );
++}
+diff --git a/web/src/pages/drama/workspace/script-editor/element-row.tsx b/web/src/pages/drama/workspace/script-editor/element-row.tsx
+index df0cdb9..753d8a4 100644
+--- a/web/src/pages/drama/workspace/script-editor/element-row.tsx
++++ b/web/src/pages/drama/workspace/script-editor/element-row.tsx
+@@ -2,7 +2,7 @@ import { memo } from "react";
+ 
+ import type { ScriptElementType } from "@/api/drama/type";
+ import { cn } from "@/lib/utils";
+-import { ELEMENT_LABEL, type EditorElement } from "@/utils/drama/script-doc";
++import type { EditorElement } from "@/utils/drama/script-doc";
+ 
+ import { EditableText } from "./editable-text";
+ 
+@@ -17,47 +17,42 @@ const PLACEHOLDER: Partial<Record<ScriptElementType, string>> = {
+   note: "备注，只有你看得到",
+ };
+ 
+-/** 各类型文字的版式（稿纸：剧本行业的排法，角色居中、对白收窄居中、括号再收窄、转场靠右） */
++/**
++ * 各类型文字的版式（参考 reveric 的剧本版式，左对齐）：动作前悬挂 △，括号灰色缩进，
++ * 对白缩进并带 └ 引线，转场靠右，字幕居中加粗。△ 和 └ 是行外的装饰元素，不在这里。
++ */
+ const TEXT_CLASS: Partial<Record<ScriptElementType, string>> = {
+-  action: "my-1",
++  action: "my-1 pl-[22px]",
+   parenthetical:
+-    "mx-auto w-[46%] text-center text-[14.5px] text-muted-foreground not-empty:before:content-['（'] not-empty:after:content-['）'] max-sm:w-[80%]",
+-  dialogue: "mx-auto w-[60%] text-center max-sm:w-[86%]",
+-  transition:
+-    "text-right font-sans text-[13px] font-semibold tracking-[0.24em] text-muted-foreground",
+-  subtitle:
+-    "text-center font-sans text-[14px] text-status-info not-empty:before:text-muted-foreground not-empty:before:content-['字幕　']",
+-  shot: "not-empty:before:font-sans not-empty:before:text-[13px] not-empty:before:text-muted-foreground not-empty:before:content-['空镜　']",
++    "pl-11 text-[14.5px] text-muted-foreground not-empty:before:content-['（'] not-empty:after:content-['）']",
++  dialogue: "pl-11",
++  transition: "mt-3 text-right text-[14px] font-bold tracking-[0.2em] text-muted-foreground",
++  subtitle: "my-3 text-center font-bold tracking-[0.2em] text-muted-foreground",
++  shot: "pl-[22px] not-empty:before:font-sans not-empty:before:text-[13px] not-empty:before:text-muted-foreground not-empty:before:content-['空镜　']",
+   note: "my-1.5 rounded-none border-l-2 border-[oklch(0.76_0.12_305/0.3)] pl-3.5 font-sans text-[13px] leading-[1.8] text-[oklch(0.76_0.12_305)]",
+ };
+ 
+-/**
+- * 页边的类型标签：贴在行的左侧页边外，悬停时淡出、光标在这一行时亮起，点开是类型菜单。
+- * 按下时不抢走文字的焦点，改完类型光标还在这一行。
+- */
+-function TypeTag({
+-  type,
+-  onOpen,
+-}: {
+-  type: ScriptElementType;
+-  onOpen: (anchor: HTMLElement) => void;
+-}) {
+-  return (
+-    <button
+-      type="button"
+-      tabIndex={-1}
+-      data-type-menu
+-      onMouseDown={(e) => e.preventDefault()}
+-      onClick={(e) => onOpen(e.currentTarget)}
+-      className={cn(
+-        "text-muted-foreground absolute top-[0.4em] right-[calc(100%+18px)] inline-flex h-[22px] items-center rounded-full px-2 font-sans text-[11.5px] leading-none font-medium whitespace-nowrap opacity-0 transition-[opacity,background-color] duration-150 group-hover/row:opacity-60",
+-        "group-focus-within/row:bg-status-warning/15 group-focus-within/row:text-status-warning group-focus-within/row:opacity-100",
+-        "max-sm:top-auto max-sm:right-0 max-sm:bottom-full max-sm:h-5 max-sm:group-hover/row:opacity-0 max-sm:group-focus-within/row:opacity-100",
+-      )}
+-    >
+-      {ELEMENT_LABEL[type]}
+-    </button>
+-  );
++/** 行外的装饰：动作、空镜前悬挂的 △；对白前的 └ 折角引线。不是正文，不可选中 */
++function Decor({ type }: { type: ScriptElementType }) {
++  if (type === "action" || type === "shot") {
++    return (
++      <span
++        aria-hidden
++        className="text-muted-foreground/60 pointer-events-none absolute top-[0.9em] left-0 text-[11px] leading-none select-none"
++      >
++        △
++      </span>
++    );
++  }
++  if (type === "dialogue") {
++    return (
++      <span
++        aria-hidden
++        className="border-border pointer-events-none absolute top-[0.7em] left-[22px] h-[9px] w-2.5 rounded-bl-[3px] border-b border-l select-none"
++      />
++    );
++  }
++  return null;
+ }
+ 
+ /**
+@@ -73,7 +68,6 @@ function TypeTag({
+  * @param onText 文字变化
+  * @param onPick 打开人物选择，anchor 是被点的按钮
+  * @param onExtension 切换画外音标记
+- * @param onTypeMenu 点页边的类型标签，anchor 是被点的标签；不传（只读）就不显示标签
+  */
+ export const ElementRow = memo(function ElementRow({
+   el,
+@@ -86,7 +80,6 @@ export const ElementRow = memo(function ElementRow({
+   onText,
+   onPick,
+   onExtension,
+-  onTypeMenu,
+ }: {
+   el: EditorElement;
+   sceneKey: string;
+@@ -98,13 +91,10 @@ export const ElementRow = memo(function ElementRow({
+   onText: (sceneKey: string, elKey: string, text: string) => void;
+   onPick: (sceneKey: string, elKey: string, anchor: HTMLElement) => void;
+   onExtension: (sceneKey: string, elKey: string) => void;
+-  onTypeMenu?: (sceneKey: string, elKey: string, anchor: HTMLElement) => void;
+ }) {
+-  const tag = onTypeMenu && (
+-    <TypeTag type={el.type} onOpen={(anchor) => onTypeMenu(sceneKey, el.key, anchor)} />
+-  );
+   const wrap = cn(
+-    "group/row relative rounded-md transition-colors",
++    // 光标所在的行左侧亮一根细的定位线
++    "relative rounded-md transition-colors after:pointer-events-none after:absolute after:inset-y-0.5 after:-left-5 after:w-0.5 after:rounded-full after:bg-primary after:opacity-0 after:transition-opacity focus-within:after:opacity-100 max-sm:after:-left-3",
+     highlighted && "bg-status-warning/15",
+     invalid && "bg-destructive/10 ring-destructive ring-1",
+   );
+@@ -112,21 +102,25 @@ export const ElementRow = memo(function ElementRow({
+ 
+   if (el.type === "character") {
+     return (
+-      <div {...common} className={cn(wrap, "mt-5 flex items-center justify-center gap-1")}>
+-        {tag}
++      <div {...common} className={cn(wrap, "mt-5 flex items-baseline gap-1")}>
+         <button
+           type="button"
+           data-pick
+           disabled={!editable}
+           onClick={(e) => onPick(sceneKey, el.key, e.currentTarget)}
+           className={cn(
+-            "hover:bg-chrome-hover focus-visible:bg-chrome-hover rounded-md py-0.5 pr-1 pl-2.5 font-sans text-[14px] font-semibold tracking-[0.32em] outline-none disabled:cursor-default disabled:hover:bg-transparent",
+-            !characterName && "text-muted-foreground/70 px-2 tracking-[0.1em] font-medium",
++            "hover:bg-chrome-hover focus-visible:bg-chrome-hover -ml-1.5 rounded-md px-1.5 font-bold outline-none disabled:cursor-default disabled:hover:bg-transparent",
++            !characterName && "text-muted-foreground/70 font-normal",
+           )}
+         >
+           {characterName ?? "选择人物"}
+         </button>
+-        {unconfirmed && <span className="bg-status-info size-1.5 rounded-full" title="待确认" />}
++        <span aria-hidden className="-ml-1 font-bold select-none">
++          ：
++        </span>
++        {unconfirmed && (
++          <span className="bg-status-info size-1.5 self-center rounded-full" title="待确认" />
++        )}
+         {(editable || el.extension) && (
+           <button
+             type="button"
+@@ -163,7 +157,7 @@ export const ElementRow = memo(function ElementRow({
+ 
+   return (
+     <div {...common} className={wrap}>
+-      {tag}
++      <Decor type={el.type} />
+       <EditableText
+         value={el.text}
+         editable={editable}
+diff --git a/web/src/pages/drama/workspace/script-editor/index.tsx b/web/src/pages/drama/workspace/script-editor/index.tsx
+index 0df9a59..e665364 100644
+--- a/web/src/pages/drama/workspace/script-editor/index.tsx
++++ b/web/src/pages/drama/workspace/script-editor/index.tsx
+@@ -9,23 +9,41 @@ import { caretOffset, isCollapsed, setCaret } from "./caret";
+ import { ElementRow } from "./element-row";
+ import { EntityPicker, type PickerTarget } from "./entity-picker";
+ import { SceneHeading } from "./scene-heading";
+-import { TypeMenu, type TypeMenuTarget } from "./type-menu";
++import { ElementBar } from "./element-bar";
+ import type { ScriptEditorApi } from "./use-script-editor";
+ 
++/** 光标所在位置：哪一场的哪一行 */
++interface Cursor {
++  sceneKey: string;
++  elKey: string;
++}
++
++/** 稿纸本身：宋体正文、宽行距；上方是元素类型条，所以上边不圆角 */
++const PAPER =
++  "bg-paper text-paper-foreground ring-border font-display relative rounded-b-[20px] px-[clamp(20px,7vw,88px)] pt-10 pb-24 text-[16px] leading-[2.05] shadow-[0_30px_60px_-30px_rgb(0_0_0/0.6)] ring-1 transition-[filter] duration-200";
++
+ /**
+- * 结构化剧本编辑器（稿纸）：场次标题 + 元素行。用户不用输入任何格式符号，
+- * Enter 换行并按规则接下一种元素（角色后接对白），Tab 切类型，对白永远挂在角色下面，格式乱不了。
+- * 没有常驻工具条：光标所在行的左侧页边亮出类型标签，点开改类型、插闪回、新建一场。
++ * 结构化剧本编辑器（稿纸，版式参考 reveric 的剧本编辑器）：上方一行元素类型条，下面是场次标题 + 元素行。
++ * 用户不用输入任何格式符号，Enter 换行并按规则接下一种元素（角色后接对白），Tab 切类型，
++ * 对白永远挂在角色下面，格式乱不了。读取中、读取失败、已锁定时稿纸也在，只是没有类型条。
+  * @param editor 编辑状态与动作（由外层的 useScriptEditor 创建，侧栏也要用同一份）
+  * @param no 集号，用来显示场号
++ * @param paperRef 稿纸元素，原著对照时用来同步滚动
+  */
+-export function ScriptEditor({ editor, no }: { editor: ScriptEditorApi; no: number }) {
++export function ScriptEditor({
++  editor,
++  no,
++  paperRef,
++}: {
++  editor: ScriptEditorApi;
++  no: number;
++  paperRef?: React.Ref<HTMLDivElement>;
++}) {
+   const { scenes, scenesRef, readOnly } = editor;
+   // 根节点用 state 持有（回调 ref）：弹层定位的函数要在渲染外读它，闭包 state 比闭包 ref 更干净
+   const [rootEl, setRootEl] = useState<HTMLDivElement | null>(null);
+   const appliedFocus = useRef(0);
+-  /** 点页边类型标签打开的类型菜单 */
+-  const [typeMenu, setTypeMenu] = useState<TypeMenuTarget | null>(null);
++  const [cursor, setCursor] = useState<Cursor | null>(null);
+   /** 用户点按钮打开的选择框；新建角色行时的自动打开由 editor.focus 推出，不进这里 */
+   const [picked, setPicked] = useState<PickerTarget | null>(null);
+ 
+@@ -101,6 +119,13 @@ export function ScriptEditor({ editor, no }: { editor: ScriptEditorApi; no: numb
+     }
+   };
+ 
++  const onFocus = (e: React.FocusEvent) => {
++    const row = (e.target as HTMLElement).closest<HTMLElement>("[data-el]");
++    if (row?.dataset.scene && row.dataset.el) {
++      setCursor({ sceneKey: row.dataset.scene, elKey: row.dataset.el });
++    }
++  };
++
+   const onPaste = (e: React.ClipboardEvent) => {
+     const at = locate(e.target);
+     if (!at || readOnly) return;
+@@ -113,117 +138,157 @@ export function ScriptEditor({ editor, no }: { editor: ScriptEditorApi; no: numb
+ 
+   if (editor.phase === "loading") {
+     return (
+-      <div className="grid gap-2.5 py-2">
+-        {[90, 70, 80, 55].map((width) => (
+-          <Skeleton
+-            key={width}
+-            className="h-4 motion-reduce:animate-none"
+-            style={{ width: `${width}%` }}
+-          />
+-        ))}
++      <div className="min-w-0 flex-1">
++        <div ref={paperRef} className={PAPER}>
++          <div className="grid gap-2.5 py-2">
++            {[90, 70, 80, 55].map((width) => (
++              <Skeleton
++                key={width}
++                className="h-4 motion-reduce:animate-none"
++                style={{ width: `${width}%` }}
++              />
++            ))}
++          </div>
++        </div>
+       </div>
+     );
+   }
+   if (editor.phase === "failed") {
+     return (
+-      <p className="text-muted-foreground py-10 text-center text-sm">这一集读取失败，请稍后重试</p>
++      <div className="min-w-0 flex-1">
++        <div ref={paperRef} className={PAPER}>
++          <p className="text-muted-foreground py-10 text-center text-sm">
++            这一集读取失败，请稍后重试
++          </p>
++        </div>
++      </div>
+     );
+   }
+ 
++  /** 这一场的出场人物：说话的人（按首次出现）加没台词但在场的；只是显示，不可编辑 */
++  const cast = (scene: (typeof scenes)[number]) => {
++    const ids = [
++      ...new Set([
++        ...scene.elements.filter((e) => e.type === "character").map((e) => e.characterId),
++        ...scene.extraCharacterIds,
++      ]),
++    ];
++    return ids
++      .map((id) => (id ? characterName.get(id)?.name : undefined))
++      .filter(Boolean)
++      .join("、");
++  };
+   const problem = editor.problem;
+-  const typeScene = typeMenu ? scenes.find((s) => s.key === typeMenu.sceneKey) : undefined;
+-  const openTypeMenu = (sceneKey: string, elKey: string, anchor: HTMLElement) =>
+-    setTypeMenu({ sceneKey, elKey, anchor });
++  const curScene = scenes.find((s) => s.key === cursor?.sceneKey) ?? scenes[0];
++  const curIndex = Math.max(
++    0,
++    curScene.elements.findIndex((e) => e.key === cursor?.elKey),
++  );
+ 
+   return (
+-    <div ref={setRootEl} onKeyDown={onKeyDown} onPaste={onPaste}>
+-      {editor.status === "conflict" && (
+-        <div
+-          role="alert"
+-          className="bg-destructive/10 mb-4 flex items-center gap-2 rounded-xl px-3 py-2 font-sans text-sm"
+-        >
+-          <GitCompareArrows className="text-destructive size-4 shrink-0" />
+-          <span className="flex-1">内容已在别处修改</span>
+-          <Button
+-            size="sm"
+-            variant="outline"
+-            className="rounded-full"
+-            onClick={() => void editor.reload()}
++    <div
++      ref={setRootEl}
++      onKeyDown={onKeyDown}
++      onPaste={onPaste}
++      onFocus={onFocus}
++      className="min-w-0 flex-1"
++    >
++      <ElementBar
++        els={curScene.elements}
++        index={curIndex}
++        readOnly={readOnly}
++        onType={(type) => editor.setType(curScene.key, curIndex, type)}
++        onMarker={(type) => editor.insertMarker(curScene.key, curIndex, type)}
++        onNewScene={() => editor.addScene(curScene.key)}
++      />
++      <div ref={paperRef} className={cn(PAPER, readOnly && "saturate-[.7]")}>
++        {editor.status === "conflict" && (
++          <div
++            role="alert"
++            className="bg-destructive/10 mb-4 flex items-center gap-2 rounded-xl px-3 py-2 font-sans text-sm"
+           >
+-            重新加载
+-          </Button>
+-          <Button
+-            size="sm"
+-            variant="outline"
+-            className="rounded-full"
+-            onClick={() => void editor.overwrite()}
++            <GitCompareArrows className="text-destructive size-4 shrink-0" />
++            <span className="flex-1">内容已在别处修改</span>
++            <Button
++              size="sm"
++              variant="outline"
++              className="rounded-full"
++              onClick={() => void editor.reload()}
++            >
++              重新加载
++            </Button>
++            <Button
++              size="sm"
++              variant="outline"
++              className="rounded-full"
++              onClick={() => void editor.overwrite()}
++            >
++              覆盖
++            </Button>
++          </div>
++        )}
++        {problem && (
++          <div
++            role="alert"
++            className="bg-destructive/10 mb-4 flex items-center gap-2 rounded-xl px-3 py-2 font-sans text-sm"
+           >
+-            覆盖
+-          </Button>
+-        </div>
+-      )}
+-      {problem && (
+-        <div
+-          role="alert"
+-          className="bg-destructive/10 mb-4 flex items-center gap-2 rounded-xl px-3 py-2 font-sans text-sm"
+-        >
+-          <CircleAlert className="text-destructive size-4 shrink-0" />
+-          <span className="flex-1">
+-            剧本结构不合法：第 {no}-{problem.scene + 1} 场第 {problem.element + 1} 行，
+-            {problem.message}
+-            ，改好后会自动保存
+-          </span>
+-        </div>
+-      )}
+-      {scenes.map((scene, si) => {
+-        const loc = scene.locationId ? locationName.get(scene.locationId) : undefined;
+-        return (
+-          <section key={scene.key} data-scene-key={scene.key} className="mb-11 scroll-mt-16">
+-            <SceneHeading
+-              scene={scene}
+-              label={`${no}-${si + 1}`}
+-              locationName={loc?.name ?? null}
+-              unconfirmed={!!loc && !loc.confirmed}
+-              editable={!readOnly}
+-              canDelete={scenes.length > 1}
+-              onChange={(patch) => editor.patchScene(scene.key, patch)}
+-              onPickLocation={(anchor) =>
+-                setPicked({ kind: "location", sceneKey: scene.key, anchor })
+-              }
+-              onDelete={() => editor.deleteScene(scene.key)}
+-            />
+-            {scene.elements.map((el, ei) => {
+-              const person = el.characterId ? characterName.get(el.characterId) : undefined;
+-              return (
+-                <ElementRow
+-                  key={el.key}
+-                  el={el}
+-                  sceneKey={scene.key}
+-                  editable={!readOnly}
+-                  characterName={person?.name ?? null}
+-                  unconfirmed={!!person && !person.confirmed}
+-                  highlighted={false}
+-                  invalid={!!problem && problem.scene === si && problem.element === ei}
+-                  onText={editor.setText}
+-                  onPick={(sceneKey, elKey, anchor) =>
+-                    setPicked({ kind: "character", sceneKey, elKey, anchor })
+-                  }
+-                  onExtension={editor.cycleExtension}
+-                  onTypeMenu={readOnly ? undefined : openTypeMenu}
+-                />
+-              );
+-            })}
+-          </section>
+-        );
+-      })}
+-      <TypeMenu
+-        target={typeScene ? typeMenu : null}
+-        els={typeScene?.elements ?? []}
+-        onType={(index, type) => typeScene && editor.setType(typeScene.key, index, type)}
+-        onMarker={(index, type) => typeScene && editor.insertMarker(typeScene.key, index, type)}
+-        onNewScene={() => typeScene && editor.addScene(typeScene.key)}
+-        onClose={() => setTypeMenu(null)}
+-      />
++            <CircleAlert className="text-destructive size-4 shrink-0" />
++            <span className="flex-1">
++              剧本结构不合法：第 {no}-{problem.scene + 1} 场第 {problem.element + 1} 行，
++              {problem.message}
++              ，改好后会自动保存
++            </span>
++          </div>
++        )}
++        {scenes.map((scene, si) => {
++          const loc = scene.locationId ? locationName.get(scene.locationId) : undefined;
++          return (
++            <section key={scene.key} data-scene-key={scene.key} className="mb-11 scroll-mt-16">
++              <SceneHeading
++                scene={scene}
++                label={`${no}-${si + 1}`}
++                locationName={loc?.name ?? null}
++                unconfirmed={!!loc && !loc.confirmed}
++                editable={!readOnly}
++                canDelete={scenes.length > 1}
++                onChange={(patch) => editor.patchScene(scene.key, patch)}
++                onPickLocation={(anchor) =>
++                  setPicked({ kind: "location", sceneKey: scene.key, anchor })
++                }
++                onDelete={() => editor.deleteScene(scene.key)}
++              />
++              {cast(scene) && (
++                <p
++                  data-scene-cast
++                  className="text-muted-foreground -mt-1.5 mb-1 text-[13.5px] leading-[1.8]"
++                >
++                  出场人物：<span className="text-foreground/70">{cast(scene)}</span>
++                </p>
++              )}
++              {scene.elements.map((el, ei) => {
++                const person = el.characterId ? characterName.get(el.characterId) : undefined;
++                return (
++                  <ElementRow
++                    key={el.key}
++                    el={el}
++                    sceneKey={scene.key}
++                    editable={!readOnly}
++                    characterName={person?.name ?? null}
++                    unconfirmed={!!person && !person.confirmed}
++                    highlighted={false}
++                    invalid={!!problem && problem.scene === si && problem.element === ei}
++                    onText={editor.setText}
++                    onPick={(sceneKey, elKey, anchor) =>
++                      setPicked({ kind: "character", sceneKey, elKey, anchor })
++                    }
++                    onExtension={editor.cycleExtension}
++                  />
++                );
++              })}
++            </section>
++          );
++        })}
++      </div>
+       <EntityPicker
+         target={picker}
+         entities={picker?.kind === "location" ? editor.locations : editor.characters}
+@@ -248,7 +313,6 @@ export function ScriptEditor({ editor, no }: { editor: ScriptEditorApi; no: numb
+         }}
+         onClose={closePicker}
+       />
+-      <div className={cn("h-24")} aria-hidden />
+     </div>
+   );
+ }
+diff --git a/web/src/pages/drama/workspace/script-editor/type-menu.tsx b/web/src/pages/drama/workspace/script-editor/type-menu.tsx
+deleted file mode 100644
+index 6138136..0000000
+--- a/web/src/pages/drama/workspace/script-editor/type-menu.tsx
++++ /dev/null
+@@ -1,101 +0,0 @@
+-import { Check } from "lucide-react";
+-
+-import type { ScriptElementType } from "@/api/drama/type";
+-import { Popover, PopoverContent } from "@/components/ui/popover";
+-import { cn } from "@/lib/utils";
+-import { CYCLE_TYPES, ELEMENT_LABEL, canType, type EditorElement } from "@/utils/drama/script-doc";
+-import { FLIP_COLLISION } from "./popup-flip";
+-
+-/** 正在改类型的那一行 */
+-export interface TypeMenuTarget {
+-  /** 所在场次的 key */
+-  sceneKey: string;
+-  /** 这一行的 key */
+-  elKey: string;
+-  /** 弹层贴着的页边标签 */
+-  anchor: HTMLElement;
+-}
+-
+-const ITEM =
+-  "hover:bg-chrome-hover focus-visible:bg-chrome-hover flex min-h-9 w-full items-center justify-between gap-3 rounded-xl px-2.5 text-left text-[13px] outline-none disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent";
+-
+-/**
+- * 类型菜单：点稿纸页边的类型标签弹出。改这一行的类型（不合法的置灰，原因在悬停提示里），
+- * 也在这里插入闪回标记、新建一场——稿纸上没有常驻工具条。
+- * @param target 正在改的行；null 表示关闭
+- * @param els 这一行所在场次的全部行
+- * @param onType 改类型
+- * @param onMarker 在这一行后插入闪回标记
+- * @param onNewScene 在这一场后新建一场
+- * @param onClose 关闭
+- */
+-export function TypeMenu({
+-  target,
+-  els,
+-  onType,
+-  onMarker,
+-  onNewScene,
+-  onClose,
+-}: {
+-  target: TypeMenuTarget | null;
+-  els: EditorElement[];
+-  onType: (index: number, type: ScriptElementType) => void;
+-  onMarker: (index: number, type: ScriptElementType) => void;
+-  onNewScene: () => void;
+-  onClose: () => void;
+-}) {
+-  const index = target ? els.findIndex((e) => e.key === target.elKey) : -1;
+-  const current = els[index]?.type;
+-  const run = (fn: () => void) => {
+-    onClose();
+-    fn();
+-  };
+-  return (
+-    <Popover open={!!target && index >= 0} onOpenChange={(open) => !open && onClose()}>
+-      <PopoverContent
+-        collisionAvoidance={FLIP_COLLISION}
+-        anchor={target?.anchor}
+-        align="start"
+-        sideOffset={6}
+-        className="bg-chrome ring-chrome-border max-h-(--available-height) w-44 gap-0 overflow-y-auto rounded-2xl p-1.5 font-sans shadow-lg ring-1 backdrop-blur-xl backdrop-saturate-150"
+-      >
+-        <div role="menu" aria-label="行的类型" className="grid gap-0.5">
+-          {CYCLE_TYPES.map((type) => {
+-            const why = index >= 0 ? canType(els, index, type) : "";
+-            return (
+-              <button
+-                key={type}
+-                type="button"
+-                role="menuitemradio"
+-                aria-checked={current === type}
+-                disabled={!!why}
+-                title={why || undefined}
+-                onClick={() => run(() => onType(index, type))}
+-                className={cn(ITEM, current === type && "text-status-warning font-medium")}
+-              >
+-                {ELEMENT_LABEL[type]}
+-                {current === type && <Check className="size-3.5" />}
+-              </button>
+-            );
+-          })}
+-          <div className="bg-chrome-border mx-1.5 my-1 h-px" />
+-          {(["flashback_start", "flashback_end"] as const).map((type) => (
+-            <button
+-              key={type}
+-              type="button"
+-              role="menuitem"
+-              onClick={() => run(() => onMarker(index, type))}
+-              className={ITEM}
+-            >
+-              插入「{ELEMENT_LABEL[type]}」
+-            </button>
+-          ))}
+-          <button type="button" role="menuitem" onClick={() => run(onNewScene)} className={ITEM}>
+-            新建一场
+-            <kbd className="text-muted-foreground font-mono text-[11px]">⌘↵</kbd>
+-          </button>
+-        </div>
+-      </PopoverContent>
+-    </Popover>
+-  );
+-}
+diff --git a/web/src/tests/pages/drama/script-editor.test.tsx b/web/src/tests/pages/drama/script-editor.test.tsx
+index c6067ac..10519ca 100644
+--- a/web/src/tests/pages/drama/script-editor.test.tsx
++++ b/web/src/tests/pages/drama/script-editor.test.tsx
+@@ -105,16 +105,10 @@ async function until(check: () => boolean, ms = 3000) {
+   }
+ }
+ 
+-/** 点某一行页边的类型标签，等类型菜单弹出，返回菜单里的选项 */
+-async function openTypeMenu(row: HTMLElement) {
+-  await dom.click(row.querySelector<HTMLButtonElement>("[data-type-menu]"));
+-  let items: HTMLButtonElement[] = [];
+-  await until(() => {
+-    items = [...dom.win.document.querySelectorAll<HTMLButtonElement>("[role=menu] button")];
+-    return items.length > 0;
+-  });
+-  return items;
+-}
++/** 编辑区上方那一行元素类型条里的按钮 */
++const bar = (c: HTMLElement) => [...c.querySelectorAll<HTMLButtonElement>("[role=toolbar] button")];
++const barButton = (c: HTMLElement, label: string) =>
++  bar(c).find((b) => b.textContent === label) as HTMLButtonElement;
+ 
+ const rows = (c: HTMLElement) => [...c.querySelectorAll<HTMLElement>("[data-el]")];
+ const textRow = (c: HTMLElement, text: string) =>
+@@ -150,16 +144,27 @@ describe("结构化剧本编辑器", () => {
+     expect(m.container.textContent).toContain("城西老码头");
+     expect(m.container.querySelector("[data-pick]")?.textContent).toBe("林骁");
+     expect(textRow(m.container, "走。")).toBeTruthy();
+-    // 稿纸上没有常驻工具条；每行页边的类型标签写着这一行的类型，点开是类型菜单
+-    expect(m.container.querySelector("[role=toolbar]")).toBeNull();
+-    const first = rows(m.container)[0];
+-    expect(first.querySelector("[data-type-menu]")?.textContent).toBe("动作");
+-    // 动作行不能直接改成对白，原因写在悬停提示里
+-    const items = await openTypeMenu(first);
+-    const dialogue = items.find((b) => b.textContent === "对白");
+-    expect(dialogue?.disabled).toBe(true);
+-    expect(dialogue?.title).toBe("前面要先有角色行");
+-    expect(items.some((b) => b.textContent?.includes("新建一场"))).toBe(true);
++    // 场次标题下面是只读的「出场人物」一行（说话的人加在场不说话的人）
++    expect(m.container.querySelector("[data-scene-cast]")?.textContent).toBe("出场人物：林骁");
++    // 编辑区上方一行元素类型条：光标还没进任何行时按第一行算，动作行不能直接改成对白
++    expect(barButton(m.container, "动作").getAttribute("aria-pressed")).toBe("true");
++    const dialogue = barButton(m.container, "对白");
++    expect(dialogue.disabled).toBe(true);
++    expect(dialogue.title).toBe("前面要先有角色行");
++    // 场次、闪回也在这一行里；页边没有类型标签
++    expect(barButton(m.container, "场次")).toBeTruthy();
++    expect(barButton(m.container, "闪回")).toBeTruthy();
++    expect(m.container.querySelector("[data-type-menu]")).toBeNull();
++    await m.unmount();
++  });
++
++  test("类型条跟着光标：点进对白行，「对白」高亮；对白行上「括号」可选", async () => {
++    const m = await dom.mount(<Harness />);
++    await until(() => rows(m.container).length === 3);
++    await focusEnd(textRow(m.container, "走。"));
++    expect(barButton(m.container, "对白").getAttribute("aria-pressed")).toBe("true");
++    expect(barButton(m.container, "动作").getAttribute("aria-pressed")).toBe("false");
++    expect(barButton(m.container, "括号").disabled).toBe(false);
+     await m.unmount();
+   });
+ 
+@@ -192,8 +197,7 @@ describe("结构化剧本编辑器", () => {
+     await until(() => rows(m.container).length === 3);
+     const action = textRow(m.container, "雨。");
+     await focusEnd(action);
+-    const items = await openTypeMenu(action.closest<HTMLElement>("[data-el]")!);
+-    await dom.click(items.find((b) => b.textContent === "角色"));
++    await dom.click(barButton(m.container, "角色"));
+     // 动作行有文字：变成角色行，原来的文字落到后面新建的对白里，所以多一行
+     await until(() => rows(m.container).length === 4);
+     await until(() => !!m.container.querySelector("[role=alert]"), 4000);
+@@ -210,8 +214,8 @@ describe("结构化剧本编辑器", () => {
+     expect(dialogue.getAttribute("contenteditable")).toBe("false");
+     await press(dialogue, "Enter");
+     expect(rows(m.container)).toHaveLength(3);
+-    // 锁定时没有类型标签；场次标题是纯文字，不出现下拉和占位词
+-    expect(m.container.querySelector("[data-type-menu]")).toBeNull();
++    // 锁定时没有类型条；场次标题是纯文字，不出现下拉和占位词
++    expect(m.container.querySelector("[role=toolbar]")).toBeNull();
+     expect(m.container.querySelector("[data-scene-heading] select")).toBeNull();
+     expect(m.container.querySelector("[data-scene-heading]")?.textContent).not.toContain(
+       "选择地点",
