@@ -1,0 +1,264 @@
+diff --git a/packages/trueforge-ui/src/atoms/SessionsBrowserButton.tsx b/packages/trueforge-ui/src/atoms/SessionsBrowserButton.tsx
+index 7735dba..e16f838 100644
+--- a/packages/trueforge-ui/src/atoms/SessionsBrowserButton.tsx
++++ b/packages/trueforge-ui/src/atoms/SessionsBrowserButton.tsx
+@@ -7,7 +7,11 @@ import { Icon } from '../icons/Icon.js';
+ import { useOptionalAgentSessionsServer } from '../server/ServerContext.js';
+ import { useOptionalShellMode } from '../server/ShellModeContext.js';
+ import { isSessionsChromeEnabled } from '../server/serverChrome.js';
+-import { defaultSessionTimeRange, readSessionShareSearch } from '../utils/sessionShareUrl.js';
++import {
++  defaultSessionTimeRange,
++  readSessionShareSearch,
++  sessionsBrowserOpenSearch,
++} from '../utils/sessionShareUrl.js';
+ import { auiButtonClass, sidebarButtonRadiusClassName, sidebarRailButtonClassName } from './lib/buttonClasses.js';
+ import { cn } from './lib/cn.js';
+ import { ShellLink } from './primitives/ShellLink.js';
+@@ -31,6 +35,7 @@ export function SessionsBrowserButton({ className, compact = false }: SessionsBr
+     <div className={cn('relative min-w-0', compact ? 'flex justify-center' : 'w-full', className)}>
+       <ShellLink
+         place={{ type: 'sessionsBrowser' }}
++        search={sessionsBrowserOpenSearch()}
+         aria-label={compact ? 'Sessions' : undefined}
+         title={compact ? 'Sessions' : undefined}
+         aria-current={sessionsOpen ? 'page' : undefined}
+diff --git a/packages/trueforge-ui/src/atoms/agent-details/AgentSessions.tsx b/packages/trueforge-ui/src/atoms/agent-details/AgentSessions.tsx
+index 7e4bcc7..478e030 100644
+--- a/packages/trueforge-ui/src/atoms/agent-details/AgentSessions.tsx
++++ b/packages/trueforge-ui/src/atoms/agent-details/AgentSessions.tsx
+@@ -474,9 +474,11 @@ export function AgentSessions({
+                   onSelect={() => selectSession(entry)}
+                   href={buildAgentSessionShareHref({
+                     sessionId: entry.id,
+-                    createdAt: entry.createdAt,
+                     ...(agentId == null ? {} : { agentId }),
+-                    ...(shareView === 'sessions' ? { view: 'sessions' } : { view: null }),
++                    // Match selectSession: only the global sessions view pins a time window.
++                    ...(shareView === 'sessions'
++                      ? { view: 'sessions', createdAt: entry.createdAt }
++                      : { view: null, timeRange: null }),
+                   })}
+                   {...(shell == null ? {} : { onOpenSchedule: openSchedule })}
+                   {...(scheduleServer == null ? {} : { loadScheduleName })}
+diff --git a/packages/trueforge-ui/src/atoms/schedules/SchedulesPage.tsx b/packages/trueforge-ui/src/atoms/schedules/SchedulesPage.tsx
+index 94ee323..f6d26c0 100644
+--- a/packages/trueforge-ui/src/atoms/schedules/SchedulesPage.tsx
++++ b/packages/trueforge-ui/src/atoms/schedules/SchedulesPage.tsx
+@@ -22,6 +22,7 @@ import {
+   readScheduleShareSearch,
+   replaceScheduleShareSearch,
+   writeOpenScheduleByIdSearch,
++  writeScheduleShareSearch,
+ } from '../../utils/scheduleShareUrl.js';
+ import {
+   replaceSessionShareSearch,
+@@ -73,6 +74,39 @@ function runSessionHref({ run, routes }: { run: ScheduleRun; routes: ResolvedRou
+   return buildPlaceHref({ place: { type: 'sessionsBrowser' }, routes, search: `?${params.toString()}` }) ?? undefined;
+ }
+ 
++function embeddedScheduleHref({
++  agentId,
++  scheduleId,
++  name,
++  routes,
++}: {
++  agentId: string;
++  scheduleId: string;
++  name: string;
++  routes: ResolvedRoutes;
++}): string | null {
++  const params = new URLSearchParams();
++  writeSessionShareSearch(params, {
++    agentId,
++    tab: 'schedules',
++    sessionId: null,
++    view: null,
++    timeRange: null,
++  });
++  writeScheduleShareSearch(params, {
++    agent: null,
++    status: null,
++    q: name,
++    isNew: null,
++    scheduleId,
++  });
++  return buildPlaceHref({
++    place: { type: 'libraryAgent', agentId },
++    routes,
++    search: `?${params.toString()}`,
++  });
++}
++
+ export type SchedulesPageProps = {
+   /** Lock the page to one agent when embedded in Agent Details. */
+   agentId?: string;
+@@ -616,24 +650,69 @@ export function SchedulesPage({ agentId }: SchedulesPageProps) {
+                   return (
+                     <TableRow key={schedule.id}>
+                       <TableCell className="w-48 max-w-48">
+-                        {routes == null ? (
+-                          <span className="text-text-primary block truncate font-medium">{schedule.name}</span>
+-                        ) : (
+-                          <ShellLink
+-                            place={{ type: 'schedules' }}
+-                            search={openScheduleByIdSearch({ id: schedule.id, name: schedule.name })}
+-                            className="text-text-primary block max-w-full truncate font-medium text-left"
+-                            aria-label={`Open schedule ${schedule.name}`}
+-                            onNavigate={() => {
+-                              writeOpenScheduleByIdSearch({ id: schedule.id, name: schedule.name });
+-                              setScheduleId(schedule.id);
+-                              setNameQuery(schedule.name);
+-                              shell?.setSchedulesOpen(true);
+-                            }}
+-                          >
+-                            {schedule.name}
+-                          </ShellLink>
+-                        )}
++                        {(() => {
++                          const pinSchedule = () => {
++                            setScheduleId(schedule.id);
++                            setNameQuery(schedule.name);
++                            replaceScheduleShareSearch({
++                              agent: null,
++                              status: null,
++                              q: schedule.name,
++                              isNew: null,
++                              scheduleId: schedule.id,
++                            });
++                          };
++                          const nameClassName = 'text-text-primary block max-w-full truncate font-medium text-left';
++                          const embeddedHref =
++                            agentId != null && routes != null
++                              ? embeddedScheduleHref({
++                                  agentId,
++                                  scheduleId: schedule.id,
++                                  name: schedule.name,
++                                  routes,
++                                })
++                              : null;
++                          if (embeddedHref != null) {
++                            // Stay on agent details for left-click; new tab boots the same tab via URL.
++                            return (
++                              <ShellLink
++                                href={embeddedHref}
++                                className={nameClassName}
++                                aria-label={`Open schedule ${schedule.name}`}
++                                onNavigate={pinSchedule}
++                              >
++                                {schedule.name}
++                              </ShellLink>
++                            );
++                          }
++                          if (routes != null) {
++                            return (
++                              <ShellLink
++                                place={{ type: 'schedules' }}
++                                search={openScheduleByIdSearch({ id: schedule.id, name: schedule.name })}
++                                className={nameClassName}
++                                aria-label={`Open schedule ${schedule.name}`}
++                                onNavigate={() => {
++                                  writeOpenScheduleByIdSearch({ id: schedule.id, name: schedule.name });
++                                  pinSchedule();
++                                  shell?.setSchedulesOpen(true);
++                                }}
++                              >
++                                {schedule.name}
++                              </ShellLink>
++                            );
++                          }
++                          return (
++                            <button
++                              type="button"
++                              className={nameClassName}
++                              aria-label={`Open schedule ${schedule.name}`}
++                              onClick={pinSchedule}
++                            >
++                              {schedule.name}
++                            </button>
++                          );
++                        })()}
+                         <span className="mt-1 flex min-w-0 items-center gap-1 text-xs">
+                           <Icon name="agent-2" className="size-3 shrink-0" />
+                           <span className="truncate">{agentLabel}</span>
+diff --git a/packages/trueforge-ui/src/utils/sessionShareUrl.ts b/packages/trueforge-ui/src/utils/sessionShareUrl.ts
+index 10d0c85..3f94353 100644
+--- a/packages/trueforge-ui/src/utils/sessionShareUrl.ts
++++ b/packages/trueforge-ui/src/utils/sessionShareUrl.ts
+@@ -145,18 +145,38 @@ export function writeSessionShareSearch(params: URLSearchParams, next: SessionSh
+   }
+ }
+ 
++/** Search that opens the global Sessions browser (clears agent/session selection). */
++export function sessionsBrowserOpenSearch(
++  search = typeof window === 'undefined' ? '' : window.location.search,
++): string {
++  const params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
++  const share = readSessionShareSearch(search);
++  writeSessionShareSearch(params, {
++    view: SESSIONS_VIEW_VALUE,
++    agentId: null,
++    sessionId: null,
++    tab: null,
++    timeRange: share.timeRange ?? defaultSessionTimeRange(),
++  });
++  const next = params.toString();
++  return next.length > 0 ? `?${next}` : '';
++}
++
+ /** Share link for a library or global session. Works with or without `withRouter`. */
+ export function buildAgentSessionShareUrl({
+   sessionId,
+   agentId,
+   createdAt,
+   view,
++  timeRange,
+   href = typeof window === 'undefined' ? '' : window.location.href,
+ }: {
+   sessionId: string;
+   agentId?: string;
+   createdAt?: string;
+   view?: typeof SESSIONS_VIEW_VALUE | null;
++  /** Explicit pin/clear; wins over `createdAt` when set. */
++  timeRange?: SessionTimeRange | null;
+   href?: string;
+ }): string {
+   const url = new URL(href);
+@@ -164,7 +184,11 @@ export function buildAgentSessionShareUrl({
+     sessionId,
+     agentId: agentId == null || agentId.length === 0 ? null : agentId,
+     ...(view === undefined ? {} : { view }),
+-    timeRange: createdAt == null ? undefined : sessionTimeRangeFromCreatedAt(createdAt),
++    ...(timeRange !== undefined
++      ? { timeRange }
++      : createdAt == null
++        ? {}
++        : { timeRange: sessionTimeRangeFromCreatedAt(createdAt) }),
+   });
+   return url.toString();
+ }
+diff --git a/packages/trueforge-ui/test/publicUiExports.test.ts b/packages/trueforge-ui/test/publicUiExports.test.ts
+index 9dbea87..c7bb445 100644
+--- a/packages/trueforge-ui/test/publicUiExports.test.ts
++++ b/packages/trueforge-ui/test/publicUiExports.test.ts
+@@ -132,6 +132,7 @@ const expectedRuntimeExports: Array<keyof typeof sdk> = [
+   'ShareChatButton',
+   'ShareSessionDialog',
+   'ShellActionsActionSlot',
++  'ShellLink',
+   'ShellModeProvider',
+   'SideDrawer',
+   'SlotsProvider',
+diff --git a/packages/trueforge-ui/test/routing/withRouter.integration.test.tsx b/packages/trueforge-ui/test/routing/withRouter.integration.test.tsx
+index 0640635..083278d 100644
+--- a/packages/trueforge-ui/test/routing/withRouter.integration.test.tsx
++++ b/packages/trueforge-ui/test/routing/withRouter.integration.test.tsx
+@@ -330,7 +330,7 @@ describe('withRouter end to end', () => {
+       />,
+     );
+ 
+-    fireEvent.click(await screen.findByRole('button', { name: 'Sessions' }));
++    fireEvent.click(await screen.findByRole('link', { name: 'Sessions' }));
+ 
+     await waitFor(() => {
+       expect(window.location.pathname).toBe('/sessions');
