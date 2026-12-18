@@ -5,7 +5,7 @@
 
 ---
 
-## 高难纯 Linux CI/CD 题目清单（363 题 / 280 仓库 · 多容器 / 级联多提交 / 多 Workflow 回归）
+## 高难纯 Linux CI/CD 题目清单（364 题 / 280 仓库 · 多容器 / 级联多提交 / 多 Workflow 回归）
 
 | # | Task Slug | 仓库 & 架构拓扑 | 失败 → 修复范围 | GitHub Actions 失败 Run & Compare | QA (`nop`/`oracle`/`developer`) |
 |---|---|---|---|---|---|

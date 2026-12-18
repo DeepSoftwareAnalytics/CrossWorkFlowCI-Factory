@@ -1,0 +1,1096 @@
+diff --git a/apps/webapp/app/modules/booking/kit-holds.server.ts b/apps/webapp/app/modules/booking/kit-holds.server.ts
+new file mode 100644
+index 0000000..1d2c7b1
+--- /dev/null
++++ b/apps/webapp/app/modules/booking/kit-holds.server.ts
+@@ -0,0 +1,311 @@
++/**
++ * Kit holders
++ *
++ * A kit is one physical unit with one holder at a time: a custodian, or a
++ * booking that has it out, never both and never two of either
++ * (`.claude/rules/custody-and-bookings-never-overlap.md`). These guards decide
++ * it for every path that takes a hold: check-out (booking service) and custody
++ * assign (single-kit route and `bulkAssignKitCustody`). Release reads the same
++ * "still out on another live booking" answer, so taking a kit and handing it
++ * back follow one rule.
++ *
++ * A leaf module on purpose: it imports no service, so the booking service, the
++ * kit service and routes can all use it without importing each other.
++ *
++ * @see {@link file://./service.server.ts} check-out and release
++ * @see {@link file://./../kit/service.server.ts} bulkAssignKitCustody
++ */
++
++import { AssetType, BookingStatus, KitStatus, Prisma } from "@prisma/client";
++import type { ExtendedPrismaClient } from "~/database/db.server";
++import { ShelfError } from "~/utils/error";
++import { resolveSliceKitIds } from "./slice-kit-attribution";
++
++const label = "Booking";
++
++/** The models the holder guards read, plus the raw lock. */
++type KitHolderClient = Pick<
++  ExtendedPrismaClient,
++  "kit" | "assetKit" | "bookingAsset" | "$queryRaw"
++>;
++
++/**
++ * The kits, among `kitIds`, that another ONGOING or OVERDUE booking still has
++ * out: one of its slices holding the kit carries `checkedOutAt` and no
++ * `checkedInAt`.
++ *
++ * One answer for both directions. Check-out refuses a kit in this set (its
++ * units are physically away), and release keeps one in it CHECKED_OUT, so
++ * taking a kit and handing it back are judged by the same rule.
++ *
++ * @param client Pass the active `tx` when called inside a transaction.
++ * @param args.excludeBookingIds The bookings acting on the kit, so their own
++ *   slices cannot pin it.
++ * @returns Kit ids held by another live booking.
++ */
++export async function getKitIdsHeldByOtherLiveBookings(
++  client: Pick<ExtendedPrismaClient, "assetKit" | "bookingAsset">,
++  {
++    kitIds,
++    organizationId,
++    excludeBookingIds,
++  }: {
++    kitIds: string[];
++    organizationId: string;
++    excludeBookingIds: string[];
++  }
++): Promise<Set<string>> {
++  if (kitIds.length === 0) return new Set();
++
++  // `sourceKitId` names the kit directly; the `assetKitId` leg needs the pivot
++  // ids to compare against, for slices written before that column existed.
++  const membershipRows = await client.assetKit.findMany({
++    where: { kitId: { in: kitIds }, organizationId },
++    select: { id: true, kitId: true },
++  });
++  const kitIdByAssetKitId = new Map(
++    membershipRows.map((row) => [row.id, row.kitId])
++  );
++
++  const slicesStillOut = await client.bookingAsset.findMany({
++    where: {
++      bookingId: { notIn: excludeBookingIds },
++      booking: {
++        status: { in: [BookingStatus.ONGOING, BookingStatus.OVERDUE] },
++        organizationId,
++      },
++      // A live booking is not by itself evidence that it holds the kit; only
++      // the slice's own markers say that. A partially returned
++      // QUANTITY_TRACKED slice keeps a null `checkedInAt` and still counts,
++      // which is correct: some of its units are still out.
++      checkedOutAt: { not: null },
++      checkedInAt: null,
++      // The three shapes a slice can hold a kit through: the same three
++      // `getKitIdsToAcquire` stamps one from. Drop the last leg and a kit whose
++      // INDIVIDUAL member is out on a standalone slice reads as unheld, because
++      // that slice carries no provenance by design.
++      OR: [
++        { sourceKitId: { in: kitIds } },
++        { assetKitId: { in: [...kitIdByAssetKitId.keys()] } },
++        {
++          sourceKitId: null,
++          assetKitId: null,
++          asset: {
++            type: AssetType.INDIVIDUAL,
++            assetKits: { some: { kitId: { in: kitIds }, organizationId } },
++          },
++        },
++      ],
++    },
++    select: {
++      id: true,
++      assetKitId: true,
++      sourceKitId: true,
++      asset: {
++        select: { type: true, assetKits: { select: { kitId: true } } },
++      },
++    },
++  });
++
++  // Attributed by the shared pure resolver: one implementation of "which kit
++  // does this slice hold" keeps acquire and release from drifting apart.
++  // `kitIdByAssetKitId` covers every membership of the requested kits, which
++  // is every `assetKitId` the read above can match.
++  const kitIdsBySliceId = slicesStillOut.map((slice) =>
++    resolveSliceKitIds(
++      {
++        assetKitId: slice.assetKitId,
++        sourceKitId: slice.sourceKitId,
++        // Defensive `?.` for fixtures and narrower selects, NOT because the
++        // fallback is harmless here: a slice that fails to pin its kit makes
++        // the kit MORE releasable, which is the direction this guard exists to
++        // prevent. The `select` above always projects `asset`, so the fallback
++        // is unreachable in production; keep it that way if this query is
++        // edited.
++        assetKits: slice.asset?.assetKits ?? [],
++        assetType: slice.asset?.type,
++      },
++      kitIdByAssetKitId
++    )
++  );
++
++  // Intersected with the kits actually being released: a standalone slice's
++  // asset can belong to kits this exit knows nothing about, and those are not
++  // ours to pin.
++  const requestedKitIds = new Set(kitIds);
++  const heldByAnotherBooking = new Set<string>();
++  for (const sliceKitIds of kitIdsBySliceId) {
++    for (const kitId of sliceKitIds) {
++      if (requestedKitIds.has(kitId)) heldByAnotherBooking.add(kitId);
++    }
++  }
++
++  return heldByAnotherBooking;
++}
++
++/**
++ * Locks the kits' rows for the rest of the transaction, so the holder guards
++ * below judge a kit nobody else can change underneath them.
++ *
++ * Without it the guards are plain reads under READ COMMITTED: two check-outs
++ * of one kit by different bookings, or a check-out and a custody assign, can
++ * each read the kit as free and both commit. A partial check-out may not write
++ * the `Kit` row at all, so no write conflict would catch it either. Every path
++ * that takes a hold on a kit goes through a guard here, so all of them queue
++ * on the same rows. Sorted by id so concurrent callers lock in one order.
++ *
++ * @param client Pass the active `tx`; the lock lasts until it commits.
++ */
++async function lockKitsForHolderCheck(
++  client: Pick<ExtendedPrismaClient, "$queryRaw">,
++  { kitIds, organizationId }: { kitIds: string[]; organizationId: string }
++): Promise<void> {
++  const ids = [...new Set(kitIds)].sort();
++  if (ids.length === 0) return;
++  await client.$queryRaw`
++    SELECT id FROM "Kit"
++    WHERE id IN (${Prisma.join(ids)}) AND "organizationId" = ${organizationId}
++    ORDER BY id
++    FOR UPDATE
++  `;
++}
++
++/**
++ * Refuses a check-out that would take a kit somebody else holds.
++ *
++ * A kit is one physical unit, so it has one holder at a time
++ * (`.claude/rules/custody-and-bookings-never-overlap.md`):
++ *  - a kit with a `KitCustody` row is with its custodian, whatever its members
++ *    are. The asset-level guard cannot see this for a quantity-only kit,
++ *    because a `QUANTITY_TRACKED` member's IN_CUSTODY only means some of its
++ *    units are held;
++ *  - a kit another ONGOING or OVERDUE booking still has out is physically away.
++ *
++ * Only check-out is gated. Adding a kit in custody to a booking, or reserving
++ * it, is fine: the kit is expected back before the booking checks out.
++ *
++ * Pass the kits this check-out takes, resolved as the stamp resolves them
++ * (`getKitIdsToAcquire*`), so a kit is refused exactly when it would be taken.
++ *
++ * @param client Pass the active `tx`: the kit rows stay locked until it
++ *   commits, so the check holds for the write that follows.
++ * @param args.bookingId The booking checking out, whose own slices never pin
++ *   its kits.
++ * @throws {ShelfError} 400 when any kit is in custody or out on another booking
++ */
++export async function assertKitsCheckoutable(
++  client: KitHolderClient,
++  {
++    kitIds,
++    bookingId,
++    organizationId,
++  }: {
++    kitIds: string[];
++    bookingId: string;
++    organizationId: string;
++  }
++): Promise<void> {
++  if (kitIds.length === 0) return;
++
++  await lockKitsForHolderCheck(client, { kitIds, organizationId });
++
++  const kitsInCustody = await client.kit.findMany({
++    where: { id: { in: kitIds }, organizationId, custody: { isNot: null } },
++    select: { id: true, name: true },
++  });
++  if (kitsInCustody.length > 0) {
++    throw new ShelfError({
++      cause: null,
++      label,
++      status: 400,
++      title: "Kits in custody",
++      message: `Cannot check out booking. Some kits are in custody: ${listKitNames(
++        kitsInCustody
++      )}. Release their custody first or remove them from the booking.`,
++      additionalData: { bookingId, kitIds: kitsInCustody.map((k) => k.id) },
++      shouldBeCaptured: false,
++    });
++  }
++
++  const heldElsewhere = await getKitIdsHeldByOtherLiveBookings(client, {
++    kitIds,
++    organizationId,
++    excludeBookingIds: [bookingId],
++  });
++  if (heldElsewhere.size > 0) {
++    const kitsOut = await client.kit.findMany({
++      where: { id: { in: [...heldElsewhere] }, organizationId },
++      select: { id: true, name: true },
++    });
++    throw new ShelfError({
++      cause: null,
++      label,
++      status: 400,
++      title: "Kits checked out elsewhere",
++      message: `Cannot check out booking. Some kits are still checked out on another booking: ${listKitNames(
++        kitsOut
++      )}. Check them in there first or remove them from this booking.`,
++      additionalData: { bookingId, kitIds: [...heldElsewhere] },
++      shouldBeCaptured: false,
++    });
++  }
++}
++
++/**
++ * Refuses putting a kit in custody while a booking has it out: the reverse of
++ * {@link assertKitsCheckoutable}. A kit is one physical unit with one holder.
++ *
++ * Reads both the kit's status and the booking slices, because `Kit.status`
++ * alone can be stale in either direction.
++ *
++ * @param client Pass the active `tx`: the kit rows stay locked until it
++ *   commits, so the check holds for the assign that follows.
++ * @throws {ShelfError} 400 when any kit is checked out or out on a live booking
++ */
++export async function assertKitsCustodyAssignable(
++  client: KitHolderClient,
++  { kitIds, organizationId }: { kitIds: string[]; organizationId: string }
++): Promise<void> {
++  if (kitIds.length === 0) return;
++
++  await lockKitsForHolderCheck(client, { kitIds, organizationId });
++
++  const heldByBooking = await getKitIdsHeldByOtherLiveBookings(client, {
++    kitIds,
++    organizationId,
++    excludeBookingIds: [],
++  });
++  const kitsOut = await client.kit.findMany({
++    where: {
++      id: { in: kitIds },
++      organizationId,
++      OR: [
++        { status: KitStatus.CHECKED_OUT },
++        { id: { in: [...heldByBooking] } },
++      ],
++    },
++    select: { id: true, name: true },
++  });
++  if (kitsOut.length > 0) {
++    throw new ShelfError({
++      cause: null,
++      label: "Kit",
++      status: 400,
++      title: "Kits checked out",
++      message: `Cannot assign custody. Some kits are checked out on a booking: ${listKitNames(
++        kitsOut
++      )}. Check them in first.`,
++      additionalData: { kitIds: kitsOut.map((k) => k.id) },
++      shouldBeCaptured: false,
++    });
++  }
++}
++
++/** Up to three kit names, then "and N more", for a refusal message. */
++function listKitNames(kits: { name: string }[]): string {
++  const shown = kits
++    .slice(0, 3)
++    .map((kit) => kit.name)
++    .join(", ");
++  return kits.length > 3 ? `${shown} and ${kits.length - 3} more` : shown;
++}
+diff --git a/apps/webapp/app/modules/booking/service.server.test.ts b/apps/webapp/app/modules/booking/service.server.test.ts
+index d14be7c..ef0486a 100644
+--- a/apps/webapp/app/modules/booking/service.server.test.ts
++++ b/apps/webapp/app/modules/booking/service.server.test.ts
+@@ -27,6 +27,10 @@ import { onTestFinished } from "vitest";
+ import { db } from "~/database/db.server";
+ import { sendEmail } from "~/emails/mail.server";
+ import * as activityEventService from "~/modules/activity-event/service.server";
++import {
++  assertKitsCheckoutable,
++  assertKitsCustodyAssignable,
++} from "~/modules/booking/kit-holds.server";
+ import { assertScannedUnitsAreNotKitMembers } from "~/modules/booking/kit-member-scan-guard.server";
+ import {
+   assertModelUnitsNotReservedElsewhere,
+@@ -58,9 +62,8 @@ import {
+   updateBookingAssets,
+   buildKitSlicesForBooking,
+   reserveBooking,
+-  assertKitsCheckoutable,
+-  assertKitsCustodyAssignable,
+   checkoutBooking,
++  getBookingFlags,
+   fulfilModelRequestsAndCheckout,
+   checkinBooking,
+   archiveBooking,
+@@ -200,6 +203,8 @@ vitest.mock("~/database/db.server", () => ({
+     },
+     kit: {
+       updateMany: vitest.fn().mockResolvedValue({ count: 0 }),
++      // why: `getBookingFlags` counts the booking's kits in custody; none by default.
++      count: vitest.fn().mockResolvedValue(0),
+       // why: assertKitsBelongToOrg (kit cross-org guard) calls
+       // db.kit.findMany({ where:{ id:{ in }, organizationId }, select:{ id }}).
+       // Echo the requested ids so the guard passes for happy-path tests;
+@@ -17601,7 +17606,11 @@ describe("kit holder guards", () => {
+    * A client holding `kits` and the live bookings' `slices`. Every slice is on
+    * a live booking; the read keeps those that left and have not come back.
+    */
+-  function fakeClient(kits: FakeKit[], slices: FakeSlice[] = []) {
++  function fakeClient(
++    kits: FakeKit[],
++    slices: FakeSlice[] = [],
++    calls: string[] = []
++  ) {
+     const kitMatches = (kit: FakeKit, where: KitWhere = {}) =>
+       (!where.id?.in || where.id.in.includes(kit.id)) &&
+       (where.custody === undefined || kit.hasCustody) &&
+@@ -17612,13 +17621,20 @@ describe("kit holder guards", () => {
+             (or.id?.in !== undefined && or.id.in.includes(kit.id))
+         ));
+     return {
++      // The kit row lock: records the ids it was asked to lock, in order.
++      $queryRaw: (_sql: TemplateStringsArray, ...values: unknown[]) => {
++        calls.push(`lock:${JSON.stringify(values)}`);
++        return Promise.resolve([]);
++      },
+       kit: {
+-        findMany: ({ where }: { where?: KitWhere }) =>
+-          Promise.resolve(
++        findMany: ({ where }: { where?: KitWhere }) => {
++          calls.push("kit.findMany");
++          return Promise.resolve(
+             kits
+               .filter((kit) => kitMatches(kit, where))
+               .map(({ id, name }) => ({ id, name }))
+-          ),
++          );
++        },
+       },
+       // No membership rows: every slice names its kit through `sourceKitId`.
+       assetKit: { findMany: () => Promise.resolve([]) },
+@@ -17668,6 +17684,26 @@ describe("kit holder guards", () => {
+       ).resolves.toBeUndefined();
+     });
+ 
++    it("locks the kits before it reads who holds them", async () => {
++      const calls: string[] = [];
++
++      await assertKitsCheckoutable(
++        fakeClient(
++          [caseKit, { ...caseKit, id: "kit-bag", name: "Bag" }],
++          [],
++          calls
++        ),
++        { ...args, kitIds: ["kit-case", "kit-bag"] }
++      );
++
++      expect(calls[0]).toMatch(/^lock:/);
++      // One lock order for every caller, so two of them cannot deadlock.
++      expect(calls[0]).toContain('"kit-bag"');
++      expect(calls[0].indexOf("kit-bag")).toBeLessThan(
++        calls[0].indexOf("kit-case")
++      );
++    });
++
+     it("refuses a kit in custody", async () => {
+       const inCustody = {
+         ...caseKit,
+@@ -17764,3 +17800,56 @@ describe("kit holder guards", () => {
+     });
+   });
+ });
++
++describe("getBookingFlags - kits in custody", () => {
++  beforeEach(() => {
++    vitest.clearAllMocks();
++  });
++
++  it("flags a kit in custody reached only through a slice that kept its provenance", async () => {
++    // The tripod left the kit while the booking was live: no membership, but
++    // its slice still names the kit through `sourceKitId`.
++    const assets = restoreMockImplementationAfterTest(db.asset.findMany);
++    // why: the booking's assets are database rows.
++    assets.fn.mockResolvedValue([
++      {
++        id: "asset-tripod",
++        type: AssetType.QUANTITY_TRACKED,
++        status: AssetStatus.AVAILABLE,
++        availableToBook: true,
++        assetKits: [],
++        bookingAssets: [],
++      },
++    ]);
++    const slices = restoreMockImplementationAfterTest(db.bookingAsset.findMany);
++    // why: the booking's slices are database rows.
++    slices.fn.mockResolvedValue([
++      {
++        id: "ba-tripod",
++        assetKitId: null,
++        sourceKitId: "kit-case",
++        asset: { type: AssetType.QUANTITY_TRACKED, assetKits: [] },
++      },
++    ]);
++    const kitCount = restoreMockImplementationAfterTest(db.kit.count);
++    // why: the kit's custodian is a KitCustody row in the database.
++    kitCount.fn.mockImplementation(
++      (args?: { where?: { id?: { in?: string[] }; custody?: unknown } }) =>
++        Promise.resolve(
++          args?.where?.custody && args.where.id?.in?.includes("kit-case")
++            ? 1
++            : 0
++        )
++    );
++
++    const flags = await getBookingFlags({
++      id: "booking-1",
++      from: new Date("2026-10-06T09:00:00.000Z"),
++      to: new Date("2026-10-07T09:00:00.000Z"),
++      assetIds: ["asset-tripod"],
++      organizationId: "org-1",
++    });
++
++    expect(flags.hasKitsInCustody).toBe(true);
++  });
++});
+diff --git a/apps/webapp/app/modules/booking/service.server.ts b/apps/webapp/app/modules/booking/service.server.ts
+index 8d7ed5a..0935185 100644
+--- a/apps/webapp/app/modules/booking/service.server.ts
++++ b/apps/webapp/app/modules/booking/service.server.ts
+@@ -75,6 +75,10 @@ import {
+   isQuantityTracked,
+ } from "~/modules/asset/utils";
+ import { stripMarkdocDelimiters } from "~/modules/audit/note-content.server";
++import {
++  assertKitsCheckoutable,
++  getKitIdsHeldByOtherLiveBookings,
++} from "~/modules/booking/kit-holds.server";
+ import {
+   assertModelUnitsNotReservedElsewhere,
+   assertOutstandingModelRequestsFit,
+@@ -855,118 +859,6 @@ async function reconcileAssetStatusForBookingExit({
+   }
+ }
+ 
+-/**
+- * The kits, among `kitIds`, that another ONGOING or OVERDUE booking still has
+- * out: one of its slices holding the kit carries `checkedOutAt` and no
+- * `checkedInAt`.
+- *
+- * One answer for both directions. Check-out refuses a kit in this set (its
+- * units are physically away), and release keeps one in it CHECKED_OUT, so
+- * taking a kit and handing it back are judged by the same rule.
+- *
+- * @param client Pass the active `tx` when called inside a transaction.
+- * @param args.excludeBookingIds The bookings acting on the kit, so their own
+- *   slices cannot pin it.
+- * @returns Kit ids held by another live booking.
+- */
+-async function getKitIdsHeldByOtherLiveBookings(
+-  client: Pick<ExtendedPrismaClient, "assetKit" | "bookingAsset">,
+-  {
+-    kitIds,
+-    organizationId,
+-    excludeBookingIds,
+-  }: {
+-    kitIds: string[];
+-    organizationId: string;
+-    excludeBookingIds: string[];
+-  }
+-): Promise<Set<string>> {
+-  if (kitIds.length === 0) return new Set();
+-
+-  // `sourceKitId` names the kit directly; the `assetKitId` leg needs the pivot
+-  // ids to compare against, for slices written before that column existed.
+-  const membershipRows = await client.assetKit.findMany({
+-    where: { kitId: { in: kitIds }, organizationId },
+-    select: { id: true, kitId: true },
+-  });
+-  const kitIdByAssetKitId = new Map(
+-    membershipRows.map((row) => [row.id, row.kitId])
+-  );
+-
+-  const slicesStillOut = await client.bookingAsset.findMany({
+-    where: {
+-      bookingId: { notIn: excludeBookingIds },
+-      booking: {
+-        status: { in: [BookingStatus.ONGOING, BookingStatus.OVERDUE] },
+-        organizationId,
+-      },
+-      // A live booking is not by itself evidence that it holds the kit — only
+-      // the slice's own markers say that. A partially returned
+-      // QUANTITY_TRACKED slice keeps a null `checkedInAt` and still counts,
+-      // which is correct: some of its units are still out.
+-      checkedOutAt: { not: null },
+-      checkedInAt: null,
+-      // The three shapes a slice can hold a kit through — the same three
+-      // `getKitIdsToAcquire` stamps one from. Drop the last leg and a kit whose
+-      // INDIVIDUAL member is out on a standalone slice reads as unheld, because
+-      // that slice carries no provenance by design.
+-      OR: [
+-        { sourceKitId: { in: kitIds } },
+-        { assetKitId: { in: [...kitIdByAssetKitId.keys()] } },
+-        {
+-          sourceKitId: null,
+-          assetKitId: null,
+-          asset: {
+-            type: AssetType.INDIVIDUAL,
+-            assetKits: { some: { kitId: { in: kitIds }, organizationId } },
+-          },
+-        },
+-      ],
+-    },
+-    select: {
+-      id: true,
+-      assetKitId: true,
+-      sourceKitId: true,
+-      asset: {
+-        select: { type: true, assetKits: { select: { kitId: true } } },
+-      },
+-    },
+-  });
+-
+-  // Attributed by the shared resolver rather than by hand: one implementation
+-  // of "which kit does this slice hold" is what keeps acquire and release from
+-  // drifting apart again.
+-  const kitIdsBySliceId = await getKitIdsBySlice({
+-    slices: slicesStillOut.map((slice) => ({
+-      id: slice.id,
+-      assetKitId: slice.assetKitId,
+-      sourceKitId: slice.sourceKitId,
+-      // Defensive `?.` for fixtures and narrower selects, NOT because the
+-      // fallback is harmless here: a slice that fails to pin its kit makes the
+-      // kit MORE releasable, which is the direction this guard exists to
+-      // prevent. The `select` above always projects `asset`, so the fallback is
+-      // unreachable in production — keep it that way if this query is edited.
+-      assetKits: slice.asset?.assetKits ?? [],
+-      assetType: slice.asset?.type,
+-    })),
+-    organizationId,
+-    client,
+-  });
+-
+-  // Intersected with the kits actually being released: a standalone slice's
+-  // asset can belong to kits this exit knows nothing about, and those are not
+-  // ours to pin.
+-  const requestedKitIds = new Set(kitIds);
+-  const heldByAnotherBooking = new Set<string>();
+-  for (const sliceKitIds of kitIdsBySliceId.values()) {
+-    for (const kitId of sliceKitIds) {
+-      if (requestedKitIds.has(kitId)) heldByAnotherBooking.add(kitId);
+-    }
+-  }
+-
+-  return heldByAnotherBooking;
+-}
+-
+ /**
+  * Hands kits back to the shelf when a booking lets go of them.
+  *
+@@ -1033,140 +925,6 @@ async function releaseCheckedOutKits(
+   });
+ }
+ 
+-/**
+- * Refuses a check-out that would take a kit somebody else holds.
+- *
+- * A kit is one physical unit, so it has one holder at a time
+- * (`.claude/rules/custody-and-bookings-never-overlap.md`):
+- *  - a kit with a `KitCustody` row is with its custodian, whatever its members
+- *    are. The asset-level guard cannot see this for a quantity-only kit,
+- *    because a `QUANTITY_TRACKED` member's IN_CUSTODY only means some of its
+- *    units are held;
+- *  - a kit another ONGOING or OVERDUE booking still has out is physically away.
+- *
+- * Only check-out is gated. Adding a kit in custody to a booking, or reserving
+- * it, is fine: the kit is expected back before the booking checks out.
+- *
+- * Pass the kits this check-out takes, resolved as the stamp resolves them
+- * (`getKitIdsToAcquire*`), so a kit is refused exactly when it would be taken.
+- *
+- * @param client Pass the active `tx` so the check commits with the write.
+- * @param args.bookingId The booking checking out, whose own slices never pin
+- *   its kits.
+- * @throws {ShelfError} 400 when any kit is in custody or out on another booking
+- */
+-export async function assertKitsCheckoutable(
+-  client: Pick<ExtendedPrismaClient, "kit" | "assetKit" | "bookingAsset">,
+-  {
+-    kitIds,
+-    bookingId,
+-    organizationId,
+-  }: {
+-    kitIds: string[];
+-    bookingId: string;
+-    organizationId: string;
+-  }
+-): Promise<void> {
+-  if (kitIds.length === 0) return;
+-
+-  const kitsInCustody = await client.kit.findMany({
+-    where: { id: { in: kitIds }, organizationId, custody: { isNot: null } },
+-    select: { id: true, name: true },
+-  });
+-  if (kitsInCustody.length > 0) {
+-    throw new ShelfError({
+-      cause: null,
+-      label,
+-      status: 400,
+-      title: "Kits in custody",
+-      message: `Cannot check out booking. Some kits are in custody: ${listKitNames(
+-        kitsInCustody
+-      )}. Release their custody first or remove them from the booking.`,
+-      additionalData: { bookingId, kitIds: kitsInCustody.map((k) => k.id) },
+-      shouldBeCaptured: false,
+-    });
+-  }
+-
+-  const heldElsewhere = await getKitIdsHeldByOtherLiveBookings(client, {
+-    kitIds,
+-    organizationId,
+-    excludeBookingIds: [bookingId],
+-  });
+-  if (heldElsewhere.size > 0) {
+-    const kitsOut = await client.kit.findMany({
+-      where: { id: { in: [...heldElsewhere] }, organizationId },
+-      select: { id: true, name: true },
+-    });
+-    throw new ShelfError({
+-      cause: null,
+-      label,
+-      status: 400,
+-      title: "Kits checked out elsewhere",
+-      message: `Cannot check out booking. Some kits are still checked out on another booking: ${listKitNames(
+-        kitsOut
+-      )}. Check them in there first or remove them from this booking.`,
+-      additionalData: { bookingId, kitIds: [...heldElsewhere] },
+-      shouldBeCaptured: false,
+-    });
+-  }
+-}
+-
+-/**
+- * Refuses putting a kit in custody while a booking has it out: the reverse of
+- * {@link assertKitsCheckoutable}. A kit is one physical unit with one holder.
+- *
+- * Reads both the kit's status and the booking slices, because `Kit.status`
+- * alone can be stale in either direction.
+- *
+- * @param client Pass the active `tx` so the check commits with the assign.
+- * @throws {ShelfError} 400 when any kit is checked out or out on a live booking
+- */
+-export async function assertKitsCustodyAssignable(
+-  client: Pick<ExtendedPrismaClient, "kit" | "assetKit" | "bookingAsset">,
+-  { kitIds, organizationId }: { kitIds: string[]; organizationId: string }
+-): Promise<void> {
+-  if (kitIds.length === 0) return;
+-
+-  const heldByBooking = await getKitIdsHeldByOtherLiveBookings(client, {
+-    kitIds,
+-    organizationId,
+-    excludeBookingIds: [],
+-  });
+-  const kitsOut = await client.kit.findMany({
+-    where: {
+-      id: { in: kitIds },
+-      organizationId,
+-      OR: [
+-        { status: KitStatus.CHECKED_OUT },
+-        { id: { in: [...heldByBooking] } },
+-      ],
+-    },
+-    select: { id: true, name: true },
+-  });
+-  if (kitsOut.length > 0) {
+-    throw new ShelfError({
+-      cause: null,
+-      label: "Kit",
+-      status: 400,
+-      title: "Kits checked out",
+-      message: `Cannot assign custody. Some kits are checked out on a booking: ${listKitNames(
+-        kitsOut
+-      )}. Check them in first.`,
+-      additionalData: { kitIds: kitsOut.map((k) => k.id) },
+-      shouldBeCaptured: false,
+-    });
+-  }
+-}
+-
+-/** Up to three kit names, then "and N more", for a refusal message. */
+-function listKitNames(kits: { name: string }[]): string {
+-  const shown = kits
+-    .slice(0, 3)
+-    .map((kit) => kit.name)
+-    .join(", ");
+-  return kits.length > 3 ? `${shown} and ${kits.length - 3} more` : shown;
+-}
+-
+ async function updateBookingKitStates({
+   kitIds,
+   status,
+@@ -14396,11 +14154,12 @@ export async function getBookingFlags(
+   const hasModelRequests = (booking.modelRequestCount ?? 0) > 0;
+ 
+   // A kit in custody cannot be checked out whatever its members are, which the
+-  // asset-level flag above cannot see for a quantity-only kit. Resolved as the
+-  // check-out resolves the kits it takes, so the button and
+-  // `assertKitsCheckoutable` agree.
++  // asset-level flag above cannot see for a quantity-only kit. Resolved from
++  // the booking's own slices, as the check-out resolves the kits it takes, so
++  // the button and `assertKitsCheckoutable` agree. Not gated on `hasKits`: a
++  // slice keeps naming its kit through `sourceKitId` after its asset leaves it.
+   let hasKitsInCustody = false;
+-  if (hasKits) {
++  if (hasAssets) {
+     const slices = await db.bookingAsset.findMany({
+       where: {
+         bookingId: booking.id,
+diff --git a/apps/webapp/app/modules/kit/service.server.test.ts b/apps/webapp/app/modules/kit/service.server.test.ts
+index 10615d0..5eab7df 100644
+--- a/apps/webapp/app/modules/kit/service.server.test.ts
++++ b/apps/webapp/app/modules/kit/service.server.test.ts
+@@ -7,6 +7,7 @@ import {
+   AssetStatus,
+   ErrorCorrection,
+ } from "@prisma/client";
++import { onTestFinished } from "vitest";
+ 
+ import { db } from "~/database/db.server";
+ import { ShelfError } from "~/utils/error";
+@@ -1252,6 +1253,18 @@ describe("bulkRemoveAssetsFromKits", () => {
+   });
+ });
+ 
++/**
++ * A `kit.findMany` answer for the bulk custody tests: their kits for every
++ * read, except the holder guard's "which of these are checked out" read
++ * (the one carrying `OR`), which none of them are unless a test says so.
++ *
++ * @param kits - The kits the bulk action resolves
++ */
++function kitsUnlessHolderRead(kits: unknown[]) {
++  return (args?: { where?: { OR?: unknown[] } }) =>
++    Promise.resolve(args?.where?.OR ? [] : kits);
++}
++
+ describe("bulkAssignKitCustody", () => {
+   beforeEach(() => {
+     vitest.clearAllMocks();
+@@ -1275,7 +1288,7 @@ describe("bulkAssignKitCustody", () => {
+       },
+     ];
+     //@ts-expect-error missing vitest type
+-    db.kit.findMany.mockResolvedValue(availableKits);
++    db.kit.findMany.mockImplementation(kitsUnlessHolderRead(availableKits));
+ 
+     //@ts-expect-error missing vitest type
+     db.teamMember.findFirst.mockResolvedValue({
+@@ -1306,6 +1319,75 @@ describe("bulkAssignKitCustody", () => {
+     expect(db.$transaction).toHaveBeenCalledWith(expect.any(Function));
+   });
+ 
++  it("refuses a kit that reads AVAILABLE while a live booking has some of its units out", async () => {
++    expect.assertions(2);
++    // A partial check-out leaves `Kit.status` alone until every unit is out,
++    // so the status check above passes; only the booking slice tells.
++    const partlyOutKits = [
++      { id: "kit-1", name: "Kit 1", status: KitStatus.AVAILABLE, assets: [] },
++    ];
++    //@ts-expect-error missing vitest type
++    db.kit.findMany.mockImplementation(
++      (args?: { where?: { OR?: Array<{ id?: { in?: string[] } }> } }) =>
++        Promise.resolve(
++          args?.where?.OR
++            ? args.where.OR.some((or) => or.id?.in?.includes("kit-1"))
++              ? [{ id: "kit-1", name: "Kit 1" }]
++              : []
++            : partlyOutKits
++        )
++    );
++    const bookingAssetFindMany = db.bookingAsset.findMany as ReturnType<
++      typeof vitest.fn
++    >;
++    const priorBookingAssetFindMany =
++      bookingAssetFindMany.getMockImplementation();
++    onTestFinished(() => {
++      if (priorBookingAssetFindMany) {
++        bookingAssetFindMany.mockImplementation(priorBookingAssetFindMany);
++      } else {
++        bookingAssetFindMany.mockResolvedValue([]);
++      }
++    });
++    // why: the other booking's slice is a database row; it left and has not
++    // come back, and names kit-1 as the kit it was booked under.
++    bookingAssetFindMany.mockImplementation(
++      (args?: { where?: { bookingId?: { notIn?: string[] } } }) =>
++        Promise.resolve(
++          args?.where?.bookingId?.notIn
++            ? [
++                {
++                  id: "ba-out",
++                  assetKitId: null,
++                  sourceKitId: "kit-1",
++                  asset: { type: AssetType.QUANTITY_TRACKED, assetKits: [] },
++                },
++              ]
++            : []
++        )
++    );
++    //@ts-expect-error missing vitest type
++    db.teamMember.findFirst.mockResolvedValue({
++      id: "custodian-1",
++      name: "John Doe",
++      user: { id: "user-1", firstName: "John", lastName: "Doe" },
++    });
++    //@ts-expect-error missing vitest type
++    db.$transaction.mockImplementation((callback) => callback(db));
++
++    await expect(
++      bulkAssignKitCustody({
++        allowedTeamMemberIds: "all" as const,
++        kitIds: ["kit-1"],
++        organizationId: "org-1",
++        custodianId: "custodian-1",
++        custodianName: "John Doe",
++        userId: "user-1",
++      })
++    ).rejects.toThrow("Cannot assign custody.");
++    expect(db.kitCustody.createMany).not.toHaveBeenCalled();
++  });
++
+   it("should throw error when kits are not available", async () => {
+     expect.assertions(1);
+     const unavailableKits = [
+@@ -1317,7 +1399,7 @@ describe("bulkAssignKitCustody", () => {
+       },
+     ];
+     //@ts-expect-error missing vitest type
+-    db.kit.findMany.mockResolvedValue(unavailableKits);
++    db.kit.findMany.mockImplementation(kitsUnlessHolderRead(unavailableKits));
+ 
+     await expect(
+       bulkAssignKitCustody({
+@@ -1357,7 +1439,7 @@ describe("bulkReleaseKitCustody", () => {
+       },
+     ];
+     //@ts-expect-error missing vitest type
+-    db.kit.findMany.mockResolvedValue(kitsInCustody);
++    db.kit.findMany.mockImplementation(kitsUnlessHolderRead(kitsInCustody));
+ 
+     //@ts-expect-error missing vitest type
+     db.$transaction.mockImplementation((callback) =>
+@@ -1388,7 +1470,7 @@ describe("bulkReleaseKitCustody", () => {
+       },
+     ];
+     //@ts-expect-error missing vitest type
+-    db.kit.findMany.mockResolvedValue(availableKits);
++    db.kit.findMany.mockImplementation(kitsUnlessHolderRead(availableKits));
+ 
+     await expect(
+       bulkReleaseKitCustody({
+@@ -1426,7 +1508,7 @@ describe("bulkReleaseKitCustody", () => {
+       },
+     ];
+     //@ts-expect-error missing vitest type
+-    db.kit.findMany.mockResolvedValue(colleaguesKits);
++    db.kit.findMany.mockImplementation(kitsUnlessHolderRead(colleaguesKits));
+ 
+     await expect(
+       bulkReleaseKitCustody({
+@@ -1460,7 +1542,7 @@ describe("bulkReleaseKitCustody", () => {
+       },
+     ];
+     //@ts-expect-error missing vitest type
+-    db.kit.findMany.mockResolvedValue(ownKits);
++    db.kit.findMany.mockImplementation(kitsUnlessHolderRead(ownKits));
+     //@ts-expect-error missing vitest type
+     db.$transaction.mockImplementation((callback) => callback(db));
+ 
+@@ -1481,7 +1563,7 @@ describe("bulkReleaseKitCustody", () => {
+     // binary oracle for "does this custodian hold any kit".
+     expect.assertions(1);
+     //@ts-expect-error missing vitest type
+-    db.kit.findMany.mockResolvedValue([]);
++    db.kit.findMany.mockImplementation(kitsUnlessHolderRead([]));
+ 
+     await expect(
+       bulkReleaseKitCustody({
+@@ -1796,7 +1878,7 @@ describe("getAvailableKitAssetForBooking", () => {
+       },
+     ];
+     //@ts-expect-error missing vitest type
+-    db.kit.findMany.mockResolvedValue(kitsWithAssets);
++    db.kit.findMany.mockImplementation(kitsUnlessHolderRead(kitsWithAssets));
+ 
+     const result = await getAvailableKitAssetForBooking(
+       ["kit-1", "kit-2"],
+@@ -2772,7 +2854,7 @@ describe("bulkAssignKitCustody - kit-allocated custody threading", () => {
+     ];
+ 
+     //@ts-expect-error missing vitest type
+-    db.kit.findMany.mockResolvedValue(availableKits);
++    db.kit.findMany.mockImplementation(kitsUnlessHolderRead(availableKits));
+     //@ts-expect-error missing vitest type
+     db.teamMember.findUnique.mockResolvedValue({
+       id: "tm-1",
+@@ -2893,7 +2975,7 @@ describe("bulkAssignKitCustody - kit-allocated custody threading", () => {
+     ];
+ 
+     //@ts-expect-error missing vitest type
+-    db.kit.findMany.mockResolvedValue(availableKits);
++    db.kit.findMany.mockImplementation(kitsUnlessHolderRead(availableKits));
+     //@ts-expect-error missing vitest type
+     db.teamMember.findUnique.mockResolvedValue({
+       id: "tm-nikolay",
+@@ -2995,7 +3077,7 @@ describe("bulkAssignKitCustody - kit-allocated custody threading", () => {
+     ];
+ 
+     //@ts-expect-error missing vitest type
+-    db.kit.findMany.mockResolvedValue(availableKits);
++    db.kit.findMany.mockImplementation(kitsUnlessHolderRead(availableKits));
+     //@ts-expect-error missing vitest type
+     db.teamMember.findUnique.mockResolvedValue({
+       id: "tm-1",
+@@ -3076,7 +3158,7 @@ describe("bulkReleaseKitCustody - emit-before-cascade", () => {
+     ];
+ 
+     //@ts-expect-error missing vitest type
+-    db.kit.findMany.mockResolvedValue(kitsInCustody);
++    db.kit.findMany.mockImplementation(kitsUnlessHolderRead(kitsInCustody));
+     //@ts-expect-error missing vitest type
+     db.kitCustody.findMany.mockResolvedValue([
+       { id: "kc-1", kitId: "kit-1", custodianId: "tm-1" },
+diff --git a/apps/webapp/app/modules/kit/service.server.ts b/apps/webapp/app/modules/kit/service.server.ts
+index 3485bcf..80470d6 100644
+--- a/apps/webapp/app/modules/kit/service.server.ts
++++ b/apps/webapp/app/modules/kit/service.server.ts
+@@ -32,6 +32,7 @@ import {
+   validateBarcodeUniqueness,
+ } from "~/modules/barcode/service.server";
+ import { normalizeBarcodeValue } from "~/modules/barcode/validation";
++import { assertKitsCustodyAssignable } from "~/modules/booking/kit-holds.server";
+ import { resolveSliceKitIds } from "~/modules/booking/slice-kit-attribution";
+ import { assetQtyMeta, formatUnitCount } from "~/utils/asset-quantity";
+ import { getClientHint } from "~/utils/client-hints";
+@@ -3378,6 +3379,14 @@ export async function bulkAssignKitCustody({
+         tx
+       );
+ 
++      // A kit a booking has out is with its borrower. `Kit.status` above
++      // cannot tell when only some of its units are out, so re-check the
++      // booking slices here, under the kit row lock, on the resolved ids.
++      await assertKitsCustodyAssignable(tx, {
++        kitIds: kits.map((kit) => kit.id),
++        organizationId,
++      });
++
+       /** Creating custodies over kits */
+       await tx.kitCustody.createMany({
+         data: kits.map((kit) => ({
+diff --git a/apps/webapp/app/routes/_layout+/kits.$kitId.assets.assign-custody.tsx b/apps/webapp/app/routes/_layout+/kits.$kitId.assets.assign-custody.tsx
+index d8f93ab..d0c1abe 100644
+--- a/apps/webapp/app/routes/_layout+/kits.$kitId.assets.assign-custody.tsx
++++ b/apps/webapp/app/routes/_layout+/kits.$kitId.assets.assign-custody.tsx
+@@ -25,7 +25,7 @@ import { WarningBox } from "~/components/shared/warning-box";
+ import { db } from "~/database/db.server";
+ import { useUserRoleHelper } from "~/hooks/user-user-role-helper";
+ import { recordEvents } from "~/modules/activity-event/service.server";
+-import { assertKitsCustodyAssignable } from "~/modules/booking/service.server";
++import { assertKitsCustodyAssignable } from "~/modules/booking/kit-holds.server";
+ import { AssignCustodySchema } from "~/modules/custody/schema";
+ import {
+   buildKitCustodyInheritData,
+diff --git a/apps/webapp/test/routes-tests/kits.$kitId.assets.assign-custody.test.tsx b/apps/webapp/test/routes-tests/kits.$kitId.assets.assign-custody.test.tsx
+index 7e6962a..8dd166c 100644
+--- a/apps/webapp/test/routes-tests/kits.$kitId.assets.assign-custody.test.tsx
++++ b/apps/webapp/test/routes-tests/kits.$kitId.assets.assign-custody.test.tsx
+@@ -11,6 +11,8 @@ const dbMocks = vi.hoisted(() => {
+     teamMember: {},
+     kit: {
+       update: vi.fn(),
++      // The holder guard's read of kits that are checked out.
++      findMany: vi.fn(),
+     },
+     asset: {
+       update: vi.fn(),
+@@ -53,7 +55,12 @@ vi.mock("~/database/db.server", () => ({
+     // via tx.custody.createMany + tx.asset.updateMany.
+     $transaction: vi.fn((cb: (tx: unknown) => unknown) =>
+       cb({
+-        kit: { update: dbMocks.kit.update },
++        // why: the holder guard locks the kit row with raw SQL, then reads
++        // memberships and other bookings' slices still out. None by default.
++        $queryRaw: vi.fn().mockResolvedValue([]),
++        assetKit: { findMany: vi.fn().mockResolvedValue([]) },
++        bookingAsset: { findMany: vi.fn().mockResolvedValue([]) },
++        kit: { update: dbMocks.kit.update, findMany: dbMocks.kit.findMany },
+         asset: {
+           update: dbMocks.asset.update,
+           findMany: dbMocks.asset.findMany,
+@@ -149,6 +156,8 @@ beforeEach(() => {
+   vi.clearAllMocks();
+   mockGetTeamMember.mockReset();
+   mockKitUpdate.mockReset();
++  // No kit is out on a booking unless a test says so.
++  dbMocks.kit.findMany.mockReset().mockResolvedValue([]);
+   mockAssetUpdate.mockReset();
+   mockNoteCreateMany.mockReset();
+   requirePermissionMock.mockReset();
+@@ -215,6 +224,39 @@ describe("kits/$kitId/assets/assign-custody", () => {
+     expect(mockKitUpdate).not.toHaveBeenCalled();
+   });
+ 
++  it("refuses to put a kit that is checked out on a booking in custody", async () => {
++    requirePermissionMock.mockResolvedValue({
++      organizationId: "org-1",
++      role: OrganizationRoles.ADMIN,
++    } as any);
++    mockGetTeamMember.mockResolvedValue({
++      id: "team-member-123",
++      userId: "user-456",
++      name: "Valid Team Member",
++      user: { id: "user-456", firstName: "Valid", lastName: "Member" },
++    });
++    // why: the kit is a database row reading CHECKED_OUT; the guard asks for
++    // the requested kits that are out.
++    dbMocks.kit.findMany.mockResolvedValue([
++      { id: "kit-123", name: "Test Kit" },
++    ]);
++
++    const formData = new FormData();
++    formData.set(
++      "custodian",
++      JSON.stringify({ id: "team-member-123", name: "Valid Team Member" })
++    );
++    const request = new Request(
++      "https://example.com/kits/kit-123/assets/assign-custody",
++      { method: "POST", body: formData }
++    );
++
++    const response = await action(createActionArgs({ request }));
++
++    expect((response as Response).status).not.toBe(302);
++    expect(mockKitUpdate).not.toHaveBeenCalled();
++  });
++
+   it("allows assigning custody to team members from the same organization", async () => {
+     requirePermissionMock.mockResolvedValue({
+       organizationId: "org-1",
