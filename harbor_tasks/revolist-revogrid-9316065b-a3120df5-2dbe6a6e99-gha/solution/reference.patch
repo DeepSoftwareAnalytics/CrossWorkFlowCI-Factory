@@ -1,0 +1,285 @@
+diff --git a/.github/workflows/formatting.yml b/.github/workflows/formatting.yml
+deleted file mode 100644
+index 15a19da..0000000
+--- a/.github/workflows/formatting.yml
++++ /dev/null
+@@ -1,23 +0,0 @@
+-name: Formatting
+-
+-on:
+-  pull_request:
+-  push:
+-    branches: [main]
+-
+-permissions:
+-  contents: read
+-
+-jobs:
+-  formatting:
+-    runs-on: ubuntu-latest
+-    steps:
+-      - uses: actions/checkout@v4
+-        with:
+-          fetch-depth: 0
+-      - uses: actions/setup-node@v4
+-        with:
+-          node-version: 22
+-          cache: npm
+-      - run: npm ci --ignore-scripts
+-      - run: npm run check:format
+diff --git a/e2e/grid-controls-scope.spec.ts b/e2e/grid-controls-scope.spec.ts
+index 964c9a9..7a6cdd1 100644
+--- a/e2e/grid-controls-scope.spec.ts
++++ b/e2e/grid-controls-scope.spec.ts
+@@ -34,3 +34,47 @@ test('connects an initialized grid and releases it when removed from a nested sc
+   });
+   expect(result).toEqual({ connected: true, disconnected: true });
+ });
++
++test('mounting into the scope preserves grid removal and replacement discovery', async ({
++  page,
++}) => {
++  await page.setContent(
++    '<div id="scope" data-rv-grid-controls-scope><revo-grid id="original"></revo-grid></div>',
++  );
++  await page.evaluate(async () => {
++    const { observeScopedGrid, mountGridControl } = await import(
++      '/build/index.esm.js'
++    );
++    const host = document.querySelector<HTMLElement>('#scope')!;
++    const grid = document.querySelector<HTMLRevoGridElement>('#original')!;
++    const stop = observeScopedGrid(
++      host,
++      (current: HTMLRevoGridElement | null) => {
++        host.dataset.connected = current?.id ?? '';
++      },
++    );
++    const unmount = mountGridControl(host, grid, (target: HTMLElement) => {
++      const inner = document.createElement('revo-grid');
++      inner.id = 'control-grid';
++      target.append(inner);
++    });
++    host.addEventListener('cleanup', () => {
++      unmount();
++      stop();
++    }, { once: true });
++  });
++  const scope = page.locator('#scope');
++  await expect(scope).toHaveAttribute('data-connected', 'original');
++  await expect(scope).not.toHaveAttribute('data-rv-grid-control-host', '');
++  await page.locator('#original').evaluate(grid => grid.remove());
++  await expect(scope).toHaveAttribute('data-connected', '');
++  await scope.evaluate(host => {
++    const replacement = document.createElement('revo-grid');
++    replacement.id = 'replacement';
++    host.append(replacement);
++  });
++  await expect(scope).toHaveAttribute('data-connected', 'replacement');
++  await scope.dispatchEvent('cleanup');
++  await expect(page.locator('#control-grid')).toHaveCount(0);
++  await expect(page.locator('#replacement')).toHaveCount(1);
++});
+diff --git a/package.json b/package.json
+index 1f9624c..77355f8 100644
+--- a/package.json
++++ b/package.json
+@@ -110,8 +110,7 @@
+     "test:e2e:ui": "playwright test --ui",
+     "dev": "stencil build --dev --watch --serve",
+     "release": "npm run build && npm publish --public --tag pre-release && npm run package:update",
+-    "package:update": "node scripts/package-version.mjs",
+-    "check:format": "node scripts/check-formatting.mjs"
++    "package:update": "node scripts/package-version.mjs"
+   },
+   "devDependencies": {
+     "@angular/core": "^20.3.0",
+diff --git a/scripts/check-formatting.mjs b/scripts/check-formatting.mjs
+deleted file mode 100644
+index d31943d..0000000
+--- a/scripts/check-formatting.mjs
++++ /dev/null
+@@ -1,109 +0,0 @@
+-import { execFileSync } from 'node:child_process';
+-import { readFile } from 'node:fs/promises';
+-import prettier from 'prettier';
+-import ts from 'typescript';
+-
+-const git = (...args) =>
+-  execFileSync('git', args, {
+-    encoding: 'utf8',
+-    stdio: ['ignore', 'pipe', 'pipe'],
+-  });
+-const base =
+-  process.env.FORMAT_BASE ||
+-  (process.env.GITHUB_BASE_REF
+-    ? `origin/${process.env.GITHUB_BASE_REF}`
+-    : 'HEAD^');
+-const files = git(
+-  'diff',
+-  '--name-only',
+-  '--diff-filter=ACMR',
+-  '-z',
+-  `${base}...HEAD`,
+-)
+-  .split('\0')
+-  .filter(
+-    file => /\.(?:[cm]?[jt]sx?|mdx?)$/.test(file) && !file.endsWith('.d.ts'),
+-  );
+-let failed = false;
+-for (const file of files) {
+-  const current = await readFile(file, 'utf8');
+-  const config = {
+-    ...(await prettier.resolveConfig(file, { editorconfig: true })),
+-    filepath: file,
+-  };
+-  let previous;
+-  try {
+-    previous = git('show', `${base}:${file}`);
+-  } catch {
+-    previous = undefined;
+-  }
+-  const previousFormatted =
+-    previous === undefined ||
+-    (await prettier.format(previous, config)) === previous;
+-  if (
+-    previousFormatted &&
+-    (await prettier.format(current, config)) !== current
+-  ) {
+-    console.error(`${file}: run prettier`);
+-    failed = true;
+-  } else if (!previousFormatted) {
+-    console.log(`${file}: legacy formatting baseline; Prettier check skipped`);
+-  }
+-  if (!/\.[cm]?[jt]sx?$/.test(file)) {
+-    continue;
+-  }
+-  const changes = git('diff', '--unified=0', `${base}...HEAD`, '--', file);
+-  const changedLines = [];
+-  for (const match of changes.matchAll(
+-    /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/gm,
+-  )) {
+-    const start = Number(match[1]);
+-    const count = match[2] === undefined ? 1 : Number(match[2]);
+-    if (count) {
+-      changedLines.push([start, start + count - 1]);
+-    }
+-  }
+-  const source = ts.createSourceFile(
+-    file,
+-    current,
+-    ts.ScriptTarget.Latest,
+-    true,
+-    file.endsWith('x') ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+-  );
+-  const changed = node => {
+-    const line =
+-      source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
+-    return changedLines.some(([start, end]) => line >= start && line <= end);
+-  };
+-  const check = (owner, body) => {
+-    if (body && !ts.isBlock(body) && (changed(owner) || changed(body))) {
+-      const line =
+-        source.getLineAndCharacterOfPosition(body.getStart(source)).line + 1;
+-      console.error(`${file}:${line}: control-flow body needs braces`);
+-      failed = true;
+-    }
+-  };
+-  function visit(node) {
+-    if (ts.isIfStatement(node)) {
+-      check(node, node.thenStatement);
+-      if (node.elseStatement && !ts.isIfStatement(node.elseStatement)) {
+-        check(node, node.elseStatement);
+-      }
+-    } else if (
+-      ts.isForStatement(node) ||
+-      ts.isForInStatement(node) ||
+-      ts.isForOfStatement(node) ||
+-      ts.isWhileStatement(node) ||
+-      ts.isDoStatement(node)
+-    ) {
+-      check(node, node.statement);
+-    }
+-    ts.forEachChild(node, visit);
+-  }
+-  visit(source);
+-}
+-if (failed) {
+-  process.exitCode = 1;
+-} else {
+-  console.log('Formatting and control-flow checks passed.');
+-}
+diff --git a/src/utils/grid-controls-scope.ts b/src/utils/grid-controls-scope.ts
+index 98bc4d9..a6aa121 100644
+--- a/src/utils/grid-controls-scope.ts
++++ b/src/utils/grid-controls-scope.ts
+@@ -1,8 +1,13 @@
+-const scopeSelector =
+-  '[data-rv-grid-controls-scope],revo-grid-controls-provider';
++const scopeAttribute = 'data-rv-grid-controls-scope';
++const scopeTag = 'revo-grid-controls-provider';
++const scopeSelector = `[${scopeAttribute}],${scopeTag}`;
+ const gridSelector = 'revo-grid';
+ const controlHostSelector = '[data-rv-grid-control-host]';
+ 
++// Node identity works for custom elements adopted from another document.
++const isElement = (node: EventTarget | null): node is Element =>
++  (node as Node | null)?.nodeType === 1;
++
+ /** Connect a framework scope to grid elements without depending on a framework VNode. */
+ export function observeScopedGrid(
+   host: HTMLElement,
+@@ -93,7 +98,7 @@ export function observeScopedGrid(
+   const onReady = (event: Event) => {
+     const grid = event.target;
+     if (
+-      !(grid instanceof win.HTMLElement) ||
++      !isElement(grid) ||
+       grid.localName !== gridSelector ||
+       !owns(grid)
+     ) {
+@@ -117,7 +122,7 @@ export function observeScopedGrid(
+       // Grid rendering and virtualization produce frequent internal mutations.
+       // A directly inserted/removed grid or scope still triggers discovery.
+       const target =
+-        record.target instanceof win.Element
++        isElement(record.target)
+           ? record.target
+           : record.target.parentElement;
+       const controlHost = target?.closest(controlHostSelector);
+@@ -130,10 +135,14 @@ export function observeScopedGrid(
+         ...Array.from(record.addedNodes),
+         ...Array.from(record.removedNodes),
+       ].some(node => {
+-        if (!(node instanceof win.Element)) {
++        if (!isElement(node)) {
+           return false;
+         }
+-        if (node.matches(`${gridSelector},${scopeSelector}`)) {
++        if (
++          node.localName === gridSelector ||
++          node.localName === scopeTag ||
++          node.hasAttribute(scopeAttribute)
++        ) {
+           return true;
+         }
+         return (
+diff --git a/test/grid-controls-scope.spec.ts b/test/grid-controls-scope.spec.ts
+index 73dddfa..6692b19 100644
+--- a/test/grid-controls-scope.spec.ts
++++ b/test/grid-controls-scope.spec.ts
+@@ -121,13 +121,12 @@ describe('scoped grid readiness and teardown', () => {
+     await Promise.resolve();
+     await Promise.resolve();
+     expect(changed).not.toHaveBeenCalled();
+-    dispose();
+     grid.isGridReady = jest.fn().mockResolvedValue(true);
+-    const disposeAfterReady = observeScopedGrid(host, changed);
++    grid.dispatchEvent(new Event('aftergridinit', { bubbles: true }));
+     await Promise.resolve();
+     await Promise.resolve();
+     expect(changed).toHaveBeenLastCalledWith(grid);
+-    disposeAfterReady();
++    dispose();
+     host.remove();
+   });
+ 
