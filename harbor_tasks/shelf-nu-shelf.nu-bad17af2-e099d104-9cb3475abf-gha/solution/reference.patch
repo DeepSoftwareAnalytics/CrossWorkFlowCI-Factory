@@ -1,0 +1,945 @@
+diff --git a/apps/webapp/app/modules/audit/addon.server.test.ts b/apps/webapp/app/modules/audit/addon.server.test.ts
+index acbba414..9d044433 100644
+--- a/apps/webapp/app/modules/audit/addon.server.test.ts
++++ b/apps/webapp/app/modules/audit/addon.server.test.ts
+@@ -685,6 +685,54 @@ describe("handleAuditAddonWebhook", () => {
+     });
+   });
+ 
++  it("subscription.updated (past_due) leaves the add-on as it is", async () => {
++    await handleAuditAddonWebhook({
++      eventType: "customer.subscription.updated",
++      subscription: {
++        id: "sub_1",
++        customer: "cus_xyz",
++        status: "past_due",
++      } as any,
++      organizationId: orgId,
++    });
++
++    expect(mockOrgUpdate).not.toHaveBeenCalled();
++  });
++
++  it("invoice.overdue switches the add-on off", async () => {
++    await handleAuditAddonWebhook({
++      eventType: "invoice.overdue",
++      subscription: {
++        id: "sub_1",
++        customer: "cus_xyz",
++        status: "past_due",
++      } as any,
++      organizationId: orgId,
++    });
++
++    expect(mockOrgUpdate).toHaveBeenCalledWith({
++      where: { id: orgId },
++      data: { auditsEnabled: false },
++      select: { id: true },
++    });
++  });
++
++  it("invoice.overdue keeps the add-on on while another live subscription carries it", async () => {
++    mockHasOtherActiveAddonSubscription.mockResolvedValue(true);
++
++    await handleAuditAddonWebhook({
++      eventType: "invoice.overdue",
++      subscription: {
++        id: "sub_1",
++        customer: "cus_xyz",
++        status: "past_due",
++      } as any,
++      organizationId: orgId,
++    });
++
++    expect(mockOrgUpdate).not.toHaveBeenCalled();
++  });
++
+   it("unknown event makes no database call", async () => {
+     await handleAuditAddonWebhook({
+       eventType: "some.unknown.event",
+diff --git a/apps/webapp/app/modules/audit/addon.server.ts b/apps/webapp/app/modules/audit/addon.server.ts
+index fea6d336..7fd24bff 100644
+--- a/apps/webapp/app/modules/audit/addon.server.ts
++++ b/apps/webapp/app/modules/audit/addon.server.ts
+@@ -395,6 +395,11 @@ async function auditsStillCoveredElsewhere(
+  * Sets auditsEnabled and usedAuditTrial flags on the Organization.
+  * The add-on stays on while another live subscription of the customer still
+  * carries it for this workspace.
++ *
++ * The add-on follows the same lapse rules as the tier: a `past_due` renewal
++ * leaves it on, and it is switched off by a pause, a cancellation or an
++ * `invoice.overdue` for the subscription carrying it. Paying that invoice
++ * switches it back on through the `invoice.paid` safety net.
+  */
+ export async function handleAuditAddonWebhook({
+   eventType,
+@@ -426,6 +431,10 @@ export async function handleAuditAddonWebhook({
+       break;
+     }
+     case "customer.subscription.updated": {
++      // A failed renewal keeps the add-on, like it keeps the tier: it ends on
++      // `invoice.overdue` once the overdue window set in Stripe runs out, or
++      // on cancellation if dunning gives up first.
++      if (subscription?.status === "past_due") break;
+       const isActive =
+         subscription?.status === "active" ||
+         subscription?.status === "trialing";
+@@ -443,7 +452,8 @@ export async function handleAuditAddonWebhook({
+       break;
+     }
+     case "customer.subscription.paused":
+-    case "customer.subscription.deleted": {
++    case "customer.subscription.deleted":
++    case "invoice.overdue": {
+       if (await auditsStillCoveredElsewhere(subscription, organizationId)) {
+         break;
+       }
+diff --git a/apps/webapp/app/modules/barcode/addon.server.test.ts b/apps/webapp/app/modules/barcode/addon.server.test.ts
+index fe5788d1..678f48e8 100644
+--- a/apps/webapp/app/modules/barcode/addon.server.test.ts
++++ b/apps/webapp/app/modules/barcode/addon.server.test.ts
+@@ -656,6 +656,54 @@ describe("handleBarcodeAddonWebhook", () => {
+     );
+   });
+ 
++  it("subscription.updated (past_due) leaves the add-on as it is", async () => {
++    await handleBarcodeAddonWebhook({
++      eventType: "customer.subscription.updated",
++      subscription: {
++        id: "sub_1",
++        customer: "cus_xyz",
++        status: "past_due",
++      } as any,
++      organizationId: "org_1",
++    });
++
++    expect(mockOrgUpdate).not.toHaveBeenCalled();
++  });
++
++  it("invoice.overdue switches the add-on off", async () => {
++    await handleBarcodeAddonWebhook({
++      eventType: "invoice.overdue",
++      subscription: {
++        id: "sub_1",
++        customer: "cus_xyz",
++        status: "past_due",
++      } as any,
++      organizationId: "org_1",
++    });
++
++    expect(mockOrgUpdate).toHaveBeenCalledWith({
++      where: { id: "org_1" },
++      data: { barcodesEnabled: false },
++      select: { id: true },
++    });
++  });
++
++  it("invoice.overdue keeps the add-on on while another live subscription carries it", async () => {
++    mockHasOtherActiveAddonSubscription.mockResolvedValue(true);
++
++    await handleBarcodeAddonWebhook({
++      eventType: "invoice.overdue",
++      subscription: {
++        id: "sub_1",
++        customer: "cus_xyz",
++        status: "past_due",
++      } as any,
++      organizationId: "org_1",
++    });
++
++    expect(mockOrgUpdate).not.toHaveBeenCalled();
++  });
++
+   it("unknown event makes no database call", async () => {
+     await handleBarcodeAddonWebhook({
+       eventType: "some.unknown.event",
+diff --git a/apps/webapp/app/modules/barcode/addon.server.ts b/apps/webapp/app/modules/barcode/addon.server.ts
+index 9a21af5b..359a7aaf 100644
+--- a/apps/webapp/app/modules/barcode/addon.server.ts
++++ b/apps/webapp/app/modules/barcode/addon.server.ts
+@@ -395,6 +395,11 @@ async function barcodesStillCoveredElsewhere(
+  * Sets barcodesEnabled and usedBarcodeTrial flags on the Organization.
+  * The add-on stays on while another live subscription of the customer still
+  * carries it for this workspace.
++ *
++ * The add-on follows the same lapse rules as the tier: a `past_due` renewal
++ * leaves it on, and it is switched off by a pause, a cancellation or an
++ * `invoice.overdue` for the subscription carrying it. Paying that invoice
++ * switches it back on through the `invoice.paid` safety net.
+  */
+ export async function handleBarcodeAddonWebhook({
+   eventType,
+@@ -426,6 +431,10 @@ export async function handleBarcodeAddonWebhook({
+       break;
+     }
+     case "customer.subscription.updated": {
++      // A failed renewal keeps the add-on, like it keeps the tier: it ends on
++      // `invoice.overdue` once the overdue window set in Stripe runs out, or
++      // on cancellation if dunning gives up first.
++      if (subscription?.status === "past_due") break;
+       const isActive =
+         subscription?.status === "active" ||
+         subscription?.status === "trialing";
+@@ -443,7 +452,8 @@ export async function handleBarcodeAddonWebhook({
+       break;
+     }
+     case "customer.subscription.paused":
+-    case "customer.subscription.deleted": {
++    case "customer.subscription.deleted":
++    case "invoice.overdue": {
+       if (await barcodesStillCoveredElsewhere(subscription, organizationId)) {
+         break;
+       }
+diff --git a/apps/webapp/app/modules/stripe-webhook/handlers.server.test.ts b/apps/webapp/app/modules/stripe-webhook/handlers.server.test.ts
+index d4cf2cb3..332dfc97 100644
+--- a/apps/webapp/app/modules/stripe-webhook/handlers.server.test.ts
++++ b/apps/webapp/app/modules/stripe-webhook/handlers.server.test.ts
+@@ -5,8 +5,8 @@
+  * line items on the tier subscription. Once workspace creation has linked that
+  * subscription to an organization, the organization's add-on flags follow the
+  * subscription's lifecycle exactly as they do for a standalone add-on
+- * subscription: paused or cancelled means off, an item dropped from the
+- * subscription means off, and the add-on handlers see every status change.
++ * subscription: paused, cancelled or overdue means off, an item dropped from
++ * the subscription means off, and the add-on handlers see every status change.
+  *
+  * The event parser runs for real. The Stripe SDK is replaced at the product
+  * lookup, so each test states which products the subscription's line items
+@@ -70,7 +70,11 @@ vi.mock("stripe", async (importOriginal) => {
+   return {
+     ...actual,
+     default: Object.assign(
+-      vi.fn().mockImplementation(() => client),
++      // A `function`, not an arrow: the module calls `new Stripe(...)`, and an
++      // arrow-function mock implementation cannot be called with `new`.
++      vi.fn().mockImplementation(function () {
++        return client;
++      }),
+       { errors: actual.default.errors }
+     ),
+   };
+@@ -145,6 +149,11 @@ vi.mock("~/utils/logger", () => ({
+ }));
+ 
+ import {
++  fetchStripeSubscription,
++  getInvoiceNotificationData,
++} from "~/utils/stripe.server";
++import {
++  handleInvoiceOverdue,
+   handleSubscriptionDeleted,
+   handleSubscriptionPaused,
+   handleSubscriptionUpdated,
+@@ -551,3 +560,92 @@ describe("handleSubscriptionUpdated", () => {
+     expect(mockOrgUpdate).not.toHaveBeenCalled();
+   });
+ });
++
++describe("handleInvoiceOverdue", () => {
++  /** The subscription as `fetchStripeSubscription` returns it: products expanded. */
++  function withExpandedProducts(subscription: Stripe.Subscription) {
++    return {
++      ...subscription,
++      items: {
++        data: subscription.items.data.map((item) => ({
++          ...item,
++          plan: { product: PRODUCTS[item.plan.product as string] },
++        })),
++      },
++    } as unknown as Awaited<ReturnType<typeof fetchStripeSubscription>>;
++  }
++
++  function overdueInvoiceEvent() {
++    return {
++      id: "evt_1",
++      type: "invoice.overdue",
++      data: {
++        object: {
++          id: "in_1",
++          parent: { subscription_details: { subscription: "sub_1" } },
++        },
++      },
++    } as unknown as Stripe.Event;
++  }
++
++  beforeEach(() => {
++    vi.mocked(getInvoiceNotificationData).mockResolvedValue({
++      emailsToNotify: [],
++    } as unknown as Awaited<ReturnType<typeof getInvoiceNotificationData>>);
++  });
++
++  it("ends the add-ons bundled on the overdue tier subscription along with the tier", async () => {
++    const subscription = withExpandedProducts(
++      buildSubscription({
++        productIds: [TEAM_PRODUCT, AUDITS_PRODUCT, BARCODES_PRODUCT],
++        status: "past_due",
++      })
++    );
++    vi.mocked(fetchStripeSubscription).mockResolvedValue(subscription);
++
++    await handleInvoiceOverdue(overdueInvoiceEvent(), user, "cus_1");
++
++    for (const handler of [mockAuditAddonWebhook, mockBarcodeAddonWebhook]) {
++      expect(handler).toHaveBeenCalledWith({
++        eventType: "invoice.overdue",
++        subscription,
++        organizationId: "org-1",
++      });
++    }
++    expect(mockUserUpdate).toHaveBeenCalledWith(
++      expect.objectContaining({ data: { tierId: TierId.free } })
++    );
++  });
++
++  it("ends an overdue standalone add-on without touching the tier", async () => {
++    const subscription = withExpandedProducts(
++      buildSubscription({ productIds: [AUDITS_PRODUCT], status: "past_due" })
++    );
++    vi.mocked(fetchStripeSubscription).mockResolvedValue(subscription);
++
++    await handleInvoiceOverdue(overdueInvoiceEvent(), user, "cus_1");
++
++    expect(mockAuditAddonWebhook).toHaveBeenCalledWith(
++      expect.objectContaining({ eventType: "invoice.overdue" })
++    );
++    expect(mockBarcodeAddonWebhook).not.toHaveBeenCalled();
++    expect(mockUserUpdate).not.toHaveBeenCalledWith(
++      expect.objectContaining({ data: { tierId: TierId.free } })
++    );
++  });
++
++  it("leaves add-ons that were never linked to a workspace alone", async () => {
++    const subscription = withExpandedProducts(
++      buildSubscription({
++        productIds: [TEAM_PRODUCT, BARCODES_PRODUCT],
++        status: "past_due",
++        metadata: {},
++      })
++    );
++    vi.mocked(fetchStripeSubscription).mockResolvedValue(subscription);
++
++    await handleInvoiceOverdue(overdueInvoiceEvent(), user, "cus_1");
++
++    expect(mockBarcodeAddonWebhook).not.toHaveBeenCalled();
++  });
++});
+diff --git a/apps/webapp/app/modules/stripe-webhook/handlers.server.ts b/apps/webapp/app/modules/stripe-webhook/handlers.server.ts
+index 256cbe5a..23636ec0 100644
+--- a/apps/webapp/app/modules/stripe-webhook/handlers.server.ts
++++ b/apps/webapp/app/modules/stripe-webhook/handlers.server.ts
+@@ -87,6 +87,50 @@ async function syncBundledAddons({
+   }
+ }
+ 
++/**
++ * Switches off the add-ons carried by a subscription whose invoice went
++ * overdue.
++ *
++ * This is the add-on side of the overdue downgrade in `handleInvoiceOverdue`:
++ * a failed renewal (`past_due`) keeps both tier and add-ons, and the overdue
++ * invoice ends both. The add-on handlers still leave a flag on while another
++ * live subscription of the customer carries the add-on for the workspace.
++ *
++ * @param args.eventType - The Stripe event type being handled
++ * @param args.subscription - The subscription the overdue invoice belongs to,
++ *   with its line-item products expanded
++ */
++async function disableAddonsOnOverdueSubscription({
++  eventType,
++  subscription,
++}: {
++  eventType: string;
++  subscription: Stripe.Subscription;
++}) {
++  const organizationId = subscription.metadata?.organizationId;
++  if (!organizationId) return;
++
++  const addonTypes = new Set(
++    subscription.items.data.map((item) => {
++      const product = item.plan.product as Stripe.Product | null;
++      return product?.metadata?.product_type === "addon"
++        ? product.metadata.addon_type
++        : undefined;
++    })
++  );
++
++  if (addonTypes.has("audits")) {
++    await handleAuditAddonWebhook({ eventType, subscription, organizationId });
++  }
++  if (addonTypes.has("barcodes")) {
++    await handleBarcodeAddonWebhook({
++      eventType,
++      subscription,
++      organizationId,
++    });
++  }
++}
++
+ /**
+  * Switches off the add-ons an update removed from a tier subscription.
+  *
+@@ -1017,7 +1061,7 @@ export async function handleInvoiceOverdue(
+     });
+   }
+ 
+-  // Downgrade user tier if invoice is for a subscription with a tier
++  // End the tier and the add-ons of the subscription the invoice belongs to
+   const subscriptionId =
+     overdueInvoice.parent?.subscription_details?.subscription;
+   if (subscriptionId) {
+@@ -1028,6 +1072,13 @@ export async function handleInvoiceOverdue(
+     const tierId = product?.metadata?.shelf_tier;
+     const productType = product?.metadata?.product_type;
+ 
++    // Add-ons on the overdue subscription end with it, whether they are
++    // bundled on a tier subscription or bought standalone.
++    await disableAddonsOnOverdueSubscription({
++      eventType: event.type,
++      subscription,
++    });
++
+     // Only downgrade for non-addon subscription products with a tier
+     if (tierId && productType !== "addon") {
+       if (isHigherOrEqualTier(tierId as TierId, user.tierId)) {
+diff --git a/apps/webapp/app/routes/_layout+/_layout.tsx b/apps/webapp/app/routes/_layout+/_layout.tsx
+index 3ef77c2d..d46bc804 100644
+--- a/apps/webapp/app/routes/_layout+/_layout.tsx
++++ b/apps/webapp/app/routes/_layout+/_layout.tsx
+@@ -158,7 +158,7 @@ export async function loader({ context, request }: LoaderFunctionArgs) {
+         user.customerId
+       )) as CustomerWithSubscriptions;
+       subscription = getCustomerActiveSubscription({ customer });
+-      await validateSubscriptionIsActive({ user, subscription });
++      await validateSubscriptionIsActive({ user, customer });
+     }
+ 
+     if (!user.onboarded) {
+diff --git a/apps/webapp/app/utils/stripe.server.test.ts b/apps/webapp/app/utils/stripe.server.test.ts
+index ee8a5f57..f585aa62 100644
+--- a/apps/webapp/app/utils/stripe.server.test.ts
++++ b/apps/webapp/app/utils/stripe.server.test.ts
+@@ -1,15 +1,20 @@
+ import type Stripe from "stripe";
+ import { describe, it, expect, vi, beforeEach } from "vitest";
+ import { HARDCODED_DEFAULT_PREFS } from "~/utils/date-format";
++import type { CustomerWithSubscriptions } from "./stripe.server";
+ 
+ // why: Stripe SDK makes external API calls that should not run in tests
+ // Using vi.hoisted to ensure the mock function is available when vi.mock runs
+ const {
++  mockCheckoutSessionsCreate,
+   mockCustomersRetrieve,
++  mockProductsRetrieve,
+   mockSubscriptionsList,
+   mockSubscriptionsRetrieve,
+ } = vi.hoisted(() => ({
++  mockCheckoutSessionsCreate: vi.fn(),
+   mockCustomersRetrieve: vi.fn(),
++  mockProductsRetrieve: vi.fn(),
+   mockSubscriptionsList: vi.fn(),
+   mockSubscriptionsRetrieve: vi.fn(),
+ }));
+@@ -19,9 +24,11 @@ vi.mock("stripe", () => ({
+   // arrow-function mock implementation cannot be called with `new`.
+   default: vi.fn().mockImplementation(function () {
+     return {
++      checkout: { sessions: { create: mockCheckoutSessionsCreate } },
+       customers: {
+         retrieve: mockCustomersRetrieve,
+       },
++      products: { retrieve: mockProductsRetrieve },
+       subscriptions: {
+         list: mockSubscriptionsList,
+         retrieve: mockSubscriptionsRetrieve,
+@@ -31,14 +38,18 @@ vi.mock("stripe", () => ({
+ }));
+ 
+ // why: Database module tries to connect to Prisma during import
+-const { mockUserFindUnique } = vi.hoisted(() => ({
+-  mockUserFindUnique: vi.fn(),
+-}));
++const { mockUserFindUnique, mockUserUpdate, mockOrganizationFindMany } =
++  vi.hoisted(() => ({
++    mockUserFindUnique: vi.fn(),
++    mockUserUpdate: vi.fn(),
++    mockOrganizationFindMany: vi.fn(),
++  }));
+ 
+ vi.mock("~/database/db.server", () => ({
+   db: {
++    organization: { findMany: mockOrganizationFindMany },
+     user: {
+-      update: vi.fn(),
++      update: mockUserUpdate,
+       findUnique: mockUserFindUnique,
+     },
+   },
+@@ -46,11 +57,14 @@ vi.mock("~/database/db.server", () => ({
+ 
+ // Import after mocking
+ import {
++  createStripeCheckoutSession,
+   customerHasOtherActiveAddonSubscription,
++  findWorkspaceOfPreviousTierSubscription,
+   getCustomerNotificationData,
+   getInvoiceNotificationData,
+   getUserActiveSubscriptions,
+   getOwnerSubscriptionInfo,
++  validateSubscriptionIsActive,
+ } from "./stripe.server";
+ 
+ describe("getCustomerNotificationData", () => {
+@@ -707,3 +721,253 @@ describe("customerHasOtherActiveAddonSubscription", () => {
+     );
+   });
+ });
++
++describe("findWorkspaceOfPreviousTierSubscription", () => {
++  const PRODUCTS: Record<string, { metadata: Record<string, string> }> = {
++    prod_team: { metadata: { shelf_tier: "tier_2" } },
++    prod_audits: { metadata: { product_type: "addon", addon_type: "audits" } },
++  };
++
++  /** A subscription as the list endpoint returns it: products unexpanded. */
++  function listedSubscription({
++    id,
++    created,
++    productIds,
++    organizationId,
++  }: {
++    id: string;
++    created: number;
++    productIds: string[];
++    organizationId?: string;
++  }) {
++    return {
++      id,
++      created,
++      status: "paused",
++      metadata: organizationId ? { organizationId } : {},
++      items: {
++        data: productIds.map((product) => ({ price: { product } })),
++      },
++    };
++  }
++
++  beforeEach(() => {
++    vi.clearAllMocks();
++    mockProductsRetrieve.mockImplementation((productId: string) =>
++      Promise.resolve(PRODUCTS[productId])
++    );
++    mockOrganizationFindMany.mockImplementation(
++      ({ where }: { where: { id: { in: string[] } } }) =>
++        Promise.resolve(
++          where.id.in
++            .filter((id) => id !== "org-transferred")
++            .map((id) => ({ id }))
++        )
++    );
++  });
++
++  it("returns the workspace of the newest tier subscription the user still owns", async () => {
++    mockSubscriptionsList.mockResolvedValue({
++      has_more: false,
++      data: [
++        listedSubscription({
++          id: "sub_old",
++          created: 100,
++          productIds: ["prod_team"],
++          organizationId: "org-old",
++        }),
++        listedSubscription({
++          id: "sub_paused",
++          created: 200,
++          productIds: ["prod_team", "prod_audits"],
++          organizationId: "org-1",
++        }),
++        listedSubscription({
++          id: "sub_unlinked",
++          created: 300,
++          productIds: ["prod_team"],
++        }),
++      ],
++    });
++
++    await expect(
++      findWorkspaceOfPreviousTierSubscription({
++        customerId: "cus_1",
++        userId: "user-1",
++      })
++    ).resolves.toBe("org-1");
++
++    expect(mockSubscriptionsList).toHaveBeenCalledWith(
++      expect.objectContaining({ customer: "cus_1", status: "all" })
++    );
++    expect(mockOrganizationFindMany).toHaveBeenCalledWith(
++      expect.objectContaining({
++        where: expect.objectContaining({ userId: "user-1", type: "TEAM" }),
++      })
++    );
++  });
++
++  it("skips standalone add-on subscriptions and workspaces the user no longer owns", async () => {
++    mockSubscriptionsList.mockResolvedValue({
++      has_more: false,
++      data: [
++        listedSubscription({
++          id: "sub_addon",
++          created: 300,
++          productIds: ["prod_audits"],
++          organizationId: "org-addon",
++        }),
++        listedSubscription({
++          id: "sub_transferred",
++          created: 200,
++          productIds: ["prod_team"],
++          organizationId: "org-transferred",
++        }),
++      ],
++    });
++
++    await expect(
++      findWorkspaceOfPreviousTierSubscription({
++        customerId: "cus_1",
++        userId: "user-1",
++      })
++    ).resolves.toBeNull();
++  });
++
++  it("returns null without a database lookup when no subscription is linked", async () => {
++    mockSubscriptionsList.mockResolvedValue({
++      has_more: false,
++      data: [
++        listedSubscription({
++          id: "sub_1",
++          created: 1,
++          productIds: ["prod_team"],
++        }),
++      ],
++    });
++
++    await expect(
++      findWorkspaceOfPreviousTierSubscription({
++        customerId: "cus_1",
++        userId: "user-1",
++      })
++    ).resolves.toBeNull();
++    expect(mockOrganizationFindMany).not.toHaveBeenCalled();
++  });
++});
++
++describe("createStripeCheckoutSession", () => {
++  const baseArgs = {
++    priceId: "price_team",
++    userId: "user-1",
++    domainUrl: "https://app.shelf.nu",
++    customerId: "cus_1",
++    intent: "subscribe" as const,
++    auditPriceId: "price_audits",
++  };
++
++  beforeEach(() => {
++    vi.clearAllMocks();
++    mockCheckoutSessionsCreate.mockResolvedValue({
++      url: "https://checkout.stripe.com/c/1",
++    });
++    mockProductsRetrieve.mockResolvedValue({
++      metadata: { shelf_tier: "tier_2" },
++    });
++    mockOrganizationFindMany.mockResolvedValue([{ id: "org-1" }]);
++    mockSubscriptionsList.mockResolvedValue({
++      has_more: false,
++      data: [
++        {
++          id: "sub_paused",
++          created: 1,
++          status: "paused",
++          metadata: { organizationId: "org-1" },
++          items: { data: [{ price: { product: "prod_team" } }] },
++        },
++      ],
++    });
++  });
++
++  it("links a returning Team subscription to the workspace of the previous one", async () => {
++    await createStripeCheckoutSession({ ...baseArgs, shelfTier: "tier_2" });
++
++    const params = mockCheckoutSessionsCreate.mock.calls[0][0];
++    expect(params.subscription_data).toEqual({
++      metadata: { organizationId: "org-1" },
++    });
++  });
++
++  it("sends no subscription data for a first subscription", async () => {
++    mockSubscriptionsList.mockResolvedValue({ has_more: false, data: [] });
++
++    await createStripeCheckoutSession({ ...baseArgs, shelfTier: "tier_2" });
++
++    const params = mockCheckoutSessionsCreate.mock.calls[0][0];
++    expect(params).not.toHaveProperty("subscription_data");
++  });
++
++  it("does not look for a workspace for a Plus subscription", async () => {
++    await createStripeCheckoutSession({ ...baseArgs, shelfTier: "tier_1" });
++
++    expect(mockSubscriptionsList).not.toHaveBeenCalled();
++    const params = mockCheckoutSessionsCreate.mock.calls[0][0];
++    expect(params).not.toHaveProperty("subscription_data");
++  });
++});
++
++describe("validateSubscriptionIsActive", () => {
++  const teamUser = {
++    id: "user-1",
++    skipSubscriptionCheck: false,
++    tierId: "tier_2" as const,
++  };
++
++  function customerWith(...statuses: Stripe.Subscription.Status[]) {
++    return {
++      subscriptions: { data: statuses.map((status) => ({ status })) },
++    } as unknown as CustomerWithSubscriptions;
++  }
++
++  beforeEach(() => {
++    vi.clearAllMocks();
++  });
++
++  it.each(["active", "trialing", "past_due"] as const)(
++    "keeps the tier while a subscription is %s",
++    async (status) => {
++      await validateSubscriptionIsActive({
++        user: teamUser,
++        customer: customerWith(status),
++      });
++
++      expect(mockUserUpdate).not.toHaveBeenCalled();
++    }
++  );
++
++  it.each(["unpaid", "paused", "incomplete_expired"] as const)(
++    "downgrades to Free once the only subscription is %s",
++    async (status) => {
++      await validateSubscriptionIsActive({
++        user: teamUser,
++        customer: customerWith(status),
++      });
++
++      expect(mockUserUpdate).toHaveBeenCalledWith(
++        expect.objectContaining({
++          where: { id: "user-1" },
++          data: { tierId: "free" },
++        })
++      );
++    }
++  );
++
++  it("leaves a user exempt from the check alone", async () => {
++    await validateSubscriptionIsActive({
++      user: { ...teamUser, skipSubscriptionCheck: true },
++      customer: customerWith(),
++    });
++
++    expect(mockUserUpdate).not.toHaveBeenCalled();
++  });
++});
+diff --git a/apps/webapp/app/utils/stripe.server.ts b/apps/webapp/app/utils/stripe.server.ts
+index 95d81c60..7fccc5a7 100644
+--- a/apps/webapp/app/utils/stripe.server.ts
++++ b/apps/webapp/app/utils/stripe.server.ts
+@@ -67,7 +67,11 @@ export function getDomainUrl(request: Request) {
+   return `${protocol}://${host}`;
+ }
+ 
+-/** Needed when user has no subscription and wants to buy their first one */
++/**
++ * Creates a Stripe Checkout session for a tier subscription, with any add-ons
++ * as extra line items. A Team subscription is linked to the workspace of the
++ * customer's previous Team subscription when there is one.
++ */
+ export async function createStripeCheckoutSession({
+   priceId,
+   userId,
+@@ -132,6 +136,21 @@ export async function createStripeCheckoutSession({
+       hasBarcodeAddon: !!barcodePriceId,
+     });
+ 
++    // A Team owner coming back (after a paused trial or a cancelled plan)
++    // gets a new subscription; it keeps the workspace link of the old one so
++    // its bundled add-ons still reach that workspace.
++    const organizationId =
++      shelfTier === "tier_2"
++        ? await findWorkspaceOfPreviousTierSubscription({ customerId, userId })
++        : null;
++
++    const metadata = {
++      ...(organizationId && { organizationId }),
++      ...(intent === "trial" && auditPriceId && { includesAuditAddon: "true" }),
++      ...(intent === "trial" &&
++        barcodePriceId && { includesBarcodeAddon: "true" }),
++    };
++
+     const { url } = await stripe.checkout.sessions.create({
+       mode: "subscription",
+       payment_method_types: ["card"],
+@@ -140,22 +159,21 @@ export async function createStripeCheckoutSession({
+       cancel_url: `${domainUrl}/account-details/subscription?canceled=true`,
+       client_reference_id: userId,
+       customer: customerId,
+-      ...(intent === "trial" && {
++      ...((intent === "trial" || Object.keys(metadata).length > 0) && {
+         subscription_data: {
+-          trial_settings: {
+-            end_behavior: {
+-              missing_payment_method: "pause",
+-            },
+-          },
+-          trial_period_days: config.freeTrialDays,
+-          ...((auditPriceId || barcodePriceId) && {
+-            metadata: {
+-              ...(auditPriceId && { includesAuditAddon: "true" }),
+-              ...(barcodePriceId && { includesBarcodeAddon: "true" }),
++          ...(intent === "trial" && {
++            trial_settings: {
++              end_behavior: {
++                missing_payment_method: "pause" as const,
++              },
+             },
++            trial_period_days: config.freeTrialDays,
+           }),
++          ...(Object.keys(metadata).length > 0 && { metadata }),
+         },
+-        payment_method_collection: "if_required",
++      }),
++      ...(intent === "trial" && {
++        payment_method_collection: "if_required" as const,
+       }),
+     });
+ 
+@@ -477,6 +495,82 @@ export async function customerHasOtherActiveAddonSubscription({
+   );
+ }
+ 
++/**
++ * Finds the Team workspace an earlier tier subscription of this customer was
++ * linked to, so a new tier subscription can carry the same link.
++ *
++ * Bundled add-ons reach their workspace only through the subscription's
++ * `metadata.organizationId`, which workspace creation writes once. A
++ * subscription bought later through Checkout (after a trial paused, or after
++ * the plan was cancelled) is a new subscription with no metadata, so every
++ * webhook about it would skip the add-ons. Copying the link keeps them tied to
++ * the workspace they belonged to.
++ *
++ * Only a workspace the user still owns counts: a transferred workspace keeps
++ * its old link on the previous owner's subscriptions.
++ *
++ * @param args.customerId - The Stripe customer about to subscribe
++ * @param args.userId - The user the customer belongs to
++ * @returns The organization id of the most recent linked tier subscription,
++ *   or `null` when there is none
++ */
++export async function findWorkspaceOfPreviousTierSubscription({
++  customerId,
++  userId,
++}: {
++  customerId: string;
++  userId: User["id"];
++}): Promise<string | null> {
++  const linked: Stripe.Subscription[] = [];
++  let startingAfter: string | undefined;
++  do {
++    const page = await stripe.subscriptions.list({
++      customer: customerId,
++      status: "all",
++      limit: 100,
++      ...(startingAfter && { starting_after: startingAfter }),
++    });
++    linked.push(...page.data.filter((sub) => sub.metadata?.organizationId));
++    startingAfter = page.has_more
++      ? page.data[page.data.length - 1]?.id
++      : undefined;
++  } while (startingAfter);
++  if (linked.length === 0) return null;
++
++  const ownedTeamWorkspaces = await db.organization.findMany({
++    where: {
++      id: { in: linked.map((sub) => sub.metadata.organizationId) },
++      userId,
++      type: "TEAM",
++    },
++    select: { id: true },
++  });
++  const ownedIds = new Set(ownedTeamWorkspaces.map((org) => org.id));
++
++  // Newest first; standalone add-on subscriptions carry the link too, so each
++  // candidate has to hold a tier item to count.
++  const candidates = linked
++    .filter((sub) => ownedIds.has(sub.metadata.organizationId))
++    .sort((a, b) => b.created - a.created);
++  for (const sub of candidates) {
++    for (const item of sub.items.data) {
++      const productId =
++        typeof item.price.product === "string"
++          ? item.price.product
++          : item.price.product?.id;
++      if (!productId) continue;
++      const product = await stripe.products.retrieve(productId);
++      if (
++        product.metadata?.shelf_tier &&
++        product.metadata?.product_type !== "addon"
++      ) {
++        return sub.metadata.organizationId;
++      }
++    }
++  }
++  return null;
++}
++
+ export async function createBillingPortalSession({
+   customerId,
+ }: {
+@@ -781,20 +875,37 @@ export async function getCustomerOpenInvoices(customerId: string) {
+ }
+ 
+ /**
+- * Validates if the user's subscription is active based on their current tier
+- * and the provided subscription details. If the subscription is inactive
+- * and the user is not on the "free" tier, their tier is downgraded to "free."
++ * Downgrades a user to Free when their Stripe customer holds no subscription
++ * that still grants access.
++ *
++ * Access lasts while a subscription is active or trialing, and also while it
++ * is `past_due`: a failed renewal opens a grace period in which Stripe keeps
++ * retrying the card and the app asks the user to update their payment method.
++ * The grace period ends when Stripe cancels the subscription or marks it
++ * unpaid after the last retry, or when `invoice.overdue` fires, whichever the
++ * Stripe settings reach first; the add-ons follow the same rule in their
++ * webhook handlers.
++ *
++ * @param args.user - The signed-in user; `skipSubscriptionCheck` exempts them
++ * @param args.customer - The user's Stripe customer with its subscriptions
+  */
+ export async function validateSubscriptionIsActive({
+   user,
+-  subscription,
++  customer,
+ }: {
+   user: Pick<User, "id" | "skipSubscriptionCheck" | "tierId">;
+-  subscription: Stripe.Subscription | null;
++  customer: CustomerWithSubscriptions | null;
+ }) {
+   if (user.skipSubscriptionCheck) return;
+ 
+-  if (!subscription && user.tierId !== "free") {
++  const hasAccess = customer?.subscriptions?.data.some(
++    (sub) =>
++      sub.status === "active" ||
++      sub.status === "trialing" ||
++      sub.status === "past_due"
++  );
++
++  if (!hasAccess && user.tierId !== "free") {
+     await updateUserTierId(user.id, "free");
+   }
+ }
