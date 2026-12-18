@@ -1,0 +1,200 @@
+diff --git a/open_fdd/parity/metric_ids.py b/open_fdd/parity/metric_ids.py
+new file mode 100644
+index 0000000..161d7f2
+--- /dev/null
++++ b/open_fdd/parity/metric_ids.py
+@@ -0,0 +1,32 @@
++"""Metric rule ids shared by the pandas oracle and SQL compare (stdlib-only)."""
++
++METRIC_RULE_IDS = frozenset(
++    {
++        "AVG-ZONE-TEMP",
++        "FAN-RUNTIME-HOURS",
++        "FAULT-ELAPSED-HOURS",
++        "UTIL-INTERVAL",
++        "UTIL-MONTHLY",
++        "ZONE-COMFORT-PCT",
++    }
++)
++
++# SQL output column copied into fault_hours for compare().
++METRIC_SQL_VALUE_COLUMN: dict[str, str] = {
++    "AVG-ZONE-TEMP": "avg_zone_temp",
++    "FAN-RUNTIME-HOURS": "fan_runtime_hours",
++    "ZONE-COMFORT-PCT": "comfort_pct",
++}
++
++
++def normalize_sql_rows_for_compare(rule_id: str, rows: list[dict] | None) -> list[dict] | None:
++    if not rows or rule_id not in METRIC_SQL_VALUE_COLUMN:
++        return rows
++    col = METRIC_SQL_VALUE_COLUMN[rule_id]
++    out = []
++    for row in rows:
++        r = dict(row)
++        if r.get("fault_hours") is None and col in r and r[col] is not None:
++            r["fault_hours"] = float(r[col])
++        out.append(r)
++    return out
+diff --git a/open_fdd/parity/metric_twins.py b/open_fdd/parity/metric_twins.py
+index 7b76968..78435cd 100644
+--- a/open_fdd/parity/metric_twins.py
++++ b/open_fdd/parity/metric_twins.py
+@@ -173,24 +173,7 @@ def util_monthly_twin(
+     return hours, "FAULT" if faults else "PASS"
+ 
+ 
+-METRIC_RULE_IDS = frozenset(
+-    {
+-        "AVG-ZONE-TEMP",
+-        "FAN-RUNTIME-HOURS",
+-        "FAULT-ELAPSED-HOURS",
+-        "UTIL-INTERVAL",
+-        "UTIL-MONTHLY",
+-        "ZONE-COMFORT-PCT",
+-    }
+-)
+-
+-# SQL output column copied into fault_hours for compare().
+-METRIC_SQL_VALUE_COLUMN: dict[str, str] = {
+-    "AVG-ZONE-TEMP": "avg_zone_temp",
+-    "FAN-RUNTIME-HOURS": "fan_runtime_hours",
+-    "ZONE-COMFORT-PCT": "comfort_pct",
+-}
+-
++from open_fdd.parity.metric_ids import METRIC_RULE_IDS
+ 
+ def reference_metric_rule(
+     rule_id: str,
+@@ -236,16 +219,3 @@ def reference_metric_rule(
+             raise ValueError(rule_id)
+         per[eid] = {"pandas": v, "status": st}
+     return per
+-
+-
+-def normalize_sql_rows_for_compare(rule_id: str, rows: list[dict] | None) -> list[dict] | None:
+-    if not rows or rule_id not in METRIC_SQL_VALUE_COLUMN:
+-        return rows
+-    col = METRIC_SQL_VALUE_COLUMN[rule_id]
+-    out = []
+-    for row in rows:
+-        r = dict(row)
+-        if r.get("fault_hours") is None and col in r and r[col] is not None:
+-            r["fault_hours"] = float(r[col])
+-        out.append(r)
+-    return out
+diff --git a/open_fdd/parity/pandas_ref.py b/open_fdd/parity/pandas_ref.py
+index a4b8ad8..fa06b5b 100644
+--- a/open_fdd/parity/pandas_ref.py
++++ b/open_fdd/parity/pandas_ref.py
+@@ -33,7 +33,7 @@ def sql_rule_ids() -> list[str]:
+ 
+ def twin_rule_ids() -> tuple[list[str], list[str]]:
+     """``(rules with a pandas twin, SQL-only rules)``."""
+-    from open_fdd.parity.metric_twins import METRIC_RULE_IDS
++    from open_fdd.parity.metric_ids import METRIC_RULE_IDS
+     from open_fdd.rules import RULES_BY_ID
+ 
+     ids = sql_rule_ids()
+@@ -178,7 +178,8 @@ def reference_from_frames(
+     wanted = set(rules) if rules is not None else None
+     hs_to_sql = {v: k for k, v in role_map().items()}
+     equips = list(frames)
+-    from open_fdd.parity.metric_twins import METRIC_RULE_IDS, reference_metric_rule
++    from open_fdd.parity.metric_ids import METRIC_RULE_IDS
++    from open_fdd.parity.metric_twins import reference_metric_rule
+ 
+     out: dict[str, dict[str, dict]] = {}
+     for rule in twins:
+diff --git a/open_fdd/parity/policy.py b/open_fdd/parity/policy.py
+index 9ee9e42..0b517f6 100644
+--- a/open_fdd/parity/policy.py
++++ b/open_fdd/parity/policy.py
+@@ -235,7 +235,7 @@ def pandas_assessed(status) -> bool:
+ def compare(sql_rows: Mapping[str, list[dict]], ref_rows: Mapping[str, Mapping[str, dict]],
+             policy: Policy | None = None) -> Verdict:
+     """Compare engine rows with the pandas reference under ``policy`` (default: ``Policy.default()``)."""
+-    from open_fdd.parity.metric_twins import normalize_sql_rows_for_compare
++    from open_fdd.parity.metric_ids import normalize_sql_rows_for_compare
+ 
+     policy = policy or Policy.default()
+     per_rule: dict[str, dict] = {}
+diff --git a/tests/parity/baseline.json b/tests/parity/baseline.json
+index 1350f78..c97acd8 100644
+--- a/tests/parity/baseline.json
++++ b/tests/parity/baseline.json
+@@ -1,7 +1,7 @@
+ {
+   "_doc": "The pandas == SQL verdicts pinned for two dataset sizes (basic profile, seed 0, Policy.default('basic', stress=True)). Every engine path (PGlite, SQLite, Timescale through the core tables, a downstream app's own database) must reproduce them; a change here is a deliberate decision, not a drift. The 8 x 7 run is the CI stress size (the longer window adds the stress_only differences).",
+   "datasets": [
+-    {"equips": 8, "days": 7, "profile": "basic", "seed": 0, "verdict": {"compared": 86, "matched": 85, "known_divergent": 1, "unexpected": 0}},
+-    {"equips": 4, "days": 3, "profile": "basic", "seed": 0, "verdict": {"compared": 86, "matched": 85, "known_divergent": 1, "unexpected": 0}}
++    {"equips": 8, "days": 7, "profile": "basic", "seed": 0, "verdict": {"compared": 92, "matched": 92, "known_divergent": 0, "unexpected": 0}},
++    {"equips": 4, "days": 3, "profile": "basic", "seed": 0, "verdict": {"compared": 92, "matched": 92, "known_divergent": 0, "unexpected": 0}}
+   ]
+ }
+diff --git a/tests/parity/sparql_leg.py b/tests/parity/sparql_leg.py
+index 42da4f2..cc8d411 100644
+--- a/tests/parity/sparql_leg.py
++++ b/tests/parity/sparql_leg.py
+@@ -181,6 +181,7 @@ def sparql_reference(
+     return reference_from_frames(
+         frames, weather, float(ds.step_seconds), rules, params=params,
+         input_point=getattr(ds, "input_point", None) or [],
++        dataset=ds,
+     ), info
+ 
+ 
+diff --git a/tests/parity/test_three_engine_gate.py b/tests/parity/test_three_engine_gate.py
+index c08783a..8b65e3a 100644
+--- a/tests/parity/test_three_engine_gate.py
++++ b/tests/parity/test_three_engine_gate.py
+@@ -57,13 +57,13 @@ def test_coverage_from_stress_report_uses_measured_fields():
+ def test_coverage_from_inventory_requires_explicit_parity_counts():
+     c = coverage_from_inventory(
+         rules_executed=92,
+-        rules_parity_compared=86,
++        rules_parity_compared=92,
+         analytics_executed=22,
+         analytics_parity=22,
+     )
+-    assert c.rules_parity == 86
++    assert c.rules_parity == 92
+     assert "executed 92/92" in c.rules_line()
+-    assert "86" in c.rules_line() or c.rules_parity == 86
++    assert "92" in c.rules_line() or c.rules_parity == 92
+ 
+ 
+ def test_validate_passing_stress_report_from_disk_profile():
+diff --git a/tests/parity/test_three_engine_inventory.py b/tests/parity/test_three_engine_inventory.py
+index a8f1806..1e6a92e 100644
+--- a/tests/parity/test_three_engine_inventory.py
++++ b/tests/parity/test_three_engine_inventory.py
+@@ -79,10 +79,10 @@ def test_datafusion_analytics_edge_profile_matches():
+ def test_coverage_counts_helpers():
+     c = coverage_from_inventory(
+         rules_executed=92,
+-        rules_parity_compared=86,
++        rules_parity_compared=92,
+         analytics_executed=22,
+         analytics_parity=22,
+     )
+-    assert c.rules_executed == 92 and c.rules_parity == 86 and c.analytics_parity == 22
++    assert c.rules_executed == 92 and c.rules_parity == 92 and c.analytics_parity == 22
+     assert "executed 92/92" in c.rules_line()
+     assert "22/22" in c.analytics_line()
+diff --git a/tests/parity/test_timescale_parity.py b/tests/parity/test_timescale_parity.py
+index 021fca4..bc0adfc 100644
+--- a/tests/parity/test_timescale_parity.py
++++ b/tests/parity/test_timescale_parity.py
+@@ -39,8 +39,8 @@ def summary(verdict) -> dict:
+ 
+ 
+ def test_baseline_file_is_the_documented_verdict():
+-    assert [d["verdict"] for d in _BASE] == [{"compared": 86, "matched": 85, "known_divergent": 1, "unexpected": 0},
+-                                             {"compared": 86, "matched": 85, "known_divergent": 1, "unexpected": 0}]
++    assert [d["verdict"] for d in _BASE] == [{"compared": 92, "matched": 92, "known_divergent": 0, "unexpected": 0},
++                                             {"compared": 92, "matched": 92, "known_divergent": 0, "unexpected": 0}]
+ 
+ 
+ def test_baseline_verdict_on_pglite(ds):
