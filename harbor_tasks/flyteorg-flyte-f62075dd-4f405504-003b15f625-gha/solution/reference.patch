@@ -1,0 +1,333 @@
+diff --git a/flyteplugins/go/tasks/pluginmachinery/secret/secrets_injector.go b/flyteplugins/go/tasks/pluginmachinery/secret/secrets_injector.go
+index 78b020f..01637b0 100644
+--- a/flyteplugins/go/tasks/pluginmachinery/secret/secrets_injector.go
++++ b/flyteplugins/go/tasks/pluginmachinery/secret/secrets_injector.go
+@@ -121,8 +121,7 @@ func newSecretsInjector(
+ 		secretFetchers = append(secretFetchers, secretFetcher)
+ 
+ 		cacheConfig := stdlibCache.GetConfig()
+-		cacheFactory, err := stdlibCache.NewFactory(ctx, cacheConfig,
+-			nil, scope.NewSubScope("secret_cache"))
++		cacheFactory, err := stdlibCache.NewFactory(ctx, cacheConfig, nil)
+ 		if err != nil {
+ 			logger.Errorf(ctx, "Failed to create cache factory: %v", err)
+ 			return nil, fmt.Errorf("failed to create cache factory: %w", err)
+diff --git a/flytestdlib/cache/factory.go b/flytestdlib/cache/factory.go
+index 2c5d504..ae43038 100644
+--- a/flytestdlib/cache/factory.go
++++ b/flytestdlib/cache/factory.go
+@@ -20,7 +20,6 @@ import (
+ 	freecacheStore "github.com/eko/gocache/store/freecache/v4"
+ 	redisStore "github.com/eko/gocache/store/redis/v4"
+ 	"github.com/prometheus/client_golang/prometheus"
+-	"github.com/redis/go-redis/extra/redisprometheus/v9"
+ 	"github.com/redis/go-redis/v9"
+ 	"google.golang.org/protobuf/proto"
+ 
+@@ -45,22 +44,19 @@ func (f Factory) Type() Type {
+ type SecretManager = redisconfig.SecretManager
+ 
+ // NewRedisClient initializes a new redis client with the given options.
+-func NewRedisClient(ctx context.Context, cfg RedisOptions, secretManager SecretManager, scope promutils.Scope) (redis.UniversalClient, error) {
++func NewRedisClient(ctx context.Context, cfg RedisOptions, secretManager SecretManager) (redis.UniversalClient, error) {
+ 	redisClient, err := cfg.NewClient(ctx, redisconfig.WithSecretManager(secretManager))
+ 	if err != nil {
+ 		return nil, fmt.Errorf("failed to get redis options: %w", err)
+ 	}
+ 
+-	redisClientScope := scope.NewSubScope("redis")
+-	collector := redisprometheus.NewCollector(redisClientScope.CurrentScope(), "", redisClient)
+-	prometheus.MustRegister(collector)
+-	redisClient.AddHook(NewRedisInstrumentationHook(redisClientScope))
++	redisClient.AddHook(redisErrorLoggingHook{})
+ 
+ 	return redisClient, nil
+ }
+ 
+ // NewFactory initializes a new cache factory that should be used whenever typed caches are created.
+-func NewFactory(ctx context.Context, c *Config, secretManager SecretManager, scope promutils.Scope) (Factory, error) {
++func NewFactory(ctx context.Context, c *Config, secretManager SecretManager) (Factory, error) {
+ 	f := Factory{
+ 		cfg: c,
+ 		inMemoryCache: freecacheStore.NewFreecache(freecache.NewCache(
+@@ -71,7 +67,7 @@ func NewFactory(ctx context.Context, c *Config, secretManager SecretManager, sco
+ 	switch c.Type {
+ 	case TypeInMemoryFixedSize:
+ 	case TypeRedis:
+-		redisClient, err := NewRedisClient(ctx, c.Redis.Options, secretManager, scope)
++		redisClient, err := NewRedisClient(ctx, c.Redis.Options, secretManager)
+ 		if err != nil {
+ 			return Factory{}, fmt.Errorf("failed to create redis client: %w", err)
+ 		}
+diff --git a/flytestdlib/cache/redis_instrumentation.go b/flytestdlib/cache/redis_instrumentation.go
+index 1269ee6..60bbb89 100644
+--- a/flytestdlib/cache/redis_instrumentation.go
++++ b/flytestdlib/cache/redis_instrumentation.go
+@@ -7,56 +7,36 @@ import (
+ 	"github.com/redis/go-redis/v9"
+ 
+ 	"github.com/flyteorg/flyte/v2/flytestdlib/logger"
+-	flyteMetrics "github.com/flyteorg/flyte/v2/flytestdlib/metrics"
+-	"github.com/flyteorg/flyte/v2/flytestdlib/promutils"
+ )
+ 
+-// A hook that adds metrics around redis operations.
+-//
+-// Usage:
+-//
+-//	redisClient := redis.NewClient(...)
+-//	redisClient.AddHook(NewRedisInstrumentationHook(scope.NewSubScope("redis_client")))
+-type RedisInstrumentationHook struct {
+-	operation flyteMetrics.Operation
+-}
+-
+-func (hook RedisInstrumentationHook) DialHook(next redis.DialHook) redis.DialHook {
+-	return func(ctx context.Context, network, addr string) (_ net.Conn, err error) {
+-		defer stopRedisTimer(ctx, hook.operation.Start("dial"), "dial", &err)
+-		return next(ctx, network, addr)
+-	}
+-}
++type redisErrorLoggingHook struct{}
+ 
+-func (hook RedisInstrumentationHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+-	return func(ctx context.Context, cmd redis.Cmder) (err error) {
+-		defer stopRedisTimer(ctx, hook.operation.Start(cmd.Name()), cmd.Name(), &err)
+-		return next(ctx, cmd)
++func (redisErrorLoggingHook) DialHook(next redis.DialHook) redis.DialHook {
++	return func(ctx context.Context, network, addr string) (net.Conn, error) {
++		conn, err := next(ctx, network, addr)
++		logRedisError(ctx, "dial", err)
++		return conn, err
+ 	}
+ }
+ 
+-func (hook RedisInstrumentationHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+-	return func(ctx context.Context, cmds []redis.Cmder) (err error) {
+-		defer stopRedisTimer(ctx, hook.operation.Start("pipeline"), "pipeline", &err)
+-		return next(ctx, cmds)
++func (redisErrorLoggingHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
++	return func(ctx context.Context, cmd redis.Cmder) error {
++		err := next(ctx, cmd)
++		logRedisError(ctx, cmd.Name(), err)
++		return err
+ 	}
+ }
+ 
+-func stopRedisTimer(ctx context.Context, timer flyteMetrics.OperationTimer, command string, err *error) {
+-	realError := *err
+-	if *err == redis.Nil {
+-		realError = nil
++func (redisErrorLoggingHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
++	return func(ctx context.Context, cmds []redis.Cmder) error {
++		err := next(ctx, cmds)
++		logRedisError(ctx, "pipeline", err)
++		return err
+ 	}
+-
+-	if realError != nil {
+-		logger.Errorf(ctx, "redis command %q failed: %v", command, realError)
+-	}
+-
+-	timer.Stop(&realError)
+ }
+ 
+-func NewRedisInstrumentationHook(scope promutils.Scope) *RedisInstrumentationHook {
+-	return &RedisInstrumentationHook{
+-		operation: flyteMetrics.NewOperationHistogram(scope),
++func logRedisError(ctx context.Context, command string, err error) {
++	if err != nil && err != redis.Nil {
++		logger.Errorf(ctx, "redis command %q failed: %v", command, err)
+ 	}
+ }
+diff --git a/flytestdlib/metrics/count.go b/flytestdlib/metrics/count.go
+new file mode 100644
+index 0000000..2482930
+--- /dev/null
++++ b/flytestdlib/metrics/count.go
+@@ -0,0 +1,47 @@
++package metrics
++
++import (
++	"github.com/prometheus/client_golang/prometheus"
++
++	"github.com/flyteorg/flyte/v2/flytestdlib/promutils"
++)
++
++type SuccessAndFailureCounter struct {
++	success prometheus.Counter
++	failure prometheus.Counter
++}
++
++func (c SuccessAndFailureCounter) Inc(err *error) {
++	if err != nil && *err != nil {
++		c.failure.Inc()
++	} else {
++		c.success.Inc()
++	}
++}
++
++func NewSuccessAndFailureCounter(scope promutils.Scope) SuccessAndFailureCounter {
++	return SuccessAndFailureCounter{
++		success: scope.MustNewCounter("success", "Number of successful events handled"),
++		failure: scope.MustNewCounter("failure", "Number of failed events handled"),
++	}
++}
++
++type SuccessAndFailureCounterVec struct {
++	success *prometheus.CounterVec
++	failure *prometheus.CounterVec
++}
++
++func (c SuccessAndFailureCounterVec) Inc(err *error, labels prometheus.Labels) {
++	if err != nil && *err != nil {
++		c.failure.With(labels).Inc()
++	} else {
++		c.success.With(labels).Inc()
++	}
++}
++
++func NewSuccessAndFailureCounterVec(scope promutils.Scope, labels ...string) SuccessAndFailureCounterVec {
++	return SuccessAndFailureCounterVec{
++		success: scope.MustNewCounterVec("success", "Number of successful events handled", labels...),
++		failure: scope.MustNewCounterVec("failure", "Number of failed events handled", labels...),
++	}
++}
+diff --git a/flytestdlib/metrics/crud.go b/flytestdlib/metrics/crud.go
+new file mode 100644
+index 0000000..d4b431a
+--- /dev/null
++++ b/flytestdlib/metrics/crud.go
+@@ -0,0 +1,108 @@
++package metrics
++
++import (
++	"context"
++	"time"
++
++	"github.com/prometheus/client_golang/prometheus"
++
++	"github.com/flyteorg/flyte/v2/flytestdlib/errors"
++	"github.com/flyteorg/flyte/v2/flytestdlib/promutils"
++	"github.com/flyteorg/flyte/v2/flytestdlib/promutils/labeled"
++)
++
++type APITimer struct {
++	Success labeled.Timer
++	Failure labeled.Timer
++}
++
++func (a APITimer) Stop(err *error) {
++	if err != nil && *err != nil && !errors.IsNotFound(*err) {
++		a.Failure.Stop()
++	} else {
++		a.Success.Stop()
++	}
++}
++
++type API struct {
++	Success labeled.StopWatch
++	Failure labeled.StopWatch
++}
++
++func (a API) Start(ctx context.Context) APITimer {
++	return APITimer{
++		Success: a.Success.Start(ctx),
++		Failure: a.Failure.Start(ctx),
++	}
++}
++
++type OperationTimer struct {
++	Start   time.Time
++	Success prometheus.Observer
++	Failure prometheus.Observer
++}
++
++func (o OperationTimer) Stop(err *error) {
++	seconds := time.Since(o.Start).Seconds()
++	if err != nil && *err != nil && !errors.IsNotFound(*err) {
++		o.Failure.Observe(seconds)
++	} else {
++		o.Success.Observe(seconds)
++	}
++}
++
++type Operation struct {
++	Success *prometheus.HistogramVec
++	Failure *prometheus.HistogramVec
++}
++
++func (o Operation) Start(values ...string) OperationTimer {
++	return OperationTimer{
++		Start:   time.Now(),
++		Success: o.Success.WithLabelValues(values...),
++		Failure: o.Failure.WithLabelValues(values...),
++	}
++}
++
++type CRUD struct {
++	Create   API
++	Read     API
++	Update   API
++	Delete   API
++	Undelete API
++	List     API
++	Count    API
++}
++
++func NewAPI(scope promutils.Scope) API {
++	return API{
++		Success: labeled.NewStopWatch("success", "api succeeded", time.Millisecond, scope),
++		Failure: labeled.NewStopWatch("failure", "api failed", time.Millisecond, scope),
++	}
++}
++
++// NewOperationHistogram creates 2 histogram metrics for tracking success & failure durations.
++//
++// The resulting operations requires len(labels) + 1 labels, where the last label is the respective "operation".
++//
++// Histograms have higher performance impact on Prometheus server when calculating quantiles:
++// https://prometheus.io/docs/practices/histograms/#quantiles
++func NewOperationHistogram(scope promutils.Scope, labels ...string) Operation {
++	labelSlice := append(labels, "operation")
++	return Operation{
++		Success: scope.MustNewHistogramVec("success", "operation succeeded", labelSlice...),
++		Failure: scope.MustNewHistogramVec("failure", "operation failed", labelSlice...),
++	}
++}
++
++func NewCRUD(scope promutils.Scope) CRUD {
++	return CRUD{
++		Create:   NewAPI(scope.NewSubScope("create")),
++		Read:     NewAPI(scope.NewSubScope("read")),
++		Update:   NewAPI(scope.NewSubScope("update")),
++		List:     NewAPI(scope.NewSubScope("list")),
++		Delete:   NewAPI(scope.NewSubScope("delete")),
++		Undelete: NewAPI(scope.NewSubScope("undelete")),
++		Count:    NewAPI(scope.NewSubScope("count")),
++	}
++}
+diff --git a/go.mod b/go.mod
+index 0cfdeaa..442daf7 100644
+--- a/go.mod
++++ b/go.mod
+@@ -55,7 +55,6 @@ require (
+ 	github.com/ray-project/kuberay/ray-operator v1.6.2
+ 	github.com/redis/go-redis/extra/redisotel-native/v9 v9.24.0
+ 	github.com/redis/go-redis/extra/redisotel/v9 v9.23.0
+-	github.com/redis/go-redis/extra/redisprometheus/v9 v9.23.0
+ 	github.com/redis/go-redis/v9 v9.24.0
+ 	github.com/robfig/cron/v3 v3.0.1
+ 	github.com/samber/lo v1.53.0
+diff --git a/go.sum b/go.sum
+index ec0cb90..bfae94c 100644
+--- a/go.sum
++++ b/go.sum
+@@ -395,8 +395,6 @@ github.com/redis/go-redis/extra/redisotel-native/v9 v9.24.0 h1:WOJzqqeOreacn5IWl
+ github.com/redis/go-redis/extra/redisotel-native/v9 v9.24.0/go.mod h1:3H9yfVTZgdj50+i03bm+ZuY0IKXX6KPC5jBNBU5Zn74=
+ github.com/redis/go-redis/extra/redisotel/v9 v9.23.0 h1:EBQ01zUjwarZZ4IoSTQNU9EEc223eB9tpSun6n5EaUU=
+ github.com/redis/go-redis/extra/redisotel/v9 v9.23.0/go.mod h1:4xBZ7QF+cd90pc58g+cXH1aLJBgOGd4Gp5BBQvNtPn0=
+-github.com/redis/go-redis/extra/redisprometheus/v9 v9.23.0 h1:CmyhTsNbG1SpF3ECWIY27hPT6VXghWphO7xLPxqkSv8=
+-github.com/redis/go-redis/extra/redisprometheus/v9 v9.23.0/go.mod h1:aeYwZ9++CPOjmbGY6Mc3fTWCerm9E5j3oRxDwWGE9WA=
+ github.com/redis/go-redis/v9 v9.24.0 h1:X1AnQHWaSfMeggDQm7UFad1YwJmoZxVm5XkaP0kr6nQ=
+ github.com/redis/go-redis/v9 v9.24.0/go.mod h1:ted97kpLnB4S2KJkTkw+7GzRjgkFnU909IIrksu+ut4=
+ github.com/rogpeppe/go-internal v1.14.1 h1:UQB4HGPB6osV0SQTLymcB4TgvyWu6ZyliaW0tI/otEQ=
