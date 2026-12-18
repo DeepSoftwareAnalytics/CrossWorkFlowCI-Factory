@@ -1,0 +1,717 @@
+diff --git a/backend/apps/worker/glean_worker/tasks/article_fetch.py b/backend/apps/worker/glean_worker/tasks/article_fetch.py
+index a61cf98..f008dee 100644
+--- a/backend/apps/worker/glean_worker/tasks/article_fetch.py
++++ b/backend/apps/worker/glean_worker/tasks/article_fetch.py
+@@ -52,10 +52,15 @@ async def fetch_public_article(ctx: dict[str, Any], entry_id: str) -> None:
+         entry = await session.get(Entry, entry_id, with_for_update=True)
+         if entry is None or entry.url != row.url or entry.fulltext_source is not None:
+             return
++        feed = await session.get(Feed, entry.feed_id)
++        embedding_enabled = feed.embedding_enabled if feed is not None else True
+         if await asyncio.to_thread(improves_article, candidate, entry.content or entry.summary):
+             entry.content = candidate
+-            regenerate_embedding = entry.embedding_status != "pending"
+-            entry.embedding_status = "pending"
++            if embedding_enabled:
++                regenerate_embedding = entry.embedding_status != "pending"
++                entry.embedding_status = "pending"
++            else:
++                entry.embedding_status = "skipped"
+             entry.embedding_error = None
+             entry.embedding_at = None
+             entry.word_count = None
+diff --git a/backend/apps/worker/glean_worker/tasks/embedding_maintenance.py b/backend/apps/worker/glean_worker/tasks/embedding_maintenance.py
+index c4f0904..1ce8ed8 100644
+--- a/backend/apps/worker/glean_worker/tasks/embedding_maintenance.py
++++ b/backend/apps/worker/glean_worker/tasks/embedding_maintenance.py
+@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
+ from typing import Any
+ from uuid import uuid4
+ 
+-from sqlalchemy import CursorResult, func, select, update
++from sqlalchemy import CursorResult, case, func, select, update
+ from sqlalchemy.ext.asyncio import AsyncSession
+ 
+ from glean_core import RedisKeys, get_logger
+@@ -21,7 +21,7 @@ from glean_core.schemas.config import (
+     VectorizationStatus,
+ )
+ from glean_core.services import TypedConfigService
+-from glean_database.models import Entry, VectorCleanupPending
++from glean_database.models import Entry, VectorCleanupPending, embedding_opted_out_feed_ids_stmt
+ from glean_database.session import get_session_context
+ from glean_vector.config import (
+     embedding_model_fingerprint,
+@@ -52,6 +52,7 @@ async def _recover_stuck_entries(session: AsyncSession) -> int:
+         Number of entries recovered.
+     """
+     threshold = datetime.now(UTC) - STUCK_PROCESSING_THRESHOLD
++    opted_out_feed_ids = embedding_opted_out_feed_ids_stmt()
+     cursor_result: CursorResult[Any] = await session.execute(  # type: ignore[assignment]
+         update(Entry)
+         .where(
+@@ -59,8 +60,14 @@ async def _recover_stuck_entries(session: AsyncSession) -> int:
+             Entry.updated_at < threshold,
+         )
+         .values(
+-            embedding_status="pending",
+-            embedding_error="Recovered from stuck processing state",
++            embedding_status=case(
++                (Entry.feed_id.in_(opted_out_feed_ids), "skipped"),
++                else_="pending",
++            ),
++            embedding_error=case(
++                (Entry.feed_id.in_(opted_out_feed_ids), None),
++                else_="Recovered from stuck processing state",
++            ),
+         )
+     )
+     count = cursor_result.rowcount if cursor_result.rowcount else 0
+diff --git a/backend/apps/worker/glean_worker/tasks/embedding_rebuild.py b/backend/apps/worker/glean_worker/tasks/embedding_rebuild.py
+index 80f29be..628ef3d 100644
+--- a/backend/apps/worker/glean_worker/tasks/embedding_rebuild.py
++++ b/backend/apps/worker/glean_worker/tasks/embedding_rebuild.py
+@@ -6,7 +6,7 @@ from typing import Any
+ from uuid import uuid4
+ 
+ from arq import Retry
+-from sqlalchemy import func, select, update
++from sqlalchemy import case, func, select, update
+ from sqlalchemy.exc import IntegrityError
+ from sqlalchemy.ext.asyncio import AsyncSession
+ 
+@@ -18,7 +18,7 @@ from glean_core.schemas.config import (
+     VectorizationStatus,
+ )
+ from glean_core.services import TypedConfigService
+-from glean_database.models import Entry
++from glean_database.models import Entry, embedding_opted_out_feed_ids_stmt
+ from glean_database.session import get_session_context
+ from glean_vector.config import EmbeddingConfig as EmbeddingSettings
+ from glean_vector.config import (
+@@ -301,10 +301,18 @@ async def _rebuild_embeddings_locked(
+             # Continuing after clearing the vector store would leave those
+             # rows marked done without vectors and trigger endless rebuilds.
+             try:
++                opted_out_feed_ids = embedding_opted_out_feed_ids_stmt()
+                 await session.execute(
+                     update(Entry).values(
+-                        embedding_status="pending",
++                        embedding_status=case(
++                            (Entry.feed_id.in_(opted_out_feed_ids), "skipped"),
++                            else_="pending",
++                        ),
+                         embedding_error=None,
++                        embedding_at=case(
++                            (Entry.feed_id.in_(opted_out_feed_ids), None),
++                            else_=Entry.embedding_at,
++                        ),
+                     )
+                 )
+             except IntegrityError as integrity_error:
+diff --git a/backend/apps/worker/tests/test_embedding_pipeline.py b/backend/apps/worker/tests/test_embedding_pipeline.py
+index 8f48fa2..6adf001 100644
+--- a/backend/apps/worker/tests/test_embedding_pipeline.py
++++ b/backend/apps/worker/tests/test_embedding_pipeline.py
+@@ -391,3 +391,97 @@ async def test_maintenance_resumes_a_legacy_article_circuit_breaker(pipeline):
+         assert config.status == VectorizationStatus.IDLE
+         assert config.last_error is None
+         assert config.error_count == 0
++
++
++@pytest.mark.asyncio
++async def test_rebuild_preserves_virtual_feed_embedding_opt_out(pipeline: dict[str, Any]) -> None:
++    """Embedding rebuild must keep opted-out virtual feed entries skipped."""
++    from glean_database.models import FeedSourceType, virtual_feed_url
++    from glean_worker.tasks.embedding_rebuild import rebuild_embeddings
++
++    opted_out_feed_id = str(uuid4())
++    opted_in_feed_id = str(uuid4())
++    rss_entry_id = str(uuid4())
++    opted_out_entry_id = str(uuid4())
++    opted_in_entry_id = str(uuid4())
++
++    async with pipeline["sessions"]() as session:
++        session.add_all(
++            [
++                Feed(
++                    id=opted_out_feed_id,
++                    url=virtual_feed_url(opted_out_feed_id),
++                    source_type=FeedSourceType.VIRTUAL.value,
++                    title="Opted Out Virtual Feed",
++                    ingest_config={"enable_embedding": False},
++                ),
++                Feed(
++                    id=opted_in_feed_id,
++                    url=virtual_feed_url(opted_in_feed_id),
++                    source_type=FeedSourceType.VIRTUAL.value,
++                    title="Opted In Virtual Feed",
++                    ingest_config={"enable_embedding": True},
++                ),
++            ]
++        )
++        await session.flush()
++        session.add_all(
++            [
++                Entry(
++                    id=rss_entry_id,
++                    feed_id=pipeline["feed_id"],
++                    url=f"https://example.com/{rss_entry_id}",
++                    title="RSS Article",
++                    embedding_status="done",
++                ),
++                Entry(
++                    id=opted_out_entry_id,
++                    feed_id=opted_out_feed_id,
++                    url=f"https://example.com/{opted_out_entry_id}",
++                    title="Private Agent Log",
++                    embedding_status="skipped",
++                ),
++                Entry(
++                    id=opted_in_entry_id,
++                    feed_id=opted_in_feed_id,
++                    url=f"https://example.com/{opted_in_entry_id}",
++                    title="Searchable Agent Note",
++                    embedding_status="done",
++                ),
++            ]
++        )
++        await TypedConfigService(session).update(
++            EmbeddingConfig,
++            status=VectorizationStatus.VALIDATING,
++            target_vector_backend="pgvector",
++            target_vector_store_fingerprint=pipeline["config"].vector_store_fingerprint,
++            target_model_fingerprint=pipeline["config"].model_fingerprint,
++        )
++        await session.commit()
++
++    try:
++        config = pipeline["config"]
++        result = await rebuild_embeddings(
++            {"vector_client": pipeline["client"], "redis": pipeline["redis"]},
++            expected_version=config.version,
++        )
++        assert result["success"] is True
++        assert result["queued_entries"] == 2
++
++        async with pipeline["sessions"]() as session:
++            rows = await session.execute(
++                select(Entry.id, Entry.embedding_status).where(
++                    Entry.id.in_([rss_entry_id, opted_out_entry_id, opted_in_entry_id])
++                )
++            )
++            assert dict(rows.all()) == {
++                rss_entry_id: "pending",
++                opted_out_entry_id: "skipped",
++                opted_in_entry_id: "pending",
++            }
++    finally:
++        async with pipeline["sessions"]() as session:
++            await session.execute(
++                delete(Feed).where(Feed.id.in_([opted_out_feed_id, opted_in_feed_id]))
++            )
++            await session.commit()
+diff --git a/backend/packages/core/glean_core/services/admin_service.py b/backend/packages/core/glean_core/services/admin_service.py
+index d254ca9..964eec6 100644
+--- a/backend/packages/core/glean_core/services/admin_service.py
++++ b/backend/packages/core/glean_core/services/admin_service.py
+@@ -735,9 +735,14 @@ class AdminService:
+ 
+     async def requeue_failed_embeddings(self) -> int:
+         """Return failed articles to the durable pending queue."""
++        from glean_database.models import embedding_opted_out_feed_ids_stmt
++
+         result = await self.session.execute(
+             update(Entry)
+-            .where(Entry.embedding_status == "failed")
++            .where(
++                Entry.embedding_status == "failed",
++                Entry.feed_id.not_in(embedding_opted_out_feed_ids_stmt()),
++            )
+             .values(embedding_status="pending", embedding_error=None)
+         )
+         await self.session.commit()
+diff --git a/backend/packages/core/glean_core/services/ingest_service.py b/backend/packages/core/glean_core/services/ingest_service.py
+index 9381f04..5379dcc 100644
+--- a/backend/packages/core/glean_core/services/ingest_service.py
++++ b/backend/packages/core/glean_core/services/ingest_service.py
+@@ -252,8 +252,12 @@ class FeedIngestService:
+             existing.published_at = published_at
+             existing.embedding_status = "pending" if cfg.enable_embedding else "skipped"
+             existing.embedding_error = None
++            existing.embedding_at = None
++            existing.word_count = None
+             existing.classification_status = "skipped" if cfg.skip_classification else "pending"
+             existing.classification_error = None
++            existing.classification_result = None
++            existing.classified_at = None
+ 
+             if feed.last_entry_at is None or published_at > feed.last_entry_at:
+                 feed.last_entry_at = published_at
+diff --git a/backend/packages/core/tests/test_security_auth.py b/backend/packages/core/tests/test_security_auth.py
+index 9aef2c8..e4bf028 100644
+--- a/backend/packages/core/tests/test_security_auth.py
++++ b/backend/packages/core/tests/test_security_auth.py
+@@ -138,9 +138,11 @@ class TestServiceIsolationAndTokens:
+         db_session.add(user)
+         await db_session.commit()
+ 
++        from glean_core.services.api_token_service import MAX_ACTIVE_TOKENS_PER_USER
++
+         service = APITokenService(db_session)
+         last_plain = ""
+-        for idx in range(20):
++        for idx in range(MAX_ACTIVE_TOKENS_PER_USER):
+             res = await service.create_token(user_id=user.id, name=f"tok-{idx}")
+             assert res.token.startswith("glean_")
+             last_plain = res.token
+@@ -148,7 +150,9 @@ class TestServiceIsolationAndTokens:
+         assert await service.verify_token(last_plain) is not None
+ 
+         with pytest.raises(ValueError, match="Maximum"):
+-            await service.create_token(user_id=user.id, name="tok-21")
++            await service.create_token(
++                user_id=user.id, name=f"tok-{MAX_ACTIVE_TOKENS_PER_USER + 1}"
++            )
+ 
+         # Deactivating user invalidates token verification immediately
+         user.is_active = False
+diff --git a/backend/packages/database/glean_database/models/__init__.py b/backend/packages/database/glean_database/models/__init__.py
+index d771258..3bc5a2b 100644
+--- a/backend/packages/database/glean_database/models/__init__.py
++++ b/backend/packages/database/glean_database/models/__init__.py
+@@ -16,7 +16,14 @@ from .bookmark import Bookmark
+ from .bookmark_knowledge import BookmarkAnnotation, BookmarkNote
+ from .entry import Entry
+ from .entry_embedding import EntryEmbedding
+-from .feed import VIRTUAL_FEED_URL_PREFIX, Feed, FeedSourceType, FeedStatus, virtual_feed_url
++from .feed import (
++    VIRTUAL_FEED_URL_PREFIX,
++    Feed,
++    FeedSourceType,
++    FeedStatus,
++    embedding_opted_out_feed_ids_stmt,
++    virtual_feed_url,
++)
+ from .folder import Folder, FolderType
+ from .junction import BookmarkFolder, BookmarkTag, UserEntryTag
+ from .reader_recommendation import ReaderRecommendation, ReaderSmartScan
+@@ -41,6 +48,7 @@ __all__ = [
+     "FeedStatus",
+     "VIRTUAL_FEED_URL_PREFIX",
+     "virtual_feed_url",
++    "embedding_opted_out_feed_ids_stmt",
+     "Entry",
+     "EntryEmbedding",
+     "Subscription",
+diff --git a/backend/packages/database/glean_database/models/feed.py b/backend/packages/database/glean_database/models/feed.py
+index e9dc9e4..644a199 100644
+--- a/backend/packages/database/glean_database/models/feed.py
++++ b/backend/packages/database/glean_database/models/feed.py
+@@ -8,7 +8,17 @@ from datetime import datetime
+ from enum import Enum
+ from typing import Any
+ 
+-from sqlalchemy import JSON, BigInteger, DateTime, ForeignKey, Identity, Integer, String
++from sqlalchemy import (
++    JSON,
++    BigInteger,
++    DateTime,
++    ForeignKey,
++    Identity,
++    Integer,
++    Select,
++    String,
++    select,
++)
+ from sqlalchemy.orm import Mapped, mapped_column, relationship
+ 
+ from .base import Base, TimestampMixin, generate_uuid
+@@ -111,3 +121,20 @@ class Feed(Base, TimestampMixin):
+     subscriptions = relationship(
+         "Subscription", back_populates="feed", cascade="all, delete-orphan"
+     )
++
++    @property
++    def embedding_enabled(self) -> bool:
++        """Return whether entries belonging to this feed should be embedded."""
++        if self.source_type == FeedSourceType.VIRTUAL.value and isinstance(
++            self.ingest_config, dict
++        ):
++            return self.ingest_config.get("enable_embedding", True) is not False
++        return True
++
++
++def embedding_opted_out_feed_ids_stmt() -> Select[tuple[str]]:
++    """Return a subquery of virtual feed IDs that explicitly disabled embedding."""
++    return select(Feed.id).where(
++        Feed.source_type == FeedSourceType.VIRTUAL.value,
++        Feed.ingest_config["enable_embedding"].as_string() == "false",
++    )
+diff --git a/backend/packages/vector/glean_vector/services/embedding_service.py b/backend/packages/vector/glean_vector/services/embedding_service.py
+index 688f731..e051533 100644
+--- a/backend/packages/vector/glean_vector/services/embedding_service.py
++++ b/backend/packages/vector/glean_vector/services/embedding_service.py
+@@ -160,10 +160,10 @@ class EmbeddingService:
+             )
+             return False
+ 
+-        # Skip if already processed
++        # Skip if already processed or opted out
+         if entry.embedding_status == "done":
+             return True
+-        if entry.embedding_status == "processing":
++        if entry.embedding_status in ("processing", "skipped"):
+             return False
+ 
+         # Update status to processing
+diff --git a/backend/tests/integration/test_disabled_user_auth.py b/backend/tests/integration/test_disabled_user_auth.py
+index 494bf8f..bbe66d0 100644
+--- a/backend/tests/integration/test_disabled_user_auth.py
++++ b/backend/tests/integration/test_disabled_user_auth.py
+@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
+ 
+ from glean_api.mcp.auth import APITokenVerifier
+ from glean_core.services import APITokenService
+-from glean_database.models import APIToken, User
++from glean_database.models import DEFAULT_API_TOKEN_SCOPES, APIToken, User
+ 
+ 
+ @pytest.mark.asyncio
+@@ -126,7 +126,10 @@ async def test_mcp_rejects_unrevoked_token_owned_by_disabled_user(
+     verifier = APITokenVerifier()
+     verified = await verifier.verify_token(token.token)
+     assert verified is not None
+-    assert verified.scopes == [f"user:{test_user.id}"]
++    assert verified.scopes == [
++        f"user:{test_user.id}",
++        *(f"scope:{scope}" for scope in DEFAULT_API_TOKEN_SCOPES),
++    ]
+     assert verified.expires_at is None
+ 
+     # Simulate an account disabled before this fix, without revoking its tokens.
+diff --git a/backend/tests/integration/test_entry_url_dedup.py b/backend/tests/integration/test_entry_url_dedup.py
+index 9f6d621..adba03c 100644
+--- a/backend/tests/integration/test_entry_url_dedup.py
++++ b/backend/tests/integration/test_entry_url_dedup.py
+@@ -378,7 +378,9 @@ async def test_mcp_readers_share_url_state(db_session, test_user, duplicate_arti
+     token = auth_context_var.set(
+         AuthenticatedUser(
+             AccessToken(
+-                token="test-token", client_id="test-client", scopes=[f"user:{test_user.id}"]
++                token="test-token",
++                client_id="test-client",
++                scopes=[f"user:{test_user.id}", "scope:mcp:read"],
+             )
+         )
+     )
+diff --git a/backend/tests/integration/test_virtual_feeds_and_scopes.py b/backend/tests/integration/test_virtual_feeds_and_scopes.py
+index e52376b..06e2bcb 100644
+--- a/backend/tests/integration/test_virtual_feeds_and_scopes.py
++++ b/backend/tests/integration/test_virtual_feeds_and_scopes.py
+@@ -537,3 +537,141 @@ class TestMCPVirtualFeedsAndScopes:
+             if db_user is not None:
+                 await mcp_db_session.delete(db_user)
+             await mcp_db_session.commit()
++
++
++@pytest.mark.asyncio
++async def test_upsert_clears_stale_classification_and_embedding_metadata(
++    client: AsyncClient,
++    db_session: AsyncSession,
++    auth_headers: dict[str, str],
++) -> None:
++    """Upserting an entry must clear previous classification and embedding metadata."""
++    created = await client.post(
++        "/api/feeds/virtual",
++        headers=auth_headers,
++        json={"title": "Classifier Reset Feed", "ingest_config": {"skip_classification": False}},
++    )
++    assert created.status_code == 201
++    feed_id = created.json()["feed_id"]
++
++    tok_resp = await client.post(
++        "/api/tokens",
++        headers=auth_headers,
++        json={"name": "Upsert Tok", "scopes": ["feeds:ingest"], "scoped_feed_ids": [feed_id]},
++    )
++    assert tok_resp.status_code == 201
++    ingest_headers = {"Authorization": f"Bearer {tok_resp.json()['token']}"}
++
++    first = await client.post(
++        f"/api/ingest/feeds/{feed_id}/entries",
++        headers=ingest_headers,
++        json={
++            "external_id": "classified-1",
++            "title": "Old Promo",
++            "content": "<p>Buy now</p>",
++        },
++    )
++    assert first.status_code == 201
++    entry_id = first.json()["entry_id"]
++
++    entry = await db_session.get(Entry, entry_id)
++    assert entry is not None
++    entry.classification_status = "done"
++    entry.classification_result = {"content": {"label": "advertisement", "confidence": 0.99}}
++    entry.classified_at = datetime.now(UTC)
++    entry.embedding_status = "done"
++    entry.embedding_at = datetime.now(UTC)
++    entry.word_count = 42
++    await db_session.commit()
++
++    # Disable classification for the feed, then replace the entry via upsert
++    patch_resp = await client.patch(
++        f"/api/feeds/virtual/{feed_id}",
++        headers=auth_headers,
++        json={"ingest_config": {"skip_classification": True, "enable_embedding": False}},
++    )
++    assert patch_resp.status_code == 200
++
++    updated = await client.post(
++        f"/api/ingest/feeds/{feed_id}/entries",
++        headers=ingest_headers,
++        json={
++            "external_id": "classified-1",
++            "title": "Replacement Briefing",
++            "content": "<p>Important operational report</p>",
++            "upsert": True,
++        },
++    )
++    assert updated.status_code == 200
++    assert updated.json()["status"] == "updated"
++
++    await db_session.refresh(entry)
++    assert entry.classification_status == "skipped"
++    assert entry.classification_result is None
++    assert entry.classified_at is None
++    assert entry.embedding_status == "skipped"
++    assert entry.embedding_at is None
++    assert entry.word_count is None
++
++
++@pytest.mark.asyncio
++async def test_fetch_public_article_preserves_virtual_feed_embedding_opt_out(
++    client: AsyncClient,
++    db_session: AsyncSession,
++    auth_headers: dict[str, str],
++    test_mock_redis,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    """Public fulltext extraction must not reset or queue opted-out virtual feed entries."""
++    from glean_worker.tasks import article_fetch
++
++    @asynccontextmanager
++    async def session_context():
++        yield db_session
++        await db_session.commit()
++
++    created = await client.post(
++        "/api/feeds/virtual",
++        headers=auth_headers,
++        json={
++            "title": "No Embed Fulltext Feed",
++            "ingest_config": {"enable_embedding": False, "auto_fetch_fulltext": True},
++        },
++    )
++    assert created.status_code == 201
++    feed_id = created.json()["feed_id"]
++
++    tok_resp = await client.post(
++        "/api/tokens",
++        headers=auth_headers,
++        json={"name": "Fulltext Tok", "scopes": ["feeds:ingest"], "scoped_feed_ids": [feed_id]},
++    )
++    assert tok_resp.status_code == 201
++    ingest_headers = {"Authorization": f"Bearer {tok_resp.json()['token']}"}
++
++    pushed = await client.post(
++        f"/api/ingest/feeds/{feed_id}/entries",
++        headers=ingest_headers,
++        json={
++            "external_id": "link-only-1",
++            "title": "Link Story",
++            "url": "https://example.com/virtual-fulltext",
++        },
++    )
++    assert pushed.status_code == 201
++    entry_id = pushed.json()["entry_id"]
++
++    test_mock_redis.enqueued_jobs.clear()
++    monkeypatch.setenv("GLEAN_FIRECRAWL_URL", "http://firecrawl:3002")
++    monkeypatch.setattr(article_fetch, "get_session_context", session_context)
++    fulltext = "<p>Extracted full article body that is much longer than the empty initial body.</p>"
++    monkeypatch.setattr(article_fetch, "fetch_firecrawl_article", AsyncMock(return_value=fulltext))
++
++    await article_fetch.fetch_public_article({"redis": test_mock_redis}, entry_id)
++
++    entry = await db_session.get(Entry, entry_id)
++    assert entry is not None
++    assert entry.content == fulltext
++    assert entry.fulltext_source == "firecrawl"
++    assert entry.embedding_status == "skipped"
++    assert not any(job[0] == "generate_entry_embedding" for job in test_mock_redis.enqueued_jobs)
+diff --git a/frontend/apps/web/src/__tests__/components/AddFeedDialog.test.tsx b/frontend/apps/web/src/__tests__/components/AddFeedDialog.test.tsx
+new file mode 100644
+index 0000000..b2bd77d
+--- /dev/null
++++ b/frontend/apps/web/src/__tests__/components/AddFeedDialog.test.tsx
+@@ -0,0 +1,105 @@
++import '@testing-library/jest-dom/vitest'
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++import { cleanup, render, screen } from '@testing-library/react'
++import { FeedStatus, type Subscription } from '@glean/types'
++import { EditFeedDialog } from '@/components/dialogs/AddFeedDialog'
++import { createQueryWrapper } from '../helpers/queryWrapper'
++
++vi.mock('@glean/api-client', () => ({
++  feedService: {
++    getArticleFetchRules: vi.fn(),
++    validateFeed: vi.fn(),
++    discoverFeed: vi.fn(),
++    updateSubscription: vi.fn(),
++    createVirtualFeed: vi.fn(),
++    updateVirtualFeed: vi.fn(),
++  },
++  folderService: {
++    getFolders: vi.fn().mockResolvedValue({ folders: [] }),
++  },
++}))
++
++vi.mock('@glean/i18n', () => ({
++  useTranslation: () => ({
++    t: (key: string) => key,
++    i18n: { language: 'en' },
++  }),
++}))
++
++const virtualSubscription: Subscription = {
++  id: 'sub-1',
++  user_id: 'user-1',
++  feed_id: 'vf-123',
++  custom_title: null,
++  folder_id: null,
++  created_at: '2026-12-01T00:00:00Z',
++  unread_count: 0,
++  feed: {
++    id: 'vf-123',
++    url: 'virtual://glean/feeds/vf-123',
++    source_type: 'virtual',
++    owner_user_id: 'user-1',
++    ingest_config: {
++      default_author: 'Bot',
++      enable_embedding: true,
++      skip_classification: true,
++      auto_fetch_fulltext: false,
++    },
++    title: 'Agent Digest',
++    site_url: null,
++    description: 'Automated updates',
++    icon_url: null,
++    language: null,
++    status: FeedStatus.ACTIVE,
++    error_count: 0,
++    fetch_error_message: null,
++    last_success_at: null,
++    last_fetched_at: null,
++    last_entry_at: null,
++    created_at: '2026-12-01T00:00:00Z',
++    updated_at: '2026-12-01T00:00:00Z',
++  },
++}
++
++describe('EditFeedDialog virtual feed ingest endpoint', () => {
++  beforeEach(() => {
++    vi.clearAllMocks()
++    Reflect.deleteProperty(window, 'electronAPI')
++  })
++
++  afterEach(() => {
++    cleanup()
++    Reflect.deleteProperty(window, 'electronAPI')
++  })
++
++  it('uses configured Electron API URL when running in desktop app', async () => {
++    Object.defineProperty(window, 'electronAPI', {
++      value: {
++        isElectron: true,
++        getApiUrl: vi.fn().mockResolvedValue('https://glean.desktop.example/'),
++      },
++      configurable: true,
++    })
++
++    const { wrapper } = createQueryWrapper()
++    render(<EditFeedDialog subscription={virtualSubscription} onClose={vi.fn()} />, {
++      wrapper,
++    })
++
++    expect(
++      await screen.findByText('https://glean.desktop.example/api/ingest/feeds/vf-123/entries')
++    ).toBeInTheDocument()
++  })
++
++  it('falls back to window.location.origin on the web', async () => {
++    const { wrapper } = createQueryWrapper()
++    render(<EditFeedDialog subscription={virtualSubscription} onClose={vi.fn()} />, {
++      wrapper,
++    })
++
++    const expectedOrigin = window.location.origin.replace(/\/+$/, '')
++    expect(
++      await screen.findByText(`${expectedOrigin}/api/ingest/feeds/vf-123/entries`)
++    ).toBeInTheDocument()
++  })
++})
+diff --git a/frontend/apps/web/src/components/dialogs/AddFeedDialog.tsx b/frontend/apps/web/src/components/dialogs/AddFeedDialog.tsx
+index 298d701..8f99461 100644
+--- a/frontend/apps/web/src/components/dialogs/AddFeedDialog.tsx
++++ b/frontend/apps/web/src/components/dialogs/AddFeedDialog.tsx
+@@ -103,6 +103,7 @@ function FeedDialog({ onClose, subscription, defaultFolderId = null, onAdded }:
+     existingConfig?.auto_fetch_fulltext ?? false
+   )
+   const [copiedField, setCopiedField] = useState<string | null>(null)
++  const [electronApiUrl, setElectronApiUrl] = useState<string | null>(null)
+ 
+   const discover = useDiscoverFeed()
+   const update = useUpdateSubscription()
+@@ -127,6 +128,27 @@ function FeedDialog({ onClose, subscription, defaultFolderId = null, onAdded }:
+     void fetchFolders('feed')
+   }, [fetchFolders])
+ 
++  useEffect(() => {
++    if (!isEditingVirtual) return
++    if (!window.electronAPI?.isElectron || !window.electronAPI.getApiUrl) return
++
++    let active = true
++    window.electronAPI
++      .getApiUrl()
++      .then((configuredUrl) => {
++        if (active && configuredUrl) {
++          setElectronApiUrl(configuredUrl)
++        }
++      })
++      .catch(() => {
++        // Fallback to window.location.origin when available
++      })
++
++    return () => {
++      active = false
++    }
++  }, [isEditingVirtual])
++
+   const copyText = async (field: string, value: string) => {
+     try {
+       await navigator.clipboard.writeText(value)
+@@ -260,8 +282,11 @@ function FeedDialog({ onClose, subscription, defaultFolderId = null, onAdded }:
+     }
+   }
+ 
++  const fallbackOrigin =
++    window.location.origin && window.location.origin !== 'null' ? window.location.origin : ''
++  const serverBaseUrl = (electronApiUrl || fallbackOrigin).replace(/\/+$/, '')
+   const ingestEndpoint = subscription
+-    ? `${window.location.origin.replace(/\/+$/, '')}/api/ingest/feeds/${subscription.feed_id}/entries`
++    ? `${serverBaseUrl}/api/ingest/feeds/${subscription.feed_id}/entries`
+     : ''
+ 
+   return (
