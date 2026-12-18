@@ -1,0 +1,737 @@
+diff --git a/app/src/components/contribute/ContributionFlow.tsx b/app/src/components/contribute/ContributionFlow.tsx
+index 5ec12ed..0d6aa07 100644
+--- a/app/src/components/contribute/ContributionFlow.tsx
++++ b/app/src/components/contribute/ContributionFlow.tsx
+@@ -8,6 +8,8 @@ import type {
+   ContributionType,
+   GuideContribution,
+   ObjectiveContribution,
++  ObjectiveGraphData,
++  ObjectiveGraphNode,
+   VariantContribution,
+ } from "@/types/contributions";
+ 
+@@ -109,10 +111,41 @@ const createObjectiveContData = (): ObjectiveContribution => ({
+   featuredSubObjective: "",
+   subObjectives: [],
+   subjects: [],
++  graph: { nodes: [], edges: [] },
+ });
+ 
+ type ObjectiveRevisionData = Awaited<ReturnType<typeof getObjectiveRevision>>;
+ 
++const objectiveGraphFromSnapshot = (
++  snapshot: ObjectiveRevisionData["snapshot"]
++): ObjectiveGraphData => {
++  const nodeIdByBaseId = new Map<string, string>();
++  const nodes: Array<ObjectiveGraphNode> = [];
++
++  for (const n of snapshot.nodes) {
++    // ponytail: request nodes (slug null) are skipped until A3 hydrates them.
++    if (n.slug === null) continue;
++
++    if (n.guide_base_id) nodeIdByBaseId.set(n.guide_base_id, n.id);
++    nodes.push({
++      id: n.id,
++      type: n.is_target ? "target" : "guide",
++      guideSlug: n.slug,
++      title: n.title ?? n.slug,
++    });
++  }
++
++  const edges = snapshot.raw_edges.flatMap((e) => {
++    const source = nodeIdByBaseId.get(e.from_id);
++    const target = nodeIdByBaseId.get(e.to_id);
++    if (!source || !target) return [];
++
++    return [{ id: `${e.from_id}-${e.to_id}`, source, target }];
++  });
++
++  return { nodes, edges };
++};
++
+ const objectiveDataFromRevision = (
+   data: ObjectiveRevisionData
+ ): ObjectiveContribution => {
+@@ -147,6 +180,7 @@ const objectiveDataFromRevision = (
+       ];
+     }),
+     subjects: data.subjects.map((s) => s.id),
++    graph: objectiveGraphFromSnapshot(data.snapshot),
+   };
+ };
+ 
+@@ -1335,7 +1369,15 @@ function Inner({
+           guides={guideOptions}
+         />
+ 
+-        <ObjectiveDesign Stepper={Stepper} type={type} guides={guideOptions} />
++        <ObjectiveDesign
++          Stepper={Stepper}
++          type={type}
++          guides={guideOptions}
++          objectiveGraph={objectiveContData.graph}
++          setObjectiveGraph={(graph) =>
++            setObjectiveContData((prev) => ({ ...prev, graph }))
++          }
++        />
+ 
+         <OrderObjectiveGuides
+           Stepper={Stepper}
+diff --git a/app/src/components/contribute/steps/objective/ObjectiveDesign.tsx b/app/src/components/contribute/steps/objective/ObjectiveDesign.tsx
+index 28b030a..989df6e 100644
+--- a/app/src/components/contribute/steps/objective/ObjectiveDesign.tsx
++++ b/app/src/components/contribute/steps/objective/ObjectiveDesign.tsx
+@@ -1,60 +1,40 @@
+-import { useCallback } from "react";
++import { useEffect, useMemo } from "react";
+ import {
+   Background,
+   Controls,
++  MarkerType,
+   ReactFlow,
+   ReactFlowProvider,
++  useEdgesState,
++  useNodesState,
+ } from "@xyflow/react";
+-import type { Connection } from "@xyflow/react";
++import type { Edge, Node } from "@xyflow/react";
+ import "@xyflow/react/dist/style.css";
+ 
+-import type { ContributionType } from "@/types/contributions";
++import type {
++  ContributionType,
++  ObjectiveGraphData,
++} from "@/types/contributions";
+ import type { listGuides } from "@/lib/api/guides";
++import type { ObjectiveNodeData } from "@/components/contribute/steps/objective/ObjectiveGraphNode";
++import { layoutObjectiveGraph } from "@/lib/objectiveGraphLayout";
+ import { useTheme } from "@/lib/themeProvider";
+ 
+ import { StepperActionHeader } from "@/components/contribute/StepperActionHeader";
++import {
++  OBJECTIVE_NODE_WIDTH,
++  ObjectiveGuideNode,
++  ObjectiveRequestNode,
++} from "@/components/contribute/steps/objective/ObjectiveGraphNode";
+ 
+-type ObjectiveGraphNode =
+-  | {
+-      id: string;
+-      type: "guide";
+-      guideSlug: string;
+-      position: {
+-        x: number;
+-        y: number;
+-      };
+-    }
+-  | {
+-      id: string;
+-      type: "guide_request";
+-      title: string;
+-      summary: string;
+-      position: {
+-        x: number;
+-        y: number;
+-      };
+-    }
+-  | {
+-      id: string;
+-      type: "target";
+-      guideSlug: string;
+-      position: {
+-        x: number;
+-        y: number;
+-      };
+-    };
+-
+-type ObjectiveGraphEdge = {
+-  id: string;
+-  source: string;
+-  target: string;
+-  type: "prerequisite";
++const nodeTypes = {
++  objectiveGuide: ObjectiveGuideNode,
++  objectiveRequest: ObjectiveRequestNode,
+ };
+ 
+-type ObjectiveGraphData = {
+-  nodes: Array<ObjectiveGraphNode>;
+-  edges: Array<ObjectiveGraphEdge>;
+-};
++const NODE_SPACING = 320;
++const LEVEL_SPACING = 200;
++const EDGE_COLOR = "#94a3b8";
+ 
+ type Guide = Awaited<ReturnType<typeof listGuides>>[number];
+ 
+@@ -66,7 +46,7 @@ type PropTypes = {
+   onSaveDraft?: () => void;
+   submitting?: boolean;
+   guides?: Array<Guide>;
+-  objectiveGraph?: ObjectiveGraphData;
++  objectiveGraph: ObjectiveGraphData;
+   setObjectiveGraph?: (graph: ObjectiveGraphData) => void;
+ };
+ 
+@@ -76,7 +56,7 @@ export const ObjectiveDesign = ({
+   hideBackBtn,
+   onSaveDraft,
+   submitting,
+-  guides,
++  objectiveGraph,
+ }: PropTypes) => {
+   return (
+     <Stepper.Content step="objective-design">
+@@ -91,10 +71,7 @@ export const ObjectiveDesign = ({
+ 
+       <div className="min-h-[calc(100vh-65px)] min-w-0 flex-1 pt-4">
+         <ReactFlowProvider>
+-          <ObjectiveGraph
+-            // graph={graph}
+-            guides={guides ?? []}
+-          />
++          <ObjectiveGraph graph={objectiveGraph} />
+         </ReactFlowProvider>
+       </div>
+     </Stepper.Content>
+@@ -102,26 +79,36 @@ export const ObjectiveDesign = ({
+ };
+ 
+ type ObjectiveGraphProps = {
+-  // graph: ObjectiveGraphData;
+-  guides: Array<Guide>;
++  graph: ObjectiveGraphData;
+ };
+ 
+-const ObjectiveGraph = ({ guides }: ObjectiveGraphProps) => {
++const ObjectiveGraph = ({ graph }: ObjectiveGraphProps) => {
+   const { theme } = useTheme();
+ 
+-  const onNodesChange = useCallback((changes: Array<any>) => {}, []);
++  const flowNodes = useMemo(() => toFlowNodes(graph), [graph]);
++  const flowEdges = useMemo(() => toFlowEdges(graph), [graph]);
++
++  const [nodes, setNodes, onNodesChange] = useNodesState(flowNodes);
++  const [edges, setEdges, onEdgesChange] = useEdgesState(flowEdges);
+ 
+-  const onConnect = useCallback((connection: Connection) => {}, []);
++  useEffect(() => setNodes(flowNodes), [flowNodes, setNodes]);
++  useEffect(() => setEdges(flowEdges), [flowEdges, setEdges]);
+ 
+   return (
+-    <div className="flex h-[calc(100vh-250px)] min-h-[600px] flex-col">
+-      <div className="min-h-0 flex-1 overflow-hidden rounded-lg border">
++    // xyflow sizes itself with height: 100%, which needs a definite height here;
++    // a flex-1 item resolves that percentage to 0.
++    <div className="h-[calc(100vh-250px)] min-h-[600px] overflow-hidden rounded-lg border">
++      {graph.nodes.length === 0 ? (
++        <div className="flex h-full items-center justify-center p-6 text-center text-sm text-muted-foreground">
++          No guides yet. Add a guide to start the design.
++        </div>
++      ) : (
+         <ReactFlow
+-          nodes={[]}
+-          edges={[]}
+-          // nodeTypes={}
++          nodes={nodes}
++          edges={edges}
++          nodeTypes={nodeTypes}
+           onNodesChange={onNodesChange}
+-          onConnect={onConnect}
++          onEdgesChange={onEdgesChange}
+           deleteKeyCode={["Backspace", "Delete"]}
+           fitView
+           nodesDraggable={false}
+@@ -135,7 +122,45 @@ const ObjectiveGraph = ({ guides }: ObjectiveGraphProps) => {
+           <Background />
+           <Controls />
+         </ReactFlow>
+-      </div>
++      )}
+     </div>
+   );
+ };
++
++function toFlowNodes(
++  graph: ObjectiveGraphData
++): Array<Node<ObjectiveNodeData>> {
++  const positionById = new Map(
++    layoutObjectiveGraph(graph, {
++      nodeWidth: OBJECTIVE_NODE_WIDTH,
++      nodeSpacing: NODE_SPACING,
++      levelSpacing: LEVEL_SPACING,
++    }).map((n) => [n.id, n.position])
++  );
++
++  return graph.nodes.map((node) =>
++    node.type === "guide_request"
++      ? {
++          id: node.id,
++          type: "objectiveRequest",
++          position: positionById.get(node.id)!,
++          data: { title: node.title, summary: node.summary, isTarget: false },
++        }
++      : {
++          id: node.id,
++          type: "objectiveGuide",
++          position: positionById.get(node.id)!,
++          data: { title: node.title, isTarget: node.type === "target" },
++        }
++  );
++}
++
++function toFlowEdges(graph: ObjectiveGraphData): Array<Edge> {
++  return graph.edges.map((edge) => ({
++    id: edge.id,
++    source: edge.source,
++    target: edge.target,
++    style: { stroke: EDGE_COLOR, strokeWidth: 2 },
++    markerEnd: { type: MarkerType.ArrowClosed, color: EDGE_COLOR },
++  }));
++}
+diff --git a/app/src/components/contribute/steps/objective/ObjectiveGraphNode.tsx b/app/src/components/contribute/steps/objective/ObjectiveGraphNode.tsx
+new file mode 100644
+index 0000000..8f1fec3
+--- /dev/null
++++ b/app/src/components/contribute/steps/objective/ObjectiveGraphNode.tsx
+@@ -0,0 +1,67 @@
++import { Handle, Position } from "@xyflow/react";
++import type { ReactNode } from "react";
++import { Badge } from "@/components/ui/badge";
++import { Card, CardHeader } from "@/components/ui/card";
++import { cn } from "@/lib/utils";
++
++// Matches the frame's w-[260px], so the layout centres what is drawn.
++export const OBJECTIVE_NODE_WIDTH = 260;
++
++export type ObjectiveNodeData = {
++  title: string;
++  summary?: string;
++  isTarget: boolean;
++};
++
++type ObjectiveNodeProps = {
++  data: ObjectiveNodeData;
++};
++
++const CARD_CLASS = "gap-0 rounded-md border bg-background py-0 ring-0";
++
++export function ObjectiveGuideNode({ data }: ObjectiveNodeProps) {
++  return (
++    <NodeFrame>
++      <Card className={cn(CARD_CLASS, "border-foreground")}>
++        <CardHeader className="[container-type:normal] gap-1 py-3.5">
++          {data.isTarget && <Badge>Target</Badge>}
++          <h3 className="text-lg font-semibold tracking-tight">{data.title}</h3>
++        </CardHeader>
++      </Card>
++    </NodeFrame>
++  );
++}
++
++export function ObjectiveRequestNode({ data }: ObjectiveNodeProps) {
++  return (
++    <NodeFrame>
++      <Card className={cn(CARD_CLASS, "border-dashed border-foreground/60")}>
++        <CardHeader className="[container-type:normal] gap-1 py-3.5">
++          <p className="mono-micro text-muted-foreground">Guide request</p>
++          <h3 className="text-lg font-semibold tracking-tight">{data.title}</h3>
++          {data.summary && (
++            <p className="text-sm text-muted-foreground">{data.summary}</p>
++          )}
++        </CardHeader>
++      </Card>
++    </NodeFrame>
++  );
++}
++
++function NodeFrame({ children }: { children: ReactNode }) {
++  return (
++    <div className="relative w-[260px] select-none">
++      <Handle
++        type="target"
++        position={Position.Top}
++        className="-top-1 h-2 w-8 rounded-full !border-none !bg-primary/40"
++      />
++      {children}
++      <Handle
++        type="source"
++        position={Position.Bottom}
++        className="-bottom-1 h-2 w-8 rounded-full !border-none !bg-primary/40"
++      />
++    </div>
++  );
++}
+diff --git a/app/src/components/contribute/steps/objective/__tests__/ObjectiveDesign.test.tsx b/app/src/components/contribute/steps/objective/__tests__/ObjectiveDesign.test.tsx
+new file mode 100644
+index 0000000..c3893cb
+--- /dev/null
++++ b/app/src/components/contribute/steps/objective/__tests__/ObjectiveDesign.test.tsx
+@@ -0,0 +1,106 @@
++// @vitest-environment jsdom
++import { cleanup, render, screen } from "@testing-library/react";
++import { afterEach, describe, expect, it, vi } from "vitest";
++import type { ComponentType, ReactNode } from "react";
++import type * as XyflowReact from "@xyflow/react";
++
++import type { ObjectiveGraphData } from "@/types/contributions";
++import { ObjectiveDesign } from "@/components/contribute/steps/objective/ObjectiveDesign";
++
++// Render each node through its registered type so jsdom never measures, the
++// same reason components/graph/__tests__/GuideGraph.test.tsx mocks xyflow.
++vi.mock("@xyflow/react", async () => {
++  const actual = await vi.importActual<typeof XyflowReact>("@xyflow/react");
++  return {
++    ...actual,
++    ReactFlowProvider: ({ children }: { children: ReactNode }) => (
++      <div>{children}</div>
++    ),
++    ReactFlow: ({
++      nodes,
++      nodeTypes,
++    }: {
++      nodes: Array<{ id: string; type: string; data: unknown }>;
++      nodeTypes: Record<string, ComponentType<{ data: unknown }>>;
++    }) => (
++      <div data-testid="react-flow">
++        {nodes.map((node) => {
++          const NodeComponent = nodeTypes[node.type];
++          return <NodeComponent key={node.id} data={node.data} />;
++        })}
++      </div>
++    ),
++    Background: () => null,
++    Controls: () => null,
++    Handle: () => null,
++    useNodesState: (initial: Array<unknown>) => [initial, vi.fn(), vi.fn()],
++    useEdgesState: (initial: Array<unknown>) => [initial, vi.fn(), vi.fn()],
++  };
++});
++
++vi.mock("@/lib/themeProvider", () => ({
++  useTheme: () => ({ theme: "light" }),
++}));
++
++vi.mock("@/components/contribute/StepperActionHeader", () => ({
++  StepperActionHeader: () => null,
++}));
++
++const Stepper = {
++  Content: ({ children }: { children: ReactNode }) => <div>{children}</div>,
++};
++
++const EMPTY_HINT = /no guides yet/i;
++
++function renderDesign(graph: ObjectiveGraphData) {
++  return render(
++    <ObjectiveDesign
++      Stepper={Stepper}
++      type="objective"
++      objectiveGraph={graph}
++    />
++  );
++}
++
++describe("ObjectiveDesign", () => {
++  afterEach(() => {
++    cleanup();
++  });
++
++  it("renders guide, target and request cards from the draft graph", () => {
++    renderDesign({
++      nodes: [
++        { id: "n1", type: "guide", guideSlug: "loops", title: "Loops" },
++        {
++          id: "n2",
++          type: "target",
++          guideSlug: "recursion",
++          title: "Recursion",
++        },
++        {
++          id: "n3",
++          type: "guide_request",
++          title: "Call stacks",
++          summary: "What a frame holds",
++        },
++      ],
++      edges: [{ id: "n1-n2", source: "n1", target: "n2" }],
++    });
++
++    expect(screen.getByText("Loops")).toBeTruthy();
++    expect(screen.getByText("Recursion")).toBeTruthy();
++    expect(screen.getAllByText("Target")).toHaveLength(1);
++    expect(screen.getByText("Call stacks")).toBeTruthy();
++    expect(screen.getByText("What a frame holds")).toBeTruthy();
++    expect(screen.getAllByText(/guide request/i)).toHaveLength(1);
++    expect(screen.queryByText(EMPTY_HINT)).toBeNull();
++  });
++
++  it("shows the empty hint and no card when the graph is empty", () => {
++    const { container } = renderDesign({ nodes: [], edges: [] });
++
++    expect(screen.getByText(EMPTY_HINT)).toBeTruthy();
++    expect(screen.queryByTestId("react-flow")).toBeNull();
++    expect(container.querySelector('[data-slot="card"]')).toBeNull();
++  });
++});
+diff --git a/app/src/components/modals/AddGuideNodeModal.tsx b/app/src/components/modals/AddGuideNodeModal.tsx
+index 7d2ab6f..43f33c6 100644
+--- a/app/src/components/modals/AddGuideNodeModal.tsx
++++ b/app/src/components/modals/AddGuideNodeModal.tsx
+@@ -1,4 +1,3 @@
+-import { useEffect, useState } from "react";
+ import type { Dispatch, SetStateAction } from "react";
+ import {
+   Dialog,
+@@ -32,7 +31,6 @@ export const AddGuideNodeModal = ({
+   onOpenChange,
+   guides,
+   selectedExistingGuides,
+-  setSelectedExistingGuides,
+ }: PropTypes) => {
+   const guideItems = guides
+     .filter((g): g is GuideOption & { slug: string } => !!g.slug)
+diff --git a/app/src/lib/__tests__/contributionStorage.test.ts b/app/src/lib/__tests__/contributionStorage.test.ts
+index 0e86d2d..ca79c4b 100644
+--- a/app/src/lib/__tests__/contributionStorage.test.ts
++++ b/app/src/lib/__tests__/contributionStorage.test.ts
+@@ -65,6 +65,7 @@ const sampleObjective: ObjectiveContribution = {
+   featuredSubObjective: "sub-obj-1",
+   subObjectives: [],
+   subjects: ["sub-1"],
++  graph: { nodes: [], edges: [] },
+ };
+ 
+ describe("contributionStorage", () => {
+diff --git a/app/src/lib/__tests__/objectiveGraphLayout.test.ts b/app/src/lib/__tests__/objectiveGraphLayout.test.ts
+new file mode 100644
+index 0000000..03e2731
+--- /dev/null
++++ b/app/src/lib/__tests__/objectiveGraphLayout.test.ts
+@@ -0,0 +1,87 @@
++import { describe, expect, it } from "vitest";
++
++import type {
++  ObjectiveGraphData,
++  ObjectiveGraphNode,
++} from "@/types/contributions";
++import { layoutObjectiveGraph } from "@/lib/objectiveGraphLayout";
++
++const OPTIONS = { nodeWidth: 200, nodeSpacing: 300, levelSpacing: 150 };
++
++const guide = (id: string): ObjectiveGraphNode => ({
++  id,
++  type: "guide",
++  guideSlug: id,
++  title: id,
++});
++
++const edge = (source: string, target: string) => ({
++  id: `${source}-${target}`,
++  source,
++  target,
++});
++
++function positionsOf(graph: ObjectiveGraphData) {
++  return new Map(
++    layoutObjectiveGraph(graph, OPTIONS).map((n) => [n.id, n.position])
++  );
++}
++
++describe("layoutObjectiveGraph", () => {
++  it("puts a dependent below its prerequisite", () => {
++    const positions = positionsOf({
++      nodes: [guide("b"), guide("a")],
++      edges: [edge("a", "b")],
++    });
++
++    expect(positions.get("b")!.y).toBeGreaterThan(positions.get("a")!.y);
++  });
++
++  it("puts a target on the bottom row even when nothing leads to it", () => {
++    const positions = positionsOf({
++      nodes: [
++        { id: "t", type: "target", guideSlug: "t", title: "t" },
++        guide("a"),
++        guide("b"),
++        guide("c"),
++      ],
++      edges: [edge("a", "b"), edge("b", "c")],
++    });
++
++    const targetY = positions.get("t")!.y;
++    for (const id of ["a", "b", "c"]) {
++      expect(targetY).toBeGreaterThanOrEqual(positions.get(id)!.y);
++    }
++    expect(targetY).toBeGreaterThan(positions.get("a")!.y);
++  });
++
++  it("gives two nodes on one level distinct x", () => {
++    const positions = positionsOf({
++      nodes: [guide("a"), guide("b"), guide("c")],
++      edges: [edge("a", "b"), edge("a", "c")],
++    });
++
++    expect(positions.get("b")!.y).toBe(positions.get("c")!.y);
++    expect(positions.get("b")!.x).not.toBe(positions.get("c")!.x);
++  });
++
++  it("keeps nodes without edges on one level", () => {
++    const positions = positionsOf({
++      nodes: [guide("a"), guide("b"), guide("c")],
++      edges: [],
++    });
++
++    const ys = new Set([...positions.values()].map((p) => p.y));
++    expect(ys.size).toBe(1);
++  });
++
++  it("uses the longest path, not the shortest, to place a node", () => {
++    // a -> b -> c and a -> c: c must sit below b, not beside it.
++    const positions = positionsOf({
++      nodes: [guide("a"), guide("b"), guide("c")],
++      edges: [edge("a", "c"), edge("a", "b"), edge("b", "c")],
++    });
++
++    expect(positions.get("c")!.y).toBeGreaterThan(positions.get("b")!.y);
++  });
++});
+diff --git a/app/src/lib/objectiveGraphLayout.ts b/app/src/lib/objectiveGraphLayout.ts
+new file mode 100644
+index 0000000..6c3bd87
+--- /dev/null
++++ b/app/src/lib/objectiveGraphLayout.ts
+@@ -0,0 +1,77 @@
++import type { ObjectiveGraphData } from "@/types/contributions";
++
++type LayoutOptions = {
++  nodeWidth: number;
++  nodeSpacing: number;
++  levelSpacing: number;
++};
++
++type NodePosition = {
++  id: string;
++  position: { x: number; y: number };
++};
++
++// Top to bottom: prerequisites above their dependents, targets on the last
++// row, each row centred around x = 0 like useGraphLayout.
++export function layoutObjectiveGraph(
++  graph: ObjectiveGraphData,
++  { nodeWidth, nodeSpacing, levelSpacing }: LayoutOptions
++): Array<NodePosition> {
++  const levelById = longestPathLevels(graph);
++
++  const bottomLevel = Math.max(0, ...levelById.values());
++  for (const node of graph.nodes) {
++    if (node.type === "target") levelById.set(node.id, bottomLevel);
++  }
++
++  const idsByLevel = new Map<number, Array<string>>();
++  for (const node of graph.nodes) {
++    const level = levelById.get(node.id)!;
++    idsByLevel.set(level, [...(idsByLevel.get(level) ?? []), node.id]);
++  }
++
++  // Rows are numbered by rank, so a level emptied by moving targets down
++  // leaves no gap.
++  const levels = [...idsByLevel.keys()].sort((a, b) => a - b);
++
++  return levels.flatMap((level, row) => {
++    const ids = idsByLevel.get(level)!;
++    const startX = -(ids.length * nodeSpacing) / 2;
++
++    return ids.map((id, index) => {
++      const cellCenterX = startX + index * nodeSpacing + nodeSpacing / 2;
++
++      return {
++        id,
++        position: { x: cellCenterX - nodeWidth / 2, y: row * levelSpacing },
++      };
++    });
++  });
++}
++
++// A node's level is the longest edge path reaching it from a node with no
++// incoming edge. Edges naming a node outside the graph are ignored.
++function longestPathLevels(graph: ObjectiveGraphData) {
++  const levelById = new Map(graph.nodes.map((n) => [n.id, 0]));
++
++  // enough: a DAG settles within one pass per node; a cycle stops here instead
++  // of looping, and is refused upstream before it reaches the canvas.
++  for (let pass = 0; pass < graph.nodes.length; pass++) {
++    let changed = false;
++
++    for (const edge of graph.edges) {
++      const sourceLevel = levelById.get(edge.source);
++      const targetLevel = levelById.get(edge.target);
++      if (sourceLevel === undefined || targetLevel === undefined) continue;
++
++      if (targetLevel < sourceLevel + 1) {
++        levelById.set(edge.target, sourceLevel + 1);
++        changed = true;
++      }
++    }
++
++    if (!changed) break;
++  }
++
++  return levelById;
++}
+diff --git a/app/src/types/contributions.ts b/app/src/types/contributions.ts
+index 4400bd7..ca8cd4a 100644
+--- a/app/src/types/contributions.ts
++++ b/app/src/types/contributions.ts
+@@ -48,6 +48,34 @@ export const subObjectiveSchema = z.object({
+   curatedSequence: z.array(z.string()),
+ });
+ 
++// The design canvas draft. Positions are not stored: the layout computes them
++// from the edges, so an edge is always prerequisite (source) -> dependent (target).
++export const objectiveGraphNodeSchema = z.discriminatedUnion("type", [
++  z.object({
++    id: z.string(),
++    type: z.enum(["guide", "target"]),
++    guideSlug: z.string(),
++    title: z.string(),
++  }),
++  z.object({
++    id: z.string(),
++    type: z.literal("guide_request"),
++    title: z.string(),
++    summary: z.string(),
++  }),
++]);
++
++export const objectiveGraphEdgeSchema = z.object({
++  id: z.string(),
++  source: z.string(),
++  target: z.string(),
++});
++
++export const objectiveGraphSchema = z.object({
++  nodes: z.array(objectiveGraphNodeSchema),
++  edges: z.array(objectiveGraphEdgeSchema),
++});
++
+ export const objectiveContributionSchema = z.object({
+   title: z.string(),
+   summary: z.string(),
+@@ -56,6 +84,8 @@ export const objectiveContributionSchema = z.object({
+   featuredSubObjective: z.string(),
+   subObjectives: z.array(subObjectiveSchema),
+   subjects: z.array(z.string()),
++  // Drafts stored before the canvas existed have no graph.
++  graph: objectiveGraphSchema.default({ nodes: [], edges: [] }),
+ });
+ 
+ export type ContributionType = z.infer<typeof contributionTypeSchema>;
+@@ -64,3 +94,6 @@ export type GuideContribution = z.infer<typeof guideContributionSchema>;
+ export type VariantContribution = z.infer<typeof variantContributionSchema>;
+ export type SubObjective = z.infer<typeof subObjectiveSchema>;
+ export type ObjectiveContribution = z.infer<typeof objectiveContributionSchema>;
++export type ObjectiveGraphNode = z.infer<typeof objectiveGraphNodeSchema>;
++export type ObjectiveGraphEdge = z.infer<typeof objectiveGraphEdgeSchema>;
++export type ObjectiveGraphData = z.infer<typeof objectiveGraphSchema>;
