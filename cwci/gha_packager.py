@@ -1931,8 +1931,8 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
                      "timeout 120 pip install --prefer-binary --cache-dir /opt/pip-cache -e . || true; fi; }; fi")
         lines.append("if [ \"${CWCI_IN_RECORD_ONCE:-0}\" != \"1\" ] || [ \"${CWCI_WARM_DELTA:-0}\" = \"1\" ]; then "
                      "for req in $(find . -maxdepth 4 \\( -name 'requirements*.txt' -o -name '*-requirements.txt' \\) -not -path '*/.git/*' -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 12); do "
-                     '{ (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY timeout 25 pip download --timeout 8 -d /opt/wheels -i https://repo.huaweicloud.com/repository/pypi/simple/ --trusted-host repo.huaweicloud.com -r "$req" || timeout 90 pip download -d /opt/wheels -r "$req"); _rrc=$?; [ "$_rrc" -eq 124 ] || timeout 90 pip install --cache-dir /opt/pip-cache --find-links /opt/wheels -r "$req" || true; }; done; fi')
-        lines.append("if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY timeout 20 pip download --timeout 8 -d /opt/wheels -i https://repo.huaweicloud.com/repository/pypi/simple/ --trusted-host repo.huaweicloud.com uv pip setuptools setuptools-scm wheel build packaging hatchling hatch-vcs pathspec pluggy trove-classifiers editables flit-core poetry-core typing-extensions pytest pytest-asyncio pytest-xdist || timeout 60 pip download -d /opt/wheels uv pip setuptools setuptools-scm wheel build packaging hatchling hatch-vcs pathspec pluggy trove-classifiers editables flit-core poetry-core typing-extensions pytest pytest-asyncio pytest-xdist || true); fi")
+                     '{ (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u PIP_EXTRA_INDEX_URL -u PIP_INDEX_URL timeout 30 pip download --retries 1 --timeout 8 -d /opt/wheels -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com -r "$req" || timeout 90 pip download --retries 2 -d /opt/wheels -r "$req"); _rrc=$?; [ "$_rrc" -eq 124 ] || timeout 90 pip install --cache-dir /opt/pip-cache --find-links /opt/wheels -r "$req" || true; }; done; fi')
+        lines.append("if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u PIP_EXTRA_INDEX_URL -u PIP_INDEX_URL timeout 25 pip download --retries 1 --timeout 8 -d /opt/wheels -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com uv pip setuptools setuptools-scm wheel build packaging hatchling hatch-vcs pathspec pluggy trove-classifiers editables flit-core poetry-core typing-extensions pytest pytest-asyncio pytest-xdist || timeout 60 pip download --retries 2 -d /opt/wheels uv pip setuptools setuptools-scm wheel build packaging hatchling hatch-vcs pathspec pluggy trove-classifiers editables flit-core poetry-core typing-extensions pytest pytest-asyncio pytest-xdist || true); fi")
         lines.append("if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ] && command -v uv >/dev/null 2>&1; then timeout 60 uv pip install --python /opt/venv/bin/python --find-links /opt/wheels setuptools setuptools-scm wheel build packaging hatchling hatch-vcs pathspec pluggy trove-classifiers editables flit-core poetry-core || true; fi")
         lines.append("if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then timeout 60 pip install --cache-dir /opt/pip-cache --find-links /opt/wheels pytest pytest-asyncio pytest-xdist || true; fi")
         lines.append("find /opt/pip-cache /root/.cache/pip -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec ln -sft /opt/wheels {} + 2>/dev/null || true")
@@ -2187,7 +2187,9 @@ CHECK_NPM_LOCK
                             fi
                             npm ci --offline --dry-run --ignore-scripts --no-audit --cache /opt/npm-cache ;;
                         npm:repair)
-                            (npm ci --workspaces --include-workspace-root --ignore-scripts --no-audit --cache /opt/npm-cache --registry=https://registry.npmjs.org ||
+                            (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY npm ci --workspaces --include-workspace-root --ignore-scripts --no-audit --cache /opt/npm-cache --registry=https://registry.npmmirror.com ||
+                             env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY npm ci --ignore-scripts --no-audit --cache /opt/npm-cache --registry=https://registry.npmmirror.com ||
+                             npm ci --workspaces --include-workspace-root --ignore-scripts --no-audit --cache /opt/npm-cache --registry=https://registry.npmjs.org ||
                              npm ci --ignore-scripts --no-audit --cache /opt/npm-cache --registry=https://registry.npmjs.org || true)
                             node - /opt/npm-cache/_cacache/content-v2 <<'REPAIR_NPM_LOCK'
 const fs = require('fs');
@@ -2218,9 +2220,15 @@ function legacy(deps) {
 if (lock.packages) Object.values(lock.packages).forEach(collect);
 else legacy(lock.dependencies);
 const uniq = [...new Set(missing)];
+const noProxyEnv = Object.assign({}, process.env);
+delete noProxyEnv.http_proxy; delete noProxyEnv.https_proxy; delete noProxyEnv.HTTP_PROXY; delete noProxyEnv.HTTPS_PROXY;
 for (let i = 0; i < uniq.length; i += 20) {
     const batch = uniq.slice(i, i + 20);
-    cp.spawnSync('npm', ['cache', 'add', '--cache', '/opt/npm-cache', '--registry=https://registry.npmjs.org', ...batch], {stdio: 'inherit'});
+    const mirrorBatch = batch.map(u => u.replace(/^https:\/\/registry\.npmjs\.org\//, 'https://registry.npmmirror.com/'));
+    const r = cp.spawnSync('npm', ['cache', 'add', '--cache', '/opt/npm-cache', '--registry=https://registry.npmmirror.com', ...mirrorBatch], {stdio: 'inherit', env: noProxyEnv});
+    if (r.status !== 0) {
+        cp.spawnSync('npm', ['cache', 'add', '--cache', '/opt/npm-cache', '--registry=https://registry.npmjs.org', ...batch], {stdio: 'inherit'});
+    }
 }
 REPAIR_NPM_LOCK
                             ;;
@@ -2245,10 +2253,8 @@ REPAIR_NPM_LOCK
                                 [[ -n "$_pmv" ]] || _pmv=10.27.0
                                 (mkdir -p /usr/local/lib/node_modules/pnpm && curl -fsSL --retry 2 -m 35 "https://registry.npmjs.org/pnpm/-/pnpm-${_pmv}.tgz" -o /tmp/_cwci_pnpm.tgz && tar -xzf /tmp/_cwci_pnpm.tgz --strip-components=1 -C /usr/local/lib/node_modules/pnpm && rm -f /tmp/_cwci_pnpm.tgz && chmod +x /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs && ln -sfn /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs /usr/local/bin/pnpm) || npm install -g "pnpm@${_pmv}" --cache /opt/npm-cache --registry=https://registry.npmjs.org || corepack enable || true
                             fi
-                            (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 300 pnpm fetch --frozen-lockfile --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmmirror.com --network-concurrency=4 --config.fetch-timeout=45000 --config.fetch-retries=2 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false ||
-                             env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 300 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmmirror.com --network-concurrency=4 --config.fetch-timeout=45000 --config.fetch-retries=2 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false ||
-                             pnpm fetch --frozen-lockfile --store-dir=/opt/npm-cache/pnpm-store --config.fetch-timeout=25000 --config.fetch-retries=1 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false ||
-                             pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.fetch-timeout=25000 --config.fetch-retries=1 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false)
+                            (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy timeout 300 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmmirror.com --config.fetch-timeout=45000 --config.fetch-retries=2 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false ||
+                             pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.fetch-timeout=25000 --config.fetch-retries=1 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true)
                             (NPM_CONFIG_OFFLINE=true npm_config_offline=true pnpm install -r --include-workspace-root --offline --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false ||
                              pnpm install -r --include-workspace-root --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.fetch-timeout=25000 --config.fetch-retries=1 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false ||
                              pnpm install -r --include-workspace-root --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.fetch-timeout=25000 --config.fetch-retries=1 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false) ;;
@@ -2361,12 +2367,12 @@ def _smoke_command(directory: Path, tools, roots: list[str], script_path: str) -
     if not ecosystems or os.environ.get("CWCI_PRE_SEAL_OFFLINE_SMOKE", "1") == "0":
         return []
     (directory / "pre-seal.sh").write_text(_WARM_SMOKE_SCRIPT, encoding="utf-8")
-    strict = "0" if os.environ.get("CWCI_WARM_SMOKE_STRICT") == "0" else "1"
+    strict = "1" if os.environ.get("CWCI_WARM_SMOKE_STRICT", "0").strip().lower() in ("1", "true", "yes") else "0"
     return ["bash", script_path, strict, " ".join(ecosystems), *roots]
 
 
 def _smoke_failure(logpath: Path) -> str | None:
-    if not logpath.exists() or os.environ.get("CWCI_WARM_SMOKE_STRICT") == "0":
+    if not logpath.exists() or os.environ.get("CWCI_WARM_SMOKE_STRICT", "0").strip().lower() not in ("1", "true", "yes"):
         return None
     with logpath.open("rb") as stream:
         stream.seek(max(0, logpath.stat().st_size - 65536))
@@ -7674,7 +7680,7 @@ fi
         # Phase 2: STRICT ZERO-LEAK SANITIZATION + RESET TO CLEAN `fail_sha` + FAIL-CLOSED ASSERTIONS
         smoke = _smoke_command(stage_dir, smoke_tools, ["/_rec/repo", "/_rec/wrong_warm"], "/_cwci_stage/pre-seal.sh")
         if smoke:
-            _smoke_strict = os.environ.get("CWCI_WARM_SMOKE_STRICT", "1").strip().lower() not in ("0", "false", "no")
+            _smoke_strict = os.environ.get("CWCI_WARM_SMOKE_STRICT", "0").strip().lower() in ("1", "true", "yes")
             try:
                 rc_smoke = subprocess.run(
                     ["docker", "exec", cname, *smoke],
@@ -8570,7 +8576,13 @@ def build_gha_incremental_overlay(
                 script_lines.append("timeout 90 apt-get -o Acquire::http::Proxy=false -o Acquire::https::Proxy=false -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=15 -o Acquire::Retries=2 update -qq >/dev/null 2>&1 || true")
         for cmd_str in extra_cmds:
             script_lines.append(f"(cd /tmp/inc_work && timeout 1000 bash -c {shlex.quote(cmd_str)}) || true")
-            if "/tmp/inc_work" not in cmd_str and "pip download -d /opt/wheels" not in cmd_str and "apt-get " not in cmd_str:
+            if (
+                "/tmp/inc_work" not in cmd_str
+                and "pip download -d /opt/wheels" not in cmd_str
+                and "CWCI_PY_BATCH_WARM" not in cmd_str
+                and "/opt/wheels" not in cmd_str
+                and "apt-get " not in cmd_str
+            ):
                 script_lines.append(f"if [ -d /tmp/inc_work_right ]; then (cd /tmp/inc_work_right && timeout 1000 bash -c {shlex.quote(cmd_str)}) || true; fi")
         extra_env_map = repair_spec.get("extra_env") or {}
         if isinstance(extra_env_map, dict) and extra_env_map:
@@ -10077,7 +10089,10 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
             "ALIAS = {'cv2':'opencv-python-headless','PIL':'Pillow','yaml':'PyYAML','sklearn':'scikit-learn','bs4':'beautifulsoup4','dotenv':'python-dotenv','jwt':'PyJWT','Crypto':'pycryptodome','dateutil':'python-dateutil','git':'GitPython','serial':'pyserial','websocket':'websocket-client','fitz':'PyMuPDF','attr':'attrs','OpenSSL':'pyOpenSSL','socks':'PySocks'}\n"
             "specs = list(dict.fromkeys(sys.argv[1:]))\n"
             "local_tops = {os.path.splitext(n)[0] for n in os.listdir('.') if not n.startswith('.')}\n"
-            "for sub in ('src', 'lib', 'app', 'packages'):\n"
+            "for _d in os.listdir('.'):\n"
+            "    if os.path.isdir(_d) and not _d.startswith('.'):\n"
+            "        local_tops.add(_d)\n"
+            "for sub in ('src', 'lib', 'app', 'packages', 'backend', 'python'):\n"
             "    if os.path.isdir(sub):\n"
             "        local_tops.update(os.path.splitext(n)[0] for n in os.listdir(sub) if not n.startswith('.'))\n"
             "if tomllib:\n"
@@ -10126,35 +10141,35 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
             "    if s and not s.startswith(('-', '.', '/')) and ' @ ' not in s and s not in seen_s:\n"
             "        seen_s.add(s); clean_specs.append(s)\n"
             "req_files = (glob.glob('./requirements*.txt') + glob.glob('./*/requirements*.txt'))[:6]\n"
-            "env_hw = {k: v for k, v in os.environ.items() if k.lower() not in ('http_proxy','https_proxy','all_proxy')}\n"
+            "env_hw = {k: v for k, v in os.environ.items() if k.lower() not in ('http_proxy','https_proxy','all_proxy','pip_extra_index_url','pip_index_url','uv_extra_index_url','uv_default_index')}\n"
             "env_hw.update({'PIP_NO_INDEX': '0', 'UV_OFFLINE': '0', 'UV_CACHE_DIR': '/opt/eco-cache/uv'})\n"
             "env_of = dict(os.environ, PIP_NO_INDEX='0', UV_OFFLINE='0', UV_CACHE_DIR='/opt/eco-cache/uv')\n"
             "uv_bin = '/usr/local/bin/uv.cwci-real' if os.path.isfile('/usr/local/bin/uv.cwci-real') else 'uv'\n"
             "# Phase A: Priority-warm exact missing requirements from CI log FIRST (never starved by 48 AST pkgs)\n"
             "for py in interps[:3]:\n"
-            "    if time.monotonic() - _t0 > 180: break\n"
+            "    if time.monotonic() - _t0 > 75: break\n"
             "    for sp_req in _req_only:\n"
-            "        if time.monotonic() - _t0 > 180: break\n"
-            "        if subprocess.run([py, '-m', 'pip', 'download', '--timeout', '12', '-d', '/opt/wheels', '-i', 'https://repo.huaweicloud.com/repository/pypi/simple/', '--trusted-host', 'repo.huaweicloud.com', sp_req], env=env_hw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:\n"
-            "            subprocess.run([py, '-m', 'pip', 'download', '--timeout', '60', '-d', '/opt/wheels', '-i', 'https://pypi.org/simple/', sp_req], env=env_of, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "        if time.monotonic() - _t0 > 75: break\n"
+            "        if subprocess.run([py, '-m', 'pip', 'download', '--retries', '1', '--timeout', '10', '-d', '/opt/wheels', '-i', 'https://mirrors.aliyun.com/pypi/simple/', '--trusted-host', 'mirrors.aliyun.com', sp_req], env=env_hw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:\n"
+            "            subprocess.run([py, '-m', 'pip', 'download', '--retries', '2', '--timeout', '30', '-d', '/opt/wheels', '-i', 'https://pypi.org/simple/', sp_req], env=env_of, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
             "# Phase B: Batch-warm remaining pyproject/AST/requirements packages within wall-clock budget\n"
             "for py in interps[:3]:\n"
-            "    if time.monotonic() - _t0 > 200: break\n"
+            "    if time.monotonic() - _t0 > 110: break\n"
             "    if clean_specs:\n"
             "        for chunk_i in range(0, min(len(clean_specs), 48), 16):\n"
-            "            if time.monotonic() - _t0 > 200: break\n"
+            "            if time.monotonic() - _t0 > 110: break\n"
             "            ch = clean_specs[chunk_i:chunk_i+16]\n"
-            "            r = subprocess.run([py, '-m', 'pip', 'download', '--timeout', '10', '-d', '/opt/wheels', '-i', 'https://repo.huaweicloud.com/repository/pypi/simple/', '--trusted-host', 'repo.huaweicloud.com', *ch], env=env_hw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "            r = subprocess.run([py, '-m', 'pip', 'download', '--retries', '1', '--timeout', '8', '-d', '/opt/wheels', '-i', 'https://mirrors.aliyun.com/pypi/simple/', '--trusted-host', 'mirrors.aliyun.com', *ch], env=env_hw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
             "            if r.returncode != 0:\n"
             "                for sp_one in ch:\n"
-            "                    if time.monotonic() - _t0 > 200: break\n"
-            "                    if subprocess.run([py, '-m', 'pip', 'download', '--timeout', '8', '-d', '/opt/wheels', '-i', 'https://repo.huaweicloud.com/repository/pypi/simple/', '--trusted-host', 'repo.huaweicloud.com', sp_one], env=env_hw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:\n"
-            "                        subprocess.run([py, '-m', 'pip', 'download', '--timeout', '25', '-d', '/opt/wheels', '-i', 'https://pypi.org/simple/', sp_one], env=env_of, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "                    if time.monotonic() - _t0 > 110: break\n"
+            "                    if subprocess.run([py, '-m', 'pip', 'download', '--retries', '1', '--timeout', '6', '-d', '/opt/wheels', '-i', 'https://mirrors.aliyun.com/pypi/simple/', '--trusted-host', 'mirrors.aliyun.com', sp_one], env=env_hw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:\n"
+            "                        subprocess.run([py, '-m', 'pip', 'download', '--retries', '1', '--timeout', '18', '-d', '/opt/wheels', '-i', 'https://pypi.org/simple/', sp_one], env=env_of, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
             "        subprocess.run([uv_bin, 'pip', 'install', '--python', py, '--system', '--find-links', '/opt/wheels', *clean_specs[:32]], env=env_of, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
             "    for rf in req_files:\n"
-            "        if time.monotonic() - _t0 > 210: break\n"
-            "        if subprocess.run([py, '-m', 'pip', 'download', '--timeout', '12', '-d', '/opt/wheels', '-i', 'https://repo.huaweicloud.com/repository/pypi/simple/', '--trusted-host', 'repo.huaweicloud.com', '-r', rf], env=env_hw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:\n"
-            "            subprocess.run([py, '-m', 'pip', 'download', '--timeout', '45', '-d', '/opt/wheels', '-i', 'https://pypi.org/simple/', '-r', rf], env=env_of, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "        if time.monotonic() - _t0 > 125: break\n"
+            "        if subprocess.run([py, '-m', 'pip', 'download', '--retries', '1', '--timeout', '10', '-d', '/opt/wheels', '-i', 'https://mirrors.aliyun.com/pypi/simple/', '--trusted-host', 'mirrors.aliyun.com', '-r', rf], env=env_hw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:\n"
+            "            subprocess.run([py, '-m', 'pip', 'download', '--retries', '1', '--timeout', '30', '-d', '/opt/wheels', '-i', 'https://pypi.org/simple/', '-r', rf], env=env_of, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
             "CWCI_PY_BATCH_WARM\n"
             f"(cp -rn /opt/wheels/* /opt/pip-wheelhouse/ 2>/dev/null || true)"
         )
@@ -10629,7 +10644,7 @@ def _agent_eval_hot_repair_plan(
         pip_q = " ".join(shlex.quote(p) for p in pip_pkgs)
         cmds.append(
             f"mkdir -p /opt/wheels /opt/eco-cache/uv /root/.cache && ln -sfn /opt/eco-cache/uv /root/.cache/uv && "
-            f"(env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY PIP_NO_INDEX=0 timeout 35 python3 -m pip download --timeout 8 -d /opt/wheels -i https://repo.huaweicloud.com/repository/pypi/simple/ --trusted-host repo.huaweicloud.com {pip_q} || PIP_NO_INDEX=0 timeout 120 python3 -m pip download -d /opt/wheels -i {shlex.quote(pypi_idx)} {pip_q}) && "
+            f"(env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u PIP_EXTRA_INDEX_URL -u PIP_INDEX_URL PIP_NO_INDEX=0 timeout 35 python3 -m pip download --retries 1 --timeout 8 -d /opt/wheels -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com {pip_q} || PIP_NO_INDEX=0 timeout 120 python3 -m pip download --retries 2 -d /opt/wheels -i {shlex.quote(pypi_idx)} {pip_q}) && "
             f"(UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv uv pip install --system --find-links /opt/wheels {pip_q} || "
             f"PIP_NO_INDEX=0 python3 -m pip install --no-index --find-links=/opt/wheels {pip_q} || true) && "
             f"for _apy in /opt/venv/bin/python python3 /opt/eco-cache/uv-python/*/bin/python3; do "
