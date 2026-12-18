@@ -1,0 +1,361 @@
+diff --git a/server/src/integration/access.ts b/server/src/integration/access.ts
+index 28d6fa7..af2032f 100644
+--- a/server/src/integration/access.ts
++++ b/server/src/integration/access.ts
+@@ -3,7 +3,7 @@ import jwt from 'jsonwebtoken';
+ import { prisma } from '../config/db.js';
+ import { Capability, EventyayRole, isEventyayRole } from './roles.js';
+ 
+-const JWT_SECRET = process.env.JWT_SECRET || 'fallback-jwt-secret-for-dev';
++const JWT_SECRET = process.env.JWT_SECRET || (process.env.NODE_ENV === 'production' ? (() => { throw new Error('JWT_SECRET must be set in production'); })() : 'fallback-jwt-secret-for-dev');
+ export const ACCESS_COOKIE = 'lm_access';
+ 
+ export interface AccessClaims {
+diff --git a/server/src/integration/controller.ts b/server/src/integration/controller.ts
+index 5acf273..7476a81 100644
+--- a/server/src/integration/controller.ts
++++ b/server/src/integration/controller.ts
+@@ -89,7 +89,9 @@ export async function exchangeGrant(req: Request, res: Response) {
+       include: { configs: true },
+     });
+     if (!meeting) {
+-      let host = await prisma.user.findFirst();
++      let host = await prisma.user.findUnique({
++        where: { email: 'integration@eventyay.com' },
++      });
+       if (!host) {
+         host = await prisma.user.create({
+           data: {
+@@ -147,15 +149,20 @@ export async function exchangeGrant(req: Request, res: Response) {
+ 
+     // Single-user unique attendee grant enforcement:
+     // One-time use. A reload by the same participant reuses the access cookie instead of the grant.
+-    try {
+-      await prisma.eventyayGrantUse.create({
+-        data: { jti: grant.jti, expiresAt: new Date(grant.exp * 1000) },
+-      });
+-    } catch {
+-      return res.status(409).json({
+-        error: 'single_user_replayed',
+-        message: 'This unique attendee link has already been used by another participant. Attendee links only allow one user.',
+-      });
++    if (grant.singleUser) {
++      try {
++        await prisma.eventyayGrantUse.create({
++          data: { jti: grant.jti, expiresAt: new Date(grant.exp * 1000) },
++        });
++      } catch (err: any) {
++        if (err?.code === 'P2002') {
++          return res.status(409).json({
++            error: 'single_user_replayed',
++            message: 'This unique attendee link has already been used by another participant. Attendee links only allow one user.',
++          });
++        }
++        throw err;
++      }
+     }
+ 
+     let defaults = null;
+diff --git a/server/src/oauth/controller.ts b/server/src/oauth/controller.ts
+index 18c3015..50123f4 100644
+--- a/server/src/oauth/controller.ts
++++ b/server/src/oauth/controller.ts
+@@ -162,11 +162,14 @@ export async function token(req: Request, res: Response) {
+       return res.status(400).json({ error: 'invalid_grant', error_description: 'PKCE verification failed' });
+     }
+ 
+-    // Mark code as used
+-    await prisma.oAuthCode.update({
+-      where: { code: codeHash },
++    // Mark code as used atomically to prevent race condition
++    const claimed = await prisma.oAuthCode.updateMany({
++      where: { code: codeHash, used: false, expiresAt: { gt: new Date() } },
+       data: { used: true },
+     });
++    if (claimed.count !== 1) {
++      return res.status(400).json({ error: 'invalid_grant', error_description: 'Code is invalid or expired' });
++    }
+ 
+     // Issue tokens
+     const rawAccessToken = randomToken(32);
+@@ -206,20 +209,23 @@ export async function token(req: Request, res: Response) {
+       return res.status(400).json({ error: 'invalid_grant', error_description: 'Invalid refresh token' });
+     }
+ 
+-    // Issue new tokens & rotate
++    // Issue new tokens & rotate atomically
+     const rawAccessToken = randomToken(32);
+     const rawRefreshToken = randomToken(32);
+     const accessHash = sha256(rawAccessToken);
+     const newRefreshHash = sha256(rawRefreshToken);
+ 
+-    await prisma.oAuthToken.update({
+-      where: { id: tokenRecord.id },
++    const rotated = await prisma.oAuthToken.updateMany({
++      where: { id: tokenRecord.id, refreshHash },
+       data: {
+         accessHash,
+         refreshHash: newRefreshHash,
+         expiresAt: new Date(Date.now() + ACCESS_TTL_SECONDS * 1000),
+       },
+     });
++    if (rotated.count !== 1) {
++      return res.status(400).json({ error: 'invalid_grant', error_description: 'Refresh token already rotated or invalid' });
++    }
+ 
+     return res.json({
+       access_token: rawAccessToken,
+diff --git a/server/src/scripts/registerClient.ts b/server/src/scripts/registerClient.ts
+index fbbf7ed..366a6d8 100644
+--- a/server/src/scripts/registerClient.ts
++++ b/server/src/scripts/registerClient.ts
+@@ -4,7 +4,11 @@ import { sha256 } from '../oauth/crypto.js';
+ async function main() {
+   const args = process.argv.slice(2);
+   const clientId = args[0] || process.env.EVENTYAY_OAUTH_CLIENT_ID || 'eventyay';
+-  const clientSecret = args[1] || process.env.EVENTYAY_OAUTH_CLIENT_SECRET || process.env.EVENTYAY_SERVICE_SECRET || '9f53a6cabe817870266f7f03422864b302d1bd021b448e7b3f6cbf70361337c5';
++  const clientSecret = args[1] || process.env.EVENTYAY_OAUTH_CLIENT_SECRET || process.env.EVENTYAY_SERVICE_SECRET;
++  if (!clientSecret) {
++    console.error('Error: EVENTYAY_OAUTH_CLIENT_SECRET or EVENTYAY_SERVICE_SECRET must be provided as an argument or environment variable.');
++    process.exit(1);
++  }
+   const name = args[2] || 'Eventyay';
+   const defaultUris = [
+     'http://localhost:8000/control/admin/video/loungemesh/oauth/callback/',
+diff --git a/src-vue/components/ui/AppIcon.vue b/src-vue/components/ui/AppIcon.vue
+index dfd919e..90f1cfa 100644
+--- a/src-vue/components/ui/AppIcon.vue
++++ b/src-vue/components/ui/AppIcon.vue
+@@ -36,6 +36,10 @@ import {
+   Settings,
+   AlertTriangle,
+   Download,
++  Check,
++  Clock,
++  Award,
++  Shield,
+ } from '@lucide/vue';
+ 
+ const props = withDefaults(
+@@ -82,7 +86,11 @@ export type IconName =
+   | 'info'
+   | 'settings'
+   | 'alert-triangle'
+-  | 'download';
++  | 'download'
++  | 'check'
++  | 'clock'
++  | 'award'
++  | 'shield';
+ 
+ const registry: Record<IconName, Component> = {
+   'arrow-right': ArrowRight,
+@@ -120,6 +128,10 @@ const registry: Record<IconName, Component> = {
+   settings: Settings,
+   'alert-triangle': AlertTriangle,
+   download: Download,
++  check: Check,
++  clock: Clock,
++  award: Award,
++  shield: Shield,
+ };
+ 
+ const icon = computed(() => registry[props.name]);
+diff --git a/src-vue/composables/useSessionPollControls.test.ts b/src-vue/composables/useSessionPollControls.test.ts
+index 1c68b3c..60c9d55 100644
+--- a/src-vue/composables/useSessionPollControls.test.ts
++++ b/src-vue/composables/useSessionPollControls.test.ts
+@@ -142,6 +142,7 @@ describe('useSessionPollControls', () => {
+ 
+   it('handles requestPoll and cancelPollRequest for participants', () => {
+     const features = useSessionFeaturesStore();
++    const conference = useConferenceStore();
+     const local = useLocalStore();
+     local.setMyID('attendee-1');
+     const cmdSpy = vi.spyOn(getMediaEngineInstance(), 'sendCommand');
+@@ -168,6 +169,13 @@ describe('useSessionPollControls', () => {
+ 
+     // Cancel with no id does nothing
+     cancelPollRequest();
++
++    // Valid request with blank displayName defaults to Participant
++    conference.displayName = '';
++    pollQuestion.value = 'Another question?';
++    pollOptionDrafts.value = ['A', 'B'];
++    requestPoll();
++    expect(features.pendingPollRequests[0].requesterName).toBe('Participant');
+   });
+ 
+   it('handles approvePollRequest and rejectPollRequest for moderators', () => {
+diff --git a/src-vue/composables/useSessionPollControls.ts b/src-vue/composables/useSessionPollControls.ts
+index 33d2c0f..4fafcee 100644
+--- a/src-vue/composables/useSessionPollControls.ts
++++ b/src-vue/composables/useSessionPollControls.ts
+@@ -61,7 +61,7 @@ export function useSessionPollControls() {
+       question: pollQuestion.value.trim(),
+       options: opts,
+       requesterId: pollResultsSenderId(local.id, engine.getLocalUserId()),
+-      requesterName: conference.users[local.id]?.user?._displayName || local.name || 'Participant',
++      requesterName: conference.displayName || 'Participant',
+       createdAt: Date.now(),
+     };
+     features.addPollRequest(req);
+diff --git a/src-vue/pages/PublicMeetPage.vue b/src-vue/pages/PublicMeetPage.vue
+index ad0d965..2cb8796 100644
+--- a/src-vue/pages/PublicMeetPage.vue
++++ b/src-vue/pages/PublicMeetPage.vue
+@@ -17,7 +17,7 @@ const meet = ref<{
+ 
+ onMounted(async () => {
+   try {
+-    const res = await fetch(`/api/public/meets/${eventSlug}/${roomId}`);
++    const res = await fetch(`/api/public/meets/${encodeURIComponent(eventSlug)}/${encodeURIComponent(roomId)}`);
+     if (res.ok) {
+       meet.value = await res.json();
+     } else if (res.status === 404) {
+@@ -71,7 +71,7 @@ onMounted(async () => {
+         <div class="actions">
+           <a
+             class="join-btn"
+-            :href="`https://eventyay.com/e/${eventSlug}`"
++            :href="`https://eventyay.com/e/${encodeURIComponent(eventSlug)}`"
+             target="_blank"
+             rel="noopener noreferrer"
+           >
+diff --git a/src-vue/pages/SessionPage.test.ts b/src-vue/pages/SessionPage.test.ts
+index 58baf44..0a50199 100644
+--- a/src-vue/pages/SessionPage.test.ts
++++ b/src-vue/pages/SessionPage.test.ts
+@@ -827,9 +827,9 @@ describe('SessionPage', () => {
+     expect(cmdSpy).toHaveBeenCalledWith('lobby', expect.stringContaining('"id":"guest-1"'));
+     expect(cmdSpy).toHaveBeenCalledWith('lobby', expect.stringContaining('"id":"guest-2"'));
+ 
+-    // Test banner deny
++    // Test banner deny with fallback name
+     features.lobbyWaiting = [
+-      { id: 'guest-1', name: 'Bob' },
++      { id: 'guest-1', name: '' },
+     ];
+     await flushPromises();
+ 
+diff --git a/src-vue/stores/sessionFeaturesStore.test.ts b/src-vue/stores/sessionFeaturesStore.test.ts
+index 6e41040..6552533 100644
+--- a/src-vue/stores/sessionFeaturesStore.test.ts
++++ b/src-vue/stores/sessionFeaturesStore.test.ts
+@@ -854,7 +854,7 @@ describe('sessionFeaturesStore', () => {
+     features.clearAllModerationTimers();
+     expect(features.pendingModerationChanges).toHaveLength(0);
+ 
+-    // resetForLeave also clears timers
++    // resetForLeave also clears timers and Eventyay state
+     features.addModerationChange({
+       id: 'mc-wb-4',
+       type: 'whiteboard',
+@@ -863,8 +863,16 @@ describe('sessionFeaturesStore', () => {
+       payload: stroke,
+       timestamp: Date.now(),
+     });
++    features.setIntegrationAccess('moderator', ['moderate']);
++    expect(features.eventyayMeet).toBe(true);
++    expect(features.capabilities).toEqual(['moderate']);
++
+     features.resetForLeave();
+     expect(features.pendingModerationChanges).toHaveLength(0);
++    expect(features.eventyayMeet).toBe(false);
++    expect(features.eventyayRole).toBe('');
++    expect(features.capabilities).toEqual([]);
++    expect(features.isInvited).toBe(false);
+ 
+     vi.useRealTimers();
+   });
+diff --git a/src-vue/stores/sessionFeaturesStore.ts b/src-vue/stores/sessionFeaturesStore.ts
+index 77e5ab1..71c7c34 100644
+--- a/src-vue/stores/sessionFeaturesStore.ts
++++ b/src-vue/stores/sessionFeaturesStore.ts
+@@ -107,7 +107,7 @@ export const useSessionFeaturesStore = defineStore('sessionFeatures', {
+     whiteboardSnapshots: [] as Array<WhiteboardStroke[]>,
+     roomDefaults: defaultUserGrants(),
+     userGrants: {} as Record<string, Partial<UserGrants>>,
+-    panel: '' as '' | 'reactions' | 'poll' | 'moderator' | 'notes' | 'whiteboard' | 'chat',
++    panel: '' as '' | 'reactions' | 'poll' | 'moderator' | 'participants' | 'notes' | 'whiteboard' | 'chat',
+     pendingHostClaim: false,
+     notesActivitySeq: 0,
+     notesSeenSeq: 0,
+@@ -641,6 +641,10 @@ export const useSessionFeaturesStore = defineStore('sessionFeatures', {
+       this.meetingExists = false;
+       this.configLoaded = false;
+       this.isFetchingConfig = false;
++      this.eventyayMeet = false;
++      this.eventyayRole = '';
++      this.capabilities = [];
++      this.isInvited = false;
+       this.clearAllModerationTimers();
+     },
+     addModerationChange(change: Omit<ModerationChange, 'autoApproveTimer'>, engine?: any) {
+diff --git a/src-vue/utils/sessionCommands.test.ts b/src-vue/utils/sessionCommands.test.ts
+index 1277f70..7d36e11 100644
+--- a/src-vue/utils/sessionCommands.test.ts
++++ b/src-vue/utils/sessionCommands.test.ts
+@@ -441,14 +441,45 @@ describe('handleSessionCommand', () => {
+         }),
+       },
+     );
+-    expect(features.pendingModerationChanges).toHaveLength(1);
+-
+     handleSessionCommand(
+       'mod_change',
+       { value: JSON.stringify({ action: 'reject', id: 'mc-2' }) },
+     );
+     expect(features.pendingModerationChanges).toHaveLength(0);
+ 
++    // Unauthorized participant attempting to approve or reject is ignored
++    handleSessionCommand(
++      'mod_change',
++      {
++        value: JSON.stringify({
++          action: 'propose',
++          id: 'mc-unauth',
++          type: 'notes',
++          payload: 'pending notes',
++        }),
++      },
++    );
++    expect(features.pendingModerationChanges).toHaveLength(1);
++
++    // Non-moderator tries to approve -> rejected/ignored
++    handleSessionCommand(
++      'mod_change',
++      { value: JSON.stringify({ action: 'approve', id: 'mc-unauth' }) },
++      'guest-attacker',
++    );
++    expect(features.pendingModerationChanges).toHaveLength(1);
++
++    // Non-moderator tries to reject -> rejected/ignored
++    handleSessionCommand(
++      'mod_change',
++      { value: JSON.stringify({ action: 'reject', id: 'mc-unauth' }) },
++      'guest-attacker',
++    );
++    expect(features.pendingModerationChanges).toHaveLength(1);
++
++    // Clean up
++    features.rejectModerationChange('mc-unauth');
++
+     // Invalid commands handled gracefully
+     handleSessionCommand('mod_change', { value: 'not-json' });
+     handleSessionCommand('mod_change', { value: JSON.stringify({}) });
+diff --git a/src-vue/utils/sessionCommands.ts b/src-vue/utils/sessionCommands.ts
+index 25d0fa8..978a7ef 100644
+--- a/src-vue/utils/sessionCommands.ts
++++ b/src-vue/utils/sessionCommands.ts
+@@ -321,8 +321,10 @@ export function handleSessionCommand(name: string, payload: CommandPayload, send
+           timestamp: data.timestamp || 0,
+         }, getMediaEngineInstance());
+       } else if (data.action === 'approve') {
++        if (senderId && !isSenderModeratorOrHost(senderId, features)) break;
+         features.approveModerationChange(data.id, undefined, true);
+       } else {
++        if (senderId && !isSenderModeratorOrHost(senderId, features)) break;
+         features.rejectModerationChange(data.id);
+       }
+       break;
