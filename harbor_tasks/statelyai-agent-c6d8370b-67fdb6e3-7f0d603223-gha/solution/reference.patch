@@ -1,0 +1,629 @@
+diff --git a/.changeset/decide-object-strategies-act.md b/.changeset/decide-object-strategies-act.md
+index b8c304a..07eb029 100644
+--- a/.changeset/decide-object-strategies-act.md
++++ b/.changeset/decide-object-strategies-act.md
+@@ -2,9 +2,9 @@
+ "@statelyai/agent": minor
+ ---
+ 
+-Decisions are answered as one structured-output object by default, decisions can be split into several model calls, and a new `agent.act` builtin sends any number of events in one tool loop.
++Compatible decisions are answered as one structured-output object by default, decisions can be split into several model calls, and a new `agent.act` builtin sends any number of events in one tool loop.
+ 
+-- **Object answers by default (behavior change).** The AI SDK, OpenAI, and TanStack AI `decide` executors now ask for one structured-output object: `{ event }` for an open choice, `{ choice }` for a closed one. An answer holds exactly one event by construction. Pass `decideMode: 'tool'` (or a function of the request) to any adapter to keep one tool per candidate event; tool mode now turns parallel tool calls off where the provider allows it and rejects an answer with more than one call. Decision models such as Jev are unaffected.
++- **Object answers by default (behavior change).** The AI SDK, OpenAI, and TanStack AI `decide` executors now ask for one structured-output object: `{ event }` for an open choice, `{ choice }` for a closed one. Root unions of object payloads become separate event variants; payloads that cannot be represented without unsupported composition default to tool mode. An answer holds exactly one event by construction. Pass `decideMode: 'tool'` (or a function of the request) to any adapter to keep one tool per candidate event; tool mode now turns parallel tool calls off where the provider allows it and rejects an answer with more than one call. Decision models such as Jev are unaffected.
+ - **OpenAI `api` (behavior change).** `api` is unset by default: calls with function tools (`generateText` with tools, a tool-mode `decide`) use the Responses API, and every other call, including an object-mode `decide`, uses Chat Completions. `api: 'chat'` now sends everything to Chat Completions, tools and decisions included, with a host-side Chat Completions tool loop. `api: 'responses'` sends everything to the Responses API.
+ - **Decision strategies.** `agent.decide` input and `createDecisionLogic` take `strategy` (`'direct'`, `'pick-then-fill'`, `'grouped'`, or `'auto'`, the default), `fillModel`, and `groups`. `'pick-then-fill'` picks the event type as a closed choice, then fills its payload: by a second closed choice when every field is finite, else by a structured `generateText` call on `fillModel`. This lets a decision model pick the type while a language model writes open fields. `'grouped'` picks a group of event types first. `'auto'` uses `'pick-then-fill'` when `fillModel` is set and `'grouped'` above 24 events in two or more groups. Sub-calls count against the model-call budget, are traced, and get callKeys suffixed `.pick`, `.group`, or `.fill`. `verifyAgentConfig` reports a `'pick-then-fill'` decision with open payload fields and no `fillModel`.
+ - **`agent.act`.** A new builtin invoke runs one `generateText` tool loop whose tools are the state's accepted (non-human) events plus any plain `tools`. Calls run in call order; each accepted event is sent to the machine and answered with its delta (`{ state?, changed? }`), and calls after the state exits answer `ACT_STATE_EXITED`. `lintAgentMachine` reports `decide-allows-human-event` for it too. An act loop does not resume mid-flight after a crash.
+diff --git a/demo/src/lib/test-generic-models.ts b/demo/src/lib/test-generic-models.ts
+index 5ff7565..0fdbc80 100644
+--- a/demo/src/lib/test-generic-models.ts
++++ b/demo/src/lib/test-generic-models.ts
+@@ -195,9 +195,7 @@ function answer(options: CallOptions) {
+   const format = options.responseFormat;
+   const text =
+     format?.type === "json" && format.schema
+-      ? JSON.stringify(
+-          synthesize(format.schema as JsonSchema, "result", format.schema as JsonSchema),
+-        )
++      ? JSON.stringify(synthesizeStructured(format.schema as JsonSchema))
+       : `Mock reply to: ${lastUserText(options).slice(0, 60)}`;
+   return {
+     content: [{ type: "text" as const, text }],
+@@ -207,6 +205,22 @@ function answer(options: CallOptions) {
+   };
+ }
+ 
++function synthesizeStructured(schema: JsonSchema): unknown {
++  const eventVariants = schema.properties?.event?.anyOf ?? schema.properties?.event?.oneOf;
++  if (eventVariants?.length) {
++    const eventSchema = eventVariants[decisionTurn % eventVariants.length]!;
++    decisionTurn += 1;
++    return { event: synthesize(eventSchema, "event", schema) };
++  }
++  const choices = schema.properties?.choice?.enum;
++  if (choices?.length) {
++    const choice = choices[decisionTurn % choices.length];
++    decisionTurn += 1;
++    return { choice };
++  }
++  return synthesize(schema, "result", schema);
++}
++
+ /** A language model that answers every request from its own schema. */
+ export function genericLanguageModel(modelId = "mock-model"): MockLanguageModelV3 {
+   return new MockLanguageModelV3({
+diff --git a/docs/act.md b/docs/act.md
+index b059fe8..d027fab 100644
+--- a/docs/act.md
++++ b/docs/act.md
+@@ -7,7 +7,7 @@ description: Let the model send any number of the current state's accepted event
+ 
+ ## Overview
+ 
+-`agent.act` is a builtin invoke that runs one model call with a host-side tool loop. Its tools are the invoking state's accepted events, plus any plain `tools`. The model calls them in any order, zero or more times, and each call is delivered to the machine.
++`agent.act` is a builtin invoke that runs one `generateText` request with a host-side tool loop. Its tools are the invoking state's accepted events, plus any plain `tools`. The loop may make multiple provider model calls. The model calls the tools in any order, zero or more times, and each call is delivered to the machine.
+ 
+ - `agent.decide` sends exactly one event per decision. See [Decisions](decisions.md).
+ - `agent.act` sends zero to many events, and sees the result of each one before it calls the next.
+diff --git a/docs/decisions.md b/docs/decisions.md
+index 7fc939f..853ca94 100644
+--- a/docs/decisions.md
++++ b/docs/decisions.md
+@@ -170,9 +170,9 @@ Retry behavior:
+ 
+ Core validates and retries. It never calls a model. Coercing the model into choosing exactly one option is the host's responsibility. The shipped AI SDK, OpenAI, and TanStack AI executors offer two modes, set by the `decideMode` option on each adapter:
+ 
+-- `'object'` (default): one structured-output call. An open choice answers `{ event }`, where `event` is one candidate event, `type` included. A closed choice answers `{ choice }`, an enum of option ids. The answer holds one event by construction.
++- `'object'` (default for object payloads): one structured-output call. An open choice answers `{ event }`, where `event` is one candidate event, `type` included. Root unions of object payloads become separate event variants. A closed choice answers `{ choice }`, an enum of option ids. The answer holds one event by construction.
+ - `'tool'`: one tool per candidate event under a forced tool choice. Parallel tool calls are turned off where the provider allows it, and an answer that still calls more than one tool is rejected.
+-- A function of the request picks the mode per request. Returning `undefined` falls back to `'object'`.
++- A function of the request picks the mode per request. Returning `undefined` uses the default: `'object'` when every payload can be represented as object variants, otherwise `'tool'`. This avoids unsupported `allOf` schemas in strict structured-output providers.
+ 
+ ```ts no-check
+ createAiSdkExecutors({ models, decideMode: "tool" });
+diff --git a/docs/hosts.md b/docs/hosts.md
+index b24d756..182161e 100644
+--- a/docs/hosts.md
++++ b/docs/hosts.md
+@@ -70,14 +70,14 @@ await runToQuiescence(
+ 
+ Passing the same `models` map to `setupAgent({ models })` types the machine's model refs, so a request naming a model the host does not have is a compile error. Executors are always passed explicitly. Core does not import or require the AI SDK at runtime.
+ 
+-`decideMode` sets how a language model answers a decision: `'object'` (default) for one structured-output object, or `'tool'` for one tool per candidate event. In tool mode, parallel tool calls are turned off with `providerOptions` (`openai.parallelToolCalls: false`, `anthropic.disableParallelToolUse: true`), merged under the host's own settings. Decision models are unaffected. See [Coercion](decisions.md#coercion).
++`decideMode` sets how a language model answers a decision: `'object'` for one structured-output object, or `'tool'` for one tool per candidate event. The default is object mode when every payload can be represented as object variants, otherwise tool mode. In tool mode, parallel tool calls are turned off with `providerOptions` (`openai.parallelToolCalls: false`, `anthropic.disableParallelToolUse: true`), merged under the host's own settings. Decision models are unaffected. See [Coercion](decisions.md#coercion).
+ 
+ ## OpenAI SDK adapter
+ 
+ `@statelyai/agent/openai` maps the same three executors onto the raw `openai` package, with no AI SDK in between.
+ 
+ - By default, calls that carry function tools use the Responses API: `generateText` with tools, and `decide` under `decideMode: 'tool'`. Reasoning models such as `gpt-6-luna` reject function tools on Chat Completions.
+-- Tool-free calls use Chat Completions: `generateText` without tools, `streamText`, and `decide` in the default object mode.
++- Tool-free calls use Chat Completions: `generateText` without tools, `streamText`, and `decide` in object mode.
+ - `api` pins every call to one API. See the table below.
+ 
+ ```sh
+@@ -126,7 +126,7 @@ Structured output sends the declared schema wrapped as `{ result, reasoning? }`,
+ 
+ Decisions follow `decideMode`:
+ 
+-- `'object'` (default): one structured-output call whose schema is the decision object, sent with `strict: false`, since the adapter validates the answer itself.
++- `'object'` (default for compatible object payloads): one structured-output call whose schema is the decision object, sent with `strict: false`, since the adapter validates the answer itself.
+ - `'tool'`: one function tool per candidate event, with `tool_choice: 'required'` and `parallel_tool_calls: false`. Function tools are sent with `strict: false`, since the Responses API defaults strict mode on and arbitrary JSON Schema may fall outside it.
+ - An answer the adapter cannot read as one event comes back as `rejected`, and the runtime retries it. See [Coercion](decisions.md#coercion).
+ 
+@@ -171,7 +171,7 @@ The options mirror `createAiSdkExecutors`:
+ - `models` maps model refs to text adapters, or to `{ adapter, settings }` pairs that give a ref a persona.
+ - `resolveModel` resolves refs dynamically, and wins over `models` when both are set.
+ - `settings` carries `chat()` options that belong to the host, such as `modelOptions`, `middleware`, or `metadata`. Pass an object for every call, or a function of the request.
+-- `decideMode` sets how a decision is answered: `'object'` (default) or `'tool'`. See [Coercion](decisions.md#coercion).
++- `decideMode` sets how a decision is answered: `'object'` (the compatible-payload default) or `'tool'`. See [Coercion](decisions.md#coercion).
+ 
+ Precedence is global `settings`, then the model entry's `settings`, then the request's own generation settings. `modelOptions` merge key by key.
+ 
+@@ -188,7 +188,7 @@ The rest of the contract matches the other adapters:
+ - Tools run in `chat()`'s own loop, in `generateText` and `streamText` alike. The request's `maxSteps` bounds the model turns; the default is one. A tool with no `execute` stops the run at its call, with `finishReason: 'tool-calls'`.
+ - A forced `toolChoice` applies to the first model turn only, so the model can answer after the tool runs.
+ - `generateText` and `streamText` return the run's response `messages`: each turn's assistant text and tool calls, and the tool results fed back. Append them to a conversation and they replay into the next request.
+-- Decisions are one structured-output object by default. Under `decideMode: 'tool'` they offer one tool per candidate event, with no `execute`, so the run stops at the model's first call. The tool choice is forced where the provider supports it, and an answer with more than one call is rejected.
++- Decisions with compatible object payloads use one structured-output object by default; incompatible payloads default to tool mode. Under `decideMode: 'tool'` they offer one tool per candidate event, with no `execute`, so the run stops at the model's first call. The tool choice is forced where the provider supports it, and an answer with more than one call is rejected.
+ - System messages and the request's `system` become `systemPrompts`, since TanStack AI messages have no `system` role. Image parts become `url` or base64 `data` sources; other part types throw.
+ - Every result reports `usage` summed over the run's model turns, the normalized `finishReason`, and every chunk the run produced on `raw`. A provider error arrives as a `RUN_ERROR` chunk and is thrown with its `code`.
+ 
+diff --git a/src/decision-strategy.test.ts b/src/decision-strategy.test.ts
+index a3ee6b9..2dfbffe 100644
+--- a/src/decision-strategy.test.ts
++++ b/src/decision-strategy.test.ts
+@@ -189,6 +189,37 @@ describe("decide strategies", () => {
+     ).toBeUndefined();
+   });
+ 
++  test("finite root unions enumerate every object variant", () => {
++    expect(
++      enumerateFinitePayloads({
++        anyOf: [
++          {
++            type: "object",
++            properties: { method: { const: "ground" }, days: { const: 5 } },
++            required: ["method", "days"],
++          },
++          {
++            type: "object",
++            properties: { method: { const: "air" }, cabin: { enum: ["coach", "first"] } },
++            required: ["method", "cabin"],
++          },
++        ],
++      }),
++    ).toEqual([
++      { method: "ground", days: 5 },
++      { method: "air", cabin: "coach" },
++      { method: "air", cabin: "first" },
++    ]);
++    expect(
++      enumerateFinitePayloads({
++        anyOf: [
++          { type: "object", properties: { kind: { const: "known" } }, required: ["kind"] },
++          { type: "object", properties: { note: { type: "string" } }, required: ["note"] },
++        ],
++      }),
++    ).toBeUndefined();
++  });
++
+   test("attempts feedback reaches every sub-call", async () => {
+     const calls: Call[] = [];
+     const answers = ["desk.refund", "desk.refund"];
+@@ -288,6 +319,39 @@ describe("decide strategies in the runtime", () => {
+     expect(result.snapshot.value).toBe("failed");
+   });
+ 
++  test("the fill sub-call records every provider model call", async () => {
++    const result = await runToQuiescence(
++      createAgentRuntime(createDeskMachine({ fillModel: "writer" }), {
++        maxModelCalls: 4,
++        executors: {
++          decide: async () => ({ event: { type: "desk.refund" } as ChosenEvent }),
++          generateText: async () => ({
++            result: { amount: 5, note: "ok" },
++            modelCalls: 3,
++          }),
++        },
++      }),
++    );
++    expect(result.snapshot.value).toBe("done");
++    expect(result.usage.modelCalls).toBe(4);
++  });
++
++  test("a failed fill records every provider model call", async () => {
++    const result = await runToQuiescence(
++      createAgentRuntime(createDeskMachine({ fillModel: "writer" }), {
++        maxModelCalls: 4,
++        executors: {
++          decide: async () => ({ event: { type: "desk.refund" } as ChosenEvent }),
++          generateText: async () => {
++            throw Object.assign(new Error("bad fill"), { modelCalls: 3 });
++          },
++        },
++      }),
++    );
++    expect(result.snapshot.value).toBe("failed");
++    expect(result.usage.modelCalls).toBe(4);
++  });
++
+   test("a runtime pick-then-fill over an open payload without fillModel errors", async () => {
+     const result = await runToQuiescence(
+       createAgentRuntime(createDeskMachine({ strategy: "pick-then-fill" }), {
+diff --git a/src/decision-strategy.ts b/src/decision-strategy.ts
+index 1ee83ea..ddbe941 100644
+--- a/src/decision-strategy.ts
++++ b/src/decision-strategy.ts
+@@ -57,6 +57,22 @@ export function enumerateFinitePayloads(
+   jsonSchema: Record<string, unknown> | undefined,
+ ): Record<string, unknown>[] | undefined {
+   if (!jsonSchema) return undefined;
++  const union = jsonSchema.anyOf ?? jsonSchema.oneOf;
++  if (Array.isArray(union) && union.length > 0) {
++    const variants = union.map((variant) =>
++      isRecord(variant) ? enumerateFinitePayloads(variant) : undefined,
++    );
++    if (variants.some((variant) => variant === undefined)) return undefined;
++    const payloads = variants.flatMap((variant) => variant ?? []);
++    return payloads.length <= MAX_FINITE_PAYLOADS ? payloads : undefined;
++  }
++  if (
++    jsonSchema.allOf !== undefined ||
++    (jsonSchema.type !== undefined && jsonSchema.type !== "object") ||
++    (jsonSchema.type !== "object" && !isRecord(jsonSchema.properties))
++  ) {
++    return undefined;
++  }
+   const properties = isRecord(jsonSchema.properties) ? jsonSchema.properties : {};
+   const required = new Set(Array.isArray(jsonSchema.required) ? jsonSchema.required : []);
+   let payloads: Record<string, unknown>[] = [{}];
+@@ -89,8 +105,6 @@ function finiteValues(schema: unknown): unknown[] | undefined {
+  */
+ export function payloadNeedsFillModel(jsonSchema: Record<string, unknown> | undefined): boolean {
+   if (!jsonSchema) return false;
+-  const properties = isRecord(jsonSchema.properties) ? jsonSchema.properties : {};
+-  if (Object.keys(properties).length === 0) return false;
+   return enumerateFinitePayloads(jsonSchema) === undefined;
+ }
+ 
+diff --git a/src/internal/decision-object.test.ts b/src/internal/decision-object.test.ts
+new file mode 100644
+index 0000000..eba8ccb
+--- /dev/null
++++ b/src/internal/decision-object.test.ts
+@@ -0,0 +1,82 @@
++import { describe, expect, it } from "vitest";
++import { z } from "zod";
++import { decisionObjectSchema, resolveDecisionMode } from "./decision-object.js";
++
++describe("decisionObjectSchema", () => {
++  it("marks optional payload fields at any depth", () => {
++    const schema = decisionObjectSchema({
++      events: [
++        {
++          type: "SHIP",
++          toolName: "SHIP",
++          inputSchema: z.object({
++            method: z.string(),
++            options: z.object({ signature: z.boolean().optional().describe("Sign on delivery.") }),
++          }),
++        },
++      ],
++    } as never) as any;
++    const branch = schema.properties.event.anyOf[0];
++    expect(branch.properties.method.description).toBeUndefined();
++    expect(branch.properties.type.description).toBeUndefined();
++    expect(branch.properties.options.properties.signature.description).toBe(
++      "Optional: leave out unless the input gives it. Sign on delivery.",
++    );
++  });
++
++  it("flattens object unions into strict event variants", () => {
++    const request = {
++      events: [
++        {
++          type: "SHIP",
++          toolName: "SHIP",
++          inputSchema: z.union([
++            z.object({ method: z.literal("ground"), days: z.literal(5) }),
++            z.object({ method: z.literal("air"), flight: z.string() }),
++          ]),
++        },
++      ],
++    } as never;
++    const schema = decisionObjectSchema(request) as any;
++    const variants = schema.properties.event.anyOf;
++    expect(variants).toHaveLength(2);
++    expect(variants.map((branch: any) => branch.properties.method.const)).toEqual([
++      "ground",
++      "air",
++    ]);
++    expect(variants.every((branch: any) => branch.allOf === undefined)).toBe(true);
++    expect(resolveDecisionMode(undefined, request)).toBe("object");
++  });
++
++  it("does not annotate property maps as schemas", () => {
++    const schema = decisionObjectSchema({
++      events: [
++        {
++          type: "SHIP",
++          toolName: "SHIP",
++          inputSchema: z.object({
++            properties: z.object({ note: z.string().optional() }),
++          }),
++        },
++      ],
++    } as never) as any;
++    const nested = schema.properties.event.anyOf[0].properties.properties.properties;
++    expect(nested.description).toBeUndefined();
++    expect(nested.note.description).toBe(OPTIONAL_NOTE);
++  });
++
++  it("defaults non-object payload variants to tool mode", () => {
++    const request = {
++      events: [
++        {
++          type: "SHIP",
++          toolName: "SHIP",
++          inputSchema: z.union([z.object({ method: z.string() }), z.string()]),
++        },
++      ],
++    } as never;
++    expect(resolveDecisionMode(undefined, request)).toBe("tool");
++  });
++});
++
++const OPTIONAL_NOTE = "Optional: leave out unless the input gives it.";
+diff --git a/src/internal/decision-object.ts b/src/internal/decision-object.ts
+index ccba9ef..7b4c886 100644
+--- a/src/internal/decision-object.ts
++++ b/src/internal/decision-object.ts
+@@ -10,7 +10,7 @@ import { isRecord } from "./is-record.js";
+ 
+ /**
+  * How a decide executor asks a language model for its one event:
+- * - `'object'` (default): ONE structured-output object, `{ event: { type, ...payload } }`
++ * - `'object'` (default for compatible payloads): ONE structured-output object, `{ event: { type, ...payload } }`
+  *   (or `{ choice: id }` for a closed choice). Exactly one answer by construction.
+  * - `'tool'`: one tool per candidate event under a forced tool choice. Parallel
+  *   calls are turned off where the provider allows it, and an answer that still
+@@ -23,12 +23,17 @@ export type DecisionModeOption =
+   | DecisionMode
+   | ((request: AgentDecisionRequest) => DecisionMode | undefined);
+ 
+-/** Resolves a host's `decideMode` for one request; `'object'` by default. @internal */
++/** Resolves a host's `decideMode`; incompatible object payloads default to `'tool'`. @internal */
+ export function resolveDecisionMode(
+   option: DecisionModeOption | undefined,
+   request: AgentDecisionRequest,
+ ): DecisionMode {
+-  return (typeof option === "function" ? option(request) : option) ?? "object";
++  const configured = typeof option === "function" ? option(request) : option;
++  if (configured) return configured;
++  if (request.options) return "object";
++  return request.events.every((event) => eventPayloadBranches(event.inputSchema) !== undefined)
++    ? "object"
++    : "tool";
+ }
+ 
+ /**
+@@ -64,7 +69,7 @@ export function decisionObjectSchema(
+     properties: {
+       event: {
+         description: "The one event to send next.",
+-        anyOf: request.events.map((event) => eventBranch(event.type, event.inputSchema)),
++        anyOf: request.events.flatMap((event) => eventBranches(event.type, event.inputSchema)),
+       },
+     },
+     required: ["event"],
+@@ -75,44 +80,112 @@ export function decisionObjectSchema(
+ // One candidate: `type` pinned with a one-value `enum` (more widely supported
+ // than `const`), merged into an object payload schema, or alongside any other.
+ // The payload's own description is kept after the `Send '<type>'.` lead.
+-function eventBranch(
++function eventPayloadBranches(
++  inputSchema: AgentDecisionRequest["events"][number]["inputSchema"],
++): Record<string, unknown>[] | undefined {
++  const payload = markOptional(getJsonSchemaSync(inputSchema));
++  return payload ? objectBranches(payload) : [{}];
++}
++
++function objectBranches(schema: unknown): Record<string, unknown>[] | undefined {
++  if (!isRecord(schema)) return undefined;
++  const union = schema.anyOf ?? schema.oneOf;
++  if (Array.isArray(union) && union.length > 0) {
++    const variants = union.map(objectBranches);
++    if (variants.some((variant) => variant === undefined)) return undefined;
++    return variants.flatMap((variant) => variant ?? []);
++  }
++  if (schema.allOf !== undefined) return undefined;
++  return schema.type === "object" || isRecord(schema.properties) ? [schema] : undefined;
++}
++
++function eventBranches(
+   type: string,
+   inputSchema: AgentDecisionRequest["events"][number]["inputSchema"],
+-): Record<string, unknown> {
++): Record<string, unknown>[] {
++  const payloads = eventPayloadBranches(inputSchema);
++  if (!payloads) {
++    throw new Error(
++      `Event '${type}' has a payload schema that cannot be represented in decision object mode; use decision tool mode instead.`,
++    );
++  }
++  return payloads.map((payload) => eventBranch(type, payload));
++}
++
++function eventBranch(type: string, payload: Record<string, unknown>): Record<string, unknown> {
+   const pinned = { type: "string", enum: [type] };
+-  const payload = getJsonSchemaSync(inputSchema);
+   const description =
+-    typeof payload?.description === "string"
++    typeof payload.description === "string"
+       ? `Send '${type}'. ${payload.description}`
+       : `Send '${type}'.`;
+-  if (!payload || isObjectSchema(payload)) {
+-    const properties = isRecord(payload?.properties) ? payload.properties : {};
+-    const required = Array.isArray(payload?.required) ? (payload.required as string[]) : [];
+-    const { $schema: _, ...rest } = payload ?? {};
+-    return {
+-      ...rest,
+-      type: "object",
+-      description,
+-      properties: { ...properties, type: pinned },
+-      required: ["type", ...required.filter((key) => key !== "type")],
+-    };
+-  }
++  const properties = isRecord(payload.properties) ? payload.properties : {};
++  const required = Array.isArray(payload.required)
++    ? payload.required.filter((key): key is string => typeof key === "string")
++    : [];
+   const { $schema: _, ...rest } = payload;
+   return {
++    ...rest,
++    type: "object",
+     description,
+-    allOf: [{ type: "object", properties: { type: pinned }, required: ["type"] }, rest],
++    properties: { ...properties, type: pinned },
++    required: ["type", ...required.filter((key) => key !== "type")],
+   };
+ }
+ 
+-function isObjectSchema(schema: Record<string, unknown>): boolean {
+-  return (
+-    schema.type === "object" &&
+-    schema.anyOf === undefined &&
+-    schema.oneOf === undefined &&
+-    schema.allOf === undefined
+-  );
++// Notes every optional property, at any depth, as one to leave out when the
++// input does not give it. Without this, a model answering one object tends to
++// pick a clarifying event over filling an unmentioned optional field.
++function markOptional(schema: unknown): Record<string, unknown> | undefined {
++  if (!isRecord(schema)) return undefined;
++  const out: Record<string, unknown> = { ...schema };
++  for (const key of ["anyOf", "oneOf", "allOf", "prefixItems"] as const) {
++    const children = schema[key];
++    if (Array.isArray(children)) {
++      out[key] = children.map((child) => markOptional(child) ?? child);
++    }
++  }
++  for (const key of [
++    "items",
++    "contains",
++    "not",
++    "if",
++    "then",
++    "else",
++    "propertyNames",
++    "additionalProperties",
++    "unevaluatedProperties",
++  ] as const) {
++    const child = schema[key];
++    if (isRecord(child)) out[key] = markOptional(child) ?? child;
++  }
++  for (const key of ["$defs", "definitions", "patternProperties", "dependentSchemas"] as const) {
++    const children = schema[key];
++    if (!isRecord(children)) continue;
++    out[key] = Object.fromEntries(
++      Object.entries(children).map(([name, child]) => [name, markOptional(child) ?? child]),
++    );
++  }
++  if (isRecord(schema.properties)) {
++    const required = Array.isArray(schema.required) ? schema.required : [];
++    out.properties = Object.fromEntries(
++      Object.entries(schema.properties).map(([key, value]) =>
++        required.includes(key) || !isRecord(value)
++          ? [key, markOptional(value) ?? value]
++          : [
++              key,
++              {
++                ...(markOptional(value) ?? value),
++                description: [OPTIONAL_NOTE, value.description].filter(Boolean).join(" "),
++              },
++            ],
++      ),
++    );
++  }
++  return out;
+ }
+ 
++const OPTIONAL_NOTE = "Optional: leave out unless the input gives it.";
++
+ /**
+  * Reads a decision answered as one object (see {@link decisionObjectSchema}):
+  * the chosen event, or a rejection `resolveDecision` records and retries. A
+diff --git a/src/run-agent.ts b/src/run-agent.ts
+index 354afec..5d60a99 100644
+--- a/src/run-agent.ts
++++ b/src/run-agent.ts
+@@ -1620,6 +1620,7 @@ function createCountingFill(
+         ...(runCtx.runId !== undefined ? { runId: runCtx.runId } : {}),
+         ...(info?.requestId === undefined && id !== "" ? { requestId: id } : {}),
+       });
++      runCtx.countModelCalls?.(getCallModelCalls(raw) - 1);
+       const usage = getCallUsage(raw);
+       const finishReason = getCallFinishReason(raw);
+       if (usage) {
+@@ -1649,6 +1650,7 @@ function createCountingFill(
+       );
+       return raw;
+     } catch (error) {
++      runCtx.countModelCalls?.(getCallModelCalls(error) - 1);
+       runCtx.emitTrace?.({ type: "request.error", request: agentRequest, error }, self);
+       throw error;
+     }
+diff --git a/src/validate/verify-config.test.ts b/src/validate/verify-config.test.ts
+index 8714ee0..f5089f5 100644
+--- a/src/validate/verify-config.test.ts
++++ b/src/validate/verify-config.test.ts
+@@ -333,6 +333,21 @@ describe("verifyAgentConfig decide strategies", () => {
+     });
+   });
+ 
++  test("omitted allowedEvents checks the lowered state's accepted events", async () => {
++    const config = strategyConfig({ strategy: "pick-then-fill" });
++    delete config.states.triage.invoke.input.allowedEvents;
++    const result = await verifyAgentConfig(
++      config,
++      options({ allow: undefined, explore: undefined }),
++    );
++    expect(result.gates.find((gate) => gate.name === "lower")).toEqual({
++      name: "lower",
++      ok: false,
++      detail:
++        "state 'triage': agent.decide uses strategy 'pick-then-fill' but APPROVE has open payload fields and no fillModel is set",
++    });
++  });
++
+   test("pick-then-fill with a fillModel, or over finite payloads, passes", async () => {
+     expect(await lowerGate({ strategy: "pick-then-fill", fillModel: MODEL })).toEqual({
+       name: "lower",
+diff --git a/src/validate/verify-config.ts b/src/validate/verify-config.ts
+index 49c3069..4526b94 100644
+--- a/src/validate/verify-config.ts
++++ b/src/validate/verify-config.ts
+@@ -4,7 +4,7 @@
+  * whose `detail` names the offending path, state, or name, so a repair loop
+  * can feed a failed gate straight back to the model.
+  */
+-import type { AnyActorLogic, AnyStateMachine } from "xstate";
++import type { AnyActorLogic, AnyStateMachine, AnyStateNode } from "xstate";
+ import { payloadNeedsFillModel } from "../decision-strategy.js";
+ import { ACT_ACTOR, DECIDE_ACTOR, GENERATE_TEXT_ACTOR, STREAM_TEXT_ACTOR } from "../text-logic.js";
+ import { explorePaths, lintAgentMachine, type ExplorePathsOptions } from "../verify.js";
+@@ -176,7 +176,7 @@ export async function verifyAgentConfig(
+     record("lower", [errorMessage(error)]);
+     return fail({ config: typed });
+   }
+-  if (!record("lower", checkFillModels(typed))) return fail({ config: typed });
++  if (!record("lower", checkFillModels(typed, machine))) return fail({ config: typed });
+ 
+   const diagnostics = lintAgentMachine(machine).map((d) => ({
+     failing: d.severity === "error" || options.lint?.warnings === true,
+@@ -201,10 +201,10 @@ export async function verifyAgentConfig(
+ /**
+  * An `agent.decide` invoke whose strategy is `'pick-then-fill'` (explicit, or
+  * `'auto'` with a `fillModel`) needs a `fillModel` when any literal
+- * `allowedEvents` entry has open payload fields. Templated or omitted inputs
+- * are checked at run time instead.
++ * candidate event has open payload fields. Omitted `allowedEvents` is resolved
++ * from the lowered state's own and ancestor event handlers.
+  */
+-function checkFillModels(config: AgentWorkflowConfig): string[] {
++function checkFillModels(config: AgentWorkflowConfig, machine: AnyStateMachine): string[] {
+   const schemas = (config.schemas?.events ?? {}) as Record<string, Record<string, unknown>>;
+   const problems: string[] = [];
+   for (const { path, state } of walkStates(config.states)) {
+@@ -212,8 +212,11 @@ function checkFillModels(config: AgentWorkflowConfig): string[] {
+       if (invoke.src !== DECIDE_ACTOR || !isPlainObject(invoke.input)) continue;
+       const input = invoke.input as ConfigNode;
+       if (input.strategy !== "pick-then-fill" || input.fillModel !== undefined) continue;
+-      if (input.payloads !== undefined || !Array.isArray(input.allowedEvents)) continue;
+-      const open = input.allowedEvents.filter(
++      if (input.payloads !== undefined) continue;
++      const candidates = Array.isArray(input.allowedEvents)
++        ? input.allowedEvents
++        : loweredEventTypes(machine, path);
++      const open = candidates.filter(
+         (type): type is string => typeof type === "string" && payloadNeedsFillModel(schemas[type]),
+       );
+       if (open.length) {
+@@ -227,6 +230,16 @@ function checkFillModels(config: AgentWorkflowConfig): string[] {
+   return problems;
+ }
+ 
++function loweredEventTypes(machine: AnyStateMachine, path: string): string[] {
++  let node: AnyStateNode | undefined = machine.root;
++  for (const key of path.split(".")) node = node?.states[key];
++  const types = new Set<string>();
++  for (let current = node; current; current = current.parent) {
++    for (const type of current.ownEvents) types.add(type);
++  }
++  return [...types];
++}
++
+ // ─── vocabulary ───
+ 
+ type ConfigNode = Record<string, unknown>;
