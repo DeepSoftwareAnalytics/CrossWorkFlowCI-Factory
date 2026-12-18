@@ -1,0 +1,485 @@
+diff --git a/docs/reference/item_types.md b/docs/reference/item_types.md
+index 72d7083..3a425d3 100644
+--- a/docs/reference/item_types.md
++++ b/docs/reference/item_types.md
+@@ -96,7 +96,12 @@
+   This pauses running sources before updating the Eventstream definition to prevent Fabric from
+   rejecting the update, then attempts to resume them afterward. Excluded Eventstreams are not
+   queried, paused, or resumed. If a source remains paused after a resume failure, manual recovery
+-  may be required.
++  may be required. When publishing or setup and source resumption both fail, the final
++  `PublishError` includes the original failure and the cleanup failure(s) in `cleanup_errors`,
++  identified by item type. Request/response details are retained in `additional_info`.
++  Standard publishing also includes a post-publish failure in `post_publish_error` if that
++  step fails. Bulk publishing still stops before post-publish hooks when a batch fails.
++  A resumption failure without an earlier failure propagates unchanged.
+ 
+ ## Graph Model
+ 
+diff --git a/src/fabric_cicd/_common/_exceptions.py b/src/fabric_cicd/_common/_exceptions.py
+index 8d358a2..29a676f 100644
+--- a/src/fabric_cicd/_common/_exceptions.py
++++ b/src/fabric_cicd/_common/_exceptions.py
+@@ -60,25 +60,68 @@ class PublishError(BaseCustomError):
+     Attributes:
+         errors: List of (item_name, exception) tuples for all failed items.
+         post_publish_error: The error raised by post_publish_all(), if it also failed.
++        cleanup_errors: List of (item_type, exception) tuples for failed lifecycle cleanup.
++        operation_error: An earlier setup or bulk-operation error when individual item failures are unavailable.
+     """
+ 
+     def __init__(
+-        self, errors: list[tuple[str, Exception]], logger: Logger, post_publish_error: Optional[Exception] = None
++        self,
++        errors: list[tuple[str, Exception]],
++        logger: Logger,
++        post_publish_error: Optional[Exception] = None,
++        *,
++        cleanup_errors: Optional[list[tuple[str, Exception]]] = None,
++        operation_error: Optional[Exception] = None,
+     ) -> None:
+-        """Initialize with a list of (item_name, exception) tuples and an optional post-publish error."""
++        """Retain the primary failure and any cleanup or post-publish failures."""
+         self.errors = errors
+         self.post_publish_error = post_publish_error
++        self.cleanup_errors = list(cleanup_errors) if cleanup_errors is not None else []
++        self.operation_error = operation_error
+         failed_names = [name for name, _ in errors]
+-        message = f"Failed to publish {len(errors)} item(s): {failed_names}"
++        message = (
++            f"Publish operation failed: {operation_error}"
++            if operation_error is not None
++            else f"Failed to publish {len(errors)} item(s): {failed_names}"
++        )
++        if self.cleanup_errors:
++            cleanup_details = "; ".join(f"{item_type}: {exc}" for item_type, exc in self.cleanup_errors)
++            message += f". Cleanup also failed: {cleanup_details}"
+         if post_publish_error is not None:
+             message += f". The post-publish step also failed: {post_publish_error}"
+ 
+         additional_info_parts = []
+         for item_name, exc in errors:
+             additional_info_parts.append(f"\n--- {item_name} ---\n{exc!s}")
++        if operation_error is not None:
++            operation_info = getattr(operation_error, "additional_info", None)
++            additional_info_parts.append(f"\n--- publish operation ---\n{operation_error!s}")
++            if operation_info:
++                additional_info_parts.append(operation_info)
++        for item_type, exc in self.cleanup_errors:
++            cleanup_info = f"\n--- cleanup ({item_type}) ---\n{exc!s}"
++            request_info = getattr(exc, "additional_info", None)
++            if request_info:
++                cleanup_info += f"\n{request_info}"
++            additional_info_parts.append(cleanup_info)
+         post_publish_info = getattr(post_publish_error, "additional_info", None)
+         if post_publish_info:
+             additional_info_parts.append(f"\n--- post_publish_all ---\n{post_publish_info}")
+         additional_info = "\n".join(additional_info_parts) if additional_info_parts else None
+ 
+         super().__init__(message, logger, additional_info)
++
++    @classmethod
++    def from_operation_error(
++        cls, error: Exception, cleanup_errors: list[tuple[str, Exception]], logger: Logger
++    ) -> "PublishError":
++        """Combine lifecycle cleanup failures without losing an existing publish error's details."""
++        if isinstance(error, cls):
++            return cls(
++                error.errors,
++                logger,
++                error.post_publish_error,
++                cleanup_errors=error.cleanup_errors + cleanup_errors,
++                operation_error=error.operation_error,
++            )
++        return cls([], logger, cleanup_errors=cleanup_errors, operation_error=error)
+diff --git a/src/fabric_cicd/_items/_base_publisher.py b/src/fabric_cicd/_items/_base_publisher.py
+index 1d57d31..c8bb7e9 100644
+--- a/src/fabric_cicd/_items/_base_publisher.py
++++ b/src/fabric_cicd/_items/_base_publisher.py
+@@ -446,7 +446,8 @@ class ItemPublisher(Publisher):
+ 
+         Raises:
+             PublishError: If one or more items failed to publish. If post_publish_all() also
+-                raised, its error is in ``post_publish_error`` and in the message.
++                raised, its error is in ``post_publish_error`` and in the message. Cleanup
++                failures accompanying an earlier failure are retained in ``cleanup_errors``.
+         """
+         self.pre_publish_all()
+         items = self.get_items_to_publish()
+@@ -468,10 +469,11 @@ class ItemPublisher(Publisher):
+             return
+ 
+         config = getattr(self.__class__, "parallel_config", ParallelConfig())
++        cleanup_errors: list[tuple[str, Exception]] = []
+ 
+         # Run the publisher's setup before standard publishing and cleanup afterward
+         try:
+-            with self.publish_lifecycle(list(items.values())):
++            with self.publish_lifecycle(list(items.values()), cleanup_errors=cleanup_errors):
+                 if config.ordered_items_func is not None:
+                     order = config.ordered_items_func(self)
+                     errors = self._publish_items_ordered(items, order)
+@@ -482,18 +484,32 @@ class ItemPublisher(Publisher):
+ 
+                 if errors:
+                     raise PublishError(errors, logger)
+-        except PublishError:
+-            self.post_publish_all()
++        except PublishError as publish_error:
++            combined_error = (
++                PublishError.from_operation_error(publish_error, cleanup_errors, logger)
++                if cleanup_errors
++                else publish_error
++            )
++            try:
++                self.post_publish_all()
++            except Exception as e:
++                raise PublishError(
++                    combined_error.errors,
++                    logger,
++                    post_publish_error=e,
++                    cleanup_errors=combined_error.cleanup_errors,
++                    operation_error=combined_error.operation_error,
++                ) from e
++            if cleanup_errors:
++                raise combined_error from publish_error
+             raise
+-
+-        try:
+-            self.post_publish_all()
+-        except Exception as e:
+-            # Keep the item failures in the exception
+-            if errors:
+-                raise PublishError(errors, logger, post_publish_error=e) from e
++        except Exception as error:
++            if cleanup_errors:
++                raise PublishError.from_operation_error(error, cleanup_errors, logger) from error
+             raise
+ 
++        self.post_publish_all()
++
+     def publish_one(self, item_name: str, _item: "Item") -> None:
+         """
+         Publish a single item.
+@@ -578,7 +594,7 @@ class ItemPublisher(Publisher):
+ 
+     def post_publish_all(self) -> None:
+         """
+-        Hook called after all items have been published successfully.
++        Hook called after publishing items, even when individual items failed.
+ 
+         Subclasses can override to perform cleanup, binding, or finalization.
+         Default implementation does nothing.
+@@ -599,7 +615,9 @@ class ItemPublisher(Publisher):
+         pass
+ 
+     @contextmanager
+-    def publish_lifecycle(self, items: list["Item"]) -> Generator[None, None, None]:
++    def publish_lifecycle(
++        self, items: list["Item"], *, cleanup_errors: Optional[list[tuple[str, Exception]]] = None
++    ) -> Generator[None, None, None]:
+         """
+         Run item-type setup and cleanup around publishing (pre/post-publish hooks are separate).
+ 
+@@ -612,11 +630,14 @@ class ItemPublisher(Publisher):
+         Subclasses override the no-op setup() and/or cleanup() hooks, not this method.
+         Cleanup runs even after partial setup failure; its errors propagate only if setup
+         and publishing succeeded, otherwise they are logged without masking the original.
++        Orchestrators collect secondary cleanup errors locally and include them in the final
++        PublishError. Standalone lifecycle callers retain the original exception unchanged.
+         Calls on the same publisher must not overlap. Hooks sharing instance state must
+         reset it per operation, since a publisher may be reused across bulk batches.
+ 
+         Args:
+             items: The Item objects of this type being published.
++            cleanup_errors: Optional per-operation collector for secondary cleanup failures.
+         """
+         setup_or_publish_failed = False
+         try:
+@@ -628,10 +649,12 @@ class ItemPublisher(Publisher):
+         finally:
+             try:
+                 self.cleanup(items)
+-            except Exception:
++            except Exception as error:
+                 logger.exception("Failed to clean up after item publishing")
+                 if not setup_or_publish_failed:
+                     raise
++                if cleanup_errors is not None:
++                    cleanup_errors.append((self.item_type, error))
+ 
+     @staticmethod
+     @contextmanager
+@@ -643,10 +666,16 @@ class ItemPublisher(Publisher):
+         for _, item, publisher in batch_items:
+             items_by_publisher[publisher].append(item)
+ 
+-        with ExitStack() as batch_stack:
+-            for publisher, items in items_by_publisher.items():
+-                batch_stack.enter_context(publisher.publish_lifecycle(items))
+-            yield
++        cleanup_errors: list[tuple[str, Exception]] = []
++        try:
++            with ExitStack() as batch_stack:
++                for publisher, items in items_by_publisher.items():
++                    batch_stack.enter_context(publisher.publish_lifecycle(items, cleanup_errors=cleanup_errors))
++                yield
++        except Exception as error:
++            if cleanup_errors:
++                raise PublishError.from_operation_error(error, cleanup_errors, logger) from error
++            raise
+ 
+     def post_publish_all_check(self) -> None:
+         """
+diff --git a/tests/test_base_publisher.py b/tests/test_base_publisher.py
+index 66f5412..7fda1d6 100644
+--- a/tests/test_base_publisher.py
++++ b/tests/test_base_publisher.py
+@@ -32,6 +32,7 @@ class _StubPublisher(ItemPublisher):
+     def __init__(self, failing_items: list[str], hook_error: Optional[Exception]) -> None:
+         workspace = MagicMock(spec=FabricWorkspace)
+         workspace.repository_items = {}
++        workspace._apply_publish_filters.return_value = False
+         super().__init__(workspace)
+         self.failing_items = failing_items
+         self.hook_error = hook_error
+@@ -64,9 +65,12 @@ def shortcut_publish_enabled():
+     constants.FEATURE_FLAG.update(original_flags)
+ 
+ 
+-def test_publish_error_names_post_publish_failure_when_both_fail():
++@pytest.mark.parametrize("cleanup_fails", [False, True])
++def test_publish_error_names_post_publish_failure_when_both_fail(cleanup_fails, mocker, caplog):
+     hook_error = _post_publish_failure()
+     publisher = _StubPublisher(["LakehouseA"], hook_error)
++    if cleanup_fails:
++        mocker.patch.object(publisher, "cleanup", side_effect=RuntimeError("cleanup failed"))
+ 
+     with pytest.raises(PublishError) as exc_info:
+         publisher.publish_all()
+@@ -75,9 +79,18 @@ def test_publish_error_names_post_publish_failure_when_both_fail():
+     assert error.errors == [("LakehouseA", publisher.publish_failures["LakehouseA"])]
+     assert error.post_publish_error is hook_error
+     assert error.__cause__ is hook_error
++    cleanup_message = ". Cleanup also failed: Lakehouse: cleanup failed" if cleanup_fails else ""
+     assert str(error) == (
+-        f"Failed to publish 1 item(s): ['LakehouseA']. The post-publish step also failed: {POST_PUBLISH_MESSAGE}"
++        f"Failed to publish 1 item(s): ['LakehouseA']{cleanup_message}. "
++        f"The post-publish step also failed: {POST_PUBLISH_MESSAGE}"
+     )
++    if cleanup_fails:
++        assert len(error.cleanup_errors) == 1
++        assert error.cleanup_errors[0][0] == "Lakehouse"
++        assert str(error.cleanup_errors[0][1]) == "cleanup failed"
++        assert "Failed to clean up after item publishing" in caplog.text
++    else:
++        assert error.cleanup_errors == []
+ 
+ 
+ def test_publish_error_keeps_additional_info_of_post_publish_failure():
+@@ -151,6 +164,7 @@ def test_lakehouse_publish_error_names_failed_shortcut(shortcut_publish_enabled)
+     workspace = MagicMock(spec=FabricWorkspace)
+     workspace.repository_items = {"Lakehouse": {"LakehouseA": lakehouse_a, "LakehouseB": lakehouse_b}}
+     workspace.items_to_include = None
++    workspace._apply_publish_filters.return_value = False
+     publisher = LakehousePublisher(workspace)
+ 
+     publish_failure = RuntimeError("definition rejected")
+@@ -176,3 +190,161 @@ def test_lakehouse_publish_error_names_failed_shortcut(shortcut_publish_enabled)
+     assert str(error) == (
+         f"Failed to publish 1 item(s): ['LakehouseA']. The post-publish step also failed: {POST_PUBLISH_MESSAGE}"
+     )
++
++
++@pytest.mark.parametrize("publish_mode", ["parallel", "sequential", "ordered"])
++@pytest.mark.parametrize("publish_fails", [False, True])
++@pytest.mark.parametrize("post_publish_fails", [False, True])
++def test_cleanup_failure_is_reported_without_changing_post_publish_behavior(
++    publish_mode, publish_fails, post_publish_fails, mocker
++):
++    publisher = _StubPublisher(["LakehouseA"] if publish_fails else [], None)
++    mocker.patch.object(
++        _StubPublisher,
++        "parallel_config",
++        ParallelConfig(
++            enabled=publish_mode == "parallel",
++            ordered_items_func=(lambda _publisher: ["LakehouseA", "LakehouseB"]) if publish_mode == "ordered" else None,
++        ),
++    )
++    request_log = "URL: https://api.fabric.microsoft.com/resume\nStatus: 403"
++    cleanup_error = InvokeError("Resume forbidden", logger, request_log)
++    mocker.patch.object(publisher, "cleanup", side_effect=cleanup_error)
++    post_error = _post_publish_failure()
++    post_publish = mocker.patch.object(
++        publisher, "post_publish_all", side_effect=post_error if post_publish_fails else None
++    )
++
++    with pytest.raises(PublishError if publish_fails else InvokeError) as raised:
++        publisher.publish_all()
++
++    if not publish_fails:
++        assert raised.value is cleanup_error
++        post_publish.assert_not_called()
++        return
++
++    error = raised.value
++    assert error.errors == [("LakehouseA", publisher.publish_failures["LakehouseA"])]
++    assert error.cleanup_errors == [("Lakehouse", cleanup_error)]
++    assert error.operation_error is None
++    assert error.post_publish_error is (post_error if post_publish_fails else None)
++    assert "Cleanup also failed: Lakehouse: Resume forbidden" in str(error)
++    assert f"\n--- cleanup (Lakehouse) ---\nResume forbidden\n{request_log}" in error.additional_info
++    if post_publish_fails:
++        assert error.__cause__ is post_error
++    else:
++        assert isinstance(error.__cause__, PublishError)
++        assert error.__cause__.errors == error.errors
++    post_publish.assert_called_once_with()
++
++
++@pytest.mark.parametrize("error_type", [RuntimeError, KeyboardInterrupt])
++def test_setup_and_cleanup_failures_preserve_the_setup_error(error_type, mocker):
++    publisher = _StubPublisher([], None)
++    setup_error = error_type("Setup failed")
++    cleanup_error = RuntimeError("Cleanup failed")
++    mocker.patch.object(publisher, "setup", side_effect=setup_error)
++    cleanup = mocker.patch.object(publisher, "cleanup", side_effect=cleanup_error)
++    post_publish = mocker.patch.object(publisher, "post_publish_all")
++
++    with pytest.raises(PublishError if error_type is RuntimeError else KeyboardInterrupt) as raised:
++        publisher.publish_all()
++
++    if error_type is KeyboardInterrupt:
++        assert raised.value is setup_error
++    else:
++        assert raised.value.operation_error is setup_error
++        assert raised.value.__cause__ is setup_error
++        assert raised.value.cleanup_errors == [("Lakehouse", cleanup_error)]
++        assert (
++            str(raised.value)
++            == "Publish operation failed: Setup failed. Cleanup also failed: Lakehouse: Cleanup failed"
++        )
++    cleanup.assert_called_once()
++    post_publish.assert_not_called()
++
++
++@pytest.mark.parametrize("operation_fails", [False, True])
++@pytest.mark.parametrize("item_errors", [False, True])
++def test_batch_lifecycle_reports_every_cleanup_failure(operation_fails, item_errors, mocker):
++    first = _StubPublisher([], None)
++    second = _StubPublisher([], None)
++    second.item_type = "Eventstream"
++    first_cleanup_error = RuntimeError("First cleanup failed")
++    second_cleanup_error = RuntimeError("Second cleanup failed")
++    events = []
++
++    def fail_cleanup(publisher_name, error):
++        events.append(publisher_name)
++        raise error
++
++    mocker.patch.object(first, "cleanup", side_effect=lambda _items: fail_cleanup("first", first_cleanup_error))
++    mocker.patch.object(second, "cleanup", side_effect=lambda _items: fail_cleanup("second", second_cleanup_error))
++    item_failure = RuntimeError("Definition rejected")
++    operation_error = PublishError([("LakehouseA", item_failure)], logger) if item_errors else item_failure
++    batch = [("LakehouseA", MagicMock(), first), ("Stream", MagicMock(), second)]
++
++    def publish_batch():
++        with ItemPublisher._batch_publish_lifecycle(batch):
++            if operation_fails:
++                raise operation_error
++
++    with pytest.raises(PublishError) as raised:
++        publish_batch()
++
++    error = raised.value
++    assert events == ["second", "first"]
++    expected_cleanups = [("Eventstream", second_cleanup_error), ("Lakehouse", first_cleanup_error)]
++    if not operation_fails:
++        assert error.operation_error is second_cleanup_error
++        expected_cleanups = [("Lakehouse", first_cleanup_error)]
++    elif item_errors:
++        assert error.errors == operation_error.errors
++        assert error.operation_error is None
++    else:
++        assert error.operation_error is operation_error
++    assert error.cleanup_errors == expected_cleanups
++    assert error.__cause__ is (operation_error if operation_fails else second_cleanup_error)
++    assert "First cleanup failed" in str(error)
++    assert "Second cleanup failed" in str(error)
++
++
++def test_cleanup_aggregation_preserves_existing_error_details():
++    operation_error = InvokeError("Bulk import forbidden", logger, "Bulk request log")
++    post_error = InvokeError("Binding forbidden", logger, "Binding request log")
++    first_cleanup = RuntimeError("First cleanup failed")
++    second_cleanup = RuntimeError("Second cleanup failed")
++    original = PublishError(
++        [],
++        logger,
++        post_error,
++        cleanup_errors=[("Lakehouse", first_cleanup)],
++        operation_error=operation_error,
++    )
++    additional_cleanups = [("Eventstream", second_cleanup)]
++
++    combined = PublishError.from_operation_error(original, additional_cleanups, logger)
++    additional_cleanups.clear()
++
++    assert combined.operation_error is operation_error
++    assert combined.post_publish_error is post_error
++    assert combined.cleanup_errors == [("Lakehouse", first_cleanup), ("Eventstream", second_cleanup)]
++    assert original.cleanup_errors == [("Lakehouse", first_cleanup)]
++    assert "Bulk request log" in combined.additional_info
++    assert "Binding request log" in combined.additional_info
++    assert "First cleanup failed" in combined.additional_info
++    assert "Second cleanup failed" in combined.additional_info
++
++
++def test_cleanup_errors_do_not_leak_between_publish_operations(mocker):
++    publisher = _StubPublisher(["LakehouseA"], None)
++    cleanup_error = RuntimeError("Cleanup failed")
++    mocker.patch.object(publisher, "cleanup", side_effect=[cleanup_error, None])
++
++    with pytest.raises(PublishError) as first:
++        publisher.publish_all()
++    with pytest.raises(PublishError) as second:
++        publisher.publish_all()
++
++    assert first.value.cleanup_errors == [("Lakehouse", cleanup_error)]
++    assert second.value.cleanup_errors == []
+diff --git a/tests/test_eventstream_source_pause.py b/tests/test_eventstream_source_pause.py
+index 625e322..814cf5f 100644
+--- a/tests/test_eventstream_source_pause.py
++++ b/tests/test_eventstream_source_pause.py
+@@ -540,7 +540,7 @@ def test_publish_filters_eventstreams_before_setup(
+         post_publish.assert_not_called()
+     if include_publishable_item:
+         assert included_item.skip_publish is False
+-        context.assert_called_once_with([included_item])
++        context.assert_called_once_with([included_item], cleanup_errors=[])
+         if publish_mode == "bulk":
+             publish_one.assert_not_called()
+             publish_bulk.assert_called_once_with(
+@@ -622,15 +622,21 @@ def test_publish_orchestration_orders_pause_publish_and_resume(
+     else:
+         expected_error = (
+             PublishError
+-            if publish_fails and publish_mode != "bulk"
++            if publish_fails and (publish_mode != "bulk" or resume_fails)
+             else type(publish_error if publish_fails else resume_error)
+         )
+         with pytest.raises(expected_error) as raised:
+             run_publish()
+         if publish_fails and publish_mode != "bulk":
+             assert raised.value.errors == [(item.name, publish_error)]
++        elif publish_fails and resume_fails:
++            assert raised.value.operation_error is publish_error
++            assert raised.value.__cause__ is publish_error
+         else:
+             assert raised.value is (publish_error if publish_fails else resume_error)
++        if publish_fails and resume_fails:
++            assert raised.value.cleanup_errors == [(ItemType.EVENTSTREAM.value, resume_error)]
++            assert "Resume failed" in str(raised.value)
+ 
+     expected_events = ["pre", "topology:Running", "pause", "topology:Paused", "publish", "resume"]
+     if outcome == "success" or (publish_fails and publish_mode != "bulk"):
