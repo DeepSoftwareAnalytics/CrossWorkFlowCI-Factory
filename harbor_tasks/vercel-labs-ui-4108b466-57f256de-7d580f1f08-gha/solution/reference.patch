@@ -1,0 +1,680 @@
+diff --git a/.changeset/web-own-inherited-props.md b/.changeset/web-own-inherited-props.md
+index c7bc4e43..7e900677 100644
+--- a/.changeset/web-own-inherited-props.md
++++ b/.changeset/web-own-inherited-props.md
+@@ -2,4 +2,4 @@
+ "@ui-sdk/web": patch
+ ---
+ 
+-A part's own attribute or property now wins over the value it inherits from the part around it, like a cell's `value` inside a row. Parts that take a prop from around them now have it as an attribute and property too.
++In parts made with `createParts`, a part's own attribute or property now wins over a prop it takes from the part around it, like a cell's `value` inside a row. Setting a boolean one to `false` keeps it off even when the part around it is on.
+diff --git a/packages/web/src/browser-core.ts b/packages/web/src/browser-core.ts
+index b93de672..17d2a439 100644
+--- a/packages/web/src/browser-core.ts
++++ b/packages/web/src/browser-core.ts
+@@ -2,4 +2,8 @@
+ // its own component. Toast, confirm and the controllers stay out: with them
+ // the file and its chunks were about four times larger.
+ export * from "@ui-sdk/core"
+-export { createParts, wrappedButton, wrappedChild } from "./define-element"
++export {
++  createAppParts as createParts,
++  wrappedButton,
++  wrappedChild,
++} from "./define-element"
+diff --git a/packages/web/src/define-element.ts b/packages/web/src/define-element.ts
+index e128b712..cfd49fbb 100644
+--- a/packages/web/src/define-element.ts
++++ b/packages/web/src/define-element.ts
+@@ -228,7 +228,8 @@ const defaultOn = (
+ function reflectAttributes(
+   proto: HTMLElement,
+   schema: Record<string, AttributeType>,
+-  defaults: BooleanDefaults = {}
++  defaults: BooleanDefaults = {},
++  inherited: string[] = []
+ ) {
+   for (const [name, type] of Object.entries(schema)) {
+     if (name in proto) {
+@@ -245,9 +246,11 @@ function reflectAttributes(
+         )
+       },
+       set(this: HTMLElement, value: unknown) {
++        // A missing attribute takes the value from around the part, so `false` stays written.
+         const removes =
+           value === false &&
+           type === "boolean" &&
++          !inherited.includes(name) &&
+           !defaultOn(this, defaults[name])
+         if (value == null || removes) {
+           this.removeAttribute(attribute)
+@@ -1844,7 +1847,12 @@ function definePartElement(tagName: string, config: SlotConfig) {
+             },
+           })
+         }
+-        reflectAttributes(PartElement.prototype, schema, config.defaults)
++        reflectAttributes(
++          PartElement.prototype,
++          schema,
++          config.defaults,
++          Object.keys(config.from ?? {})
++        )
+       }
+ 
+       // What the element says itself, its attributes and properties, wins
+@@ -2135,7 +2143,8 @@ const rootTags = new WeakMap<Primitive, string[]>()
+ function elementProps(
+   props: Record<string, PropSpec>,
+   schema: PrimitiveSchema,
+-  kinds: Kinds = {}
++  kinds: Kinds = {},
++  own = false
+ ) {
+   const attributes: Record<string, AttributeType> = {}
+   const properties: string[] = []
+@@ -2154,7 +2163,8 @@ function elementProps(
+       // item icon's `item` in tabs, has nowhere to come from.
+       if (slot in schema.slots) {
+         from[name] = { slot, prop }
+-      } else if (!(name in kinds)) {
++      }
++      if (!(own && slot in schema.slots) && !(name in kinds)) {
+         continue
+       }
+     }
+@@ -2203,7 +2213,8 @@ function partElement<P extends Primitive>(
+   key: string,
+   tagOrOptions: string | RootOptions<P> | PartOptions<P>,
+   // The root defined with it, which its owners list first.
+-  root?: string
++  root?: string,
++  own = false
+ ) {
+   const schema = schemaOf(primitive)
+   if (key === "root") {
+@@ -2258,7 +2269,7 @@ function partElement<P extends Primitive>(
+   if (!slotSchema) {
+     throw new Error(`<${tag}>: ${primitive.name} has no ${slot} slot.`)
+   }
+-  const { attributes, ...props } = elementProps(slotSchema, schema, kinds)
++  const { attributes, ...props } = elementProps(slotSchema, schema, kinds, own)
+   const config: SlotConfig = {
+     ...options,
+     slot,
+@@ -2293,15 +2304,19 @@ type PartTags<P extends Primitive> = { root: string | RootOptions<P> } & {
+  * Every element `createParts` defines, as `partElement` describes each, the
+  * root first, so its parts know their owner's tag.
+  */
+-function partElements<P extends Primitive>(primitive: P, tags: PartTags<P>) {
++function partElements<P extends Primitive>(
++  primitive: P,
++  tags: PartTags<P>,
++  own = false
++) {
+   const { root, ...parts } = tags
+-  const owner = partElement(primitive, "root", root)
++  const owner = partElement(primitive, "root", root, undefined, own)
+   return [
+     owner,
+     ...Object.entries(
+       parts as Record<string, string | PartOptions<P> | undefined>
+     ).flatMap(([key, tag]) =>
+-      tag ? [partElement(primitive, key, tag, owner.tagName)] : []
++      tag ? [partElement(primitive, key, tag, owner.tagName, own)] : []
+     ),
+   ]
+ }
+@@ -2334,6 +2349,24 @@ type Parts<Tags> = {
+   [K in keyof Tags & string as Pascal<K>]: CustomElementConstructor | undefined
+ }
+ 
++// Built-in parts keep the props they take from around them internal, so
++// only `own` gives those an attribute and property that win over it.
++function createParts<P extends Primitive, Tags extends PartTags<P>>(
++  primitive: P,
++  tags: Tags,
++  own = false
++) {
++  const parts: Record<string, CustomElementConstructor | undefined> = {}
++  for (const element of partElements(primitive, tags, own)) {
++    defineElement(primitive, element)
++    parts[pascal(element.key)] =
++      typeof customElements === "undefined"
++        ? undefined
++        : customElements.get(element.tagName)
++  }
++  return parts as Parts<Tags>
++}
++
+ /**
+  * Defines a custom element for each part of a primitive, typed from it.
+  * `root` is the element that owns an instance: the primitive's options are
+@@ -2347,7 +2380,8 @@ type Parts<Tags> = {
+  * `display` too. Defines each tag once, and returns the element classes,
+  * `Root` and one per part named in Pascal case, like `TabIcon` for
+  * `tab-icon`. On the server it defines nothing and the classes are
+- * `undefined`.
++ * `undefined`. A part's own attribute or property wins over a prop it takes
++ * from the part around it.
+  *
+  * @example
+  * createParts(tabs, {
+@@ -2359,19 +2393,11 @@ type Parts<Tags> = {
+  * })
+  * @stable
+  */
+-function createParts<P extends Primitive, Tags extends PartTags<P>>(
++function createAppParts<P extends Primitive, Tags extends PartTags<P>>(
+   primitive: P,
+   tags: Tags
+ ) {
+-  const parts: Record<string, CustomElementConstructor | undefined> = {}
+-  for (const element of partElements(primitive, tags)) {
+-    defineElement(primitive, element)
+-    parts[pascal(element.key)] =
+-      typeof customElements === "undefined"
+-        ? undefined
+-        : customElements.get(element.tagName)
+-  }
+-  return parts as Parts<Tags>
++  return createParts(primitive, tags, true)
+ }
+ 
+ /**
+@@ -2399,6 +2425,7 @@ export {
+   type AttributeType,
+   autoId,
+   claimTag,
++  createAppParts,
+   createParts,
+   definePart,
+   findContainer,
+diff --git a/packages/web/src/events.ts b/packages/web/src/events.ts
+index 47582095..d9d5c294 100644
+--- a/packages/web/src/events.ts
++++ b/packages/web/src/events.ts
+@@ -2047,16 +2047,16 @@ declare global {
+       "item",
+       "value" | "disabled"
+     >
+-    "ui-accordion-header": UiPartElement<typeof accordion, "header", "value">
++    "ui-accordion-header": UiPartElement<typeof accordion, "header">
+     "ui-accordion-trigger": UiPartElement<
+       typeof accordion,
+       "trigger",
+-      "disabled" | "value"
++      "disabled"
+     >
+     "ui-accordion-panel": UiPartElement<
+       typeof accordion,
+       "panel",
+-      "keepMounted" | "hiddenUntilFound" | "value"
++      "keepMounted" | "hiddenUntilFound"
+     >
+     "ui-alert-dialog-trigger": UiPartElement<
+       typeof alertDialog,
+@@ -2113,19 +2113,18 @@ declare global {
+     "ui-autocomplete-item": UiPartElement<
+       typeof autocomplete,
+       "item",
+-      "value" | "label" | "keywords" | "disabled" | "index" | "group"
++      "value" | "label" | "keywords" | "disabled" | "index"
+     >
+     "ui-autocomplete-item-text": UiPartElement<typeof autocomplete, "item-text">
+     "ui-autocomplete-item-icon": UiPartElement<
+       typeof autocomplete,
+       "item-icon",
+-      "mirror" | "item"
++      "mirror"
+     >
+     "ui-autocomplete-group": UiPartElement<typeof autocomplete, "group">
+     "ui-autocomplete-group-label": UiPartElement<
+       typeof autocomplete,
+-      "group-label",
+-      "group"
++      "group-label"
+     >
+     "ui-autocomplete-separator": UiPartElement<typeof autocomplete, "separator">
+     "ui-autocomplete-empty": UiPartElement<typeof autocomplete, "empty">
+@@ -2141,7 +2140,7 @@ declare global {
+     "ui-calendar-weekdays": UiPartElement<typeof calendar, "weekdays">
+     "ui-calendar-weekday": UiPartElement<typeof calendar, "weekday", "index">
+     "ui-calendar-week": UiPartElement<typeof calendar, "week">
+-    "ui-calendar-day": UiPartElement<typeof calendar, "day", "value" | "offset">
++    "ui-calendar-day": UiPartElement<typeof calendar, "day", "value">
+     "ui-carousel-viewport": UiPartElement<typeof carousel, "viewport">
+     "ui-carousel-content": UiPartElement<typeof carousel, "content">
+     "ui-carousel-item": UiPartElement<typeof carousel, "item">
+@@ -2163,31 +2162,11 @@ declare global {
+       "item",
+       "value" | "status"
+     >
+-    "ui-timeline-marker": UiPartElement<
+-      typeof timeline,
+-      "marker",
+-      "value" | "status"
+-    >
+-    "ui-timeline-connector": UiPartElement<
+-      typeof timeline,
+-      "connector",
+-      "value" | "status"
+-    >
+-    "ui-timeline-time": UiPartElement<
+-      typeof timeline,
+-      "time",
+-      "value" | "status"
+-    >
+-    "ui-timeline-title": UiPartElement<
+-      typeof timeline,
+-      "title",
+-      "value" | "status"
+-    >
+-    "ui-timeline-description": UiPartElement<
+-      typeof timeline,
+-      "description",
+-      "value" | "status"
+-    >
++    "ui-timeline-marker": UiPartElement<typeof timeline, "marker">
++    "ui-timeline-connector": UiPartElement<typeof timeline, "connector">
++    "ui-timeline-time": UiPartElement<typeof timeline, "time">
++    "ui-timeline-title": UiPartElement<typeof timeline, "title">
++    "ui-timeline-description": UiPartElement<typeof timeline, "description">
+     "ui-collapsible-trigger": UiPartElement<typeof collapsible, "trigger">
+     "ui-collapsible-panel": UiPartElement<
+       typeof collapsible,
+@@ -2215,26 +2194,22 @@ declare global {
+     "ui-combobox-item": UiPartElement<
+       typeof combobox,
+       "item",
+-      "label" | "keywords" | "disabled" | "index" | "group",
++      "label" | "keywords" | "disabled" | "index",
+       "value"
+     >
+     "ui-combobox-item-indicator": UiPartElement<
+       typeof combobox,
+       "item-indicator",
+-      "keepMounted" | "item"
++      "keepMounted"
+     >
+     "ui-combobox-item-icon": UiPartElement<
+       typeof combobox,
+       "item-icon",
+-      "mirror" | "item"
++      "mirror"
+     >
+     "ui-combobox-value-icon": UiPartElement<typeof combobox, "value-icon">
+     "ui-combobox-group": UiPartElement<typeof combobox, "group">
+-    "ui-combobox-group-label": UiPartElement<
+-      typeof combobox,
+-      "group-label",
+-      "group"
+-    >
++    "ui-combobox-group-label": UiPartElement<typeof combobox, "group-label">
+     "ui-combobox-separator": UiPartElement<typeof combobox, "separator">
+     // Its `create` event fires on the combobox.
+     "ui-combobox-create": UiPartElement<
+@@ -2272,17 +2247,9 @@ declare global {
+     >
+     "ui-command-shortcut": UiPartElement<typeof command, "shortcut", "shortcut">
+     "ui-command-page": UiPartElement<typeof command, "page", "value">
+-    "ui-command-item-icon": UiPartElement<
+-      typeof command,
+-      "item-icon",
+-      "mirror" | "item"
+-    >
++    "ui-command-item-icon": UiPartElement<typeof command, "item-icon", "mirror">
+     "ui-command-group": UiPartElement<typeof command, "group">
+-    "ui-command-group-label": UiPartElement<
+-      typeof command,
+-      "group-label",
+-      "group"
+-    >
++    "ui-command-group-label": UiPartElement<typeof command, "group-label">
+     "ui-command-separator": UiPartElement<typeof command, "separator">
+     "ui-command-empty": UiPartElement<typeof command, "empty">
+     "ui-command-status": UiPartElement<typeof command, "status">
+@@ -2382,12 +2349,7 @@ declare global {
+     >
+     "ui-file-input-list": UiPartElement<typeof fileInput, "list">
+     "ui-file-input-item": UiPartElement<typeof fileInput, "item", never, "file">
+-    "ui-file-input-item-remove": UiPartElement<
+-      typeof fileInput,
+-      "item-remove",
+-      "value",
+-      "file"
+-    >
++    "ui-file-input-item-remove": UiPartElement<typeof fileInput, "item-remove">
+     "ui-hover-card-trigger": UiPartElement<
+       typeof hoverCard,
+       "trigger",
+@@ -2431,25 +2393,17 @@ declare global {
+     "ui-listbox-item": UiPartElement<
+       typeof listbox,
+       "item",
+-      "label" | "disabled" | "index" | "group",
++      "label" | "disabled" | "index",
+       "value"
+     >
+     "ui-listbox-item-indicator": UiPartElement<
+       typeof listbox,
+       "item-indicator",
+-      "keepMounted" | "item"
+-    >
+-    "ui-listbox-item-icon": UiPartElement<
+-      typeof listbox,
+-      "item-icon",
+-      "mirror" | "item"
++      "keepMounted"
+     >
++    "ui-listbox-item-icon": UiPartElement<typeof listbox, "item-icon", "mirror">
+     "ui-listbox-group": UiPartElement<typeof listbox, "group">
+-    "ui-listbox-group-label": UiPartElement<
+-      typeof listbox,
+-      "group-label",
+-      "group"
+-    >
++    "ui-listbox-group-label": UiPartElement<typeof listbox, "group-label">
+     "ui-listbox-separator": UiPartElement<typeof listbox, "separator">
+     "ui-menu-trigger": UiPartElement<
+       typeof menu,
+@@ -2534,11 +2488,7 @@ declare global {
+     "ui-menu-group-label": UiPartElement<typeof menu, "group-label">
+     "ui-menu-separator": UiPartElement<typeof menu, "separator">
+     "ui-menu-shortcut": UiPartElement<typeof menu, "shortcut">
+-    "ui-menu-item-icon": UiPartElement<
+-      typeof menu,
+-      "item-icon",
+-      "mirror" | "item"
+-    >
++    "ui-menu-item-icon": UiPartElement<typeof menu, "item-icon", "mirror">
+     "ui-meter-track": UiPartElement<typeof meter, "track">
+     "ui-meter-indicator": UiPartElement<typeof meter, "indicator">
+     "ui-meter-label": UiPartElement<typeof meter, "label">
+@@ -2552,7 +2502,7 @@ declare global {
+     "ui-navigation-menu-trigger": UiPartElement<
+       typeof navigationMenu,
+       "trigger",
+-      "disabled" | "value"
++      "disabled"
+     >
+     "ui-navigation-menu-content": UiPartElement<
+       typeof navigationMenu,
+@@ -2575,7 +2525,7 @@ declare global {
+     "ui-navigation-menu-link-icon": UiPartElement<
+       typeof navigationMenu,
+       "link-icon",
+-      "mirror" | "item"
++      "mirror"
+     >
+     "ui-navigation-menu-viewport": UiPartElement<
+       typeof navigationMenu,
+@@ -2624,14 +2574,14 @@ declare global {
+     "ui-toast-action": UiPartElement<
+       typeof toastRegion,
+       "action",
+-      "dismiss" | "toast",
++      "dismiss",
+       never,
+       ActionEvents
+     >
+     "ui-toast-close": UiPartElement<
+       typeof toastRegion,
+       "close",
+-      "toast",
++      never,
+       never,
+       ActionEvents
+     >
+@@ -2677,7 +2627,7 @@ declare global {
+     "ui-radio-indicator": UiPartElement<
+       typeof radioGroup,
+       "indicator",
+-      "keepMounted" | "value"
++      "keepMounted"
+     >
+     "ui-rating-item": UiPartElement<typeof rating, "item", "index">
+     "ui-rating-radio": UiPartElement<
+@@ -2698,11 +2648,7 @@ declare global {
+       "scrollbar",
+       "orientation"
+     >
+-    "ui-scroll-area-thumb": UiPartElement<
+-      typeof scrollArea,
+-      "thumb",
+-      "orientation"
+-    >
++    "ui-scroll-area-thumb": UiPartElement<typeof scrollArea, "thumb">
+     "ui-scroll-area-corner": UiPartElement<typeof scrollArea, "corner">
+     "ui-scroll-area-scroll-to-end": UiPartElement<
+       typeof scrollArea,
+@@ -2740,38 +2686,28 @@ declare global {
+     "ui-select-item": UiPartElement<
+       typeof select,
+       "item",
+-      "label" | "disabled" | "index" | "group",
++      "label" | "disabled" | "index",
+       "value"
+     >
+     "ui-select-item-indicator": UiPartElement<
+       typeof select,
+       "item-indicator",
+-      "keepMounted" | "item"
+-    >
+-    "ui-select-item-icon": UiPartElement<
+-      typeof select,
+-      "item-icon",
+-      "mirror" | "item"
++      "keepMounted"
+     >
++    "ui-select-item-icon": UiPartElement<typeof select, "item-icon", "mirror">
+     "ui-select-value-icon": UiPartElement<typeof select, "value-icon">
+     "ui-select-group": UiPartElement<typeof select, "group">
+-    "ui-select-group-label": UiPartElement<
+-      typeof select,
+-      "group-label",
+-      "group"
+-    >
++    "ui-select-group-label": UiPartElement<typeof select, "group-label">
+     "ui-select-separator": UiPartElement<typeof select, "separator">
+     "ui-select-arrow": UiPartElement<typeof select, "arrow">
+     "ui-color-picker-area": UiPartElement<typeof colorPicker, "area", "x" | "y">
+     "ui-color-picker-area-thumb": UiPartElement<
+       typeof colorPicker,
+-      "area-thumb",
+-      "x" | "y"
++      "area-thumb"
+     >
+     "ui-color-picker-area-canvas": UiPartElement<
+       typeof colorPicker,
+-      "area-canvas",
+-      "x" | "y"
++      "area-canvas"
+     >
+     "ui-color-picker-slider": UiPartElement<
+       typeof colorPicker,
+@@ -2780,8 +2716,7 @@ declare global {
+     >
+     "ui-color-picker-slider-thumb": UiPartElement<
+       typeof colorPicker,
+-      "slider-thumb",
+-      "channel" | "orientation"
++      "slider-thumb"
+     >
+     "ui-color-picker-input": UiPartElement<typeof colorPicker, "input">
+     "ui-color-picker-channel-input": UiPartElement<
+@@ -2804,11 +2739,7 @@ declare global {
+     "ui-slider-track": UiPartElement<typeof slider, "track">
+     "ui-slider-indicator": UiPartElement<typeof slider, "indicator">
+     "ui-slider-thumb": UiPartElement<typeof slider, "thumb", "index">
+-    "ui-slider-thumb-input": UiPartElement<
+-      typeof slider,
+-      "thumb-input",
+-      "index"
+-    >
++    "ui-slider-thumb-input": UiPartElement<typeof slider, "thumb-input">
+     "ui-slider-value": UiPartElement<typeof slider, "value">
+     "ui-switch-thumb": UiPartElement<typeof switchPrimitive, "thumb">
+     "ui-segmented-control-indicator": UiPartElement<
+@@ -2840,14 +2771,14 @@ declare global {
+     "ui-toolbar-button": UiPartElement<
+       typeof toolbar,
+       "button",
+-      "disabled" | "focusableWhenDisabled" | "groupDisabled"
++      "disabled" | "focusableWhenDisabled"
+     >
+     "ui-toolbar-input": UiPartElement<
+       typeof toolbar,
+       "input",
+-      "disabled" | "focusableWhenDisabled" | "groupDisabled"
++      "disabled" | "focusableWhenDisabled"
+     >
+-    "ui-toolbar-link": UiPartElement<typeof toolbar, "link", "groupDisabled">
++    "ui-toolbar-link": UiPartElement<typeof toolbar, "link">
+     "ui-toolbar-group": UiPartElement<typeof toolbar, "group", "disabled">
+     "ui-toolbar-separator": UiPartElement<typeof toolbar, "separator">
+     "ui-tooltip-trigger": UiPartElement<
+@@ -2873,15 +2804,15 @@ declare global {
+     "ui-tree-item": UiPartElement<
+       typeof tree,
+       "item",
+-      "value" | "branch" | "disabled" | "label" | "parent"
++      "value" | "branch" | "disabled" | "label"
+     >
+-    "ui-tree-item-label": UiPartElement<typeof tree, "label", "value">
+-    "ui-tree-item-indicator": UiPartElement<typeof tree, "indicator", "value">
+-    "ui-tree-item-checkbox": UiPartElement<typeof tree, "checkbox", "value">
++    "ui-tree-item-label": UiPartElement<typeof tree, "label">
++    "ui-tree-item-indicator": UiPartElement<typeof tree, "indicator">
++    "ui-tree-item-checkbox": UiPartElement<typeof tree, "checkbox">
+     "ui-tree-group": UiPartElement<
+       typeof tree,
+       "group",
+-      "keepMounted" | "hiddenUntilFound" | "value"
++      "keepMounted" | "hiddenUntilFound"
+     >
+     "ui-waterfall-header-row": UiPartElement<typeof waterfall, "header-row">
+     "ui-waterfall-column-header": UiPartElement<
+@@ -2892,18 +2823,10 @@ declare global {
+     "ui-waterfall-tick": UiPartElement<typeof waterfall, "tick", "time">
+     "ui-waterfall-mark": UiPartElement<typeof waterfall, "mark", "time">
+     "ui-waterfall-row": UiPartElement<typeof waterfall, "row", "value">
+-    "ui-waterfall-row-header": UiPartElement<
+-      typeof waterfall,
+-      "row-header",
+-      "value"
+-    >
+-    "ui-waterfall-indicator": UiPartElement<
+-      typeof waterfall,
+-      "indicator",
+-      "value"
+-    >
+-    "ui-waterfall-cell": UiPartElement<typeof waterfall, "cell", "value">
+-    "ui-waterfall-bar": UiPartElement<typeof waterfall, "bar", "value">
++    "ui-waterfall-row-header": UiPartElement<typeof waterfall, "row-header">
++    "ui-waterfall-indicator": UiPartElement<typeof waterfall, "indicator">
++    "ui-waterfall-cell": UiPartElement<typeof waterfall, "cell">
++    "ui-waterfall-bar": UiPartElement<typeof waterfall, "bar">
+     "ui-trigger-menu-input": UiPartElement<typeof triggerMenu, "input">
+     "ui-trigger-menu-content": UiPartElement<
+       typeof triggerMenu,
+@@ -2923,20 +2846,19 @@ declare global {
+     "ui-trigger-menu-item": UiPartElement<
+       typeof triggerMenu,
+       "item",
+-      "value" | "label" | "keywords" | "disabled" | "group",
++      "value" | "label" | "keywords" | "disabled",
+       never,
+       {}
+     >
+     "ui-trigger-menu-item-icon": UiPartElement<
+       typeof triggerMenu,
+       "item-icon",
+-      "mirror" | "item"
++      "mirror"
+     >
+     "ui-trigger-menu-group": UiPartElement<typeof triggerMenu, "group">
+     "ui-trigger-menu-group-label": UiPartElement<
+       typeof triggerMenu,
+-      "group-label",
+-      "group"
++      "group-label"
+     >
+     "ui-trigger-menu-separator": UiPartElement<typeof triggerMenu, "separator">
+     "ui-trigger-menu-empty": UiPartElement<typeof triggerMenu, "empty">
+diff --git a/packages/web/src/index.ts b/packages/web/src/index.ts
+index bb49804b..61c3b886 100644
+--- a/packages/web/src/index.ts
++++ b/packages/web/src/index.ts
+@@ -1,7 +1,7 @@
+ // Helpers and types, without side effects. Importing a component defines its
+ // elements, like `import "@ui-sdk/web/accordion"`.
+ export {
+-  createParts,
++  createAppParts as createParts,
+   wrappedButton,
+   wrappedChild,
+   type AttributeType,
+diff --git a/packages/web/test/inherited-props.test.ts b/packages/web/test/inherited-props.test.ts
+index c81cb37f..6877ddd2 100644
+--- a/packages/web/test/inherited-props.test.ts
++++ b/packages/web/test/inherited-props.test.ts
+@@ -1,7 +1,7 @@
+ // @vitest-environment jsdom
+ import { definePrimitive } from "@ui-sdk/core"
+ import { beforeAll, expect, test } from "vitest"
+-import { createParts } from "../src/define-element"
++import { createParts } from "../src"
+ 
+ const wait = () => new Promise((resolve) => setTimeout(resolve, 10))
+ 
+@@ -10,12 +10,19 @@ const grid = definePrimitive({
+   state: () => ({}),
+   api: () => ({}),
+   slots: (slot) => ({
+-    root: slot({ role: "grid" }),
+-    row: slot({ role: "row", props: { value: "string" } }),
+-    cell: slot({
+-      role: "gridcell",
+-      props: { value: { kind: "string", from: "row" } },
+-      attrs: (_, { props }) => ({ "data-value": props.value ?? "none" }),
++    root: slot({}),
++    row: slot<{ value?: string; disabled?: boolean }>({
++      props: { value: "string", disabled: "boolean" },
++    }),
++    cell: slot<{ value?: string; rowDisabled?: boolean }>({
++      props: {
++        value: { kind: "string", from: "row" },
++        rowDisabled: { kind: "boolean", from: "row.disabled" },
++      },
++      attrs: (_, { props }) => ({
++        "data-value": props.value ?? "none",
++        "data-row-disabled": String(props.rowDisabled ?? false),
++      }),
+     }),
+   }),
+   agent: { actions: [] },
+@@ -53,3 +60,24 @@ test("a part's own attribute or property wins over the value around it", async (
+   await wait()
+   expect(value("attribute")).toBe("row-1")
+ })
++
++test("a part's own false wins over a true around it", async () => {
++  document.body.innerHTML = `
++    <inherited-grid>
++      <inherited-row disabled>
++        <inherited-cell id="inherits"></inherited-cell>
++        <inherited-cell id="own"></inherited-cell>
++      </inherited-row>
++    </inherited-grid>`
++  const own = document.getElementById("own") as HTMLElement & {
++    rowDisabled: boolean | null
++  }
++  own.rowDisabled = false
++  await wait()
++  const disabled = (id: string) =>
++    document.getElementById(id)!.getAttribute("data-row-disabled")
++  expect([disabled("inherits"), disabled("own")]).toEqual(["true", "false"])
++  own.rowDisabled = null
++  await wait()
++  expect(disabled("own")).toBe("true")
++})
