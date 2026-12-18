@@ -1,0 +1,539 @@
+diff --git a/nowledge-mem-claude-code-plugin/README.md b/nowledge-mem-claude-code-plugin/README.md
+index 59b4da9..fefa313 100644
+--- a/nowledge-mem-claude-code-plugin/README.md
++++ b/nowledge-mem-claude-code-plugin/README.md
+@@ -311,10 +311,12 @@ startup still loads Working Memory and reports registration `selection_required`
+ The Agent can choose/refine its identity during later ordinary work under the
+ existing account permissions. The startup hook does not create or edit profiles.
+ 
+-Registration uses the host-provided exact session ID on a fresh startup.
+-Resume and compaction use only a read-only native probe of existing original
+-Local or Cloud credentials; they do not bootstrap a different transport or
+-create a replacement identity after a failure.
++Every lifecycle event first probes existing original credentials using the
++host-provided exact session ID. Only a verified original Local session can be
++revalidated through Local bootstrap. Cloud sessions, resume and compaction
++remain read-only. An unavailable or ambiguous original never permits creating
++new credentials. First registration requires an explicit ordinary-turn CLI
++operation; startup cannot infer that no original exists from a probe failure.
+ Restoring identity associations for historical sessions is a separate capability.
+ Only a validated receiving descriptor enables session messaging guidance.
+ Mailbox registration does not enable polling or wake a stopped Agent.
+diff --git a/nowledge-mem-claude-code-plugin/scripts/nmem-hook-context.py b/nowledge-mem-claude-code-plugin/scripts/nmem-hook-context.py
+index f7552ff..6e49e9f 100755
+--- a/nowledge-mem-claude-code-plugin/scripts/nmem-hook-context.py
++++ b/nowledge-mem-claude-code-plugin/scripts/nmem-hook-context.py
+@@ -231,7 +231,8 @@ def load_context(total_timeout: float = TOTAL_TIMEOUT_SECONDS) -> ContextRead:
+                             or any(os.environ.get(key) for key in ("NMEM_AGENT_CONTEXT", "NMEM_AGENT_ID", "NMEM_HOST_AGENT_ID")))
+         if isolated_mailbox:
+             selected = memory_scope(find_nmem=find_nmem, read_json=_mailbox_json,
+-                                    validate_selection=valid_selection)
++                                    validate_selection=valid_selection,
++                                    timeout_seconds=max(0.001, min(3.0, deadline - time.monotonic())))
+             if selected is None:
+                 return ContextRead("", "", "scope_unresolved")
+             attempts = [(selected["args"], "Working Memory")]
+diff --git a/nowledge-mem-claude-code-plugin/scripts/nmem_startup.py b/nowledge-mem-claude-code-plugin/scripts/nmem_startup.py
+index 4ff7f0c..02d4d75 100644
+--- a/nowledge-mem-claude-code-plugin/scripts/nmem_startup.py
++++ b/nowledge-mem-claude-code-plugin/scripts/nmem_startup.py
+@@ -41,7 +41,7 @@ def valid_selection(selection):
+             and 0 < address["attachment_generation"] < (1 << 53))
+ 
+ 
+-def memory_scope(*, find_nmem, read_json, validate_selection):
++def memory_scope(*, find_nmem, read_json, validate_selection, timeout_seconds=MAILBOX_TIMEOUT_SECONDS):
+     """Resolve selectors independently; the memory endpoint enforces access.
+ 
+     A named local selector is not mailbox authority. It can select a read-only
+@@ -54,7 +54,7 @@ def memory_scope(*, find_nmem, read_json, validate_selection):
+         if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,120}", name):
+             return None
+         nmem = find_nmem()
+-        selected = read_json(nmem, ["agents", "context", "show", "--name", name], timeout_seconds=MAILBOX_TIMEOUT_SECONDS) if nmem else None
++        selected = read_json(nmem, ["agents", "context", "show", "--name", name], timeout_seconds=timeout_seconds) if nmem else None
+         if (not isinstance(selected, dict) or selected.get("name") != name
+                 or selected.get("configured") is not True
+                 or "error_code" in selected or "http_status" in selected
+@@ -76,14 +76,15 @@ def memory_scope(*, find_nmem, read_json, validate_selection):
+     if legacy is not None:
+         return {"name": None, "space_id": legacy, "args": ["wm", "read", "--space-id", legacy]} if exact_space(legacy) else None
+     agent = os.environ.get("NMEM_AGENT_ID", "").strip()
+-    if os.environ.get("NMEM_HOST_AGENT_ID", "").strip():
++    alias = os.environ.get("NMEM_HOST_AGENT_ID", "").strip()
++    if alias and not agent:
+         return None
+     if agent:
+         if re.fullmatch(r"[a-z0-9][a-z0-9_.:-]{0,119}", agent) is None:
+             return None
+         nmem = find_nmem()
+-        profile = read_json(nmem, ["agents", "show", agent], timeout_seconds=MAILBOX_TIMEOUT_SECONDS) if nmem else None
+-        if not isinstance(profile, dict) or profile.get("id") != agent or not exact_space(profile.get("defaultSpaceId")):
++        profile = read_json(nmem, ["agents", "show", agent], timeout_seconds=timeout_seconds) if nmem else None
++        if not isinstance(profile, dict) or profile.get("id") != agent or (alias and profile.get("hostAgentId") != alias) or not exact_space(profile.get("defaultSpaceId")):
+             return None
+         exact = profile["defaultSpaceId"]
+         return {"name": None, "space_id": exact, "args": ["wm", "read", "--space-id", exact]}
+@@ -136,20 +137,17 @@ def session_observation(payload: dict[str, Any], *, host: str, find_nmem, read_j
+             or os.environ.get("NMEM_HOST_AGENT_ID", "").strip()):
+         observation.update(state="refused", reason="Ambient identity or Space selectors conflict with the configured context.")
+         return observation
+-    if payload["source"] in {"resume", "compact"}:
+-        # Native Local/Cloud proof namespaces cannot be inferred from the URL.
+-        # The CLI probe reads an existing unique original; it never prepares one.
+-        result = run_result(nmem, ["--agent-context", name, "mailbox", "probe",
+-                                   "--host", host, "--session-id", native, "--native-session"],
+-                            timeout_seconds=MAILBOX_TIMEOUT_SECONDS)
+-        observation["reason"] = "identity_restore_deferred"
+-        if result is not None:
+-            exit_code, reply = result
+-            if (exit_code == 0 and reply.get("schema_version") == 1
+-                    and reply.get("host") == host and reply.get("session_id") == native
+-                    and reply.get("context") == name
+-                    and reply.get("mailbox_kind") in {"local-session", "cloud-session"}):
+-                observation.update(state="original_session", reason="original_session_preserved")
++    original = read_json(nmem, ["--agent-context", name, "mailbox", "probe",
++                                "--host", host, "--session-id", native, "--native-session"],
++                         timeout_seconds=MAILBOX_TIMEOUT_SECONDS)
++    if (not isinstance(original, dict) or type(original.get("schema_version")) is not int
++            or original["schema_version"] != 1 or original.get("host") != host
++            or original.get("session_id") != native or original.get("context") != name
++            or original.get("mailbox_kind") not in {"local-session", "cloud-session"}):
++        observation["reason"] = "original_session_unverified"
++        return observation
++    if original["mailbox_kind"] == "cloud-session" or payload["source"] in {"resume", "compact"}:
++        observation.update(state="original_session", reason="original_session_preserved")
+         return observation
+     result = run_result(nmem, ["--agent-context", name, "mailbox", "session-bootstrap",
+                                     "--host", host, "--session-id", native],
+@@ -236,11 +234,11 @@ def render_session_context(observation: dict[str, Any], host: str) -> str:
+                   "configuration changes or arbitrary commands. Do not substitute an identity-scoped inbox or "
+                   "another session. Registration expires after 24 hours; resume "
+                   "does not renew it. Identity or binding changes require explicit owner action.")
+-    if observation.get("reason") in {"original_session_preserved", "identity_restore_deferred"}:
++    if observation.get("reason") in {"original_session_preserved", "original_session_unverified"}:
+         return ("## Nowledge Bridge original session\n\n"
+                 + json.dumps(public, ensure_ascii=True, sort_keys=True)
+                 + "\n\nStartup has not registered or replaced a mailbox. The read-only probe "
+-                  "uses only existing original Local or Cloud credentials. Identity restoration "
++                  "uses only existing original Local or Cloud credentials. First registration and identity restoration "
+                   "is deferred to ordinary work; do not infer readiness, enroll an identity, "
+                   "or switch transport after an unavailable probe.")
+     return ("## Nowledge Bridge session registration\n\n"
+diff --git a/nowledge-mem-claude-code-plugin/tests/test_nmem_hook_context.py b/nowledge-mem-claude-code-plugin/tests/test_nmem_hook_context.py
+index 0e53c54..ccd4760 100644
+--- a/nowledge-mem-claude-code-plugin/tests/test_nmem_hook_context.py
++++ b/nowledge-mem-claude-code-plugin/tests/test_nmem_hook_context.py
+@@ -146,13 +146,7 @@ def test_identity_only_failure_does_not_read_anonymous_working_memory(
+         result = module.load_context()
+     assert not result.content
+     read.assert_called_once()
+-    assert read.call_args.args[1] == [
+-        "context",
+-        "--source-app",
+-        "claude-code",
+-        "--agent-id",
+-        "reviewer",
+-    ]
++    assert read.call_args.args[1] == ["agents", "show", "reviewer"]
+ 
+ 
+ def test_scoped_working_memory_fallback_succeeds(module, monkeypatch):
+diff --git a/nowledge-mem-claude-code-plugin/tests/test_nmem_hook_read.py b/nowledge-mem-claude-code-plugin/tests/test_nmem_hook_read.py
+index 69028b1..06004e2 100644
+--- a/nowledge-mem-claude-code-plugin/tests/test_nmem_hook_read.py
++++ b/nowledge-mem-claude-code-plugin/tests/test_nmem_hook_read.py
+@@ -29,7 +29,10 @@ def _write_fake_nmem(
+             else ""
+         )
+         + ("if 'context' in sys.argv[1:]:\n    sys.exit(2)\n" if fail_context else "")
+-        + f"print(json.dumps({response!r}))\n",
++        + "if sys.argv[2:4] == ['agents', 'show']:\n"
++        + "    print(json.dumps({'id': sys.argv[4], 'defaultSpaceId': 'default', 'hostAgentId': 'lody:reviewer'}))\n"
++        + "else:\n"
++        + f"    print(json.dumps({response!r}))\n",
+         encoding="utf-8",
+     )
+     if os.name == "nt":
+@@ -139,7 +142,7 @@ def test_raw_context_is_utf8_even_with_a_windows_pipe_encoding(tmp_path):
+     assert result.stdout.strip() == content, result.stderr
+ 
+ 
+-def test_read_hook_passes_agent_identity_env_to_context_bundle(tmp_path):
++def test_read_hook_resolves_existing_identity_without_context_ensure(tmp_path):
+     bin_dir = tmp_path / "bin"
+     bin_dir.mkdir()
+     calls = tmp_path / "calls.log"
+@@ -159,16 +162,8 @@ def test_read_hook_passes_agent_identity_env_to_context_bundle(tmp_path):
+     assert result.returncode == 0, result.stderr
+     assert result.stdout.strip() == "reviewer context", result.stderr
+     assert _calls(calls) == [
+-        [
+-            "--json",
+-            "context",
+-            "--source-app",
+-            "claude-code",
+-            "--agent-id",
+-            "reviewer",
+-            "--host-agent-id",
+-            "lody:reviewer",
+-        ]
++        ["--json", "agents", "show", "reviewer"],
++        ["--json", "wm", "read", "--space-id", "default"],
+     ]
+ 
+ 
+diff --git a/nowledge-mem-codex-plugin/README.md b/nowledge-mem-codex-plugin/README.md
+index 38418b8..093aa24 100644
+--- a/nowledge-mem-codex-plugin/README.md
++++ b/nowledge-mem-codex-plugin/README.md
+@@ -630,10 +630,12 @@ startup still loads Working Memory and reports registration `selection_required`
+ The Agent can choose/refine its identity during later ordinary work under the
+ existing account permissions. The startup hook does not create or edit profiles.
+ 
+-Registration uses the host-provided exact session ID on a fresh startup.
+-Resume and compaction use only a read-only native probe of existing original
+-Local or Cloud credentials; they do not bootstrap a different transport or
+-create a replacement identity after a failure.
++Every lifecycle event first probes existing original credentials using the
++host-provided exact session ID. Only a verified original Local session can be
++revalidated through Local bootstrap. Cloud sessions, resume and compaction
++remain read-only. An unavailable or ambiguous original never permits creating
++new credentials. First registration requires an explicit ordinary-turn CLI
++operation; startup cannot infer that no original exists from a probe failure.
+ Restoring identity associations for historical sessions is a separate capability.
+ Only a validated receiving descriptor enables session messaging guidance.
+ Mailbox registration does not enable polling or wake a stopped Agent.
+diff --git a/nowledge-mem-codex-plugin/hooks/nmem-context.py b/nowledge-mem-codex-plugin/hooks/nmem-context.py
+index 60acd75..083eabe 100644
+--- a/nowledge-mem-codex-plugin/hooks/nmem-context.py
++++ b/nowledge-mem-codex-plugin/hooks/nmem-context.py
+@@ -78,7 +78,10 @@ Context Bundle already contains it."""
+ 
+ 
+ def _nmem_command() -> str | None:
+-    return _find_nmem_command()
++    try:
++        return _find_nmem_command()
++    except (OSError, RuntimeError):
++        return None
+ 
+ 
+ def _read_hook_input() -> dict[str, Any]:
+@@ -246,9 +249,11 @@ def _load_startup_context(
+     working_memory_args: list[str] | None = None,
+     allow_file_fallback: bool = True,
+ ) -> str:
++    deadline = time.monotonic() + total_timeout_seconds
+     if context_args is None and any(os.environ.get(key) for key in ("NMEM_AGENT_ID", "NMEM_HOST_AGENT_ID")):
+         scope = memory_scope(find_nmem=_nmem_command, read_json=_run_nmem_json,
+-                             validate_selection=_typed_selection)
++                             validate_selection=_typed_selection,
++                             timeout_seconds=max(0.001, min(MAILBOX_TIMEOUT_SECONDS, deadline - time.monotonic())))
+         if scope is None:
+             return ""
+         context_args = []
+@@ -256,7 +261,6 @@ def _load_startup_context(
+         allow_file_fallback = False
+     nmem = _nmem_command()
+     if nmem:
+-        deadline = time.monotonic() + total_timeout_seconds
+         for args in (context_args if context_args is not None else _context_args(), working_memory_args if working_memory_args is not None else _working_memory_args()):
+             if not args:
+                 continue
+diff --git a/nowledge-mem-codex-plugin/hooks/nmem_startup.py b/nowledge-mem-codex-plugin/hooks/nmem_startup.py
+index 4ff7f0c..02d4d75 100644
+--- a/nowledge-mem-codex-plugin/hooks/nmem_startup.py
++++ b/nowledge-mem-codex-plugin/hooks/nmem_startup.py
+@@ -41,7 +41,7 @@ def valid_selection(selection):
+             and 0 < address["attachment_generation"] < (1 << 53))
+ 
+ 
+-def memory_scope(*, find_nmem, read_json, validate_selection):
++def memory_scope(*, find_nmem, read_json, validate_selection, timeout_seconds=MAILBOX_TIMEOUT_SECONDS):
+     """Resolve selectors independently; the memory endpoint enforces access.
+ 
+     A named local selector is not mailbox authority. It can select a read-only
+@@ -54,7 +54,7 @@ def memory_scope(*, find_nmem, read_json, validate_selection):
+         if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,120}", name):
+             return None
+         nmem = find_nmem()
+-        selected = read_json(nmem, ["agents", "context", "show", "--name", name], timeout_seconds=MAILBOX_TIMEOUT_SECONDS) if nmem else None
++        selected = read_json(nmem, ["agents", "context", "show", "--name", name], timeout_seconds=timeout_seconds) if nmem else None
+         if (not isinstance(selected, dict) or selected.get("name") != name
+                 or selected.get("configured") is not True
+                 or "error_code" in selected or "http_status" in selected
+@@ -76,14 +76,15 @@ def memory_scope(*, find_nmem, read_json, validate_selection):
+     if legacy is not None:
+         return {"name": None, "space_id": legacy, "args": ["wm", "read", "--space-id", legacy]} if exact_space(legacy) else None
+     agent = os.environ.get("NMEM_AGENT_ID", "").strip()
+-    if os.environ.get("NMEM_HOST_AGENT_ID", "").strip():
++    alias = os.environ.get("NMEM_HOST_AGENT_ID", "").strip()
++    if alias and not agent:
+         return None
+     if agent:
+         if re.fullmatch(r"[a-z0-9][a-z0-9_.:-]{0,119}", agent) is None:
+             return None
+         nmem = find_nmem()
+-        profile = read_json(nmem, ["agents", "show", agent], timeout_seconds=MAILBOX_TIMEOUT_SECONDS) if nmem else None
+-        if not isinstance(profile, dict) or profile.get("id") != agent or not exact_space(profile.get("defaultSpaceId")):
++        profile = read_json(nmem, ["agents", "show", agent], timeout_seconds=timeout_seconds) if nmem else None
++        if not isinstance(profile, dict) or profile.get("id") != agent or (alias and profile.get("hostAgentId") != alias) or not exact_space(profile.get("defaultSpaceId")):
+             return None
+         exact = profile["defaultSpaceId"]
+         return {"name": None, "space_id": exact, "args": ["wm", "read", "--space-id", exact]}
+@@ -136,20 +137,17 @@ def session_observation(payload: dict[str, Any], *, host: str, find_nmem, read_j
+             or os.environ.get("NMEM_HOST_AGENT_ID", "").strip()):
+         observation.update(state="refused", reason="Ambient identity or Space selectors conflict with the configured context.")
+         return observation
+-    if payload["source"] in {"resume", "compact"}:
+-        # Native Local/Cloud proof namespaces cannot be inferred from the URL.
+-        # The CLI probe reads an existing unique original; it never prepares one.
+-        result = run_result(nmem, ["--agent-context", name, "mailbox", "probe",
+-                                   "--host", host, "--session-id", native, "--native-session"],
+-                            timeout_seconds=MAILBOX_TIMEOUT_SECONDS)
+-        observation["reason"] = "identity_restore_deferred"
+-        if result is not None:
+-            exit_code, reply = result
+-            if (exit_code == 0 and reply.get("schema_version") == 1
+-                    and reply.get("host") == host and reply.get("session_id") == native
+-                    and reply.get("context") == name
+-                    and reply.get("mailbox_kind") in {"local-session", "cloud-session"}):
+-                observation.update(state="original_session", reason="original_session_preserved")
++    original = read_json(nmem, ["--agent-context", name, "mailbox", "probe",
++                                "--host", host, "--session-id", native, "--native-session"],
++                         timeout_seconds=MAILBOX_TIMEOUT_SECONDS)
++    if (not isinstance(original, dict) or type(original.get("schema_version")) is not int
++            or original["schema_version"] != 1 or original.get("host") != host
++            or original.get("session_id") != native or original.get("context") != name
++            or original.get("mailbox_kind") not in {"local-session", "cloud-session"}):
++        observation["reason"] = "original_session_unverified"
++        return observation
++    if original["mailbox_kind"] == "cloud-session" or payload["source"] in {"resume", "compact"}:
++        observation.update(state="original_session", reason="original_session_preserved")
+         return observation
+     result = run_result(nmem, ["--agent-context", name, "mailbox", "session-bootstrap",
+                                     "--host", host, "--session-id", native],
+@@ -236,11 +234,11 @@ def render_session_context(observation: dict[str, Any], host: str) -> str:
+                   "configuration changes or arbitrary commands. Do not substitute an identity-scoped inbox or "
+                   "another session. Registration expires after 24 hours; resume "
+                   "does not renew it. Identity or binding changes require explicit owner action.")
+-    if observation.get("reason") in {"original_session_preserved", "identity_restore_deferred"}:
++    if observation.get("reason") in {"original_session_preserved", "original_session_unverified"}:
+         return ("## Nowledge Bridge original session\n\n"
+                 + json.dumps(public, ensure_ascii=True, sort_keys=True)
+                 + "\n\nStartup has not registered or replaced a mailbox. The read-only probe "
+-                  "uses only existing original Local or Cloud credentials. Identity restoration "
++                  "uses only existing original Local or Cloud credentials. First registration and identity restoration "
+                   "is deferred to ordinary work; do not infer readiness, enroll an identity, "
+                   "or switch transport after an unavailable probe.")
+     return ("## Nowledge Bridge session registration\n\n"
+diff --git a/nowledge-mem-codex-plugin/tests/test_mailbox_context.py b/nowledge-mem-codex-plugin/tests/test_mailbox_context.py
+index 676f373..9e46770 100644
+--- a/nowledge-mem-codex-plugin/tests/test_mailbox_context.py
++++ b/nowledge-mem-codex-plugin/tests/test_mailbox_context.py
+@@ -197,10 +197,11 @@ class MailboxContextTests(unittest.TestCase):
+                                           "NMEM_SPACE_ID": space}):
+             self.assertTrue(nmem_pending.retain_stop({"hook_event_name": "Stop", "stop_hook_active": False,
+                                                       "turn_id": "turn-large-scope"}))
+-            with mock.patch.object(HOOK, "_load_startup_context") as load, \
++            with mock.patch.object(HOOK, "_load_startup_context", return_value="scoped briefing") as load, \
+                  mock.patch.object(HOOK, "_write_hook_response") as write:
+                 self.assertEqual(HOOK.main({"hook_event_name": "SubagentStart", "agent_type": "planner"}), 0)
+-            load.assert_not_called()
++            load.assert_called_once()
++            self.assertEqual(load.call_args.kwargs["working_memory_args"], ["wm", "read", "--space-id", space])
+             rendered = write.call_args.args[1]
+             self.assertLessEqual(len(rendered.encode("utf-8")), HOOK.SUBAGENT_CONTEXT_MAX_BYTES)
+             raw = rendered.split("Untrusted control reference:\n", 1)[1].split("\n", 1)[0]
+diff --git a/nowledge-mem-codex-plugin/tests/test_session_mailbox_bootstrap.py b/nowledge-mem-codex-plugin/tests/test_session_mailbox_bootstrap.py
+index fc91534..f84c198 100644
+--- a/nowledge-mem-codex-plugin/tests/test_session_mailbox_bootstrap.py
++++ b/nowledge-mem-codex-plugin/tests/test_session_mailbox_bootstrap.py
+@@ -36,7 +36,7 @@ class SessionMailboxBootstrapTests(unittest.TestCase):
+ 
+     def observe(self, payload=None, reply=None, selected=None):
+         with mock.patch.object(HOOK, "_nmem_command", return_value="/pinned/nmem"), \
+-             mock.patch.object(HOOK, "_run_nmem_json", return_value=self.selected() if selected is None else selected) as show, \
++             mock.patch.object(HOOK, "_run_nmem_json", side_effect=lambda nmem, args, **kwargs: ({"schema_version": 1, "host": "codex", "session_id": (payload or {}).get("session_id", "native-exact"), "context": "reviewer", "mailbox_kind": "local-session"} if "probe" in args else self.selected() if selected is None else selected)) as show, \
+              mock.patch.object(HOOK, "_run_nmem_result", return_value=(0, self.reply() if reply is None else reply)) as bootstrap:
+             observed = HOOK._session_mailbox_observation(payload or {"source": "startup", "session_id": "native-exact"})
+         return observed, show, bootstrap
+@@ -48,7 +48,7 @@ class SessionMailboxBootstrapTests(unittest.TestCase):
+                 self.assertEqual(observed["state"], "active")
+                 self.assertIs(observed["delivery_ready"], False)
+                 self.assertEqual(bootstrap.call_args.args, ("/pinned/nmem", ["--agent-context", "reviewer", "mailbox", "session-bootstrap", "--host", "codex", "--session-id", " native / 研发 "]))
+-                self.assertEqual(show.call_args.args[1], ["agents", "context", "show", "--name", "reviewer"])
++                self.assertEqual(show.call_args_list[0].args[1], ["agents", "context", "show", "--name", "reviewer"])
+                 self.assertLessEqual(bootstrap.call_args.kwargs["timeout_seconds"], 3)
+ 
+     def test_invalid_native_events_never_dispatch_or_guess_another_session(self):
+diff --git a/shared/hooks/nmem_startup.py b/shared/hooks/nmem_startup.py
+index 4ff7f0c..02d4d75 100644
+--- a/shared/hooks/nmem_startup.py
++++ b/shared/hooks/nmem_startup.py
+@@ -41,7 +41,7 @@ def valid_selection(selection):
+             and 0 < address["attachment_generation"] < (1 << 53))
+ 
+ 
+-def memory_scope(*, find_nmem, read_json, validate_selection):
++def memory_scope(*, find_nmem, read_json, validate_selection, timeout_seconds=MAILBOX_TIMEOUT_SECONDS):
+     """Resolve selectors independently; the memory endpoint enforces access.
+ 
+     A named local selector is not mailbox authority. It can select a read-only
+@@ -54,7 +54,7 @@ def memory_scope(*, find_nmem, read_json, validate_selection):
+         if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,120}", name):
+             return None
+         nmem = find_nmem()
+-        selected = read_json(nmem, ["agents", "context", "show", "--name", name], timeout_seconds=MAILBOX_TIMEOUT_SECONDS) if nmem else None
++        selected = read_json(nmem, ["agents", "context", "show", "--name", name], timeout_seconds=timeout_seconds) if nmem else None
+         if (not isinstance(selected, dict) or selected.get("name") != name
+                 or selected.get("configured") is not True
+                 or "error_code" in selected or "http_status" in selected
+@@ -76,14 +76,15 @@ def memory_scope(*, find_nmem, read_json, validate_selection):
+     if legacy is not None:
+         return {"name": None, "space_id": legacy, "args": ["wm", "read", "--space-id", legacy]} if exact_space(legacy) else None
+     agent = os.environ.get("NMEM_AGENT_ID", "").strip()
+-    if os.environ.get("NMEM_HOST_AGENT_ID", "").strip():
++    alias = os.environ.get("NMEM_HOST_AGENT_ID", "").strip()
++    if alias and not agent:
+         return None
+     if agent:
+         if re.fullmatch(r"[a-z0-9][a-z0-9_.:-]{0,119}", agent) is None:
+             return None
+         nmem = find_nmem()
+-        profile = read_json(nmem, ["agents", "show", agent], timeout_seconds=MAILBOX_TIMEOUT_SECONDS) if nmem else None
+-        if not isinstance(profile, dict) or profile.get("id") != agent or not exact_space(profile.get("defaultSpaceId")):
++        profile = read_json(nmem, ["agents", "show", agent], timeout_seconds=timeout_seconds) if nmem else None
++        if not isinstance(profile, dict) or profile.get("id") != agent or (alias and profile.get("hostAgentId") != alias) or not exact_space(profile.get("defaultSpaceId")):
+             return None
+         exact = profile["defaultSpaceId"]
+         return {"name": None, "space_id": exact, "args": ["wm", "read", "--space-id", exact]}
+@@ -136,20 +137,17 @@ def session_observation(payload: dict[str, Any], *, host: str, find_nmem, read_j
+             or os.environ.get("NMEM_HOST_AGENT_ID", "").strip()):
+         observation.update(state="refused", reason="Ambient identity or Space selectors conflict with the configured context.")
+         return observation
+-    if payload["source"] in {"resume", "compact"}:
+-        # Native Local/Cloud proof namespaces cannot be inferred from the URL.
+-        # The CLI probe reads an existing unique original; it never prepares one.
+-        result = run_result(nmem, ["--agent-context", name, "mailbox", "probe",
+-                                   "--host", host, "--session-id", native, "--native-session"],
+-                            timeout_seconds=MAILBOX_TIMEOUT_SECONDS)
+-        observation["reason"] = "identity_restore_deferred"
+-        if result is not None:
+-            exit_code, reply = result
+-            if (exit_code == 0 and reply.get("schema_version") == 1
+-                    and reply.get("host") == host and reply.get("session_id") == native
+-                    and reply.get("context") == name
+-                    and reply.get("mailbox_kind") in {"local-session", "cloud-session"}):
+-                observation.update(state="original_session", reason="original_session_preserved")
++    original = read_json(nmem, ["--agent-context", name, "mailbox", "probe",
++                                "--host", host, "--session-id", native, "--native-session"],
++                         timeout_seconds=MAILBOX_TIMEOUT_SECONDS)
++    if (not isinstance(original, dict) or type(original.get("schema_version")) is not int
++            or original["schema_version"] != 1 or original.get("host") != host
++            or original.get("session_id") != native or original.get("context") != name
++            or original.get("mailbox_kind") not in {"local-session", "cloud-session"}):
++        observation["reason"] = "original_session_unverified"
++        return observation
++    if original["mailbox_kind"] == "cloud-session" or payload["source"] in {"resume", "compact"}:
++        observation.update(state="original_session", reason="original_session_preserved")
+         return observation
+     result = run_result(nmem, ["--agent-context", name, "mailbox", "session-bootstrap",
+                                     "--host", host, "--session-id", native],
+@@ -236,11 +234,11 @@ def render_session_context(observation: dict[str, Any], host: str) -> str:
+                   "configuration changes or arbitrary commands. Do not substitute an identity-scoped inbox or "
+                   "another session. Registration expires after 24 hours; resume "
+                   "does not renew it. Identity or binding changes require explicit owner action.")
+-    if observation.get("reason") in {"original_session_preserved", "identity_restore_deferred"}:
++    if observation.get("reason") in {"original_session_preserved", "original_session_unverified"}:
+         return ("## Nowledge Bridge original session\n\n"
+                 + json.dumps(public, ensure_ascii=True, sort_keys=True)
+                 + "\n\nStartup has not registered or replaced a mailbox. The read-only probe "
+-                  "uses only existing original Local or Cloud credentials. Identity restoration "
++                  "uses only existing original Local or Cloud credentials. First registration and identity restoration "
+                   "is deferred to ordinary work; do not infer readiness, enroll an identity, "
+                   "or switch transport after an unavailable probe.")
+     return ("## Nowledge Bridge session registration\n\n"
+diff --git a/shared/hooks/tests/test_startup_mailbox.py b/shared/hooks/tests/test_startup_mailbox.py
+index c7b5dbc..bdea00e 100644
+--- a/shared/hooks/tests/test_startup_mailbox.py
++++ b/shared/hooks/tests/test_startup_mailbox.py
+@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[3]
+ 
+ 
+ class StartupMailboxTests(unittest.TestCase):
+-    def invoke(self, host, *, named=True, failure="disabled", source="startup", conflict=False, native=True, mutate=None, switch=False, identity=None, explicit_space=None, event="SessionStart", pending_reference=None):
++    def invoke(self, host, *, named=True, failure="disabled", source="startup", conflict=False, native=True, mutate=None, switch=False, identity=None, explicit_space=None, event="SessionStart", pending_reference=None, original_kind=None):
+         folder = ROOT / ("nowledge-mem-codex-plugin/hooks" if host == "codex" else "nowledge-mem-claude-code-plugin/scripts")
+         script = folder / ("nmem-context.py" if host == "codex" else "nmem-hook-context.py")
+         selection = {"scope": {"store_id": "store", "store_incarnation": "incarnation", "workspace_id": None, "space_id": "team-space"},
+@@ -44,7 +44,9 @@ class StartupMailboxTests(unittest.TestCase):
+                          "registration": {"address": {"schema_version": 2, "scope": selection["scope"], "agent": selection["address"], "session_id": "opaque", "registration_id": "registration", "mailbox_id": "mailbox", "binding_generation": 1},
+                                           "state": "active", "registered_at": 10, "observed_at": 11, "lease_expires_at": 20, "closed_at": None}}
+             elif "probe" in args:
+-                reply = {"schema_version": 1, "host": host, "session_id": "exact-native", "context": "reviewer", "mailbox_kind": "cloud-session"}
++                if original_kind == "unavailable":
++                    return subprocess.CompletedProcess(argv, 1, '{}', "")
++                reply = {"schema_version": 1, "host": host, "session_id": "exact-native", "context": "reviewer", "mailbox_kind": original_kind or ("cloud-session" if source in {"resume", "compact"} else "local-session")}
+             elif args[:2] == ["agents", "show"]:
+                 return subprocess.CompletedProcess(argv, 1, '{}', "")
+             elif "mailbox" in args:
+@@ -136,9 +138,9 @@ class StartupMailboxTests(unittest.TestCase):
+ 
+     def test_resume_preserves_existing_cloud_transport_without_bootstrap(self):
+         for host in ("codex", "claude-code"):
+-            for source in ("resume", "compact"):
++            for source in ("startup", "clear", "resume", "compact"):
+                 with self.subTest(host=host, source=source):
+-                    context, calls = self.invoke(host, source=source)
++                    context, calls = self.invoke(host, source=source, original_kind="cloud-session")
+                     self.assertIn("independent working memory", context)
+                     self.assertIn("original_session_preserved", context)
+                     self.assertFalse(any("session-bootstrap" in args or "cloud-session-bootstrap" in args for args in calls))
+@@ -166,6 +168,45 @@ class StartupMailboxTests(unittest.TestCase):
+         self.assertNotIn("independent working memory", context)
+         self.assertFalse(any(args[:2] == ["wm", "read"] for args in calls))
+ 
++    def test_unknown_original_never_authorizes_first_registration(self):
++        for host in ("codex", "claude-code"):
++            for source in ("startup", "clear", "resume", "compact"):
++                with self.subTest(host=host, source=source):
++                    context, calls = self.invoke(host, source=source, original_kind="unavailable")
++                    self.assertIn("independent working memory", context)
++                    self.assertIn("original_session_unverified", context)
++                    self.assertFalse(any("session-bootstrap" in args for args in calls))
++
++    def test_identity_resolution_and_memory_share_the_loader_deadline(self):
++        for host in ("codex", "claude-code"):
++            with self.subTest(host=host), ExitStack() as stack:
++                folder = ROOT / ("nowledge-mem-codex-plugin/hooks" if host == "codex" else "nowledge-mem-claude-code-plugin/scripts")
++                script = folder / ("nmem-context.py" if host == "codex" else "nmem-hook-context.py")
++                stack.enter_context(mock.patch.dict(os.environ, {"NMEM_AGENT_ID": "reviewer"}, clear=True))
++                stack.enter_context(mock.patch.object(sys, "path", [str(folder), *sys.path]))
++                spec = importlib.util.spec_from_file_location("deadline_" + host, script)
++                module = importlib.util.module_from_spec(spec)
++                spec.loader.exec_module(module)
++                stack.enter_context(mock.patch.object(module, "_nmem_command" if host == "codex" else "find_nmem", return_value="/pinned/nmem"))
++                clock = [0.0]
++                timeouts = []
++                def run(argv, **kwargs):
++                    timeouts.append(kwargs["timeout"])
++                    if argv[2:4] == ["agents", "show"]:
++                        clock[0] += 3.0
++                        reply = {"id": "reviewer", "defaultSpaceId": "team-space"}
++                    else:
++                        self.assertEqual(argv[2:], ["wm", "read", "--space-id", "team-space"])
++                        reply = {"content": "bounded memory"}
++                    return subprocess.CompletedProcess(argv, 0, json.dumps(reply), "")
++                stack.enter_context(mock.patch.object(module.time, "monotonic", side_effect=lambda: clock[0]))
++                stack.enter_context(mock.patch.object(module.subprocess, "run", side_effect=run))
++                if host == "codex":
++                    self.assertEqual(module._load_startup_context(total_timeout_seconds=4, attempt_timeout_seconds=3), "bounded memory")
++                else:
++                    self.assertEqual(module.load_context(4).content, "bounded memory")
++                self.assertEqual(timeouts, [3.0, 1.0])
++
+     def test_no_identity_still_reads_working_memory_without_enrollment(self):
+         for host in ("codex", "claude-code"):
+             with self.subTest(host=host):
