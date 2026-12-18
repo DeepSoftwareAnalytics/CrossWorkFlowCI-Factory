@@ -1,0 +1,920 @@
+diff --git a/frontend/e2e/config.spec.ts b/frontend/e2e/config.spec.ts
+index 673b7f42..177dca25 100644
+--- a/frontend/e2e/config.spec.ts
++++ b/frontend/e2e/config.spec.ts
+@@ -41,7 +41,7 @@ test('旧响应延迟期间连续输入并切页，最终值继续保存', async
+   await expect.poll(() => !!release).toBe(true)
+   await serial.fill('latest-user-input')
+   await expect(serial).toHaveValue('latest-user-input')
+-  await page.locator('.primary-nav').getByRole('link', {name: 'testpilot', exact: true}).click()
++  await page.locator('.breadcrumb .instance-caption').click()
+   release!()
+   await page.goto('/#/i/testpilot/task/Alas')
+   await expect(serial).toHaveValue('latest-user-input')
+diff --git a/frontend/e2e/console.spec.ts b/frontend/e2e/console.spec.ts
+index 57cafa73..c02f50d0 100644
+--- a/frontend/e2e/console.spec.ts
++++ b/frontend/e2e/console.spec.ts
+@@ -45,7 +45,7 @@ test('新建实例使用真实 API，移动端无横向溢出', async ({page}) =
+   await expect(page.locator('[id="Alas.Emulator.Serial"]')).toBeVisible()
+   await page.setViewportSize({width: 390, height: 844})
+   await page.getByRole('button', {name: '打开导航'}).click()
+-  await page.locator('.primary-nav').getByRole('link', {name, exact: true}).click()
++  await page.locator('.primary-nav a[href$="/overview"]').click()
+   await expect(page.getByRole('heading', {name, exact: true})).toBeVisible()
+   await expect(page.locator('.app-shell')).not.toHaveClass(/mobile-open/)
+   await page.screenshot({path: 'test-results/overview-mobile.png', fullPage: true, animations: 'disabled'})
+diff --git a/frontend/src/config/EditQueue.test.ts b/frontend/src/config/EditQueue.test.ts
+index 1754d660..6101ec69 100644
+--- a/frontend/src/config/EditQueue.test.ts
++++ b/frontend/src/config/EditQueue.test.ts
+@@ -1,5 +1,6 @@
+ import { afterEach, describe, expect, it, vi } from 'vitest'
+ import { ApiError } from '../api/client'
++import { translateCurrentUi } from '../i18n'
+ import { EditQueue } from './EditQueue'
+ import { prepareValue } from './editors'
+ 
+@@ -54,7 +55,7 @@ describe('即时配置队列', () => {
+     await queue.flush()
+     expect(queue.getSnapshot().edits.date).toMatchObject({value: '2026-', status: 'error'})
+     expect(queue.getSnapshot().edits.enabled.status).toBe('saved')
+-    await expect(queue.settled()).rejects.toThrow(/尚未全部保存/)
++    await expect(queue.settled()).rejects.toThrow(translateCurrentUi('edit.unsaved'))
+     queue.change('date', '2026-09-14 12:00:00')
+     await queue.settled()
+     expect(queue.getSnapshot().edits.date.status).toBe('saved')
+@@ -109,7 +110,7 @@ describe('即时配置队列', () => {
+     queue.change('serial', 'retained')
+     await queue.settled()
+     expect(send).toHaveBeenCalledWith('serial', 'retained')
+-    expect(queue.getSnapshot().storageError).toContain('保持页面打开')
++    expect(queue.getSnapshot().storageError).toBe(translateCurrentUi('edit.draftPersistError'))
+   })
+ })
+ 
+diff --git a/module/base/debug_clip.py b/module/base/debug_clip.py
+index 3970fbec..d727cebb 100644
+--- a/module/base/debug_clip.py
++++ b/module/base/debug_clip.py
+@@ -53,6 +53,10 @@ import shutil
+ import subprocess
+ import time
+ 
++from module.device.pkg_resources import get_distribution
++
++# adbutils 0.11 仍会导入 pkg_resources；Python 3.14 环境下先注册项目内兼容层。
++_ = get_distribution
+ from adbutils import AdbClient, AdbDevice
+ 
+ from module.logger import logger
+diff --git a/module/device/__init__.py b/module/device/__init__.py
+new file mode 100644
+index 00000000..1f40c8fd
+--- /dev/null
++++ b/module/device/__init__.py
+@@ -0,0 +1,12 @@
++"""设备包初始化：在第三方设备依赖加载前安装 pkg_resources 兼容层。
++
++adbutils / uiautomator2 的部分导入路径仍依赖 pkg_resources，而 Python 3.14
++环境不再保证它随 setuptools 可用。项目已经提供轻量兼容实现；在包初始化
++阶段加载，可确保直接导入任意 module.device.* 子模块时也先注册该兼容层。
++"""
++
++from module.device.pkg_resources import get_distribution
++
++# 导入 module.device.pkg_resources 会把兼容实现注册为顶层 pkg_resources。
++# 保留显式引用，也与 Device 主入口原有的防导入优化写法保持一致。
++_ = get_distribution
+diff --git a/module/webui/background_image.py b/module/webui/background_image.py
+deleted file mode 100644
+index 0949bf88..00000000
+--- a/module/webui/background_image.py
++++ /dev/null
+@@ -1,527 +0,0 @@
+-# -*- coding: utf-8 -*-
+-"""WebUI 自定义背景图来源解析。
+-
+-背景图默认由主题 CSS 写死（``--alas-apple-bg-image``），但那有两个问题：
+-一是启动器同步上游会覆盖 ``assets/`` 下的文件，用户改了也留不住；
+-二是只能挂一个固定地址，没法用本地图片。
+-
+-这里把「用哪张图」挪到运行时决定，CSS 文件不参与：
+-
+-1. ``bg/`` 目录有图片 → 随机取一张（优先）
+-2. 没有本地图但有自定义网址 → 随机取一个（接口地址每次请求都是新图）
+-3. 都没有 → 用主题 CSS 里写死的那张
+-
+-配置与图片都放在被 gitignore 覆盖的路径里，所以启动器怎么覆盖上游都不影响。
+-"""
+-from __future__ import annotations
+-
+-import hashlib
+-import random
+-import re
+-from pathlib import Path
+-from typing import Optional
+-from urllib.parse import quote, urlparse
+-
+-from module.logger import logger
+-from module.webui.lang import t
+-
+-from module.webui.webui_prefs import (
+-    BACKGROUND_DIR_NAME,
+-    BACKGROUND_EXTENSIONS,
+-    get_background_urls,
+-)
+-
+-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+-
+-SOURCE_LOCAL = 'local'
+-SOURCE_REMOTE = 'remote'
+-SOURCE_DEFAULT = 'default'
+-SOURCE_MIXED = 'mixed'
+-
+-PLACE_ROOT = 'root'
+-PLACE_EXTRACTED = 'extracted'
+-
+-# 【提取】下载的图存这里，与用户自己放的图分开，避免混淆
+-EXTRACTED_DIR_NAME = '提取'
+-
+-BACKGROUND_ROUTE = '/api/background'
+-EXTRACTED_ROUTE = f'{BACKGROUND_ROUTE}/extracted'
+-
+-DEFAULT_URL_PATTERN = re.compile(
+-    r'--alas-apple-bg-image:\s*url\(\s*["\']?([^"\')]+)["\']?\s*\)'
+-)
+-
+-def _readme_text() -> str:
+-    """bg/README.txt 的正文，按当前界面语言生成。
+-
+-    推迟到写入时再取译文：模块导入期还没有语言上下文。
+-    """
+-    return t('Gui.Stat.Readme')
+-
+-
+-def background_dir() -> Path:
+-    """返回本地背景图目录 ``bg/``（不保证存在）。"""
+-    return _PROJECT_ROOT / BACKGROUND_DIR_NAME
+-
+-
+-def extracted_dir() -> Path:
+-    """返回【提取】下载目录 ``bg/提取/``（不保证存在）。"""
+-    return background_dir() / EXTRACTED_DIR_NAME
+-
+-
+-def ensure_background_dir() -> Path:
+-    """确保 ``bg/`` 与其子目录存在，返回 ``bg/`` 路径。
+-
+-    目录不存在时创建，便于用户在界面上点【本地】直接打开。
+-    创建失败只告警——背景图是锦上添花，不该影响主流程。
+-    """
+-    d = background_dir()
+-    try:
+-        d.mkdir(parents=True, exist_ok=True)
+-        extracted_dir().mkdir(parents=True, exist_ok=True)
+-        readme = d / 'README.txt'
+-        if not readme.exists():
+-            readme.write_text(
+-                _readme_text().format(
+-                    exts='、'.join(BACKGROUND_EXTENSIONS),
+-                    sub=EXTRACTED_DIR_NAME,
+-                ),
+-                encoding='utf-8',
+-            )
+-    except OSError as e:
+-        logger.warning(f'[WebUI-背景] 创建 {d} 失败: {e}')
+-    return d
+-
+-
+-def _images_in(directory: Path) -> list:
+-    """列出某目录下的图片文件名（排序，便于稳定测试）。"""
+-    try:
+-        if not directory.is_dir():
+-            return []
+-        names = [
+-            f.name
+-            for f in directory.iterdir()
+-            if f.is_file() and f.suffix.lower() in BACKGROUND_EXTENSIONS
+-        ]
+-    except OSError as e:
+-        logger.warning(f'[WebUI-背景] 读取 {directory} 失败: {e}')
+-        return []
+-    return sorted(names)
+-
+-
+-def list_images() -> list:
+-    """列出可用作背景的本地图（只有用户自己放的那些）。
+-
+-    ``bg/提取/`` 是【提取】的存放处，**不参与随机**：那里的图是用户
+-    下载下来备用的，不该被自动套用成背景。想用它就手动挪到 ``bg/``。
+-
+-    Returns:
+-        ``[{'name': str, 'place': 'root'}, ...]``。
+-    """
+-    return [{'name': n, 'place': PLACE_ROOT}
+-            for n in _images_in(background_dir())]
+-
+-
+-def extracted_count() -> int:
+-    """``bg/提取/`` 里已下载的图片数量（仅用于界面展示）。"""
+-    return len(_images_in(extracted_dir()))
+-
+-
+-def list_local_images() -> list:
+-    """列出所有可用背景图的文件名（兼容旧调用，只返回名字）。"""
+-    return [i['name'] for i in list_images()]
+-
+-
+-def local_image_url(name: str, place: str = PLACE_ROOT) -> str:
+-    """把本地图片转成可访问的地址。"""
+-    base = EXTRACTED_ROUTE if place == PLACE_EXTRACTED else BACKGROUND_ROUTE
+-    return f'{base}/{quote(name)}'
+-
+-
+-def default_background_url(theme_source: Optional[str] = None) -> str:
+-    """读主题 CSS 里写死的那张背景图地址（用户没配自定义时用的就是它）。
+-
+-    Args:
+-        theme_source: 主题 CSS 文本；``None`` 时按当前主题自动取。
+-
+-    Returns:
+-        地址；取不到时返回空串。
+-    """
+-    if theme_source is None:
+-        from module.webui.app_shell import theme_css_source
+-        theme_source = theme_css_source()
+-    match = DEFAULT_URL_PATTERN.search(theme_source or '')
+-    return match.group(1).strip() if match else ''
+-
+-
+-def resolve_direct_link(url: str, timeout: float = 10.0) -> dict:
+-    """跟随跳转，解析出「当前这张图」的直链。
+-
+-    随机图接口（如 ``api.php``）每次请求都 302 到不同的图，
+-    所以直接给出接口地址没用——用户想要的是眼前这张的地址。
+-
+-    Args:
+-        url: 待解析的地址。
+-        timeout: 单次请求超时（秒）。
+-
+-    Returns:
+-        ``{'ok': bool, 'url': str, 'content_type': str, 'error': str}``。
+-    """
+-    try:
+-        import requests
+-    except ImportError as e:  # pragma: no cover - 依赖缺失时降级
+-        return {'ok': False, 'url': url, 'content_type': '',
+-                'error': f'requests 不可用: {e}'}
+-
+-    try:
+-        resp = requests.head(url, allow_redirects=True, timeout=timeout)
+-        if resp.status_code >= 400:
+-            resp = requests.get(url, allow_redirects=True, timeout=timeout,
+-                                stream=True)
+-        final = resp.url or url
+-        content_type = resp.headers.get('Content-Type', '')
+-        resp.close()
+-        return {'ok': True, 'url': final, 'content_type': content_type,
+-                'error': ''}
+-    except Exception as e:  # noqa: BLE001 - 网络问题种类多，统一降级报告
+-        return {'ok': False, 'url': url, 'content_type': '', 'error': str(e)}
+-
+-
+-def _lock_remote(choice: dict) -> dict:
+-    """把网页来源锁定到具体一张图（就地向 choice 写入确定地址）。
+-
+-    随机图接口每次请求都返回不同的图。只有在这里解析一次、之后一律用这个
+-    确定地址，显示的图和展示的直链才会是同一张 —— 否则浏览器请求一次、
+-    解析直链再请求一次，两次各自随机，永远对不上。
+-
+-    解析失败（离线等）就保留原地址，背景照样能用，只是仍会随机。
+-
+-    Args:
+-        choice: :func:`pick_background` 的结果。
+-
+-    Returns:
+-        同一个 dict（已写入 ``css_url``）。
+-    """
+-    if choice.get('source') == SOURCE_LOCAL:
+-        return choice
+-    url = choice.get('value')
+-    if url:
+-        result = resolve_direct_link(url)
+-        if result.get('ok') and result.get('url'):
+-            choice['css_url'] = result['url']
+-    return choice
+-
+-
+-def pick_background(rng: Optional[random.Random] = None) -> dict:
+-    """随机选一张背景图。
+-
+-    网页来源的抽签结果只是原始地址，**必须再交给** :func:`_lock_remote`
+-    锁定成具体图片，否则显示的图与直链会对不上。
+-
+-    三类来源，优先级：
+-
+-    1. ``bg/`` 有图 + 有自定义网址 → **混合**：两边一起随机
+-    2. 只有本地图 → 本地随机
+-    3. 只有自定义网址 → 网址随机
+-    4. 都没有 → 网页默认那张
+-
+-    ``bg/提取/`` 不参与（那是存放处，见 :func:`list_images`）。
+-
+-    Args:
+-        rng: 可注入的随机源，便于测试确定性。
+-
+-    Returns:
+-        ``{'source': ..., 'value': ..., 'place': ..., 'css_url': ...}``。
+-
+-        - ``source``：``local`` / ``remote`` / ``mixed`` / ``default``
+-        - ``value``：本地是文件名、remote 是自定义网址、default 是网页那张的地址
+-        - ``place``：本地图的所在位置（仅 local / mixed 选中本地图时）
+-        - ``css_url``：可直接写进 CSS 的地址
+-    """
+-    r = rng or random
+-
+-    images = list_images()
+-    urls = get_background_urls()
+-
+-    # 两类都有：混合随机。原实现是本地完全压过网址，用户填的网址等于白填。
+-    if images and urls:
+-        if r.random() < len(images) / (len(images) + len(urls)):
+-            hit = r.choice(images)
+-            return {
+-                'source': SOURCE_MIXED,
+-                'value': hit['name'],
+-                'place': hit['place'],
+-                'css_url': local_image_url(hit['name'], hit['place']),
+-            }
+-        url = r.choice(urls)
+-        return {'source': SOURCE_MIXED, 'value': url,
+-                'place': None, 'css_url': url, 'resolved': False}
+-
+-    if images:
+-        hit = r.choice(images)
+-        return {
+-            'source': SOURCE_LOCAL,
+-            'value': hit['name'],
+-            'place': hit['place'],
+-            'css_url': local_image_url(hit['name'], hit['place']),
+-        }
+-
+-    if urls:
+-        url = r.choice(urls)
+-        return {'source': SOURCE_REMOTE, 'value': url,
+-                'place': None, 'css_url': url, 'resolved': False}
+-
+-    url = default_background_url()
+-    return {'source': SOURCE_DEFAULT, 'value': url,
+-            'place': None, 'css_url': url, 'resolved': False}
+-def overlay_gradient(theme_source: Optional[str] = None) -> str:
+-    """从主题 CSS 里解析压在背景图上的渐变（没有则返回空串）。
+-
+-    高级黑在 body 上叠了层深色渐变把背景压暗。自定义背景直接覆盖
+-    ``background-image`` 会把那层渐变一起挤掉，高级黑下背景会突然变亮，
+-    所以必须把它拼回来。
+-
+-    从主题文件里读而不是另存一份：渐变值只存在一处，上游改了也不会漂移。
+-
+-    Args:
+-        theme_source: 主题 CSS 文本；``None`` 时按当前主题自动取。
+-
+-    Returns:
+-        渐变表达式（如 ``linear-gradient(...)``），无则空串。
+-    """
+-    if theme_source is None:
+-        try:
+-            from module.webui.app_shell import theme_css_source
+-        except ImportError:  # pragma: no cover - 未初始化时降级
+-            return ''
+-        theme_source = theme_css_source()
+-    match = re.search(r'--alas-bg-overlay:\s*([^;]+);', theme_source or '')
+-    return match.group(1).strip() if match else ''
+-
+-
+-def background_css(choice: Optional[dict] = None,
+-                   theme_source: Optional[str] = None) -> str:
+-    """生成覆盖背景图的 CSS 规则。
+-
+-    背景画在 ``body`` 上（见主题 CSS），这里直接覆盖该属性而不是去改
+-    ``--alas-apple-bg-image``：亮色主题用 ``url("...")``、暗色覆盖文件用
+-    ``url(...)``，改令牌得跟随引号写法；改属性则两种主题一致。
+-
+-    渐变必须写成字面量、不能用 ``var()``：实测在 ``background-image`` 里
+-    带变量的整条声明会被判无效，算出来是 ``none``（背景根本不显示）。
+-
+-    Returns:
+-        CSS 文本；没有背景图时返回空串（不干扰 CSS 原配置）。
+-    """
+-    c = choice or pick_background()
+-    url = c.get('css_url')
+-    if not url:
+-        return ''
+-    gradient = overlay_gradient(theme_source)
+-    prefix = f'{gradient}, ' if gradient else ''
+-    return (
+-        'body{'
+-        f'background-image:{prefix}url("{url}")!important;'
+-        '}'
+-    )
+-
+-
+-def background_css_file(choice: Optional[dict] = None) -> Optional[Path]:
+-    """把覆盖 CSS 写成一个文件，供 :func:`utils.add_css_files` 注入。
+-
+-    注入必须走 ``add_css_files``：它把样式挂到 ``<head>`` 并按 id 记录，
+-    主题切换时会被 ``_reload_theme_css`` 一并清理重放。
+-    直接 put_html 到文档里不会进 ``<head>``，选择器根本不生效。
+-
+-    文件落在 ``config/``（被 gitignore 覆盖），所以启动器同步上游不会碰它。
+-
+-    抽签结果按会话缓存：一张图在一次会话里稳定，主题切换不会重新抽。
+-    没有缓存时抽一次并记住，因此刷新页面会换一张。
+-
+-    Returns:
+-        写入的路径；没有背景图时返回 ``None``。
+-    """
+-    from module.webui.app_dependencies import local
+-    from module.webui.app_shell import theme_css_source
+-
+-    theme_source = theme_css_source()
+-    if choice is None:
+-        cached = getattr(local, 'webui_bg_choice', None)
+-        # 主题变了就得重写：压在背景上的渐变是按主题给的（高级黑带、高级白不带）
+-        if cached is not None and \
+-                cached.get('theme_source') == theme_source:
+-            choice = cached
+-        else:
+-            choice = pick_background()
+-            choice['theme_source'] = theme_source
+-            local.webui_bg_choice = choice
+-
+-    # 写 CSS 前锁定到具体一张图：浏览器只会请求这个确定地址，不再随机
+-    if not choice.get('resolved'):
+-        _lock_remote(choice)
+-        choice['resolved'] = True
+-    css = background_css(choice, theme_source)
+-    path = _PROJECT_ROOT / 'config' / 'webui_bg.css'
+-    # 选中的本地图可能已被删（用户清理、测试残留等）：继续用它会写出
+-    # 一条指向不存在文件的规则，背景直接空白。这种情况回落成「没有自定义
+-    # 背景」，主题自带的那张照常显示。
+-    if css and choice.get('source') == SOURCE_LOCAL:
+-        name = choice.get('value')
+-        place = choice.get('place') or PLACE_ROOT
+-        if safe_local_path(name, place) is None:
+-            logger.warning(
+-                f'[WebUI-背景] 选中的本地图已不存在，回落到默认背景: '
+-                f'{name} ({place})')
+-            css = ''
+-    if not css:
+-        # 没有背景图了就把旧文件删掉：留着虽不会被注入（调用方拿不到
+-        # 路径），但磁盘上躺一份过期样式容易让人误判。
+-        try:
+-            path.unlink(missing_ok=True)
+-        except OSError:
+-            pass
+-        return None
+-    try:
+-        path.parent.mkdir(parents=True, exist_ok=True)
+-        path.write_text(css, encoding='utf-8')
+-    except OSError as e:
+-        logger.warning(f'[WebUI-背景] 写入 {path} 失败: {e}')
+-        return None
+-    return path
+-
+-
+-def session_choice() -> Optional[dict]:
+-    """取本会话已抽定的背景选择（供界面展示与【提取】）。"""
+-    from module.webui.app_dependencies import local
+-
+-    return getattr(local, 'webui_bg_choice', None)
+-
+-
+-def current_direct_url(choice: Optional[dict] = None) -> str:
+-    """当前这张背景图的直链。
+-
+-    网页来源在写 CSS 前已经锁定（见 :func:`_lock_remote`），这里直接取用，
+-    **不再另发请求**——再请求一次随机接口会拿到另一张图，直链就跟眼前
+-    显示的对不上了。
+-
+-    Args:
+-        choice: 选择结果；``None`` 时取本会话已抽定的。
+-
+-    Returns:
+-        直链；无法确定时返回空串。
+-    """
+-    c = choice or session_choice() or pick_background()
+-    source = c.get('source')
+-    value = c.get('value')
+-    if source == SOURCE_LOCAL:
+-        return local_image_url(value, c.get('place') or PLACE_ROOT) if value else ''
+-    if not c.get('resolved'):
+-        _lock_remote(c)
+-        c['resolved'] = True
+-    return c.get('css_url') or ''
+-
+-
+-def image_filename(url: str, content_type: str = '') -> str:
+-    """给下载的图片起个稳定文件名（同一张图每次算出来都一样）。
+-
+-    用直链的 SHA1 前 16 位：随机图接口每次请求都给新地址，靠 URL 就能
+-    区分不同图；同一张图重复提取会得到同一个名字，从而实现去重。
+-
+-    尽量保留原扩展名，拿不到就按 Content-Type 推。
+-    """
+-    path = urlparse(url).path
+-    suffix = Path(path).suffix.lower()
+-    if suffix not in BACKGROUND_EXTENSIONS:
+-        suffix = {
+-            'image/jpeg': '.jpg',
+-            'image/png': '.png',
+-            'image/webp': '.webp',
+-            'image/gif': '.gif',
+-            'image/bmp': '.bmp',
+-        }.get(content_type.split(';')[0].strip().lower(), '.jpg')
+-    digest = hashlib.sha1(url.encode('utf-8')).hexdigest()[:16]
+-    return f'{digest}{suffix}'
+-
+-
+-def extract_to_local(url: str, timeout: float = 20.0) -> dict:
+-    """把一张图下载到 ``bg/提取/``。
+-
+-    已存在同一张图（同名）时不重复下载。用户自己放进 ``bg/`` 根目录的图
+-    不会被这里碰到——两条路径互不干扰，所以不存在「把用户的图又提取一遍」。
+-
+-    Args:
+-        url: 图片直链。
+-        timeout: 下载超时（秒）。
+-
+-    Returns:
+-        ``{'ok': bool, 'path': str, 'name': str, 'skipped': bool,
+-        'error': str}``。
+-    """
+-    if not url:
+-        return {'ok': False, 'path': '', 'name': '', 'skipped': False,
+-                'error': t('Gui.Stat.ExtractNoImageData')}
+-
+-    try:
+-        import requests
+-    except ImportError as e:  # pragma: no cover
+-        return {'ok': False, 'path': '', 'name': '', 'skipped': False,
+-                'error': f'requests 不可用: {e}'}
+-
+-    try:
+-        resp = requests.get(url, timeout=timeout, stream=True,
+-                            allow_redirects=True)
+-        resp.raise_for_status()
+-        name = image_filename(resp.url or url,
+-                              resp.headers.get('Content-Type', ''))
+-        ensure_background_dir()
+-        target = extracted_dir() / name
+-        if target.exists():
+-            resp.close()
+-            return {'ok': True, 'path': str(target), 'name': name,
+-                    'skipped': True, 'error': ''}
+-        # 先写临时文件再改名，避免下载中断留下半张图被当成正常图用
+-        tmp = target.with_suffix(target.suffix + '.part')
+-        with open(tmp, 'wb') as f:
+-            for chunk in resp.iter_content(chunk_size=64 * 1024):
+-                if chunk:
+-                    f.write(chunk)
+-        resp.close()
+-        tmp.replace(target)
+-        logger.info(f'[WebUI-背景] 已提取到 {target}')
+-        return {'ok': True, 'path': str(target), 'name': name,
+-                'skipped': False, 'error': ''}
+-    except Exception as e:  # noqa: BLE001 - 网络/IO 问题统一降级报告
+-        logger.warning(f'[WebUI-背景] 提取失败 {url}: {e}')
+-        return {'ok': False, 'path': '', 'name': '', 'skipped': False,
+-                'error': str(e)}
+-
+-
+-def safe_local_path(name: str, place: str = PLACE_ROOT) -> Optional[Path]:
+-    """把请求里的文件名解析成 ``bg/`` 内的真实路径。
+-
+-    只接受裸文件名：拒绝路径分隔符、``..``、非图片扩展名，
+-    防止顺着这个路由读到目录外的文件。
+-
+-    Args:
+-        name: 文件名。
+-        place: ``root``（``bg/``）或 ``extracted``（``bg/提取/``）。
+-
+-    Returns:
+-        合法时返回路径，否则 ``None``。
+-    """
+-    if not name or len(name) > 255:
+-        return None
+-    if '/' in name or '\\' in name or name in ('.', '..'):
+-        return None
+-    if Path(name).suffix.lower() not in BACKGROUND_EXTENSIONS:
+-        return None
+-
+-    base = extracted_dir() if place == PLACE_EXTRACTED else background_dir()
+-    target = base / name
+-    try:
+-        # 再确认一次解析结果仍在目标目录内（防符号链接等绕过）
+-        if target.resolve().parent != base.resolve():
+-            return None
+-    except OSError:
+-        return None
+-    return target if target.is_file() else None
+diff --git a/module/webui/material_sliders.py b/module/webui/material_sliders.py
+deleted file mode 100644
+index 32ecfd1f..00000000
+--- a/module/webui/material_sliders.py
++++ /dev/null
+@@ -1,293 +0,0 @@
+-"""高级材质的「透明 / 磨砂」自定义滑块。
+-
+-只作用于高级材质两个主题（``advanced_material`` / ``dark_advanced_material``）：
+-普通主题的卡片本来就是不透明纯色，没有可调的材质层。
+-
+-设计要点
+---------
+-* **不阻塞**。PyWebIO 的输入控件全在 :mod:`pywebio.input`，而那是阻塞式的，
+-  在「背景」页这种作用域渲染里用不了。所以滑块用原生 ``<input type=range>``
+-  自己画，事件在浏览器端处理，不往返服务端 —— 拖动时才能跟手。
+-* **写用户层令牌**。滑块不改主题自己的令牌，只写
+-  ``--alas-card-user-bg`` / ``--alas-card-user-blur`` / ``--alas-tile-user-*``
+-  / ``--alas-log-user-*`` 这几个「用户层」变量。它们在 CSS 里以
+-  ``var(用户值, var(主题值))`` 兜底：
+-    - 没拖过滑块 → 退回主题原值，外观与加滑块前完全一致；
+-    - 拖了滑块   → ``:root`` 上的内联变量立即覆盖，无需重载样式表。
+-* **底色分量从主题令牌里解析**。不硬编码白/深色 —— 直接读各令牌的 rgb
+-  分量，只替换 alpha，这样高级白与高级黑共用同一段逻辑。
+-* **刻度以主题默认值居中**（:data:`DEFAULT_POS`）：
+-  0 → 完全透明 / 不磨砂，50 → 主题默认那一档，100 → 默认值的两倍。
+-  默认位置左右都有余量，能往「更透」也能往「更实」调。
+-* **持久化**。值存 ``localStorage``，脚本随部件挂载时立即应用。
+-
+-分组
+-----
+-卡片：左栏五张（调度器 / 统计&打开 / 运行中 / 队列中 / 等待中）
+-      + dashboard（总览）+ resource_chart（资源统计）
+-贴片：右栏滚动栏 —— 统计板块（含四个子板块）+ 滚动日志栏
+-
+-两组令牌完全脱钩，对应「总览页滚动栏贴片用自己的令牌，其他卡片用共用的令牌」。
+-"""
+-from __future__ import annotations
+-
+-import json
+-
+-from module.webui.lang import t
+-
+-# 与主题 CSS 的默认值一一对应，改 CSS 时这几个数要跟着改
+-#   cardAlpha      → --alas-apple-card-bg
+-#   cardBlur       → --alas-card-blur        blur(8px)
+-#   cardSaturate   → --alas-card-blur        saturate(160% / 150%)
+-#   tileAlpha      → --alas-tile-user-bg-outer（容器外侧，取卡片色）
+-#   tileInnerAlpha → --alas-stat-panel-bg    （统计子板块）
+-#   tileBlur       → --alas-card-blur        （贴片容器沿用卡片磨砂）
+-#   logAlpha       → --alas-log-column-bg
+-#   logBlur        → --alas-log-column-blur  blur(7px) / blur(6px)
+-DEFAULTS = {
+-    'advanced_material': {
+-        'cardAlpha': 0.28,
+-        'cardBlur': 8,
+-        'cardSaturate': 160,
+-        'tileAlpha': 0.28,
+-        'tileInnerAlpha': 0.18,
+-        'logAlpha': 0.22,
+-        'logBlur': 7,
+-    },
+-    'dark_advanced_material': {
+-        'cardAlpha': 0.45,
+-        'cardBlur': 8,
+-        'cardSaturate': 150,
+-        'tileAlpha': 0.45,
+-        'tileInnerAlpha': 0.28,
+-        'logAlpha': 0.42,
+-        'logBlur': 6,
+-    },
+-}
+-
+-# 滑块刻度 0..100：0 = 透明，50 = 主题默认，100 = 默认的两倍
+-DEFAULT_POS = 50
+-ALPHA_RANGE = 2.0
+-BLUR_RANGE = 2.0
+-
+-STORAGE_KEY = 'alas.ui.material'
+-_SCOPE = 'alas-material-sliders'
+-
+-
+-def theme_defaults(theme: str | None) -> dict:
+-    """该主题的 CSS 默认值；非高级材质返回空 dict（调用方据此跳过渲染）。"""
+-    if theme in DEFAULTS:
+-        return dict(DEFAULTS[theme])
+-    return {}
+-
+-
+-def build_html(theme: str | None) -> str:
+-    """滑块的静态标记。主题不匹配时返回空串。"""
+-    if not theme_defaults(theme):
+-        return ''
+-
+-    def row(key: str, text: str) -> str:
+-        return f"""
+-      <div class="alas-ms-row">
+-        <span class="alas-ms-label">{text}</span>
+-        <input class="alas-ms-range" type="range" min="0" max="100" step="1"
+-               value="{DEFAULT_POS}" data-key="{key}" aria-label="{text}">
+-        <output class="alas-ms-out" data-out="{key}"></output>
+-        <button class="alas-ms-reset" type="button" data-reset="{key}">{t('Gui.Stat.MaterialReset')}</button>
+-      </div>"""
+-
+-    return f"""
+-<style>
+-#{_SCOPE} {{
+-  margin-top: 16px;
+-  padding: 12px 14px;
+-  border-radius: 12px;
+-  border: 1px solid var(--alas-apple-glass-border, rgba(255,255,255,.18));
+-  background: var(--alas-apple-card-bg, rgba(255,255,255,.20));
+-  backdrop-filter: var(--alas-card-blur, blur(8px));
+-  -webkit-backdrop-filter: var(--alas-card-blur, blur(8px));
+-  color: inherit;
+-  font-size: 13px;
+-}}
+-#{_SCOPE} .alas-ms-title {{ font-size: 14px; font-weight: 600; margin: 0 0 4px; }}
+-#{_SCOPE} .alas-ms-note {{ opacity: .62; font-size: 12px; margin: 0 0 10px; }}
+-#{_SCOPE} .alas-ms-group {{ font-weight: 600; opacity: .82; margin: 10px 0 2px; }}
+-#{_SCOPE} .alas-ms-row {{
+-  display: grid;
+-  grid-template-columns: 3.4em 1fr 5.4em 3.2em;
+-  align-items: center;
+-  gap: 8px;
+-  margin: 4px 0;
+-}}
+-#{_SCOPE} .alas-ms-label {{ opacity: .85; }}
+-#{_SCOPE} .alas-ms-range {{ width: 100%; accent-color: #3b82f6; cursor: pointer; }}
+-#{_SCOPE} .alas-ms-out {{
+-  text-align: right; opacity: .72; font-variant-numeric: tabular-nums;
+-}}
+-#{_SCOPE} .alas-ms-reset {{
+-  padding: 2px 8px;
+-  border-radius: 7px;
+-  border: 1px solid var(--alas-apple-glass-border, rgba(255,255,255,.22));
+-  background: transparent;
+-  color: inherit;
+-  font-size: 12px;
+-  cursor: pointer;
+-}}
+-#{_SCOPE} .alas-ms-reset:hover {{ opacity: .72; }}
+-</style>
+-<div id="{_SCOPE}">
+-  <p class="alas-ms-title">{t('Gui.Stat.MaterialTitle')}</p>
+-  <p class="alas-ms-note">{t('Gui.Stat.MaterialAdvancedOnly')}</p>
+-  <div class="alas-ms-group">{t('Gui.Stat.MaterialCards')}</div>
+-  {row('cardAlpha', t('Gui.Stat.MaterialTransparency'))}
+-  {row('cardBlur', t('Gui.Stat.MaterialBlur'))}
+-  <div class="alas-ms-group">{t('Gui.Stat.MaterialTiles')}</div>
+-  {row('tileAlpha', t('Gui.Stat.MaterialTransparency'))}
+-  {row('tileBlur', t('Gui.Stat.MaterialBlur'))}
+-</div>"""
+-
+-
+-def build_js(theme: str | None) -> str:
+-    """滑块的浏览器端逻辑。主题不匹配时返回空串。"""
+-    defaults = theme_defaults(theme)
+-    if not defaults:
+-        return ''
+-
+-    cfg = json.dumps({
+-        'scope': _SCOPE,
+-        'key': STORAGE_KEY,
+-        'defaultPos': DEFAULT_POS,
+-        'alphaRange': ALPHA_RANGE,
+-        'blurRange': BLUR_RANGE,
+-        'defaults': defaults,
+-    }, ensure_ascii=False)
+-
+-    return f"""
+-(function () {{
+-  var CFG = {cfg};
+-  var root = document.getElementById(CFG.scope);
+-  if (!root) {{ return; }}
+-  var docEl = document.documentElement;
+-  var D = CFG.defaults;
+-
+-  // 只改 alpha 不改色相：从主题令牌取底色分量再拼 rgba
+-  function rgbOf(token, fallback) {{
+-    var v = getComputedStyle(docEl).getPropertyValue(token).trim();
+-    var m = v.match(/rgba?\\(\\s*(\\d+)[,\\s]+(\\d+)[,\\s]+(\\d+)/);
+-    return m ? (m[1] + ',' + m[2] + ',' + m[3]) : fallback;
+-  }}
+-  var RGB = {{
+-    card: rgbOf('--alas-apple-card-bg', '255,255,255'),
+-    tile: rgbOf('--alas-stat-panel-bg', '255,255,255'),
+-    log: rgbOf('--alas-log-column-bg', '255,255,255')
+-  }};
+-
+-  function scale(v) {{ return v / CFG.defaultPos; }}
+-
+-  function alpha(base, v) {{
+-    return Math.min(1, base * scale(v) * (CFG.alphaRange / 2)).toFixed(4);
+-  }}
+-  function blurOf(px, v) {{
+-    var r = px * scale(v) * (CFG.blurRange / 2);
+-    if (r <= 0.01) {{ return 'none'; }}
+-    return 'blur(' + r.toFixed(2) + 'px) saturate(' + D.cardSaturate + '%)';
+-  }}
+-
+-  // 贴片的「透明」同时管容器外侧/统计子板块/日志栏，各自按同一倍率缩放
+-  var WRITE = {{
+-    cardAlpha: function (v) {{
+-      docEl.style.setProperty('--alas-card-user-bg',
+-        'rgba(' + RGB.card + ',' + alpha(D.cardAlpha, v) + ')');
+-    }},
+-    tileAlpha: function (v) {{
+-      docEl.style.setProperty('--alas-tile-user-bg-outer',
+-        'rgba(' + RGB.card + ',' + alpha(D.tileAlpha, v) + ')');
+-      docEl.style.setProperty('--alas-tile-user-bg',
+-        'rgba(' + RGB.tile + ',' + alpha(D.tileInnerAlpha, v) + ')');
+-      docEl.style.setProperty('--alas-log-user-bg',
+-        'rgba(' + RGB.log + ',' + alpha(D.logAlpha, v) + ')');
+-    }},
+-    cardBlur: function (v) {{
+-      docEl.style.setProperty('--alas-card-user-blur', blurOf(D.cardBlur, v));
+-    }},
+-    tileBlur: function (v) {{
+-      docEl.style.setProperty('--alas-tile-user-blur', blurOf(D.cardBlur, v));
+-      docEl.style.setProperty('--alas-log-user-blur', blurOf(D.logBlur, v));
+-    }}
+-  }};
+-
+-  function apply(key, v) {{
+-    var fn = WRITE[key];
+-    if (fn) {{ fn(v); }}
+-  }}
+-
+-  var USER_TOKENS = ['--alas-card-user-bg', '--alas-card-user-blur',
+-                     '--alas-tile-user-bg', '--alas-tile-user-bg-outer',
+-                     '--alas-tile-user-blur', '--alas-log-user-bg',
+-                     '--alas-log-user-blur'];
+-
+-  function clearUserTier() {{
+-    USER_TOKENS.forEach(function (n) {{ docEl.style.removeProperty(n); }});
+-  }}
+-
+-  function readStore() {{
+-    try {{ return JSON.parse(localStorage.getItem(CFG.key) || '{{}}') || {{}}; }}
+-    catch (e) {{ return {{}}; }}
+-  }}
+-  function writeStore(o) {{
+-    try {{ localStorage.setItem(CFG.key, JSON.stringify(o)); }} catch (e) {{}}
+-  }}
+-
+-  var ranges = [].slice.call(root.querySelectorAll('[data-key]'));
+-  var outs = {{}};
+-  [].slice.call(root.querySelectorAll('[data-out]')).forEach(function (o) {{
+-    outs[o.getAttribute('data-out')] = o;
+-  }});
+-
+-  // 读数用相对默认值的百分比，与刻度语义一致（50 档 → 100%）
+-  function label(key, v) {{
+-    var pct = Math.round(scale(v) * (CFG.alphaRange / 2) * 100);
+-    if (key.indexOf('Blur') >= 0) {{
+-      var px = D.cardBlur * scale(v) * (CFG.blurRange / 2);
+-      return pct + '% · ' + px.toFixed(1) + 'px';
+-    }}
+-    return pct + '%';
+-  }}
+-
+-  // 先清用户层：某项重置后残留的内联值会继续生效
+-  function renderAll() {{
+-    var store = readStore();
+-    clearUserTier();
+-    ranges.forEach(function (r) {{
+-      var key = r.getAttribute('data-key');
+-      var v = (key in store) ? store[key] : CFG.defaultPos;
+-      r.value = v;
+-      if (outs[key]) {{ outs[key].textContent = label(key, v); }}
+-      if (key in store) {{ apply(key, v); }}
+-    }});
+-  }}
+-
+-  root.addEventListener('input', function (ev) {{
+-    var r = ev.target;
+-    if (!r || !r.hasAttribute('data-key')) {{ return; }}
+-    var key = r.getAttribute('data-key');
+-    var v = Number(r.value);
+-    var store = readStore();
+-    store[key] = v;
+-    writeStore(store);
+-    if (outs[key]) {{ outs[key].textContent = label(key, v); }}
+-    apply(key, v);
+-  }});
+-
+-  root.addEventListener('click', function (ev) {{
+-    var b = ev.target;
+-    if (!b || !b.hasAttribute('data-reset')) {{ return; }}
+-    var store = readStore();
+-    delete store[b.getAttribute('data-reset')];
+-    writeStore(store);
+-    renderAll();
+-  }});
+-
+-  renderAll();
+-}})();
+-"""
