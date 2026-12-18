@@ -1,0 +1,834 @@
+diff --git a/docs/how_to/optional_feature.md b/docs/how_to/optional_feature.md
+index 6e0d678..1a28425 100644
+--- a/docs/how_to/optional_feature.md
++++ b/docs/how_to/optional_feature.md
+@@ -20,6 +20,7 @@ append_feature_flag("<specific_flag>")
+ | ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------ |
+ | `enable_bulk_publish`                     | Deploy all items in a single API call instead of one at a time (uses the bulk import beta API)                                                                    | ☑️           |
+ | `enable_shortcut_publish`                 | Deploy shortcuts with the Lakehouse                                                                                                                               |              |
++| `enable_lakehouse_definition_publish`     | Opt in to full Lakehouse definition deployment in standard publishing; bulk publishing always deploys definitions                                                  |              |
+ | `enable_warehouse_definition_publish`     | Opt in to Warehouse SQL project deployment, including schema, shared queries, and pre/post-deployment scripts                                                     |
+ | `continue_on_shortcut_failure`            | Allow deployment to continue even when shortcuts fail to publish                                                                                                  |              |
+ | `enable_purge_data`                       | Allow existing data to be purged from all Semantic Models in a deployment batch when their updated definitions require it; the models must be refreshed afterward |              |
+diff --git a/docs/reference/item_types.md b/docs/reference/item_types.md
+index 6278aa6..8b6d7c7 100644
+--- a/docs/reference/item_types.md
++++ b/docs/reference/item_types.md
+@@ -116,14 +116,13 @@
+ 
+ ## Lakehouse
+ 
+-- **Full definition deployment:** Lakehouses are deployed with their item definition (`lakehouse.metadata.json`, `alm.settings.json`, `data-access-roles.json`, `.platform`). New lakehouses are created with the definition and existing lakehouses are updated via the update definition API.
+-    - **Schemas:** schema-enabled lakehouses are created when `lakehouse.metadata.json` contains a `defaultSchema`. If `lakehouse.metadata.json` is missing, an empty definition (`{}`) is used.
+-    - **Data access roles:** `data-access-roles.json` is only applied when the `DataAccessRoles` object type is set to `Enabled` in `alm.settings.json` (disabled by default). Roles can be added, modified, and removed through the definition. `microsoftEntraMembers` are not supported by the Lakehouse definition API and are ignored.
+-    - **Schemas and tables are not deployed** unless the schema has a shortcut present. Lakehouse data is not deployed.
+ - **Parameterization:**
+-    - The `find_replace` section in the `parameter.yml` file is applied to the definition files (excluding `.platform`) and to `shortcuts.metadata.json`.
++    - The `find_replace` section in the `parameter.yml` file is not applied.
++- **Publishing:**
++    - **Standard:** Shell-only by default, including schema-enabled creation when `lakehouse.metadata.json` contains `defaultSchema`. Set `enable_lakehouse_definition_publish` to deploy Lakehouse metadata and ALM settings, including enabled data access roles, as described in the [Lakehouse definition](https://learn.microsoft.com/en-us/rest/api/fabric/articles/item-management/definitions/lakehouse-definition) documentation. This does not deploy schema or table definitions or stored data.
++    - **Bulk:** Always deploys the repository definition, regardless of the definition flag. If bulk falls back to standard publishing, the flag applies.
++    - **Data access roles:** `data-access-roles.json` is only applied when `DataAccessRoles` is `Enabled` in `alm.settings.json` (disabled by default). Roles can be added, modified, and removed. `microsoftEntraMembers` are unsupported by the Lakehouse definition API and ignored.
+ - **Shortcut** publish remains separate from the definition and is disabled by default (for now), enable with feature flag `enable_shortcut_publish`.
+-    - `shortcuts.metadata.json` is never sent as part of the lakehouse definition. To prevent the definition API from creating, modifying, or deleting shortcuts, the `Shortcuts` object type (and its sub-object types) in the deployed `alm.settings.json` is always set to `Disabled`; a default `alm.settings.json` is added if not present in the repository.
+ - **Unpublish** is disabled by default, enable with feature flag `enable_lakehouse_unpublish`.
+ 
+ ## Map
+diff --git a/src/fabric_cicd/_items/_lakehouse.py b/src/fabric_cicd/_items/_lakehouse.py
+index ae000d8..d373105 100644
+--- a/src/fabric_cicd/_items/_lakehouse.py
++++ b/src/fabric_cicd/_items/_lakehouse.py
+@@ -16,13 +16,13 @@ from fabric_cicd._common._fabric_endpoint import handle_retry
+ from fabric_cicd._common._file import File
+ from fabric_cicd._common._item import Item
+ from fabric_cicd._common._logging import log_header
+-from fabric_cicd._items._base_publisher import ItemPublisher, Publisher
++from fabric_cicd._items._base_publisher import ItemPublisher
++from fabric_cicd._items._shortcuts import ShortcutPublisher
+ from fabric_cicd.constants import FeatureFlag, ItemType
+ 
+ logger = logging.getLogger(__name__)
+ 
+ LAKEHOUSE_METADATA_FILE = "lakehouse.metadata.json"
+-SHORTCUTS_METADATA_FILE = "shortcuts.metadata.json"
+ DATA_ACCESS_ROLES_FILE = "data-access-roles.json"
+ ALM_SETTINGS_FILE = "alm.settings.json"
+ ALM_SETTINGS_VERSION = "1.0.1"
+@@ -73,45 +73,6 @@ def check_sqlendpoint_provision_status(fabric_workspace_obj: FabricWorkspace, it
+         iteration += 1
+ 
+ 
+-def list_deployed_shortcuts(fabric_workspace_obj: FabricWorkspace, item_obj: Item) -> list:
+-    """
+-    Lists all deployed shortcut paths
+-
+-    Args:
+-        fabric_workspace_obj: The FabricWorkspace object containing the items to be published
+-        item_obj: The item object to list the shortcuts for
+-    """
+-    request_url = f"{fabric_workspace_obj.base_api_url}/items/{item_obj.guid}/shortcuts"
+-    deployed_shortcut_paths = []
+-
+-    while request_url:
+-        # https://learn.microsoft.com/en-us/rest/api/fabric/core/onelake-shortcuts/list-shortcuts
+-        response = fabric_workspace_obj.endpoint.invoke(method="GET", url=request_url)
+-
+-        # Handle cases where the response body is empty
+-        shortcuts = response["body"].get("value", [])
+-        deployed_shortcut_paths.extend(f"{shortcut['path']}/{shortcut['name']}" for shortcut in shortcuts)
+-
+-        request_url = response["header"].get("continuationUri", None)
+-
+-    return deployed_shortcut_paths
+-
+-
+-def replace_default_lakehouse_id(shortcut: dict, item_obj: Item) -> dict:
+-    """
+-    Replaces the default lakehouse ID (all zeros) with the actual lakehouse ID
+-    in the shortcut definition when present.
+-
+-    Args:
+-        shortcut: The shortcut definition dictionary
+-        item_obj: The item object used to get the default lakehouse ID
+-    """
+-    if dpath.get(shortcut, "target/oneLake/itemId", default=None) == constants.DEFAULT_GUID:
+-        shortcut["target"]["oneLake"]["itemId"] = item_obj.guid
+-
+-    return shortcut
+-
+-
+ def _set_shortcuts_disabled(alm_settings: dict) -> dict:
+     """
+     Sets the Shortcuts object type (and all of its sub-object types) to Disabled in the ALM settings,
+@@ -208,7 +169,35 @@ class LakehousePublisher(ItemPublisher):
+     item_type = ItemType.LAKEHOUSE.value
+ 
+     def publish_one(self, item_name: str, item: Item) -> None:
+-        """Publish a single Lakehouse item with its full definition (shortcuts are published separately)."""
++        """Publish a Lakehouse shell, or its full definition when explicitly enabled."""
++        if FeatureFlag.ENABLE_LAKEHOUSE_DEFINITION_PUBLISH.value in constants.FEATURE_FLAG:
++            self._publish_definition(item_name, item)
++        else:
++            creation_payload = next(
++                (
++                    {"enableSchemas": True}
++                    for file in item.item_files
++                    if file.relative_path == LAKEHOUSE_METADATA_FILE and "defaultSchema" in file.contents
++                ),
++                None,
++            )
++            self.fabric_workspace_obj._publish_item(
++                item_name=item_name,
++                item_type=self.item_type,
++                shell_only_publish=True,
++                creation_payload=creation_payload,
++                skip_publish_logging=True,
++            )
++
++        if item.skip_publish:
++            return
++
++        check_sqlendpoint_provision_status(self.fabric_workspace_obj, item)
++
++        logger.info(f"{constants.INDENT}Published Lakehouse '{item_name}'")
++
++    def _publish_definition(self, item_name: str, item: Item) -> None:
++        """Publish the full Lakehouse definition, excluding separately managed shortcuts."""
+         files_by_path = {file.relative_path: file for file in item.item_files}
+         additional_parts = []
+ 
+@@ -238,20 +227,13 @@ class LakehousePublisher(ItemPublisher):
+         self.fabric_workspace_obj._publish_item(
+             item_name=item_name,
+             item_type=self.item_type,
++            shell_only_publish=False,
+             exclude_path=SHORTCUTS_EXCLUDE_PATH_REGEX,
+             func_process_file=func_process_file,
+             additional_parts=additional_parts,
+             skip_publish_logging=True,
+         )
+ 
+-        # Check if the item is published to avoid any post publish actions
+-        if item.skip_publish:
+-            return
+-
+-        check_sqlendpoint_provision_status(self.fabric_workspace_obj, item)
+-
+-        logger.info(f"{constants.INDENT}Published Lakehouse '{item_name}'")
+-
+     def post_publish_all(self) -> None:
+         """Publish shortcuts after all lakehouses are published to protect interrelationships."""
+         if FeatureFlag.ENABLE_SHORTCUT_PUBLISH.value in constants.FEATURE_FLAG:
+@@ -261,111 +243,3 @@ class LakehousePublisher(ItemPublisher):
+                 if not item_obj.skip_publish and item_obj.guid:
+                     shortcut_publisher = ShortcutPublisher(self.fabric_workspace_obj, item_obj)
+                     shortcut_publisher.publish_all()
+-
+-
+-class ShortcutPublisher(Publisher):
+-    """Publisher for Lakehouse shortcuts."""
+-
+-    def __init__(self, fabric_workspace_obj: FabricWorkspace, item_obj: Item) -> None:
+-        """
+-        Initialize the shortcut publisher.
+-
+-        Args:
+-            fabric_workspace_obj: The FabricWorkspace object containing the items to be published.
+-            item_obj: The lakehouse item object to publish shortcuts for.
+-        """
+-        super().__init__(fabric_workspace_obj)
+-        self.item_obj = item_obj
+-
+-    def _unpublish_shortcuts(self, shortcut_paths: list) -> None:
+-        """
+-        Unpublish shortcuts from the lakehouse.
+-
+-        Args:
+-            shortcut_paths: The list of shortcut paths to unpublish.
+-        """
+-        for deployed_shortcut_path in shortcut_paths:
+-            # https://learn.microsoft.com/en-us/rest/api/fabric/core/onelake-shortcuts/delete-shortcut
+-            self.fabric_workspace_obj.endpoint.invoke(
+-                method="DELETE",
+-                url=f"{self.fabric_workspace_obj.base_api_url}/items/{self.item_obj.guid}/shortcuts/{deployed_shortcut_path}",
+-            )
+-
+-    def publish_one(self, _shortcut_name: str, shortcut: dict) -> None:
+-        """
+-        Publish a single shortcut.
+-
+-        Args:
+-            _shortcut_name: The name/path of the shortcut to publish.
+-            shortcut: The shortcut definition to publish.
+-        """
+-        shortcut = replace_default_lakehouse_id(shortcut, self.item_obj)
+-        # https://learn.microsoft.com/en-us/rest/api/fabric/core/onelake-shortcuts/create-shortcut
+-        try:
+-            self.fabric_workspace_obj.endpoint.invoke(
+-                method="POST",
+-                url=f"{self.fabric_workspace_obj.base_api_url}/items/{self.item_obj.guid}/shortcuts?shortcutConflictPolicy=CreateOrOverwrite",
+-                body=shortcut,
+-            )
+-            logger.info(f"{constants.INDENT}Published Shortcut '{shortcut['name']}'")
+-        except Exception as e:
+-            if FeatureFlag.CONTINUE_ON_SHORTCUT_FAILURE.value in constants.FEATURE_FLAG:
+-                logger.warning(
+-                    f"Failed to publish Shortcut '{shortcut['name']}'. This usually happens when the lakehouse containing the source for this shortcut is published as a shell and has no data yet."
+-                )
+-                logger.info("The publish process will continue with the other items.")
+-                return
+-            msg = f"Failed to publish '{shortcut['name']}' for lakehouse {self.item_obj.name}"
+-            raise FailedPublishedItemStatusError(msg, logger) from e
+-
+-    def publish_all(self) -> None:
+-        """
+-        Publish all shortcuts for the lakehouse item.
+-
+-        Loads shortcuts from metadata, filters based on exclude regex,
+-        unpublishes orphaned shortcuts, and publishes all remaining shortcuts.
+-        """
+-        from fabric_cicd._common._check_utils import check_regex
+-
+-        deployed_shortcuts = list_deployed_shortcuts(self.fabric_workspace_obj, self.item_obj)
+-
+-        shortcut_file_obj = next(
+-            (file for file in self.item_obj.item_files if file.name == SHORTCUTS_METADATA_FILE), None
+-        )
+-
+-        if shortcut_file_obj:
+-            shortcut_file_obj.contents = self.fabric_workspace_obj._replace_parameters(shortcut_file_obj, self.item_obj)
+-            shortcut_file_obj.contents = self.fabric_workspace_obj._replace_logical_ids(shortcut_file_obj.contents)
+-            shortcut_file_obj.contents = self.fabric_workspace_obj._replace_workspace_ids(
+-                shortcut_file_obj.contents, self.item_obj
+-            )
+-
+-            shortcuts = json.loads(shortcut_file_obj.contents) or []
+-        else:
+-            logger.debug("No shortcuts.metadata.json found")
+-            shortcuts = []
+-
+-        # Filter shortcuts based on exclude regex if provided
+-        if self.fabric_workspace_obj.shortcut_exclude_regex:
+-            regex_pattern = check_regex(self.fabric_workspace_obj.shortcut_exclude_regex)
+-            original_count = len(shortcuts)
+-            excluded_shortcuts = [s["name"] for s in shortcuts if "name" in s and regex_pattern.match(s["name"])]
+-            shortcuts = [s for s in shortcuts if "name" in s and not regex_pattern.match(s["name"])]
+-            excluded_count = original_count - len(shortcuts)
+-            if excluded_count > 0:
+-                logger.info(
+-                    f"{constants.INDENT}Excluded {excluded_count} shortcut(s) from {self.item_obj.name} deployment based on regex pattern"
+-                )
+-                logger.info(f"{constants.INDENT}Excluded shortcuts: {excluded_shortcuts}")
+-
+-        shortcuts_to_publish = {f"{shortcut['path']}/{shortcut['name']}": shortcut for shortcut in shortcuts}
+-
+-        if shortcuts_to_publish:
+-            logger.info(f"Publishing Lakehouse '{self.item_obj.name}' Shortcuts")
+-            shortcut_paths_to_unpublish = [path for path in deployed_shortcuts if path not in shortcuts_to_publish]
+-            self._unpublish_shortcuts(shortcut_paths_to_unpublish)
+-            # Deploy and overwrite shortcuts
+-            for shortcut_path, shortcut in shortcuts_to_publish.items():
+-                self.publish_one(shortcut_path, shortcut)
+-        else:
+-            logger.info(f"{constants.INDENT}No shortcuts found for Lakehouse '{self.item_obj.name}'")
+diff --git a/src/fabric_cicd/_items/_shortcuts.py b/src/fabric_cicd/_items/_shortcuts.py
+new file mode 100644
+index 0000000..0b93b99
+--- /dev/null
++++ b/src/fabric_cicd/_items/_shortcuts.py
+@@ -0,0 +1,166 @@
++# Copyright (c) Microsoft Corporation.
++# Licensed under the MIT License.
++
++"""Functions to process and deploy Lakehouse shortcuts."""
++
++import json
++import logging
++
++import dpath
++
++from fabric_cicd import FabricWorkspace, constants
++from fabric_cicd._common._exceptions import FailedPublishedItemStatusError
++from fabric_cicd._common._item import Item
++from fabric_cicd._items._base_publisher import Publisher
++from fabric_cicd.constants import FeatureFlag
++
++logger = logging.getLogger(__name__)
++
++SHORTCUTS_METADATA_FILE = "shortcuts.metadata.json"
++
++
++def list_deployed_shortcuts(fabric_workspace_obj: FabricWorkspace, item_obj: Item) -> list:
++    """
++    Lists all deployed shortcut paths
++
++    Args:
++        fabric_workspace_obj: The FabricWorkspace object containing the items to be published
++        item_obj: The item object to list the shortcuts for
++    """
++    request_url = f"{fabric_workspace_obj.base_api_url}/items/{item_obj.guid}/shortcuts"
++    deployed_shortcut_paths = []
++
++    while request_url:
++        # https://learn.microsoft.com/en-us/rest/api/fabric/core/onelake-shortcuts/list-shortcuts
++        response = fabric_workspace_obj.endpoint.invoke(method="GET", url=request_url)
++
++        # Handle cases where the response body is empty
++        shortcuts = response["body"].get("value", [])
++        deployed_shortcut_paths.extend(f"{shortcut['path']}/{shortcut['name']}" for shortcut in shortcuts)
++
++        request_url = response["header"].get("continuationUri", None)
++
++    return deployed_shortcut_paths
++
++
++def replace_default_lakehouse_id(shortcut: dict, item_obj: Item) -> dict:
++    """
++    Replaces the default lakehouse ID (all zeros) with the actual lakehouse ID
++    in the shortcut definition when present.
++
++    Args:
++        shortcut: The shortcut definition dictionary
++        item_obj: The item object used to get the default lakehouse ID
++    """
++    if dpath.get(shortcut, "target/oneLake/itemId", default=None) == constants.DEFAULT_GUID:
++        shortcut["target"]["oneLake"]["itemId"] = item_obj.guid
++
++    return shortcut
++
++
++class ShortcutPublisher(Publisher):
++    """Publisher for Lakehouse shortcuts."""
++
++    def __init__(self, fabric_workspace_obj: FabricWorkspace, item_obj: Item) -> None:
++        """
++        Initialize the shortcut publisher.
++
++        Args:
++            fabric_workspace_obj: The FabricWorkspace object containing the items to be published.
++            item_obj: The lakehouse item object to publish shortcuts for.
++        """
++        super().__init__(fabric_workspace_obj)
++        self.item_obj = item_obj
++
++    def _unpublish_shortcuts(self, shortcut_paths: list) -> None:
++        """
++        Unpublish shortcuts from the lakehouse.
++
++        Args:
++            shortcut_paths: The list of shortcut paths to unpublish.
++        """
++        for deployed_shortcut_path in shortcut_paths:
++            # https://learn.microsoft.com/en-us/rest/api/fabric/core/onelake-shortcuts/delete-shortcut
++            self.fabric_workspace_obj.endpoint.invoke(
++                method="DELETE",
++                url=f"{self.fabric_workspace_obj.base_api_url}/items/{self.item_obj.guid}/shortcuts/{deployed_shortcut_path}",
++            )
++
++    def publish_one(self, _shortcut_name: str, shortcut: dict) -> None:
++        """
++        Publish a single shortcut.
++
++        Args:
++            _shortcut_name: The name/path of the shortcut to publish.
++            shortcut: The shortcut definition to publish.
++        """
++        shortcut = replace_default_lakehouse_id(shortcut, self.item_obj)
++        # https://learn.microsoft.com/en-us/rest/api/fabric/core/onelake-shortcuts/create-shortcut
++        try:
++            self.fabric_workspace_obj.endpoint.invoke(
++                method="POST",
++                url=f"{self.fabric_workspace_obj.base_api_url}/items/{self.item_obj.guid}/shortcuts?shortcutConflictPolicy=CreateOrOverwrite",
++                body=shortcut,
++            )
++            logger.info(f"{constants.INDENT}Published Shortcut '{shortcut['name']}'")
++        except Exception as e:
++            if FeatureFlag.CONTINUE_ON_SHORTCUT_FAILURE.value in constants.FEATURE_FLAG:
++                logger.warning(
++                    f"Failed to publish Shortcut '{shortcut['name']}'. This usually happens when the lakehouse containing the source for this shortcut is published as a shell and has no data yet."
++                )
++                logger.info("The publish process will continue with the other items.")
++                return
++            msg = f"Failed to publish '{shortcut['name']}' for lakehouse {self.item_obj.name}"
++            raise FailedPublishedItemStatusError(msg, logger) from e
++
++    def publish_all(self) -> None:
++        """
++        Publish all shortcuts for the lakehouse item.
++
++        Loads shortcuts from metadata, filters based on exclude regex,
++        unpublishes orphaned shortcuts, and publishes all remaining shortcuts.
++        """
++        from fabric_cicd._common._check_utils import check_regex
++
++        deployed_shortcuts = list_deployed_shortcuts(self.fabric_workspace_obj, self.item_obj)
++
++        shortcut_file_obj = next(
++            (file for file in self.item_obj.item_files if file.name == SHORTCUTS_METADATA_FILE), None
++        )
++
++        if shortcut_file_obj:
++            shortcut_file_obj.contents = self.fabric_workspace_obj._replace_parameters(shortcut_file_obj, self.item_obj)
++            shortcut_file_obj.contents = self.fabric_workspace_obj._replace_logical_ids(shortcut_file_obj.contents)
++            shortcut_file_obj.contents = self.fabric_workspace_obj._replace_workspace_ids(
++                shortcut_file_obj.contents, self.item_obj
++            )
++
++            shortcuts = json.loads(shortcut_file_obj.contents) or []
++        else:
++            logger.debug("No shortcuts.metadata.json found")
++            shortcuts = []
++
++        # Filter shortcuts based on exclude regex if provided
++        if self.fabric_workspace_obj.shortcut_exclude_regex:
++            regex_pattern = check_regex(self.fabric_workspace_obj.shortcut_exclude_regex)
++            original_count = len(shortcuts)
++            excluded_shortcuts = [s["name"] for s in shortcuts if "name" in s and regex_pattern.match(s["name"])]
++            shortcuts = [s for s in shortcuts if "name" in s and not regex_pattern.match(s["name"])]
++            excluded_count = original_count - len(shortcuts)
++            if excluded_count > 0:
++                logger.info(
++                    f"{constants.INDENT}Excluded {excluded_count} shortcut(s) from {self.item_obj.name} deployment based on regex pattern"
++                )
++                logger.info(f"{constants.INDENT}Excluded shortcuts: {excluded_shortcuts}")
++
++        shortcuts_to_publish = {f"{shortcut['path']}/{shortcut['name']}": shortcut for shortcut in shortcuts}
++
++        if shortcuts_to_publish:
++            logger.info(f"Publishing Lakehouse '{self.item_obj.name}' Shortcuts")
++            shortcut_paths_to_unpublish = [path for path in deployed_shortcuts if path not in shortcuts_to_publish]
++            self._unpublish_shortcuts(shortcut_paths_to_unpublish)
++            # Deploy and overwrite shortcuts
++            for shortcut_path, shortcut in shortcuts_to_publish.items():
++                self.publish_one(shortcut_path, shortcut)
++        else:
++            logger.info(f"{constants.INDENT}No shortcuts found for Lakehouse '{self.item_obj.name}'")
+diff --git a/src/fabric_cicd/constants.py b/src/fabric_cicd/constants.py
+index dafff5c..58799ed 100644
+--- a/src/fabric_cicd/constants.py
++++ b/src/fabric_cicd/constants.py
+@@ -125,6 +125,8 @@ class FeatureFlag(str, Enum):
+ 
+     ENABLE_LAKEHOUSE_UNPUBLISH = "enable_lakehouse_unpublish"
+     """Set to enable the deletion of Lakehouses."""
++    ENABLE_LAKEHOUSE_DEFINITION_PUBLISH = "enable_lakehouse_definition_publish"
++    """Set to enable full Lakehouse definitions in standard publishing; bulk publishing is unaffected."""
+     ENABLE_WAREHOUSE_UNPUBLISH = "enable_warehouse_unpublish"
+     """Set to enable the deletion of Warehouses."""
+     ENABLE_WAREHOUSE_DEFINITION_PUBLISH = "enable_warehouse_definition_publish"
+diff --git a/tests/test_base_publisher.py b/tests/test_base_publisher.py
+index 9d0a11b..815ff7d 100644
+--- a/tests/test_base_publisher.py
++++ b/tests/test_base_publisher.py
+@@ -222,7 +222,7 @@ def test_lakehouse_publish_error_names_failed_shortcut(shortcut_publish_enabled)
+ 
+     with (
+         patch.object(LakehousePublisher, "publish_one", side_effect=fake_publish_one),
+-        patch("fabric_cicd._items._lakehouse.ShortcutPublisher.publish_all", fake_shortcut_publish_all),
++        patch("fabric_cicd._items._shortcuts.ShortcutPublisher.publish_all", fake_shortcut_publish_all),
+         pytest.raises(PublishError) as exc_info,
+     ):
+         publisher.publish_all()
+diff --git a/tests/test_bulk_publish.py b/tests/test_bulk_publish.py
+index 419d9aa..c357f73 100644
+--- a/tests/test_bulk_publish.py
++++ b/tests/test_bulk_publish.py
+@@ -76,6 +76,7 @@ def bulk_publish_flags():
+     constants.FEATURE_FLAG.add(FeatureFlag.ENABLE_EXPERIMENTAL_FEATURES.value)
+     constants.FEATURE_FLAG.add(FeatureFlag.ENABLE_BULK_PUBLISH.value)
+     constants.FEATURE_FLAG.discard(FeatureFlag.ENABLE_WAREHOUSE_DEFINITION_PUBLISH.value)
++    constants.FEATURE_FLAG.discard(FeatureFlag.ENABLE_LAKEHOUSE_DEFINITION_PUBLISH.value)
+     yield
+     constants.FEATURE_FLAG.clear()
+     constants.FEATURE_FLAG.update(original_flags)
+@@ -626,6 +627,56 @@ class TestBulkPublishItemCountLimit:
+ class TestBulkPublishEndToEnd:
+     """Integration-style tests for the bulk publish flow with mocked API."""
+ 
++    @pytest.mark.parametrize("definition_enabled", [False, True], ids=["flag-off", "flag-on"])
++    def test_lakehouse_full_definition_ignores_standard_publish_flag(
++        self, mock_endpoint, temp_workspace_dir, definition_enabled
++    ):
++        """Bulk always sends all repository definition files without standard-only transformations."""
++        if definition_enabled:
++            constants.FEATURE_FLAG.add(FeatureFlag.ENABLE_LAKEHOUSE_DEFINITION_PUBLISH.value)
++        item_dir = create_test_item_dir(temp_workspace_dir, None, "TestLH", "Lakehouse", "lh-id-001")
++        definitions = {
++            "lakehouse.metadata.json": {"defaultSchema": "dbo"},
++            "alm.settings.json": {
++                "version": "1.0.1",
++                "objectTypes": [
++                    {"name": "Shortcuts", "state": "Enabled"},
++                    {"name": "DataAccessRoles", "state": "Enabled"},
++                ],
++            },
++            "data-access-roles.json": [{"name": "Reader"}],
++            "shortcuts.metadata.json": [{"name": "Shortcut", "path": "/Tables"}],
++        }
++        for name, contents in definitions.items():
++            (item_dir / name).write_text(json.dumps(contents), encoding="utf-8")
++        set_bulk_response(
++            mock_endpoint,
++            [
++                {
++                    "itemType": "Lakehouse",
++                    "itemDisplayName": "TestLH",
++                    "itemId": "lh-guid-001",
++                    "operationType": "Create",
++                },
++            ],
++        )
++        bodies = capture_bulk_bodies(mock_endpoint)
++
++        with patched_workspace(mock_endpoint, temp_workspace_dir, item_type_in_scope=["Lakehouse"]) as workspace:
++            with patch.object(workspace, "_publish_item") as standard_publish:
++                publish.publish_all_items(workspace)
++
++            assert workspace.bulk_publish_enabled is True
++            standard_publish.assert_not_called()
++            assert workspace.repository_items["Lakehouse"]["TestLH"].guid == "lh-guid-001"
++
++        assert len(bodies) == 1
++        assert {part["path"] for part in bodies[0]["definitionParts"]} == {
++            f"/TestLH.Lakehouse/{name}" for name in {".platform", "dummy.txt", *definitions}
++        }
++        for name, contents in definitions.items():
++            assert json.loads(get_bulk_part_content(bodies[0], f"/{name}")) == contents
++
+     def test_bulk_publish_assigns_guids_from_response(self, mock_endpoint, temp_workspace_dir):
+         """Bulk publish assigns item GUIDs from the API response."""
+         create_test_item_dir(temp_workspace_dir, None, "TestNotebook", "Notebook", "nb-id-001")
+diff --git a/tests/test_lakehouse_publish.py b/tests/test_lakehouse_publish.py
+index e65d873..d453d51 100644
+--- a/tests/test_lakehouse_publish.py
++++ b/tests/test_lakehouse_publish.py
+@@ -1,7 +1,7 @@
+ # Copyright (c) Microsoft Corporation.
+ # Licensed under the MIT License.
+ 
+-"""Tests for full definition Lakehouse publishing."""
++"""Tests for shell-only and opt-in full definition Lakehouse publishing."""
+ 
+ import base64
+ import json
+@@ -12,11 +12,11 @@ from unittest.mock import MagicMock, patch
+ import pytest
+ from fixtures.credentials import DummyTokenCredential
+ 
+-from fabric_cicd import constants
++from fabric_cicd import append_feature_flag, constants, get_supported_feature_flags
+ from fabric_cicd._common._exceptions import ParsingError
+ from fabric_cicd._common._item import Item
+ from fabric_cicd._items._lakehouse import LakehousePublisher, is_data_access_roles_enabled
+-from fabric_cicd.constants import ItemType
++from fabric_cicd.constants import FeatureFlag, ItemType
+ from fabric_cicd.fabric_workspace import FabricWorkspace
+ 
+ VALID_WORKSPACE_ID = "12345678-1234-5678-abcd-1234567890ab"
+@@ -102,8 +102,9 @@ def mock_endpoint():
+ 
+ 
+ @pytest.fixture
+-def workspace(mock_endpoint, tmp_path):
++def workspace(mock_endpoint, tmp_path, monkeypatch):
+     """Create a FabricWorkspace with mocked endpoint and no deployed items."""
++    monkeypatch.setattr(constants, "FEATURE_FLAG", set())
+     with (
+         patch("fabric_cicd.fabric_workspace.FabricEndpoint", return_value=mock_endpoint),
+         patch.object(FabricWorkspace, "_refresh_deployed_items", new=lambda self: setattr(self, "deployed_items", {})),
+@@ -122,6 +123,13 @@ def workspace(mock_endpoint, tmp_path):
+         yield ws
+ 
+ 
++@pytest.fixture
++def definition_workspace(workspace):
++    """Opt in to full definitions through the public feature flag API."""
++    append_feature_flag(FeatureFlag.ENABLE_LAKEHOUSE_DEFINITION_PUBLISH.value)
++    return workspace
++
++
+ def _add_lakehouse(ws: FabricWorkspace, tmp_path: Path, files: dict, guid: str = "") -> Item:
+     """Write the given files into a Lakehouse folder and register it in the workspace."""
+     item_path = tmp_path / f"{LAKEHOUSE_NAME}.Lakehouse"
+@@ -161,15 +169,49 @@ def _parts(body: dict) -> dict:
+     return {part["path"]: base64.b64decode(part["payload"]).decode("utf-8") for part in body["definition"]["parts"]}
+ 
+ 
+-def test_lakehouse_not_shell_only():
+-    """Lakehouse is published with its full definition, not as a shell."""
+-    assert ItemType.LAKEHOUSE.value not in constants.SHELL_ONLY_PUBLISH
++def test_lakehouse_definition_publish_flag_is_supported():
++    """Expose the standard publishing opt-in through the public supported-feature list."""
++    assert FeatureFlag.ENABLE_LAKEHOUSE_DEFINITION_PUBLISH.value in get_supported_feature_flags()
++
++
++@pytest.mark.parametrize("deployed", [False, True], ids=["create", "update"])
++@pytest.mark.parametrize("metadata", [None, {}, {"defaultSchema": "dbo"}], ids=["missing", "empty", "schemas"])
++def test_default_publishing_is_shell_only(workspace, mock_endpoint, tmp_path, metadata, deployed):
++    """Without the flag, definitions are ignored and schema-enabled creation is preserved."""
++    files = {
++        ".platform": PLATFORM,
++        "alm.settings.json": "{not json",
++        "data-access-roles.json": DATA_ACCESS_ROLES,
++        "shortcuts.metadata.json": SHORTCUTS,
++    }
++    if metadata is not None:
++        files["lakehouse.metadata.json"] = metadata
++    item = _add_lakehouse(workspace, tmp_path, files, guid="existing-guid" if deployed else "")
++
++    _publish(workspace)
++
++    writes = [c for c in mock_endpoint.calls if c["method"] in {"POST", "PATCH"}]
++    assert len(writes) == 1
++    call = writes[0]
++    expected_body = {"displayName": LAKEHOUSE_NAME, "description": ""}
++    if deployed:
++        assert call["method"] == "PATCH"
++        assert call["url"].endswith("/items/existing-guid")
++    else:
++        assert call["method"] == "POST"
++        assert call["url"].endswith("/items")
++        expected_body.update({"type": ItemType.LAKEHOUSE.value, "folderId": ""})
++        if metadata and "defaultSchema" in metadata:
++            expected_body["creationPayload"] = {"enableSchemas": True}
++        assert item.guid == "new-lakehouse-guid"
++    assert call["body"] == expected_body
++    assert any(c["method"] == "GET" and "/lakehouses/" in c["url"] for c in mock_endpoint.calls)
+ 
+ 
+-def test_create_sends_full_definition_without_creation_payload(workspace, mock_endpoint, tmp_path):
++def test_create_sends_full_definition_without_creation_payload(definition_workspace, mock_endpoint, tmp_path):
+     """New lakehouses are created with a definition; schemas are driven by lakehouse.metadata.json."""
+     _add_lakehouse(
+-        workspace,
++        definition_workspace,
+         tmp_path,
+         {
+             ".platform": PLATFORM,
+@@ -180,7 +222,7 @@ def test_create_sends_full_definition_without_creation_payload(workspace, mock_e
+         },
+     )
+ 
+-    _publish(workspace)
++    _publish(definition_workspace)
+ 
+     call = _definition_call(mock_endpoint)
+     assert call["url"].endswith("/items")
+@@ -189,19 +231,19 @@ def test_create_sends_full_definition_without_creation_payload(workspace, mock_e
+     assert set(parts) == {".platform", "lakehouse.metadata.json", "alm.settings.json", "data-access-roles.json"}
+     assert json.loads(parts["lakehouse.metadata.json"]) == {"defaultSchema": "dbo"}
+     assert json.loads(parts["data-access-roles.json"]) == DATA_ACCESS_ROLES
+-    assert workspace.repository_items[ItemType.LAKEHOUSE.value][LAKEHOUSE_NAME].guid == "new-lakehouse-guid"
++    assert definition_workspace.repository_items[ItemType.LAKEHOUSE.value][LAKEHOUSE_NAME].guid == "new-lakehouse-guid"
+ 
+ 
+-def test_update_uses_update_definition(workspace, mock_endpoint, tmp_path):
++def test_update_uses_update_definition(definition_workspace, mock_endpoint, tmp_path):
+     """Deployed lakehouses are updated via updateDefinition instead of a metadata-only PATCH."""
+     _add_lakehouse(
+-        workspace,
++        definition_workspace,
+         tmp_path,
+         {".platform": PLATFORM, "lakehouse.metadata.json": {}, "shortcuts.metadata.json": SHORTCUTS},
+         guid="existing-guid",
+     )
+ 
+-    _publish(workspace)
++    _publish(definition_workspace)
+ 
+     call = _definition_call(mock_endpoint)
+     assert call["url"].endswith("/items/existing-guid/updateDefinition?updateMetadata=True")
+@@ -209,16 +251,16 @@ def test_update_uses_update_definition(workspace, mock_endpoint, tmp_path):
+     assert "shortcuts.metadata.json" not in _parts(call["body"])
+ 
+ 
+-def test_alm_settings_shortcuts_disabled_and_other_settings_preserved(workspace, mock_endpoint, tmp_path):
++def test_alm_settings_shortcuts_disabled_and_other_settings_preserved(definition_workspace, mock_endpoint, tmp_path):
+     """Shortcuts (and sub-types) are disabled in alm.settings.json; DataAccessRoles setting is preserved."""
+     _add_lakehouse(
+-        workspace,
++        definition_workspace,
+         tmp_path,
+         {".platform": PLATFORM, "lakehouse.metadata.json": {}, "alm.settings.json": ALM_SETTINGS},
+         guid="existing-guid",
+     )
+ 
+-    _publish(workspace)
++    _publish(definition_workspace)
+ 
+     alm = json.loads(_parts(_definition_call(mock_endpoint)["body"])["alm.settings.json"])
+     assert alm["version"] == "1.0.1"
+@@ -228,10 +270,10 @@ def test_alm_settings_shortcuts_disabled_and_other_settings_preserved(workspace,
+     assert object_types["DataAccessRoles"]["state"] == "Enabled"
+ 
+ 
+-def test_alm_settings_without_shortcuts_entry_gets_one(workspace, mock_endpoint, tmp_path):
++def test_alm_settings_without_shortcuts_entry_gets_one(definition_workspace, mock_endpoint, tmp_path):
+     """A Disabled Shortcuts entry is added when alm.settings.json does not define one."""
+     _add_lakehouse(
+-        workspace,
++        definition_workspace,
+         tmp_path,
+         {
+             ".platform": PLATFORM,
+@@ -243,7 +285,7 @@ def test_alm_settings_without_shortcuts_entry_gets_one(workspace, mock_endpoint,
+         },
+     )
+ 
+-    _publish(workspace)
++    _publish(definition_workspace)
+ 
+     alm = json.loads(_parts(_definition_call(mock_endpoint)["body"])["alm.settings.json"])
+     object_types = {obj["name"]: obj for obj in alm["objectTypes"]}
+@@ -251,11 +293,11 @@ def test_alm_settings_without_shortcuts_entry_gets_one(workspace, mock_endpoint,
+     assert object_types["DataAccessRoles"]["state"] == "Disabled"
+ 
+ 
+-def test_missing_alm_settings_and_metadata_are_synthesized(workspace, mock_endpoint, tmp_path):
++def test_missing_alm_settings_and_metadata_are_synthesized(definition_workspace, mock_endpoint, tmp_path):
+     """Missing lakehouse.metadata.json and alm.settings.json are added with safe defaults."""
+-    _add_lakehouse(workspace, tmp_path, {".platform": PLATFORM, "shortcuts.metadata.json": SHORTCUTS})
++    _add_lakehouse(definition_workspace, tmp_path, {".platform": PLATFORM, "shortcuts.metadata.json": SHORTCUTS})
+ 
+-    _publish(workspace)
++    _publish(definition_workspace)
+ 
+     parts = _parts(_definition_call(mock_endpoint)["body"])
+     assert set(parts) == {".platform", "lakehouse.metadata.json", "alm.settings.json"}
+@@ -266,36 +308,36 @@ def test_missing_alm_settings_and_metadata_are_synthesized(workspace, mock_endpo
+     }
+ 
+ 
+-def test_invalid_alm_settings_raises(workspace, tmp_path):
++def test_invalid_alm_settings_raises(definition_workspace, tmp_path):
+     """Malformed alm.settings.json raises a parsing error rather than risking shortcut deletion."""
+     _add_lakehouse(
+-        workspace,
++        definition_workspace,
+         tmp_path,
+         {".platform": PLATFORM, "lakehouse.metadata.json": {}, "alm.settings.json": "{not json"},
+     )
+ 
+     with pytest.raises(ParsingError):
+-        _publish(workspace)
++        _publish(definition_workspace)
+ 
+ 
+-def test_data_access_roles_not_enabled_logs_debug(workspace, tmp_path, caplog):
++def test_data_access_roles_not_enabled_logs_debug(definition_workspace, tmp_path, caplog):
+     """A debug message is logged when data-access-roles.json exists but DataAccessRoles is not enabled."""
+     _add_lakehouse(
+-        workspace,
++        definition_workspace,
+         tmp_path,
+         {".platform": PLATFORM, "lakehouse.metadata.json": {}, "data-access-roles.json": DATA_ACCESS_ROLES},
+     )
+ 
+     with caplog.at_level(logging.DEBUG, logger="fabric_cicd._items._lakehouse"):
+-        _publish(workspace)
++        _publish(definition_workspace)
+ 
+     assert any("DataAccessRoles is not enabled" in record.message for record in caplog.records)
+ 
+ 
+-def test_data_access_roles_enabled_no_debug(workspace, tmp_path, caplog):
++def test_data_access_roles_enabled_no_debug(definition_workspace, tmp_path, caplog):
+     """No data access role warning is logged when DataAccessRoles is enabled."""
+     _add_lakehouse(
+-        workspace,
++        definition_workspace,
+         tmp_path,
+         {
+             ".platform": PLATFORM,
+@@ -306,7 +348,7 @@ def test_data_access_roles_enabled_no_debug(workspace, tmp_path, caplog):
+     )
+ 
+     with caplog.at_level(logging.DEBUG, logger="fabric_cicd._items._lakehouse"):
+-        _publish(workspace)
++        _publish(definition_workspace)
+ 
+     assert not any("DataAccessRoles is not enabled" in record.message for record in caplog.records)
+ 
+@@ -327,8 +369,11 @@ def test_is_data_access_roles_enabled(contents, expected):
+     assert is_data_access_roles_enabled(contents) is expected
+ 
+ 
+-def test_skipped_lakehouse_does_not_check_sql_endpoint(workspace, mock_endpoint, tmp_path):
+-    """SQL endpoint provisioning check is still performed after publish, and skipped items are untouched."""
++@pytest.mark.parametrize("definition_enabled", [False, True], ids=["shell", "definition"])
++def test_skipped_lakehouse_does_not_check_sql_endpoint(workspace, mock_endpoint, tmp_path, definition_enabled):
++    """Both publish modes check provisioning after publishing but leave filtered items untouched."""
++    if definition_enabled:
++        append_feature_flag(FeatureFlag.ENABLE_LAKEHOUSE_DEFINITION_PUBLISH.value)
+     item = _add_lakehouse(workspace, tmp_path, {".platform": PLATFORM, "lakehouse.metadata.json": {}})
+ 
+     _publish(workspace)
+@@ -338,4 +383,4 @@ def test_skipped_lakehouse_does_not_check_sql_endpoint(workspace, mock_endpoint,
+     item.skip_publish = True
+     with patch.object(FabricWorkspace, "_apply_publish_filters", return_value=True):
+         _publish(workspace)
+-    assert not any("/lakehouses/" in c["url"] for c in mock_endpoint.calls)
++    assert mock_endpoint.calls == []
+diff --git a/tests/test_shortcut_exclude.py b/tests/test_shortcut_exclude.py
+index b6a131a..de649d0 100644
+--- a/tests/test_shortcut_exclude.py
++++ b/tests/test_shortcut_exclude.py
+@@ -10,7 +10,8 @@ import pytest
+ 
+ from fabric_cicd import constants
+ from fabric_cicd._common._item import Item
+-from fabric_cicd._items._lakehouse import LakehousePublisher, ShortcutPublisher
++from fabric_cicd._items._lakehouse import LakehousePublisher
++from fabric_cicd._items._shortcuts import ShortcutPublisher
+ from fabric_cicd.constants import FeatureFlag
+ from fabric_cicd.fabric_workspace import FabricWorkspace
+ 
+@@ -419,7 +420,7 @@ def test_publish_all_marks_excluded_items_skip_publish():
+     with (
+         patch.object(LakehousePublisher, "pre_publish_all", return_value=None),
+         patch.object(LakehousePublisher, "publish_one", return_value=None),
+-        patch("fabric_cicd._items._lakehouse.ShortcutPublisher.publish_all", fake_shortcut_publish_all),
++        patch("fabric_cicd._items._shortcuts.ShortcutPublisher.publish_all", fake_shortcut_publish_all),
+     ):
+         publisher.publish_all()
+ 
