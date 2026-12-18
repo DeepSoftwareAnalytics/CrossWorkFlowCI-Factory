@@ -1,0 +1,1098 @@
+diff --git a/packages/web/src/app/routes/app/account.tsx b/packages/web/src/app/routes/app/account.tsx
+index 3afb851..b5cff20 100644
+--- a/packages/web/src/app/routes/app/account.tsx
++++ b/packages/web/src/app/routes/app/account.tsx
+@@ -18,6 +18,7 @@ import { ChangePasswordForm } from "@/features/account/components/change-passwor
+ import { SignInMethodsList } from "@/features/account/components/sign-in-methods-list";
+ import { SeasonalDecorSetting } from "@/features/account/components/seasonal-decor-setting";
+ import { SessionsList } from "@/features/account/components/sessions-list";
++import { TooltipsSetting } from "@/features/account/components/tooltips-setting";
+ import { UpdateNameForm } from "@/features/account/components/update-name-form";
+ import { useOnboarding } from "@/features/onboarding/api/use-onboarding";
+ import { useIsMobile } from "@/hooks/use-is-mobile";
+@@ -112,6 +113,14 @@ export default function AccountPage() {
+               action={<SeasonalDecorSetting />}
+             />
+ 
++            {!isMobile && (
++              <SettingsSection
++                heading={t("tooltips.heading")}
++                description={t("tooltips.description")}
++                action={<TooltipsSetting />}
++              />
++            )}
++
+             {!isMobile && (
+               <SettingsSection
+                 heading={t("tour.heading")}
+diff --git a/packages/web/src/components/ui/tooltip.tsx b/packages/web/src/components/ui/tooltip.tsx
+index 9ef90ab..e4a0d9b 100644
+--- a/packages/web/src/components/ui/tooltip.tsx
++++ b/packages/web/src/components/ui/tooltip.tsx
+@@ -2,6 +2,7 @@
+ 
+ import { Tooltip as TooltipPrimitive } from "@base-ui/react/tooltip"
+ 
++import { useTooltipsEnabled } from "@/lib/tooltips-store"
+ import { cn } from "@/lib/utils"
+ 
+ function TooltipProvider({
+@@ -17,8 +18,15 @@ function TooltipProvider({
+   )
+ }
+ 
+-function Tooltip({ ...props }: TooltipPrimitive.Root.Props) {
+-  return <TooltipPrimitive.Root data-slot="tooltip" {...props} />
++function Tooltip({ disabled, ...props }: TooltipPrimitive.Root.Props) {
++  const tooltipsEnabled = useTooltipsEnabled()
++  return (
++    <TooltipPrimitive.Root
++      data-slot="tooltip"
++      disabled={disabled || !tooltipsEnabled}
++      {...props}
++    />
++  )
+ }
+ 
+ function TooltipTrigger({ ...props }: TooltipPrimitive.Trigger.Props) {
+diff --git a/packages/web/src/features/account/components/tooltips-setting.tsx b/packages/web/src/features/account/components/tooltips-setting.tsx
+new file mode 100644
+index 0000000..4fa7759
+--- /dev/null
++++ b/packages/web/src/features/account/components/tooltips-setting.tsx
+@@ -0,0 +1,15 @@
++import { Switch } from "@/components/ui/switch";
++import { setTooltipsEnabled, useTooltipsEnabled } from "@/lib/tooltips-store";
++import { useTranslation } from "react-i18next";
++
++export function TooltipsSetting() {
++  const { t } = useTranslation("account");
++  const tooltipsEnabled = useTooltipsEnabled();
++  return (
++    <Switch
++      aria-label={t("tooltips.label")}
++      checked={tooltipsEnabled}
++      onCheckedChange={setTooltipsEnabled}
++    />
++  );
++}
+diff --git a/packages/web/src/features/cards/components/review-grid.tsx b/packages/web/src/features/cards/components/review-grid.tsx
+index 930d113..7e3f3b5 100644
+--- a/packages/web/src/features/cards/components/review-grid.tsx
++++ b/packages/web/src/features/cards/components/review-grid.tsx
+@@ -135,11 +135,17 @@ export function ReviewGrid({
+             {isLoading
+               ? " "
+               : autoCheck.status === "running" && autoCheck.progress
+-                ? t("reviewGrid.autoChecking", autoCheck.progress)
++                ? t("reviewGrid.autoChecking", {
++                    checked: autoCheck.progress.checked,
++                    total: autoCheck.progress.total,
++                  })
+                 : autoCheck.status === "pausing"
+                   ? t("reviewGrid.autoCheckPausing")
+                   : autoCheck.status === "paused" && autoCheck.progress
+-                    ? t("reviewGrid.autoCheckPaused", autoCheck.progress)
++                    ? t("reviewGrid.autoCheckPaused", {
++                    checked: autoCheck.progress.checked,
++                    total: autoCheck.progress.total,
++                  })
+                     : t("reviewGrid.remaining", { count: remaining })}
+           </p>
+         </div>
+diff --git a/packages/web/src/features/scanner/components/forced-set-picker.tsx b/packages/web/src/features/scanner/components/forced-set-picker.tsx
+deleted file mode 100644
+index 2af948f..0000000
+--- a/packages/web/src/features/scanner/components/forced-set-picker.tsx
++++ /dev/null
+@@ -1,173 +0,0 @@
+-import { HotkeyHint } from "@/components/hotkey-hint";
+-import { ListSkeleton } from "@/components/list-skeleton";
+-import { Button } from "@/components/ui/button";
+-import { Input } from "@/components/ui/input";
+-import {
+-  Popover,
+-  PopoverContent,
+-  PopoverTrigger,
+-} from "@/components/ui/popover";
+-import {
+-  Tooltip,
+-  TooltipContent,
+-  TooltipTrigger,
+-} from "@/components/ui/tooltip";
+-import { cardSetsQueryOptions } from "@/features/cards/api/card-sets";
+-import { useCollections } from "@/features/collections/api/use-collections";
+-import { useScannedCards } from "@/features/scanner/api/use-scanned-cards";
+-import { CARD_SET_PICKER_LIMIT } from "@/lib/constants/scanner";
+-import type {
+-  ForcedSetOptionProps,
+-  ForcedSetPickerProps,
+-} from "@/lib/interfaces/scanner";
+-import { cn } from "@/lib/utils";
+-import { IconCheck, IconStack3 } from "@tabler/icons-react";
+-import { useQuery } from "@tanstack/react-query";
+-import { useMemo, useState } from "react";
+-import { useTranslation } from "react-i18next";
+-
+-export function ForcedSetPicker({ open, onOpenChange }: ForcedSetPickerProps) {
+-  const { t } = useTranslation("scanner");
+-  const { forceSetCodes, setForceSetCodes } = useScannedCards();
+-  const { activeCollection } = useCollections();
+-  const [query, setQuery] = useState("");
+-  const { data: sets = [], isLoading } = useQuery({
+-    ...cardSetsQueryOptions(activeCollection?.guid),
+-    enabled: !!activeCollection?.guid && (open || forceSetCodes.length > 0),
+-  });
+-
+-  const setName = (code: string) =>
+-    sets.find((set) => set.code === code)?.name ?? code.toUpperCase();
+-  const buttonLabel =
+-    forceSetCodes.length === 0
+-      ? t("scannerControls.anySet")
+-      : forceSetCodes.length === 1
+-        ? forceSetCodes[0].toUpperCase()
+-        : t("scannerControls.setCount", { count: forceSetCodes.length });
+-  const tooltip = t("scannerControls.setTooltip", {
+-    set:
+-      forceSetCodes.length === 0
+-        ? t("scannerControls.anySet")
+-        : forceSetCodes.map(setName).join(", "),
+-  });
+-
+-  const filtered = useMemo(() => {
+-    const needle = query.trim().toLowerCase();
+-    const matches = needle
+-      ? sets.filter(
+-          (set) =>
+-            set.name.toLowerCase().includes(needle) ||
+-            set.code.toLowerCase().includes(needle),
+-        )
+-      : sets;
+-    return matches.slice(0, CARD_SET_PICKER_LIMIT);
+-  }, [sets, query]);
+-
+-  const toggle = (code: string) => {
+-    setForceSetCodes(
+-      forceSetCodes.includes(code)
+-        ? forceSetCodes.filter((selected) => selected !== code)
+-        : [...forceSetCodes, code],
+-    );
+-    setQuery("");
+-  };
+-
+-  const chooseAnySet = () => {
+-    setForceSetCodes([]);
+-    onOpenChange(false);
+-    setQuery("");
+-  };
+-
+-  return (
+-    <Popover open={open} onOpenChange={onOpenChange}>
+-      <Tooltip>
+-        <TooltipTrigger
+-          render={
+-            <PopoverTrigger
+-              render={
+-                <Button
+-                  variant={
+-                    forceSetCodes.length > 0 ? "outline-selected" : "outline"
+-                  }
+-                  aria-label={tooltip}
+-                >
+-                  <IconStack3 />
+-                  <span className="max-w-32 truncate">{buttonLabel}</span>
+-                </Button>
+-              }
+-            />
+-          }
+-        />
+-        <TooltipContent>
+-          {tooltip}
+-          <HotkeyHint id="scanPickSet" />
+-        </TooltipContent>
+-      </Tooltip>
+-      <PopoverContent align="start" className="w-72 gap-2 p-2">
+-        <p className="px-1 text-xs text-foreground/70">
+-          {t("scannerControls.setHint")}
+-        </p>
+-        <Input
+-          autoFocus
+-          aria-label={t("scannerControls.setSearchPlaceholder")}
+-          placeholder={t("scannerControls.setSearchPlaceholder")}
+-          value={query}
+-          onChange={(e) => setQuery(e.target.value)}
+-          onKeyDown={(e) => {
+-            if (e.key === "Enter" && query.trim() && filtered[0]) {
+-              e.preventDefault();
+-              toggle(filtered[0].code);
+-            }
+-          }}
+-        />
+-        <div className="flex max-h-72 flex-col gap-0.5 overflow-y-auto">
+-          <SetOption
+-            label={t("scannerControls.anySet")}
+-            active={forceSetCodes.length === 0}
+-            onSelect={chooseAnySet}
+-          />
+-          {isLoading && (
+-            <ListSkeleton
+-              rows={6}
+-              hasTrailing
+-              className="gap-0.5"
+-              rowClassName="px-2 py-1.5"
+-            />
+-          )}
+-          {!isLoading && filtered.length === 0 && (
+-            <p className="px-2 py-3 text-center text-xs text-foreground/70">
+-              {t("scannerControls.noSets")}
+-            </p>
+-          )}
+-          {filtered.map((set) => (
+-            <SetOption
+-              key={set.code}
+-              label={set.name}
+-              detail={set.code.toUpperCase()}
+-              active={forceSetCodes.includes(set.code)}
+-              onSelect={() => toggle(set.code)}
+-            />
+-          ))}
+-        </div>
+-      </PopoverContent>
+-    </Popover>
+-  );
+-}
+-
+-function SetOption({ label, detail, active, onSelect }: ForcedSetOptionProps) {
+-  return (
+-    <button
+-      type="button"
+-      aria-pressed={active}
+-      onClick={onSelect}
+-      className={cn(
+-        "flex items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors",
+-        active ? "bg-primary/15 font-medium" : "hover:bg-foreground/6",
+-      )}
+-    >
+-      <span className="min-w-0 flex-1 truncate">{label}</span>
+-      {detail && <span className="shrink-0 text-foreground/70">{detail}</span>}
+-      {active && <IconCheck className="size-3.5 shrink-0" />}
+-    </button>
+-  );
+-}
+diff --git a/packages/web/src/features/scanner/components/forced-set-submenu.tsx b/packages/web/src/features/scanner/components/forced-set-submenu.tsx
+new file mode 100644
+index 0000000..c87275b
+--- /dev/null
++++ b/packages/web/src/features/scanner/components/forced-set-submenu.tsx
+@@ -0,0 +1,126 @@
++import { ListSkeleton } from "@/components/list-skeleton";
++import {
++  DropdownMenuCheckboxItem,
++  DropdownMenuSeparator,
++  DropdownMenuSub,
++  DropdownMenuSubContent,
++} from "@/components/ui/dropdown-menu";
++import { Input } from "@/components/ui/input";
++import { cardSetsQueryOptions } from "@/features/cards/api/card-sets";
++import { useCollections } from "@/features/collections/api/use-collections";
++import { useScannedCards } from "@/features/scanner/api/use-scanned-cards";
++import { ScanOptionsSubmenuTrigger } from "@/features/scanner/components/scan-options-submenu-trigger";
++import {
++  CARD_SET_PICKER_LIMIT,
++  SET_SEARCH_MENU_NAVIGATION_KEYS,
++} from "@/lib/constants/scanner";
++import type { ForcedSetSubmenuProps } from "@/lib/interfaces/scanner";
++import { forcedSetSummary } from "@/features/scanner/lib/forced-set-summary";
++import { IconStack3 } from "@tabler/icons-react";
++import { useQuery } from "@tanstack/react-query";
++import { useMemo, useState } from "react";
++import { useTranslation } from "react-i18next";
++
++export function ForcedSetSubmenu({ open, onOpenChange }: ForcedSetSubmenuProps) {
++  const { t } = useTranslation("scanner");
++  const { forceSetCodes, setForceSetCodes } = useScannedCards();
++  const { activeCollection } = useCollections();
++  const [query, setQuery] = useState("");
++  const { data: sets = [], isLoading } = useQuery({
++    ...cardSetsQueryOptions(activeCollection?.guid),
++    enabled: !!activeCollection?.guid && open,
++  });
++
++  const filtered = useMemo(() => {
++    const needle = query.trim().toLowerCase();
++    const matches = needle
++      ? sets.filter(
++          (set) =>
++            set.name.toLowerCase().includes(needle) ||
++            set.code.toLowerCase().includes(needle),
++        )
++      : sets;
++    return matches.slice(0, CARD_SET_PICKER_LIMIT);
++  }, [sets, query]);
++
++  const toggle = (code: string) => {
++    setForceSetCodes(
++      forceSetCodes.includes(code)
++        ? forceSetCodes.filter((selected) => selected !== code)
++        : [...forceSetCodes, code],
++    );
++    setQuery("");
++  };
++
++  const changeOpen = (nextOpen: boolean) => {
++    if (!nextOpen) setQuery("");
++    onOpenChange(nextOpen);
++  };
++
++  return (
++    <DropdownMenuSub open={open} onOpenChange={changeOpen}>
++      <ScanOptionsSubmenuTrigger
++        icon={<IconStack3 />}
++        label={t("scannerControls.setMenu")}
++        value={forcedSetSummary(forceSetCodes, t)}
++      />
++      <DropdownMenuSubContent className="w-72 p-2">
++        <p className="px-1 pb-2 text-xs text-foreground/70">
++          {t("scannerControls.setHint")}
++        </p>
++        <Input
++          autoFocus
++          aria-label={t("scannerControls.setSearchPlaceholder")}
++          placeholder={t("scannerControls.setSearchPlaceholder")}
++          value={query}
++          onChange={(e) => setQuery(e.target.value)}
++          onKeyDown={(e) => {
++            if (e.key === "Enter" && query.trim() && filtered[0]) {
++              e.preventDefault();
++              e.stopPropagation();
++              toggle(filtered[0].code);
++              return;
++            }
++            if (!SET_SEARCH_MENU_NAVIGATION_KEYS.has(e.key)) {
++              e.stopPropagation();
++            }
++          }}
++        />
++        <DropdownMenuSeparator className="my-2" />
++        <div className="flex max-h-72 flex-col overflow-y-auto">
++          <DropdownMenuCheckboxItem
++            checked={forceSetCodes.length === 0}
++            onCheckedChange={() => setForceSetCodes([])}
++          >
++            {t("scannerControls.anySet")}
++          </DropdownMenuCheckboxItem>
++          {isLoading && (
++            <ListSkeleton
++              rows={6}
++              hasTrailing
++              className="gap-0.5"
++              rowClassName="px-2 py-1.5"
++            />
++          )}
++          {!isLoading && filtered.length === 0 && (
++            <p className="px-2 py-3 text-center text-xs text-foreground/70">
++              {t("scannerControls.noSets")}
++            </p>
++          )}
++          {filtered.map((set) => (
++            <DropdownMenuCheckboxItem
++              key={set.code}
++              checked={forceSetCodes.includes(set.code)}
++              onCheckedChange={() => toggle(set.code)}
++            >
++              <span className="min-w-0 flex-1 truncate">{set.name}</span>
++              <span className="shrink-0 text-xs text-foreground/70">
++                {set.code.toUpperCase()}
++              </span>
++            </DropdownMenuCheckboxItem>
++          ))}
++        </div>
++      </DropdownMenuSubContent>
++    </DropdownMenuSub>
++  );
++}
+diff --git a/packages/web/src/features/scanner/components/scan-options-menu.tsx b/packages/web/src/features/scanner/components/scan-options-menu.tsx
+new file mode 100644
+index 0000000..1c884c7
+--- /dev/null
++++ b/packages/web/src/features/scanner/components/scan-options-menu.tsx
+@@ -0,0 +1,153 @@
++import { HotkeyHint } from "@/components/hotkey-hint";
++import { Button } from "@/components/ui/button";
++import {
++  DropdownMenu,
++  DropdownMenuContent,
++  DropdownMenuRadioGroup,
++  DropdownMenuRadioItem,
++  DropdownMenuSub,
++  DropdownMenuSubContent,
++  DropdownMenuTrigger,
++} from "@/components/ui/dropdown-menu";
++import {
++  Tooltip,
++  TooltipContent,
++  TooltipTrigger,
++} from "@/components/ui/tooltip";
++import { useFoilOptions } from "@/features/cards/api/use-foil-options";
++import { useScannedCards } from "@/features/scanner/api/use-scanned-cards";
++import { ForcedSetSubmenu } from "@/features/scanner/components/forced-set-submenu";
++import { ScanOptionsSubmenuTrigger } from "@/features/scanner/components/scan-options-submenu-trigger";
++import { forcedSetSummary } from "@/features/scanner/lib/forced-set-summary";
++import { FOIL_NONE_VALUE } from "@/lib/constants/scanner";
++import type { ScanOptionsMenuProps } from "@/lib/interfaces/scanner";
++import {
++  CARD_CONDITIONS,
++  DEFAULT_CARD_CONDITION,
++  isCardCondition,
++} from "@magic-vault/shared";
++import {
++  IconAdjustmentsHorizontal,
++  IconRosette,
++  IconSparkles,
++} from "@tabler/icons-react";
++import { useTranslation } from "react-i18next";
++
++export function ScanOptionsMenu({
++  open,
++  onOpenChange,
++  setSubmenuOpen,
++  onSetSubmenuOpenChange,
++}: ScanOptionsMenuProps) {
++  const { t } = useTranslation("scanner");
++  const { t: tCards } = useTranslation("cards");
++  const {
++    forceFoilType,
++    setForceFoilType,
++    scanCondition,
++    setScanCondition,
++    forceSetCodes,
++  } = useScannedCards();
++  const foilOptions = useFoilOptions();
++
++  const foilValue = forceFoilType ?? tCards("foilNone");
++  const setValue = forcedSetSummary(forceSetCodes, t);
++  const changedValues = [
++    scanCondition === DEFAULT_CARD_CONDITION ? null : scanCondition,
++    forceFoilType,
++    forceSetCodes.length > 0 ? setValue : null,
++  ].filter((value) => value !== null);
++  const buttonLabel =
++    changedValues.length > 0
++      ? changedValues.join(" · ")
++      : t("scannerControls.scanOptions");
++  const accessibleLabel = t("scannerControls.scanOptionsLabel", {
++    condition: tCards(`condition.names.${scanCondition}`),
++    foil: foilValue,
++    set: setValue,
++  });
++
++  const changeOpen = (nextOpen: boolean) => {
++    if (!nextOpen) onSetSubmenuOpenChange(false);
++    onOpenChange(nextOpen);
++  };
++
++  return (
++    <DropdownMenu open={open} onOpenChange={changeOpen}>
++      <Tooltip>
++        <TooltipTrigger
++          render={
++            <DropdownMenuTrigger
++              render={
++                <Button
++                  variant={
++                    changedValues.length > 0 ? "outline-selected" : "outline"
++                  }
++                  aria-label={accessibleLabel}
++                >
++                  <IconAdjustmentsHorizontal />
++                  <span className="max-w-40 truncate">{buttonLabel}</span>
++                </Button>
++              }
++            />
++          }
++        />
++        <TooltipContent>
++          {accessibleLabel}
++          <HotkeyHint id="scanPickSet" />
++        </TooltipContent>
++      </Tooltip>
++      <DropdownMenuContent align="start">
++        <DropdownMenuSub>
++          <ScanOptionsSubmenuTrigger
++            icon={<IconRosette />}
++            label={t("scannerControls.conditionMenu")}
++            value={scanCondition}
++          />
++          <DropdownMenuSubContent>
++            <DropdownMenuRadioGroup
++              value={scanCondition}
++              onValueChange={(value: string) => {
++                if (isCardCondition(value)) setScanCondition(value);
++              }}
++            >
++              {CARD_CONDITIONS.map((condition) => (
++                <DropdownMenuRadioItem key={condition} value={condition}>
++                  {tCards(`condition.names.${condition}`)}
++                </DropdownMenuRadioItem>
++              ))}
++            </DropdownMenuRadioGroup>
++          </DropdownMenuSubContent>
++        </DropdownMenuSub>
++        <DropdownMenuSub>
++          <ScanOptionsSubmenuTrigger
++            icon={<IconSparkles />}
++            label={t("scannerControls.foilMenu")}
++            value={foilValue}
++          />
++          <DropdownMenuSubContent>
++            <DropdownMenuRadioGroup
++              value={forceFoilType ?? FOIL_NONE_VALUE}
++              onValueChange={(value: string) =>
++                setForceFoilType(value === FOIL_NONE_VALUE ? null : value)
++              }
++            >
++              <DropdownMenuRadioItem value={FOIL_NONE_VALUE}>
++                {tCards("foilNone")}
++              </DropdownMenuRadioItem>
++              {foilOptions.map((type) => (
++                <DropdownMenuRadioItem key={type} value={type}>
++                  {type}
++                </DropdownMenuRadioItem>
++              ))}
++            </DropdownMenuRadioGroup>
++          </DropdownMenuSubContent>
++        </DropdownMenuSub>
++        <ForcedSetSubmenu
++          open={setSubmenuOpen}
++          onOpenChange={onSetSubmenuOpenChange}
++        />
++      </DropdownMenuContent>
++    </DropdownMenu>
++  );
++}
+diff --git a/packages/web/src/features/scanner/components/scan-options-submenu-trigger.tsx b/packages/web/src/features/scanner/components/scan-options-submenu-trigger.tsx
+new file mode 100644
+index 0000000..878103a
+--- /dev/null
++++ b/packages/web/src/features/scanner/components/scan-options-submenu-trigger.tsx
+@@ -0,0 +1,18 @@
++import { DropdownMenuSubTrigger } from "@/components/ui/dropdown-menu";
++import type { ScanOptionsSubmenuTriggerProps } from "@/lib/interfaces/scanner";
++
++export function ScanOptionsSubmenuTrigger({
++  icon,
++  label,
++  value,
++}: ScanOptionsSubmenuTriggerProps) {
++  return (
++    <DropdownMenuSubTrigger className="min-w-52">
++      {icon}
++      <span>{label}</span>
++      <span className="ml-auto max-w-32 truncate pl-4 text-xs text-foreground/70">
++        {value}
++      </span>
++    </DropdownMenuSubTrigger>
++  );
++}
+diff --git a/packages/web/src/features/scanner/components/scanner-controls.tsx b/packages/web/src/features/scanner/components/scanner-controls.tsx
+index b94c5c4..651daee 100644
+--- a/packages/web/src/features/scanner/components/scanner-controls.tsx
++++ b/packages/web/src/features/scanner/components/scanner-controls.tsx
+@@ -4,13 +4,6 @@ import { Callout } from "@/components/callout";
+ import { HotkeyHint } from "@/components/hotkey-hint";
+ import { Button } from "@/components/ui/button";
+ import { ButtonGroup } from "@/components/ui/button-group";
+-import {
+-  DropdownMenu,
+-  DropdownMenuContent,
+-  DropdownMenuRadioGroup,
+-  DropdownMenuRadioItem,
+-  DropdownMenuTrigger,
+-} from "@/components/ui/dropdown-menu";
+ import {
+   Tooltip,
+   TooltipContent,
+@@ -28,8 +21,8 @@ import {
+   FlatbedScanButton,
+   FlatbedScanControls,
+ } from "@/features/scanner/components/flatbed-scan-controls";
+-import { ForcedSetPicker } from "@/features/scanner/components/forced-set-picker";
+ import { ScanModeSwitch } from "@/features/scanner/components/scan-mode-switch";
++import { ScanOptionsMenu } from "@/features/scanner/components/scan-options-menu";
+ import { ScanRemovalBinSelect } from "@/features/scanner/components/scan-removal-bin-select";
+ import { ScannerDebug } from "@/features/scanner/components/scanner-debug";
+ import { useHotkeys } from "@/hooks/use-hotkeys";
+@@ -49,19 +42,12 @@ import {
+   IconPlayerPause,
+   IconPlayerPlay,
+   IconRefresh,
+-  IconRosette,
+   IconRotateClockwise2,
+-  IconSparkles,
+   IconStackPop,
+ } from "@tabler/icons-react";
+ import { formatElapsed } from "@/lib/format";
+-import { FLATBED_IDLE_STEPS, FOIL_NONE_VALUE } from "@/lib/constants/scanner";
++import { FLATBED_IDLE_STEPS } from "@/lib/constants/scanner";
+ import { cn } from "@/lib/utils";
+-import {
+-  CARD_CONDITIONS,
+-  DEFAULT_CARD_CONDITION,
+-  isCardCondition,
+-} from "@magic-vault/shared";
+ import { useTranslation } from "react-i18next";
+ 
+ function ScannerControlButton({
+@@ -122,14 +108,11 @@ export function ScannerControls({
+   onSetUpFeederCard,
+ }: ScannerControlsProps) {
+   const { t } = useTranslation("scanner");
+-  const { t: tCards } = useTranslation("cards");
+   const {
+     autoFeed,
+     setAutoFeed,
+     forceFoilType,
+     setForceFoilType,
+-    scanCondition,
+-    setScanCondition,
+     sessionScanCount,
+   } = useScannedCards();
+   const elapsedMs = useScanElapsedMs();
+@@ -141,12 +124,6 @@ export function ScannerControls({
+     status === "no-match" || status === "scanning" || status === "captured";
+   const isFirstFeed = totalCount === 0;
+   const isPaused = status === "paused";
+-  const foilTooltip = t("scannerControls.foilTooltip", {
+-    type: forceFoilType ?? tCards("foilNone"),
+-  });
+-  const conditionTooltip = t("scannerControls.conditionTooltip", {
+-    condition: tCards(`condition.names.${scanCondition}`),
+-  });
+   const { isActive } = useStation();
+   const { panelsDocked } = useStations();
+   const isMobile = useIsMobile();
+@@ -168,7 +145,13 @@ export function ScannerControls({
+     !!onEmergencyStop && (isConnected || sessionLive) && !emergencyStopped;
+   const isVertical = orientation === "vertical";
+ 
+-  const [setPickerOpen, setSetPickerOpen] = useState(false);
++  const [scanOptionsOpen, setScanOptionsOpen] = useState(false);
++  const [setSubmenuOpen, setSetSubmenuOpen] = useState(false);
++
++  const openSetSubmenu = () => {
++    setScanOptionsOpen(true);
++    setSetSubmenuOpen(true);
++  };
+ 
+   const cycleFoilType = () => {
+     const options = [null, ...foilOptions];
+@@ -201,7 +184,7 @@ export function ScannerControls({
+           ? toggleAutoFeed
+           : undefined,
+       scanCycleFoil: cycleFoilType,
+-      scanPickSet: () => setSetPickerOpen(true),
++      scanPickSet: openSetSubmenu,
+       scanClearDevice: sessionLive
+         ? onStop
+         : canClearDevice
+@@ -419,85 +402,12 @@ export function ScannerControls({
+       <div
+         className={cn("flex gap-1.5", isVertical ? "flex-col" : "flex-wrap")}
+       >
+-        <DropdownMenu>
+-          <Tooltip>
+-            <TooltipTrigger
+-              render={
+-                <DropdownMenuTrigger
+-                  render={
+-                    <Button
+-                      variant={forceFoilType ? "outline-selected" : "outline"}
+-                      aria-label={foilTooltip}
+-                    >
+-                      <IconSparkles />
+-                      {forceFoilType ?? tCards("foilNone")}
+-                    </Button>
+-                  }
+-                />
+-              }
+-            />
+-            <TooltipContent>
+-              {foilTooltip}
+-              <HotkeyHint id="scanCycleFoil" />
+-            </TooltipContent>
+-          </Tooltip>
+-          <DropdownMenuContent align="start">
+-            <DropdownMenuRadioGroup
+-              value={forceFoilType ?? FOIL_NONE_VALUE}
+-              onValueChange={(value: string) =>
+-                setForceFoilType(value === FOIL_NONE_VALUE ? null : value)
+-              }
+-            >
+-              <DropdownMenuRadioItem value={FOIL_NONE_VALUE}>
+-                {tCards("foilNone")}
+-              </DropdownMenuRadioItem>
+-              {foilOptions.map((type) => (
+-                <DropdownMenuRadioItem key={type} value={type}>
+-                  {type}
+-                </DropdownMenuRadioItem>
+-              ))}
+-            </DropdownMenuRadioGroup>
+-          </DropdownMenuContent>
+-        </DropdownMenu>
+-        <DropdownMenu>
+-          <Tooltip>
+-            <TooltipTrigger
+-              render={
+-                <DropdownMenuTrigger
+-                  render={
+-                    <Button
+-                      variant={
+-                        scanCondition === DEFAULT_CARD_CONDITION
+-                          ? "outline"
+-                          : "outline-selected"
+-                      }
+-                      aria-label={conditionTooltip}
+-                    >
+-                      <IconRosette />
+-                      {scanCondition}
+-                    </Button>
+-                  }
+-                />
+-              }
+-            />
+-            <TooltipContent>{conditionTooltip}</TooltipContent>
+-          </Tooltip>
+-          <DropdownMenuContent align="start">
+-            <DropdownMenuRadioGroup
+-              value={scanCondition}
+-              onValueChange={(value: string) => {
+-                if (isCardCondition(value)) setScanCondition(value);
+-              }}
+-            >
+-              {CARD_CONDITIONS.map((condition) => (
+-                <DropdownMenuRadioItem key={condition} value={condition}>
+-                  {tCards(`condition.names.${condition}`)}
+-                </DropdownMenuRadioItem>
+-              ))}
+-            </DropdownMenuRadioGroup>
+-          </DropdownMenuContent>
+-        </DropdownMenu>
+-        <ForcedSetPicker open={setPickerOpen} onOpenChange={setSetPickerOpen} />
++        <ScanOptionsMenu
++          open={scanOptionsOpen}
++          onOpenChange={setScanOptionsOpen}
++          setSubmenuOpen={setSubmenuOpen}
++          onSetSubmenuOpenChange={setSetSubmenuOpen}
++        />
+       </div>
+       {(sessionScanCount > 0 || elapsedMs > 0) && (
+         <p className="text-xs tabular-nums text-foreground/70">
+diff --git a/packages/web/src/features/scanner/lib/forced-set-summary.ts b/packages/web/src/features/scanner/lib/forced-set-summary.ts
+new file mode 100644
+index 0000000..dde80e7
+--- /dev/null
++++ b/packages/web/src/features/scanner/lib/forced-set-summary.ts
+@@ -0,0 +1,10 @@
++import type { TFunction } from "i18next";
++
++export function forcedSetSummary(
++  forceSetCodes: readonly string[],
++  t: TFunction<"scanner">,
++): string {
++  if (forceSetCodes.length === 0) return t("scannerControls.anySet");
++  if (forceSetCodes.length === 1) return forceSetCodes[0].toUpperCase();
++  return t("scannerControls.setCount", { count: forceSetCodes.length });
++}
+diff --git a/packages/web/src/lib/constants/scanner.ts b/packages/web/src/lib/constants/scanner.ts
+index 16982ec..73426e1 100644
+--- a/packages/web/src/lib/constants/scanner.ts
++++ b/packages/web/src/lib/constants/scanner.ts
+@@ -411,6 +411,13 @@ export const FOIL_NUDGE_DIAGNOSTIC_IMAGE_WIDTH = 224;
+ export const FOIL_NUDGE_DIAGNOSTIC_JPEG_QUALITY = 0.8;
+ export const FOIL_NONE_VALUE = "none";
+ 
++export const SET_SEARCH_MENU_NAVIGATION_KEYS: ReadonlySet<string> = new Set([
++  "ArrowDown",
++  "ArrowUp",
++  "Escape",
++  "Tab",
++]);
++
+ export const PAUSED_TAB_HIDDEN_TOAST_ID = "scanner-paused-tab-hidden";
+ export const MONITOR_CARD_GRID_CLASS =
+   "grid gap-2 p-4 md:gap-1.5 md:px-3 md:py-2 grid-cols-3 @md:grid-cols-4 @4xl:grid-cols-6 @5xl:grid-cols-8";
+diff --git a/packages/web/src/lib/constants/storage-keys.ts b/packages/web/src/lib/constants/storage-keys.ts
+index 46d537f..80ed109 100644
+--- a/packages/web/src/lib/constants/storage-keys.ts
++++ b/packages/web/src/lib/constants/storage-keys.ts
+@@ -92,4 +92,5 @@ export const SCAN_STATS_PANEL_EXPANDED_STORAGE_KEYS = {
+ } as const;
+ 
+ export const SINGLE_KEY_HOTKEYS_STORAGE_KEY = "magic-vault:single-key-hotkeys";
++export const TOOLTIPS_STORAGE_KEY = "magic-vault:tooltips";
+ export const SCANNER_BUY_START_HIDDEN_STORAGE_KEY = "magic-vault:scanner-buy-start-hidden";
+diff --git a/packages/web/src/lib/interfaces/scanner.ts b/packages/web/src/lib/interfaces/scanner.ts
+index 2172f33..5235890 100644
+--- a/packages/web/src/lib/interfaces/scanner.ts
++++ b/packages/web/src/lib/interfaces/scanner.ts
+@@ -1023,16 +1023,22 @@ export interface UnmatchedCardImageProps {
+   showsBackSide?: boolean;
+ }
+ 
+-export interface ForcedSetPickerProps {
++export interface ForcedSetSubmenuProps {
+   open: boolean;
+   onOpenChange: (open: boolean) => void;
+ }
+ 
+-export interface ForcedSetOptionProps {
++export interface ScanOptionsMenuProps {
++  open: boolean;
++  onOpenChange: (open: boolean) => void;
++  setSubmenuOpen: boolean;
++  onSetSubmenuOpenChange: (open: boolean) => void;
++}
++
++export interface ScanOptionsSubmenuTriggerProps {
++  icon: ReactNode;
+   label: string;
+-  detail?: string;
+-  active: boolean;
+-  onSelect: () => void;
++  value: string;
+ }
+ 
+ export interface BinCorrection {
+diff --git a/packages/web/src/lib/single-key-hotkeys-store.ts b/packages/web/src/lib/single-key-hotkeys-store.ts
+index c048583..1d573e2 100644
+--- a/packages/web/src/lib/single-key-hotkeys-store.ts
++++ b/packages/web/src/lib/single-key-hotkeys-store.ts
+@@ -1,42 +1,8 @@
+ import { SINGLE_KEY_HOTKEYS_STORAGE_KEY } from "@/lib/constants/storage-keys";
+-import { useSyncExternalStore } from "react";
++import { createStoredBooleanStore } from "@/lib/stored-boolean-store";
+ 
+-const listeners = new Set<() => void>();
++const singleKeyHotkeysStore = createStoredBooleanStore(SINGLE_KEY_HOTKEYS_STORAGE_KEY, true);
+ 
+-function readStoredSingleKeyHotkeysEnabled(): boolean {
+-  try {
+-    return localStorage.getItem(SINGLE_KEY_HOTKEYS_STORAGE_KEY) !== "false";
+-  } catch {
+-    return true;
+-  }
+-}
+-
+-let singleKeyHotkeysEnabled = readStoredSingleKeyHotkeysEnabled();
+-
+-export function areSingleKeyHotkeysEnabled(): boolean {
+-  return singleKeyHotkeysEnabled;
+-}
+-
+-function singleKeyHotkeysEnabledOnServer(): boolean {
+-  return true;
+-}
+-
+-export function setSingleKeyHotkeysEnabled(enabled: boolean): void {
+-  singleKeyHotkeysEnabled = enabled;
+-  try {
+-    if (enabled) localStorage.removeItem(SINGLE_KEY_HOTKEYS_STORAGE_KEY);
+-    else localStorage.setItem(SINGLE_KEY_HOTKEYS_STORAGE_KEY, "false");
+-  } catch {}
+-  listeners.forEach((listener) => listener());
+-}
+-
+-function subscribe(listener: () => void) {
+-  listeners.add(listener);
+-  return () => {
+-    listeners.delete(listener);
+-  };
+-}
+-
+-export function useSingleKeyHotkeysEnabled(): boolean {
+-  return useSyncExternalStore(subscribe, areSingleKeyHotkeysEnabled, singleKeyHotkeysEnabledOnServer);
+-}
++export const areSingleKeyHotkeysEnabled = singleKeyHotkeysStore.get;
++export const setSingleKeyHotkeysEnabled = singleKeyHotkeysStore.set;
++export const useSingleKeyHotkeysEnabled = singleKeyHotkeysStore.useValue;
+diff --git a/packages/web/src/lib/stored-boolean-store.ts b/packages/web/src/lib/stored-boolean-store.ts
+new file mode 100644
+index 0000000..ffa6702
+--- /dev/null
++++ b/packages/web/src/lib/stored-boolean-store.ts
+@@ -0,0 +1,39 @@
++import { useSyncExternalStore } from "react";
++
++export function createStoredBooleanStore(storageKey: string, defaultValue: boolean) {
++  const listeners = new Set<() => void>();
++
++  const readStored = (): boolean => {
++    try {
++      const stored = localStorage.getItem(storageKey);
++      return stored === null ? defaultValue : stored === "true";
++    } catch {
++      return defaultValue;
++    }
++  };
++
++  let value = readStored();
++
++  const get = (): boolean => value;
++  const getOnServer = (): boolean => defaultValue;
++
++  const set = (nextValue: boolean): void => {
++    value = nextValue;
++    try {
++      if (nextValue === defaultValue) localStorage.removeItem(storageKey);
++      else localStorage.setItem(storageKey, String(nextValue));
++    } catch {}
++    listeners.forEach((listener) => listener());
++  };
++
++  const subscribe = (listener: () => void) => {
++    listeners.add(listener);
++    return () => {
++      listeners.delete(listener);
++    };
++  };
++
++  const useValue = (): boolean => useSyncExternalStore(subscribe, get, getOnServer);
++
++  return { get, set, useValue };
++}
+diff --git a/packages/web/src/lib/tooltips-store.ts b/packages/web/src/lib/tooltips-store.ts
+new file mode 100644
+index 0000000..949a35b
+--- /dev/null
++++ b/packages/web/src/lib/tooltips-store.ts
+@@ -0,0 +1,7 @@
++import { TOOLTIPS_STORAGE_KEY } from "@/lib/constants/storage-keys";
++import { createStoredBooleanStore } from "@/lib/stored-boolean-store";
++
++const tooltipsStore = createStoredBooleanStore(TOOLTIPS_STORAGE_KEY, true);
++
++export const setTooltipsEnabled = tooltipsStore.set;
++export const useTooltipsEnabled = tooltipsStore.useValue;
+diff --git a/packages/web/src/locales/de/account.json b/packages/web/src/locales/de/account.json
+index 79434f8..aa83359 100644
+--- a/packages/web/src/locales/de/account.json
++++ b/packages/web/src/locales/de/account.json
+@@ -82,6 +82,11 @@
+     "codeInstructions": "Führe /link-account <code> auf einem Server mit dem Mault-Bot oder in einer Direktnachricht an ihn aus.",
+     "expiresIn": "Läuft in {{seconds}}s ab"
+   },
++  "tooltips": {
++    "heading": "Tooltips",
++    "description": "Zeigt Hinweise, wenn du mit der Maus über Schaltflächen und Symbole fährst. Wird auf diesem Gerät gespeichert.",
++    "label": "Tooltips anzeigen"
++  },
+   "tour": {
+     "heading": "Geführte Tour",
+     "description": "Wiederhole die Einführung in Scanner, Sammlungen und Sortierregeln.",
+diff --git a/packages/web/src/locales/de/scanner.json b/packages/web/src/locales/de/scanner.json
+index 66a2faa..ee20c07 100644
+--- a/packages/web/src/locales/de/scanner.json
++++ b/packages/web/src/locales/de/scanner.json
+@@ -346,15 +346,17 @@
+     "retractCardTooltip": "Karte zurückziehen (Zuführung läuft rückwärts)",
+     "stopPiScan": "Sortierung stoppen und den Sorter freigeben",
+     "resetToNeutralTooltip": "Grundstellung (schließt alle Klappen und Paddel, zentriert die Schieber)",
+-    "foilTooltip": "Foil-Typ für gescannte Karten: {{type}}",
+-    "setTooltip": "Set für gescannte Karten: {{set}}",
++    "scanOptions": "Scan-Optionen",
++    "scanOptionsLabel": "Scan-Optionen: {{condition}}, {{foil}}, {{set}}",
++    "conditionMenu": "Zustand",
++    "foilMenu": "Foil",
++    "setMenu": "Set",
+     "anySet": "Beliebiges Set",
+     "setCount_one": "{{count}} Set",
+     "setCount_other": "{{count}} Sets",
+     "setSearchPlaceholder": "Sets suchen",
+     "noSets": "Keine Sets gefunden",
+     "setHint": "Gescannte Karten verwenden ihren Druck aus einem dieser Sets, wenn es einen gibt. Wähle so viele wie nötig.",
+-    "conditionTooltip": "Zustand für gescannte Karten: {{condition}}",
+     "start": "Scan starten",
+     "sessionSummary_one": "{{count}} Karte gescannt · {{time}}",
+     "sessionSummary_other": "{{count}} Karten gescannt · {{time}}",
+diff --git a/packages/web/src/locales/en/account.json b/packages/web/src/locales/en/account.json
+index f272412..13a09f8 100644
+--- a/packages/web/src/locales/en/account.json
++++ b/packages/web/src/locales/en/account.json
+@@ -106,6 +106,11 @@
+     "codeInstructions": "Run /link-account <code> in any server with the Mault bot, or in a DM with it.",
+     "expiresIn": "Expires in {{seconds}}s"
+   },
++  "tooltips": {
++    "heading": "Tooltips",
++    "description": "Show hints when you hover over buttons and icons. Saved on this device.",
++    "label": "Show tooltips"
++  },
+   "tour": {
+     "heading": "Guided tour",
+     "description": "Replay the onboarding walkthrough of the scanner, collections, and sorting rules.",
+diff --git a/packages/web/src/locales/en/scanner.json b/packages/web/src/locales/en/scanner.json
+index 35fa055..fd3f442 100644
+--- a/packages/web/src/locales/en/scanner.json
++++ b/packages/web/src/locales/en/scanner.json
+@@ -346,15 +346,17 @@
+     "retractCardTooltip": "Retract card (runs the feeder backward)",
+     "stopPiScan": "Stop scanning and release the sorter",
+     "resetToNeutralTooltip": "Reset to neutral (closes every bottom and paddle, centers the pushers)",
+-    "foilTooltip": "Foil type for scanned cards: {{type}}",
+-    "setTooltip": "Set for scanned cards: {{set}}",
++    "scanOptions": "Scan options",
++    "scanOptionsLabel": "Scan options: {{condition}}, {{foil}}, {{set}}",
++    "conditionMenu": "Condition",
++    "foilMenu": "Foil",
++    "setMenu": "Set",
+     "anySet": "Any set",
+     "setCount_one": "{{count}} set",
+     "setCount_other": "{{count}} sets",
+     "setSearchPlaceholder": "Search sets",
+     "noSets": "No sets found",
+     "setHint": "Scanned cards use their printing from one of these sets when one exists. Pick as many as you need.",
+-    "conditionTooltip": "Condition for scanned cards: {{condition}}",
+     "start": "Start scanning",
+     "sessionSummary_one": "{{count}} card scanned · {{time}}",
+     "sessionSummary_other": "{{count}} cards scanned · {{time}}",
+diff --git a/packages/web/src/locales/fr/account.json b/packages/web/src/locales/fr/account.json
+index 726cdfb..6a08d2d 100644
+--- a/packages/web/src/locales/fr/account.json
++++ b/packages/web/src/locales/fr/account.json
+@@ -82,6 +82,11 @@
+     "codeInstructions": "Exécute /link-account <code> sur un serveur où se trouve le bot Mault, ou en message privé avec lui.",
+     "expiresIn": "Expire dans {{seconds}}s"
+   },
++  "tooltips": {
++    "heading": "Info-bulles",
++    "description": "Affiche des indications au survol des boutons et des icônes. Enregistré sur cet appareil.",
++    "label": "Afficher les info-bulles"
++  },
+   "tour": {
+     "heading": "Visite guidée",
+     "description": "Reprends la visite guidée du scanner, des collections et des règles de tri.",
+diff --git a/packages/web/src/locales/fr/scanner.json b/packages/web/src/locales/fr/scanner.json
+index 46ec8e2..519e87d 100644
+--- a/packages/web/src/locales/fr/scanner.json
++++ b/packages/web/src/locales/fr/scanner.json
+@@ -346,15 +346,17 @@
+     "retractCardTooltip": "Retirer la carte (fait tourner l'alimentation à l'envers)",
+     "stopPiScan": "Arrêter le tri et libérer le trieur",
+     "resetToNeutralTooltip": "Position neutre (ferme toutes les trappes et palettes, centre les poussoirs)",
+-    "foilTooltip": "Type de foil des cartes scannées : {{type}}",
+-    "setTooltip": "Extension des cartes scannées : {{set}}",
++    "scanOptions": "Options de scan",
++    "scanOptionsLabel": "Options de scan : {{condition}}, {{foil}}, {{set}}",
++    "conditionMenu": "État",
++    "foilMenu": "Foil",
++    "setMenu": "Extension",
+     "anySet": "N'importe quelle extension",
+     "setCount_one": "{{count}} extension",
+     "setCount_other": "{{count}} extensions",
+     "setSearchPlaceholder": "Rechercher une extension",
+     "noSets": "Aucune extension trouvée",
+     "setHint": "Les cartes scannées utilisent leur impression de l'une de ces extensions lorsqu'elle existe. Choisissez-en autant que nécessaire.",
+-    "conditionTooltip": "État des cartes scannées : {{condition}}",
+     "start": "Démarrer le scan",
+     "sessionSummary_one": "{{count}} carte scannée · {{time}}",
+     "sessionSummary_other": "{{count}} cartes scannées · {{time}}",
