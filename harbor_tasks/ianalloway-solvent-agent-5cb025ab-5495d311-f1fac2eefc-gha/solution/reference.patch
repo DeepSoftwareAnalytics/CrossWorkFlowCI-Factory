@@ -1,0 +1,962 @@
+diff --git a/solvent/paths.py b/solvent/paths.py
+index 745765b..31c6090 100644
+--- a/solvent/paths.py
++++ b/solvent/paths.py
+@@ -32,6 +32,20 @@ def _is_source_checkout() -> bool:
+     return (_REPO_ROOT / "pyproject.toml").is_file() or (_REPO_ROOT / ".git").exists()
+ 
+ 
++def _msys_to_windows(value: str) -> str | None:
++    """Translate an MSYS/Git-Bash drive path to Windows form, or ``None``.
++
++    Pure string transform — no ``Path`` construction — so the conversion is
++    unit-testable on Linux without patching ``os.name`` (which would make
++    ``Path(...)`` try to instantiate ``WindowsPath`` and raise).
++    """
++    match = _MSYS_HOME.match(value)
++    if not match:
++        return None
++    drive, rest = match.groups()
++    return f"{drive.upper()}:/{rest}"
++
++
+ def _normalise_home(value: str) -> Path:
+     """Turn a home path from the environment into a usable ``Path``.
+ 
+@@ -40,10 +54,9 @@ def _normalise_home(value: str) -> Path:
+     ``C:\\c\\Users\\name``, so translate the drive prefix first.
+     """
+     if os.name == "nt":
+-        match = _MSYS_HOME.match(value)
+-        if match:
+-            drive, rest = match.groups()
+-            return Path(f"{drive.upper()}:/{rest}")
++        win = _msys_to_windows(value)
++        if win is not None:
++            return Path(win)
+     return Path(value)
+ 
+ 
+diff --git a/solvent/reconcile.py b/solvent/reconcile.py
+index b3e31d1..f449649 100644
+--- a/solvent/reconcile.py
++++ b/solvent/reconcile.py
+@@ -41,6 +41,8 @@ def reconcile(treasury: Treasury | None = None, since_days: int = 7) -> dict:
+     report = {
+         "ledger_revenue_count": len(ledger_refs),
+         "unmatched_stripe": [],
++        # Ledger-only mode lists every booked ref so operators can see the
++        # full revenue surface without a Stripe round-trip.
+         "unmatched_ledger": sorted(ledger_refs),
+         "duplicates": duplicates,
+         # Duplicates are detectable from the ledger alone, so they count as
+@@ -57,6 +59,18 @@ def reconcile(treasury: Treasury | None = None, since_days: int = 7) -> dict:
+ 
+     stripe_sdk.api_key = key
+     since = int((datetime.now(timezone.utc) - timedelta(days=since_days)).timestamp())
++    # Stripe only returns PaymentIntents in the lookback window. Comparing that
++    # set to *all-time* ledger refs (including Nano block hashes stored in
++    # stripe_ref) produced permanent false drift. Scope the ledger side to the
++    # same window and to Stripe-shaped PaymentIntent ids (pi_...).
++    window_pi_refs = {
++        e.stripe_ref
++        for e in treasury.entries
++        if e.kind == "revenue"
++        and e.stripe_ref
++        and str(e.stripe_ref).startswith("pi_")
++        and e.ts >= since
++    }
+     stripe_pis: set[str] = set()
+     try:
+         for pi in stripe_sdk.PaymentIntent.list(
+@@ -71,8 +85,8 @@ def reconcile(treasury: Treasury | None = None, since_days: int = 7) -> dict:
+         report["mode"] = "ledger_only"
+         return report
+ 
+-    unmatched_stripe = stripe_pis - ledger_refs
+-    unmatched_ledger = ledger_refs - stripe_pis
++    unmatched_stripe = stripe_pis - window_pi_refs
++    unmatched_ledger = window_pi_refs - stripe_pis
+     report["unmatched_stripe"] = sorted(unmatched_stripe)
+     report["unmatched_ledger"] = sorted(unmatched_ledger)
+     report["drift"] = bool(unmatched_stripe or unmatched_ledger or duplicates)
+diff --git a/solvent/stages.py b/solvent/stages.py
+index fd0a834..94badcd 100644
+--- a/solvent/stages.py
++++ b/solvent/stages.py
+@@ -256,7 +256,9 @@ class StageRunner:
+                 "web_search_calls": row.get("web_search_calls"),
+             }
+         status = row.get("status", "")
+-        if status in ("completed", "failed"):
++        # `expired` is terminal: the checkout sweep closed the unpaid link.
++        # Falling through to run_job() would resurrect the job as awaiting_payment.
++        if status in ("completed", "failed", "expired"):
+             return self._emit(
+                 stage="booked",
+                 job_id=job_id,
+@@ -555,6 +557,19 @@ class StageRunner:
+ 
+         payment_ref = payment.get("payment_ref") or payment.get("stripe_ref")
+         with self.t.lock():
++            # Re-check under the lock: a concurrent webhook/worker may have
++            # booked this payment between the fast-path check above and here.
++            if self.t.job_has_revenue(job_id):
++                for e in self.t.entries:
++                    if e.job_id == job_id and e.kind == "revenue":
++                        return {
++                            "paid": True,
++                            "rail": rail,
++                            "stripe_ref": e.stripe_ref,
++                            "payment_ref": e.payment_ref or e.stripe_ref,
++                            "checkout_session_id": e.stripe_session_id or session_id,
++                            "amount_cents": e.amount_cents,
++                        }
+             self.t.earn(
+                 payment["amount_cents"],
+                 f"Payment for {job_id}",
+@@ -690,12 +705,24 @@ class StageRunner:
+                 existing = self.t.get_stage(spend_key)
+                 if existing and existing["status"] == "completed":
+                     continue
++                # Crash recovery: spend may have landed in the ledger before
++                # complete_stage; treat an existing vendor expense as done.
++                if self.t.job_has_vendor_spend(job_id, vendor):
++                    self.t.complete_stage(
++                        job_id, "spend", spend_key, {"vendor": vendor, "amount": amount}
++                    )
++                    continue
+                 with self.t.lock():
+                     # Re-check under the lock: a concurrent advancer may have paid
+                     # this vendor between the fast-path check above and here.
+                     locked = self.t.get_stage(spend_key)
+                     if locked and locked["status"] == "completed":
+                         continue
++                    if self.t.job_has_vendor_spend(job_id, vendor):
++                        self.t.complete_stage(
++                            job_id, "spend", spend_key, {"vendor": vendor, "amount": amount}
++                        )
++                        continue
+                     decision = self.guard.evaluate(
+                         amount, vendor, projected_job_margin_cents=job_margin, job_id=job_id
+                     )
+@@ -753,19 +780,84 @@ class StageRunner:
+         except Exception as e:
+             reason = str(e)
+             refund_key = f"refund:{job_id}:{payment_intent_id}"
+-            refund_stage = self.t.get_stage(refund_key)
+-            if payment_intent_id and not (refund_stage and refund_stage["status"] == "completed"):
+-                refund = self.stripe.refund_payment(payment_intent_id, paid_amount, job_id=job_id)
+-                self.t.spend(
+-                    amount_cents=paid_amount,
+-                    memo=f"Refund for job {job_id} due to block/failure: {reason}",
+-                    job_id=job_id,
+-                    vendor=REFUND_VENDOR,
+-                    stripe_ref=refund["id"],
+-                )
+-                self.t.complete_stage(job_id, "refund", refund_key, {"refund_id": refund["id"]})
+-            self.t.upsert_metrics(job_id, refunded=1)
+-            self._emit(stage="refunded", job_id=job_id, amount=paid_amount, reason=reason)
++            refund_booked = False
++            if payment_intent_id:
++                try:
++                    # Fast path: already refunded (stage or ledger).
++                    with self.t.lock():
++                        refund_stage = self.t.get_stage(refund_key)
++                        already = bool(
++                            refund_stage and refund_stage["status"] == "completed"
++                        )
++                        if already or self.t.job_refund_cents(job_id) > 0:
++                            if not already:
++                                self.t.complete_stage(
++                                    job_id,
++                                    "refund",
++                                    refund_key,
++                                    {"refund_id": "existing"},
++                                )
++                            refund_booked = True
++
++                    if not refund_booked:
++                        # Stripe I/O outside the treasury lock; re-check before booking.
++                        # Nano (and other non-Stripe) refs are not PaymentIntents —
++                        # Stripe.refund with a block hash raises in live mode.
++                        if str(payment_intent_id).startswith("pi_"):
++                            refund = self.stripe.refund_payment(
++                                payment_intent_id, paid_amount, job_id=job_id
++                            )
++                            refund_id = refund["id"]
++                        else:
++                            refund_id = "ref_ledger_" + str(payment_intent_id)[:24]
++                        with self.t.lock():
++                            refund_stage = self.t.get_stage(refund_key)
++                            already = bool(
++                                refund_stage and refund_stage["status"] == "completed"
++                            )
++                            if already or self.t.job_refund_cents(job_id) > 0:
++                                if not already:
++                                    self.t.complete_stage(
++                                        job_id,
++                                        "refund",
++                                        refund_key,
++                                        {"refund_id": "existing"},
++                                    )
++                            else:
++                                self.t.spend(
++                                    amount_cents=paid_amount,
++                                    memo=(
++                                        f"Refund for job {job_id} due to "
++                                        f"block/failure: {reason}"
++                                    ),
++                                    job_id=job_id,
++                                    vendor=REFUND_VENDOR,
++                                    stripe_ref=refund_id,
++                                )
++                                self.t.complete_stage(
++                                    job_id,
++                                    "refund",
++                                    refund_key,
++                                    {"refund_id": refund_id},
++                                )
++                            refund_booked = True
++
++                    self._emit(
++                        stage="refunded",
++                        job_id=job_id,
++                        amount=paid_amount,
++                        reason=reason,
++                    )
++                except Exception as refund_err:
++                    reason = f"{reason}; refund failed: {refund_err}"
++                    self._emit(
++                        stage="refund_failed",
++                        job_id=job_id,
++                        amount=paid_amount,
++                        reason=str(refund_err),
++                    )
++            if refund_booked:
++                self.t.upsert_metrics(job_id, refunded=1)
+             self.t.upsert_job(job_id, "failed", error_reason=reason, current_stage="failed")
+             pnl = self.t.job_pnl_cents(job_id)
+             booked_event = self._emit(
+@@ -775,19 +867,20 @@ class StageRunner:
+                 balance=self.t.balance_cents(),
+                 status="failed",
+             )
+-            try:
+-                from .receipt import build_refund_receipt
++            if refund_booked:
++                try:
++                    from .receipt import build_refund_receipt
+ 
+-                _job_row = self.t.get_job(job_id) or {}
+-                _full_job = {**_job_row, **job, "error_reason": reason}
+-                refund_receipt_text = build_refund_receipt(_full_job, paid_amount)
+-                self._emit(
+-                    stage="refund_receipt_ready",
+-                    job_id=job_id,
+-                    receipt=refund_receipt_text,
+-                )
+-            except Exception:
+-                pass
++                    _job_row = self.t.get_job(job_id) or {}
++                    _full_job = {**_job_row, **job, "error_reason": reason}
++                    refund_receipt_text = build_refund_receipt(_full_job, paid_amount)
++                    self._emit(
++                        stage="refund_receipt_ready",
++                        job_id=job_id,
++                        receipt=refund_receipt_text,
++                    )
++                except Exception:
++                    pass
+             return booked_event
+ 
+     def handle_webhook_payment(self, payment: dict) -> dict | None:
+@@ -814,6 +907,7 @@ class StageRunner:
+         - ``payment_pending`` jobs resume from ``_stage_checkout`` (reuses the existing link).
+         - ``failed`` pre-payment jobs restart from the quote stage.
+         - ``failed`` post-payment jobs re-run ``_stage_fulfill_and_book`` only (no re-charge).
++        - ``failed`` jobs whose payment was refunded refuse retry (no free re-fulfill).
+         """
+         MAX_RETRIES = 3
+ 
+@@ -828,6 +922,16 @@ class StageRunner:
+                 "(only 'failed' or 'awaiting_payment'/'payment_pending' jobs are retryable)"
+             )
+ 
++        # Refuse before burning a retry slot: refunded payments must not unlock
++        # free re-fulfillment (revenue row alone is not enough).
++        if status == "failed":
++            net_paid = self.t.job_net_paid_cents(job_id)
++            if self.t.job_has_revenue(job_id) and net_paid <= 0:
++                raise ValueError(
++                    f"Job {job_id!r} was refunded; collect a new payment "
++                    "(or open a new job) before retrying fulfillment"
++                )
++
+         new_count = self.t.increment_retry_count(job_id)
+         if new_count > MAX_RETRIES:
+             raise ValueError(f"Job {job_id!r} has exceeded the maximum retry limit ({MAX_RETRIES})")
+@@ -908,10 +1012,9 @@ class StageRunner:
+             return self._stage_fulfill_and_book(job, quote_obj, paid)
+ 
+         # --- failed job: determine which stage failed ---
+-        paid_already = self.t.job_has_revenue(job_id)
+-
+-        if paid_already:
+-            # Payment already collected — only re-run fulfillment (no re-charge)
++        # Net of customer refunds (refunded jobs are refused above).
++        if self.t.job_net_paid_cents(job_id) > 0:
++            # Payment still held — only re-run fulfillment (no re-charge)
+             q_data = json.loads(row["quote_json"]) if row.get("quote_json") else {}
+             from .pricing import Quote
+ 
+@@ -931,6 +1034,6 @@ class StageRunner:
+                     break
+             # Clear previous failed stage records so fulfill runs fresh
+             return self._stage_fulfill_and_book(job, quote_obj, paid)
+-        else:
+-            # Failed before payment — restart from quote
+-            return self.run_job(job)
++
++        # Failed before payment — restart from quote
++        return self.run_job(job)
+diff --git a/solvent/stripe_client.py b/solvent/stripe_client.py
+index 21b2359..65b7ce5 100644
+--- a/solvent/stripe_client.py
++++ b/solvent/stripe_client.py
+@@ -232,6 +232,11 @@ class StripeClient:
+         plink_id = session.get("payment_link")
+         if plink_id:
+             self._cache_webhook_payment(plink_id, payment)
++        session_id = payment.get("checkout_session_id")
++        if session_id:
++            # Checkout Sessions are the primary earn path; cache by cs_ id so
++            # confirm_payment(link={"id": session_id}) hits without a job key.
++            self._cache_webhook_payment(session_id, payment)
+         if job_id:
+             self._cache_webhook_payment(f"job:{job_id}", payment)
+             if treasury is not None:
+@@ -384,7 +389,18 @@ class StripeClient:
+         }
+ 
+     def _validate_confirmed_payment(self, payment: dict, link: dict) -> str | None:
+-        if payment.get("payment_link_id") != link["id"]:
++        # Primary earn path creates Checkout Sessions (``cs_…``); Payment Links
++        # (``plink_…``) remain supported. Match the link id against either field.
++        link_id = str(link.get("id") or "")
++        session_id = payment.get("checkout_session_id")
++        plink_id = payment.get("payment_link_id")
++        if link_id.startswith("cs_"):
++            if session_id != link_id:
++                return "checkout session mismatch"
++        elif link_id.startswith("plink_"):
++            if plink_id != link_id:
++                return "payment link mismatch"
++        elif plink_id != link_id and session_id != link_id:
+             return "payment link mismatch"
+         if payment.get("currency", "usd") != "usd":
+             return "payment currency mismatch"
+@@ -394,7 +410,6 @@ class StripeClient:
+         stripe_ref = payment.get("stripe_ref")
+         if not isinstance(stripe_ref, str) or not stripe_ref.startswith("pi_"):
+             return "invalid payment intent identifier"
+-        session_id = payment.get("checkout_session_id")
+         if not isinstance(session_id, str) or not session_id.startswith("cs_"):
+             return "invalid checkout session identifier"
+         return None
+@@ -412,13 +427,22 @@ class StripeClient:
+                 cached = self._webhook_payments[plink_id]
+                 if cached.get("paid"):
+                     return self._accept_payment(cached, link)
+-            sessions = stripe.checkout.Session.list(payment_link=plink_id, limit=5)
+-            for session in sessions.data:
+-                if session.payment_status == "paid":
++            if str(plink_id).startswith("cs_"):
++                # Session-only checkouts: retrieve the session directly.
++                session = stripe.checkout.Session.retrieve(plink_id)
++                if getattr(session, "payment_status", None) == "paid":
+                     payment = self._session_to_payment(session)
+                     if not payment.get("amount_cents"):
+                         payment["amount_cents"] = link["amount_cents"]
+                     return self._accept_payment(payment, link)
++            else:
++                sessions = stripe.checkout.Session.list(payment_link=plink_id, limit=5)
++                for session in sessions.data:
++                    if session.payment_status == "paid":
++                        payment = self._session_to_payment(session)
++                        if not payment.get("amount_cents"):
++                            payment["amount_cents"] = link["amount_cents"]
++                        return self._accept_payment(payment, link)
+             time.sleep(self.poll_interval)
+         return {
+             "paid": False,
+diff --git a/solvent/treasury.py b/solvent/treasury.py
+index dacc39a..515bd9e 100644
+--- a/solvent/treasury.py
++++ b/solvent/treasury.py
+@@ -294,7 +294,7 @@ class Treasury:
+             self.path.parent.mkdir(parents=True, exist_ok=True)
+             f = open(self.lock_path, "w")
+             try:
+-                _filelock.acquire(f)
++                _filelock.acquire(f, timeout=60.0)
+                 self._thread_local.lock_file = f
+                 self._thread_local.lock_count = 1
+                 yield
+@@ -887,6 +887,53 @@ class Treasury:
+                 ).fetchone()
+                 return (row["c"] or 0) > 0
+ 
++    def job_refund_cents(self, job_id: str) -> int:
++        """Customer-refund expense total for a job (0 if none)."""
++        with self.lock():
++            with self._conn() as conn:
++                row = conn.execute(
++                    "SELECT SUM(amount_cents) as s FROM ledger "
++                    "WHERE job_id = ? AND kind = 'expense' AND vendor = ?",
++                    (job_id, REFUND_VENDOR),
++                ).fetchone()
++                return row["s"] or 0
++
++    def job_net_paid_cents(self, job_id: str) -> int:
++        """Revenue still held for the job after customer refunds.
++
++        Used by retry: a refunded payment must not be treated as still paid.
++        """
++        with self.lock():
++            with self._conn() as conn:
++                rev = (
++                    conn.execute(
++                        "SELECT SUM(amount_cents) as s FROM ledger "
++                        "WHERE job_id = ? AND kind = 'revenue'",
++                        (job_id,),
++                    ).fetchone()["s"]
++                    or 0
++                )
++                refunded = (
++                    conn.execute(
++                        "SELECT SUM(amount_cents) as s FROM ledger "
++                        "WHERE job_id = ? AND kind = 'expense' AND vendor = ?",
++                        (job_id, REFUND_VENDOR),
++                    ).fetchone()["s"]
++                    or 0
++                )
++                return rev - refunded
++
++    def job_has_vendor_spend(self, job_id: str, vendor: str) -> bool:
++        """True when an operating (non-refund) expense already exists for vendor."""
++        with self.lock():
++            with self._conn() as conn:
++                row = conn.execute(
++                    "SELECT COUNT(*) as c FROM ledger WHERE job_id = ? AND kind = 'expense' "
++                    "AND vendor = ?",
++                    (job_id, vendor),
++                ).fetchone()
++                return (row["c"] or 0) > 0
++
+     def stage_completed(self, job_id: str, stage: str) -> bool:
+         with self.lock():
+             with self._conn() as conn:
+diff --git a/tests/test_paths.py b/tests/test_paths.py
+index 0ee4efe..e91bd0d 100644
+--- a/tests/test_paths.py
++++ b/tests/test_paths.py
+@@ -45,14 +45,54 @@ class TestPaths(unittest.TestCase):
+                 self.assertTrue((Path(home) / ".solvent").is_dir())
+ 
+ 
++    def test_msys_to_windows_drive_prefix(self):
++        """MSYS ``/c/Users/...`` → ``C:/Users/...`` without touching Path/os.name."""
++        self.assertEqual(
++            paths._msys_to_windows("/c/Users/demo/.solvent-home"),
++            "C:/Users/demo/.solvent-home",
++        )
++        self.assertEqual(paths._msys_to_windows("/d/tmp"), "D:/tmp")
++        self.assertIsNone(paths._msys_to_windows("/home/demo"))
++        self.assertIsNone(paths._msys_to_windows("C:/Users/demo"))
++
+     def test_solvent_home_msys_drive_prefix(self):
+-        """SOLVENT_HOME=/c/Users/... must translate on Windows like $HOME does."""
+-        with mock.patch.object(paths.os, "name", "nt"):
++        """On POSIX hosts MSYS paths stay literal; on Windows they translate.
++
++        Do not patch ``os.name``: that mutates the shared ``os`` module and
++        makes ``Path(\"C:/...\")`` raise ``NotImplementedError`` (WindowsPath)
++        on Linux CI.
++        """
++        if paths.os.name == "nt":  # pragma: no cover - Windows hosts only
+             normalised = paths._normalise_home("/c/Users/demo/.solvent-home")
+-            self.assertEqual(normalised, Path("C:/Users/demo/.solvent-home"))
+-        with mock.patch.object(paths.os, "name", "posix"):
++            self.assertEqual(str(normalised), str(Path("C:/Users/demo/.solvent-home")))
++        else:
+             normalised = paths._normalise_home("/c/Users/demo/.solvent-home")
+             self.assertEqual(normalised, Path("/c/Users/demo/.solvent-home"))
++            # Windows branch wiring: call the translator, then Path(translated).
++            # Patch Path so we never construct a WindowsPath under a flipped os.name.
++            sentinel = object()
++            with (
++                mock.patch.object(paths.os, "name", "nt"),
++                mock.patch.object(
++                    paths, "_msys_to_windows", return_value="C:/Users/demo/.solvent-home"
++                ) as conv,
++                mock.patch.object(paths, "Path", return_value=sentinel) as path_cls,
++            ):
++                result = paths._normalise_home("/c/Users/demo/.solvent-home")
++            conv.assert_called_once_with("/c/Users/demo/.solvent-home")
++            path_cls.assert_called_once_with("C:/Users/demo/.solvent-home")
++            self.assertIs(result, sentinel)
++
++    def test_solvent_home_override_goes_through_normalise_home(self):
++        """base_dir must not bypass _normalise_home for SOLVENT_HOME."""
++        with tempfile.TemporaryDirectory() as d:
++            with (
++                mock.patch.dict(os.environ, {"SOLVENT_HOME": d}),
++                mock.patch.object(paths, "_normalise_home", wraps=paths._normalise_home) as norm,
++            ):
++                paths.base_dir()
++                norm.assert_called()
++                self.assertEqual(norm.call_args.args[0], d)
+ 
+ 
+ class TestTreasuryHonorsHome(unittest.TestCase):
+diff --git a/tests/test_reconcile.py b/tests/test_reconcile.py
+index 8db073f..43d4d21 100644
+--- a/tests/test_reconcile.py
++++ b/tests/test_reconcile.py
+@@ -236,5 +236,42 @@ class TestReconcileStripeIntegration(unittest.TestCase):
+         self.assertTrue(report["drift"])
+ 
+ 
++
++    def test_old_ledger_pi_outside_window_is_not_unmatched(self):
++        """Revenue older than --since must not count as unmatched_ledger vs Stripe."""
++        import time
++
++        t = self._fresh()
++        t.earn(5000, "old job", job_id="J-old", stripe_ref="pi_old")
++        # Backdate the entry so it falls outside a 7-day window.
++        with t.lock(), t._conn() as conn, conn:
++            conn.execute(
++                "UPDATE ledger SET ts = ? WHERE stripe_ref = ?",
++                (time.time() - 30 * 86400, "pi_old"),
++            )
++        t.earn(5000, "recent", job_id="J-new", stripe_ref="pi_new")
++        report = self._report(t, pi_list=[self._pi("pi_new")], since_days=7)
++        self.assertEqual(report["mode"], "full")
++        self.assertNotIn("pi_old", report["unmatched_ledger"])
++        self.assertEqual(report["unmatched_ledger"], [])
++        self.assertEqual(report["unmatched_stripe"], [])
++        self.assertFalse(report["drift"])
++
++    def test_nano_block_hash_refs_are_not_compared_to_stripe_pis(self):
++        """Nano block hashes stored in stripe_ref must not create false Stripe drift."""
++        t = self._fresh()
++        t.earn(
++            5000,
++            "nano paid",
++            job_id="JN",
++            stripe_ref="A" * 64,  # block hash, not pi_...
++            payment_ref="A" * 64,
++        )
++        report = self._report(t, pi_list=[])
++        self.assertEqual(report["mode"], "full")
++        self.assertEqual(report["unmatched_ledger"], [])
++        self.assertFalse(report["drift"])
++
++
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/tests/test_retry.py b/tests/test_retry.py
+index 2b7dc9d..8f452f2 100644
+--- a/tests/test_retry.py
++++ b/tests/test_retry.py
+@@ -188,6 +188,50 @@ class TestRetryPostPaymentFailed(unittest.TestCase):
+             self.assertEqual(result.get("stage"), "booked")
+ 
+ 
++class TestRetryRefundedJobRaises(unittest.TestCase):
++    """A refunded payment must not unlock free re-fulfillment on retry."""
++
++    def test_refunded_post_payment_raises(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            runner = _make_runner(tmp)
++            job = _sample_job("J-refunded")
++            from dataclasses import asdict
++
++            from solvent.pricing import quote as _quote
++            from solvent.treasury import REFUND_VENDOR
++
++            q = _quote(job, runner.pricing)
++            runner.t.upsert_job(
++                "J-refunded",
++                "failed",
++                topic=job["topic"],
++                budget_cents=job["budget_cents"],
++                customer_email=job["customer_email"],
++                error_reason="fulfillment failed; refunded",
++                quote_json=json.dumps(asdict(q)),
++                job_payload_json=job,
++            )
++            runner.t.earn(
++                q.price_cents,
++                "Prior payment",
++                job_id="J-refunded",
++                stripe_ref="pi_refunded",
++            )
++            runner.t.spend(
++                q.price_cents,
++                "Refund",
++                job_id="J-refunded",
++                vendor=REFUND_VENDOR,
++                stripe_ref="re_test",
++            )
++
++            with self.assertRaises(ValueError) as ctx:
++                runner.retry_job("J-refunded")
++            self.assertIn("refunded", str(ctx.exception).lower())
++            # Must not burn a retry slot on a hard refuse.
++            self.assertEqual(runner.t.get_job("J-refunded")["retry_count"] or 0, 0)
++
++
+ class TestRetryCompletedJobRaises(unittest.TestCase):
+     """Retry of a completed job must raise ValueError."""
+ 
+diff --git a/tests/test_stages.py b/tests/test_stages.py
+index df770bd..e049228 100644
+--- a/tests/test_stages.py
++++ b/tests/test_stages.py
+@@ -107,3 +107,277 @@ def test_validation_rejects_job_ids_unsafe_for_html_or_paths(tmp_path):
+         assert job is None
+         assert err == "missing or invalid job ID"
+     assert t.list_jobs() == []
++
++
++class TestAdvanceJobTerminalStatuses(unittest.TestCase):
++    def test_expired_job_is_not_resurrected(self):
++        """Checkout sweep marks jobs expired; advance_job must not reopen them."""
++        with tempfile.TemporaryDirectory() as tmp:
++            db = Path(tmp) / "t.db"
++            agent = Solvent(seed_cents=10_000, fresh=True)
++            agent.t.path = db
++            agent.t.lock_path = db.with_suffix(".lock")
++            agent.t._init_db()
++            agent.t.upsert_job(
++                "J-exp",
++                "expired",
++                topic="gone",
++                budget_cents=4900,
++                job_payload_json={
++                    "id": "J-exp",
++                    "topic": "gone",
++                    "budget_cents": 4900,
++                    "est_tokens": 1000,
++                    "market_data_calls": 0,
++                    "web_search_calls": 1,
++                },
++                quote_json='{"price_cents": 4900, "est_cost_cents": 100, "margin_cents": 4800, '
++                '"margin_pct": 98.0, "accept": true, "reason": "accepted", '
++                '"cost_breakdown": {}, "counter_offer": null}',
++                error_reason="checkout expired",
++            )
++            event = agent._runner.advance_job("J-exp")
++            self.assertEqual(event.get("status"), "expired")
++            self.assertEqual(agent.t.get_job("J-exp")["status"], "expired")
++
++
++class TestFulfillmentRefundRails(unittest.TestCase):
++    def test_nano_payment_ref_still_marks_job_failed_on_fulfill_error(self):
++        """A Nano block hash must not crash refund handling and leave revenue booked."""
++        with tempfile.TemporaryDirectory() as tmp:
++            db = Path(tmp) / "t.db"
++            agent = Solvent(seed_cents=50_000, fresh=True)
++            agent.t.path = db
++            agent.t.lock_path = db.with_suffix(".lock")
++            agent.t._init_db()
++
++            job = {
++                "id": "J-nano-fail",
++                "topic": "Nano refund path",
++                "budget_cents": 5000,
++                "customer_email": "a@x.example",
++                "est_tokens": 1000,
++                "market_data_calls": 0,
++                "web_search_calls": 1,
++            }
++            from solvent.pricing import Quote
++
++            q = Quote(
++                price_cents=5000,
++                est_cost_cents=100,
++                margin_cents=4900,
++                margin_pct=98.0,
++                accept=True,
++                reason="accepted",
++                cost_breakdown={},
++            )
++            paid = {
++                "paid": True,
++                "stripe_ref": "B" * 64,
++                "payment_ref": "B" * 64,
++                "checkout_session_id": "nano_inv_1",
++                "amount_cents": 5000,
++                "rail": "nano",
++            }
++            agent.t.earn(
++                5000,
++                "Payment for J-nano-fail",
++                job_id="J-nano-fail",
++                stripe_ref="B" * 64,
++                payment_ref="B" * 64,
++            )
++            agent.t.upsert_job("J-nano-fail", "paid_pending_fulfill", **{
++                k: job[k] for k in ("topic", "budget_cents", "customer_email", "est_tokens",
++                                     "market_data_calls", "web_search_calls")
++            })
++
++            with mock.patch("solvent.service.fulfill", side_effect=RuntimeError("fulfill boom")):
++                with mock.patch.dict("os.environ", {"SOLVENT_DELIVERY_SECRET": "x" * 32}, clear=False):
++                    event = agent._runner._stage_fulfill_and_book(job, q, paid)
++
++            self.assertEqual(event.get("status"), "failed")
++            row = agent.t.get_job("J-nano-fail")
++            self.assertEqual(row["status"], "failed")
++            refunds = [
++                e for e in agent.t.entries
++                if e.kind == "expense" and e.job_id == "J-nano-fail"
++            ]
++            self.assertTrue(refunds, "ledger refund must still be booked for Nano")
++            self.assertTrue(any(e.stripe_ref.startswith("ref_ledger_") for e in refunds))
++            metrics = agent.t.get_metrics("J-nano-fail")
++            self.assertEqual(metrics.get("refunded"), 1)
++
++    def test_refund_metric_stays_zero_when_stripe_refund_fails(self):
++        """refunded=1 and refund receipts only after a successful booking."""
++        with tempfile.TemporaryDirectory() as tmp:
++            db = Path(tmp) / "t.db"
++            agent = Solvent(seed_cents=50_000, fresh=True)
++            agent.t.path = db
++            agent.t.lock_path = db.with_suffix(".lock")
++            agent.t._init_db()
++
++            job = {
++                "id": "J-ref-fail",
++                "topic": "Stripe refund failure",
++                "budget_cents": 5000,
++                "customer_email": "a@x.example",
++                "est_tokens": 1000,
++                "market_data_calls": 0,
++                "web_search_calls": 1,
++            }
++            from solvent.pricing import Quote
++
++            q = Quote(
++                price_cents=5000,
++                est_cost_cents=100,
++                margin_cents=4900,
++                margin_pct=98.0,
++                accept=True,
++                reason="accepted",
++                cost_breakdown={},
++            )
++            paid = {
++                "paid": True,
++                "stripe_ref": "pi_will_fail",
++                "checkout_session_id": "cs_1",
++                "amount_cents": 5000,
++            }
++            agent.t.earn(
++                5000,
++                "Payment for J-ref-fail",
++                job_id="J-ref-fail",
++                stripe_ref="pi_will_fail",
++            )
++            agent.t.upsert_job(
++                "J-ref-fail",
++                "paid_pending_fulfill",
++                **{
++                    k: job[k]
++                    for k in (
++                        "topic",
++                        "budget_cents",
++                        "customer_email",
++                        "est_tokens",
++                        "market_data_calls",
++                        "web_search_calls",
++                    )
++                },
++            )
++
++            events = []
++            agent._runner.on_event = events.append
++            with mock.patch("solvent.service.fulfill", side_effect=RuntimeError("boom")):
++                with mock.patch.object(
++                    agent.stripe, "refund_payment", side_effect=RuntimeError("stripe down")
++                ):
++                    with mock.patch.dict(
++                        "os.environ", {"SOLVENT_DELIVERY_SECRET": "x" * 32}, clear=False
++                    ):
++                        event = agent._runner._stage_fulfill_and_book(job, q, paid)
++
++            self.assertEqual(event.get("status"), "failed")
++            self.assertTrue(any(e.get("stage") == "refund_failed" for e in events))
++            self.assertFalse(any(e.get("stage") == "refund_receipt_ready" for e in events))
++            metrics = agent.t.get_metrics("J-ref-fail") or {}
++            self.assertEqual(metrics.get("refunded") or 0, 0)
++            self.assertEqual(agent.t.job_refund_cents("J-ref-fail"), 0)
++
++    def test_vendor_spend_skips_when_ledger_already_has_expense(self):
++        """Crash between spend() and complete_stage must not double-pay."""
++        with tempfile.TemporaryDirectory() as tmp:
++            db = Path(tmp) / "t.db"
++            agent = Solvent(seed_cents=50_000, fresh=True)
++            agent.t.path = db
++            agent.t.lock_path = db.with_suffix(".lock")
++            agent.t._init_db()
++
++            job = {
++                "id": "J-spend-crash",
++                "topic": "Spend crash recovery",
++                "budget_cents": 5000,
++                "customer_email": "a@x.example",
++                "est_tokens": 1000,
++                "market_data_calls": 0,
++                "web_search_calls": 1,
++            }
++            from solvent.pricing import Quote
++
++            q = Quote(
++                price_cents=5000,
++                est_cost_cents=100,
++                margin_cents=4900,
++                margin_pct=98.0,
++                accept=True,
++                reason="accepted",
++                cost_breakdown={},
++            )
++            paid = {
++                "paid": True,
++                "stripe_ref": "pi_spend",
++                "checkout_session_id": "cs_spend",
++                "amount_cents": 5000,
++            }
++            agent.t.earn(
++                5000,
++                "Payment",
++                job_id="J-spend-crash",
++                stripe_ref="pi_spend",
++            )
++            # Simulate prior crash: vendor paid + ledger written, stage incomplete.
++            agent.t.spend(
++                200,
++                "prior vendor pay",
++                job_id="J-spend-crash",
++                vendor="openai",
++                stripe_ref="po_prior",
++            )
++            agent.t.upsert_job(
++                "J-spend-crash",
++                "paid_pending_fulfill",
++                **{
++                    k: job[k]
++                    for k in (
++                        "topic",
++                        "budget_cents",
++                        "customer_email",
++                        "est_tokens",
++                        "market_data_calls",
++                        "web_search_calls",
++                    )
++                },
++            )
++
++            deliverable = Path(tmp) / "brief.md"
++            deliverable.write_text("# ok")
++            fulfill = {
++                "deliverable_path": str(deliverable),
++                "pdf_path": None,
++                "tokens": 10,
++                "resources_used": [("openai", 200, "api")],
++                "actual_cost_cents": 200,
++                "fulfillment_seconds": 0.1,
++                "tool_ctx": type(
++                    "C", (), {"total_calls": 0, "market_data_calls": 0, "web_search_calls": 0}
++                )(),
++                "usage": {"total_tokens": 10},
++            }
++
++            with mock.patch("solvent.service.fulfill", return_value=fulfill):
++                with mock.patch(
++                    "solvent.delivery.send_brief_email", return_value={"simulated": True}
++                ):
++                    with mock.patch.object(agent.stripe, "pay_vendor") as pay:
++                        with mock.patch.dict(
++                            "os.environ", {"SOLVENT_DELIVERY_SECRET": "x" * 32}, clear=False
++                        ):
++                            event = agent._runner._stage_fulfill_and_book(job, q, paid)
++
++            self.assertEqual(event.get("status"), "completed")
++            pay.assert_not_called()
++            openai_spends = [
++                e
++                for e in agent.t.entries
++                if e.job_id == "J-spend-crash" and e.vendor == "openai"
++            ]
++            self.assertEqual(len(openai_spends), 1)
++
+diff --git a/tests/test_stripe_client.py b/tests/test_stripe_client.py
+index 31fdc6e..bbbdc7f 100644
+--- a/tests/test_stripe_client.py
++++ b/tests/test_stripe_client.py
+@@ -196,6 +196,51 @@ class TestStripeClientLive(unittest.TestCase):
+         self.assertFalse(payment["paid"])
+         self.assertEqual(payment["reason"], "payment link mismatch")
+ 
++    def test_confirm_payment_accepts_checkout_session_id_match(self):
++        """Primary earn path uses Checkout Sessions (cs_…), not Payment Links."""
++        cached = {
++            "paid": True,
++            "stripe_ref": "pi_cs_ok",
++            "checkout_session_id": "cs_primary",
++            "payment_link_id": None,
++            "amount_cents": 4900,
++            "currency": "usd",
++        }
++
++        with mock.patch.dict(os.environ, {"STRIPE_WEBHOOK_SECRET": "whsec_test"}, clear=False):
++            client = StripeClient()
++            client._webhook_payments["cs_primary"] = cached
++            client._webhook_payments["job:J-cs"] = cached
++            link = {"id": "cs_primary", "amount_cents": 4900, "simulated": False}
++            payment = client.confirm_payment(link, job_id="J-cs")
++
++        self.assertTrue(payment["paid"])
++        self.assertEqual(payment["stripe_ref"], "pi_cs_ok")
++        self.assertEqual(payment["checkout_session_id"], "cs_primary")
++
++    def test_confirm_payment_polls_checkout_session_by_id(self):
++        paid = mock.Mock(
++            payment_status="paid",
++            payment_intent="pi_sess",
++            id="cs_sess",
++            payment_link=None,
++            amount_total=4900,
++            currency="usd",
++            metadata={"job_id": "J-sess"},
++            client_reference_id="J-sess",
++        )
++        self._mock_stripe.checkout.Session.retrieve.return_value = paid
++
++        with mock.patch.dict(os.environ, {"SOLVENT_ALLOW_POLL": "1"}, clear=False):
++            client = StripeClient()
++            link = {"id": "cs_sess", "amount_cents": 4900, "simulated": False}
++            payment = client.confirm_payment(link)
++
++        self.assertTrue(payment["paid"])
++        self.assertEqual(payment["checkout_session_id"], "cs_sess")
++        self._mock_stripe.checkout.Session.retrieve.assert_called()
++        self._mock_stripe.checkout.Session.list.assert_not_called()
++
+     def test_confirm_payment_timeout(self):
+         unpaid = mock.Mock(payment_status="unpaid")
+         self._mock_stripe.checkout.Session.list.return_value = mock.Mock(data=[unpaid])
