@@ -1,0 +1,516 @@
+diff --git a/apps/game-studio/README.md b/apps/game-studio/README.md
+index 578b2e7..e017ce9 100644
+--- a/apps/game-studio/README.md
++++ b/apps/game-studio/README.md
+@@ -18,7 +18,7 @@ Open **Game Studio** in the navigation (`/extensions/game-studio/studio`). It as
+ 2. The game opens at `/extensions/game-studio/studio/<conversation id>`. The page fills the window and follows its size, so nothing needs resizing:
+    - **Top: your games**, in a row, newest first, the open one marked, each with when you made it and, locally, its address. Click one to switch; **New game** goes back to the first screen. Below the row, the game's title and your full request.
+    - **Left: the chat.** Your messages and the agent's, and each agent action as one compact line, such as `Edit godot/main.gd`. Above it, the agent's status: *Starting*, *Working*, *Waiting for you*, *Paused*, *Deleted* or *Error*. Below it, a box to send the agent more messages (Enter sends). The full steps, with their output, stay in the conversation: **Open conversation** shows it in Canvas.
+-   - **Right: the game**, in the same player as the Game tab (Play, Restart, Fullscreen, the URL field). When the App is narrower than 760 px, the chat goes above the game.
++   - **Right: the game**, in the same player as the Game tab (Play, Restart, Fullscreen). When the App is narrower than 760 px, the chat goes above the game.
+ 3. The first screen lists your games too, each with a **Conversation** button that opens its conversation in Canvas, and a **Delete** button.
+ 
+ Your games are saved with `host.storage` (user scope) as `games/<conversation id>` with `{ title, request, createdAt, port }`; the title is the first six words of your request. Games saved by version 0.2.0 have no `request` or `port`. Without `host.storage`, or if saving fails, the list keeps the game until Canvas reloads and the page says so. A conversation id that is not a valid storage key segment (1 to 250 of `A-Z a-z 0-9 . _ -`) is kept in memory only.
+@@ -46,7 +46,7 @@ A paused sandbox runs again without the processes the agent started, such as the
+ 
+ ### Older Agent Canvas
+ 
+-`host.conversation.start`, `host.conversation.watch` and `host.conversation.wake` are new; without `wake` the page looks for the game at once. Without both, the page stays a player with the local default and the URL field, and says that a newer Agent Canvas lets you build games there; the Game tab works as before, without Auto-reload, and asks you to press **Restart** after a change.
++`host.conversation.start`, `host.conversation.watch` and `host.conversation.wake` are new; without `wake` the page looks for the game at once. Without both, the page stays a player for the local default, and says that a newer Agent Canvas lets you build games there; the Game tab works as before, without Auto-reload, and asks you to press **Restart** after a change.
+ 
+ ## The Game tab
+ 
+@@ -54,9 +54,8 @@ The App adds a **Game** tab to every conversation. It shows the game in a frame:
+ 
+ - On OpenHands Cloud, the frame opens the conversation's `WORKER_1` URL (port 12000 of its sandbox). Until the sandbox reports one, the tab says so and offers **Retry**.
+ - On a local Agent Server there are no preview URLs, and every conversation runs on the same machine. So each game started from the Game Studio page gets its own port: the lowest of 12001-12999 that no saved game uses and nothing on this machine answers on (the App asks each candidate with a `no-cors` request, at most 20 of them). The start message names it and the `game-dev` skill serves the game there, so two games never share an address. The page and the game's Game tab open `http://localhost:<port>`. Any other conversation, and a game saved by version 0.2.0, uses `http://localhost:12000`; for such a game the page says that port 12000 may show another game.
+-- Otherwise on a local Agent Server the frame opens `http://localhost:12000`. If Agent Canvas itself is served from that origin, the tab refuses it and asks for the game's URL.
+-- A local backend can also be an Agent Server on another machine, reached through a port forward. It has no preview URLs either, and `http://localhost:12000` is then your own machine: forward port 12000 too and enter the forwarded address in the URL field.
+-- The URL field changes the address, for example to another port. The App remembers it for that conversation until Canvas reloads. Clear the field and press **Open** to go back to the default.
++- Otherwise on a local Agent Server the frame opens `http://localhost:12000`. If Agent Canvas itself is served from that origin, the tab refuses it.
++- A local backend can also be an Agent Server on another machine, reached through a port forward. It has no preview URLs either, and `http://localhost:12000` is then your own machine: the Game tab shows nothing useful there, so the agent gives you the game's address to open in a browser tab, after you forward its port.
+ 
+ The controls:
+ 
+diff --git a/apps/game-studio/canvas-extension.json b/apps/game-studio/canvas-extension.json
+index 0836107..24cb773 100644
+--- a/apps/game-studio/canvas-extension.json
++++ b/apps/game-studio/canvas-extension.json
+@@ -2,7 +2,7 @@
+   "schema_version": 1,
+   "name": "game-studio",
+   "display_name": "Game Studio",
+-  "version": "0.6.0",
++  "version": "0.6.1",
+   "description": "Describe a game and watch the agent build it with Godot, with the chat beside the live game, or play it in a Game tab beside the conversation.",
+   "entrypoint": "extension.js",
+   "icon": "icon.svg",
+diff --git a/apps/game-studio/extension.js b/apps/game-studio/extension.js
+index 6051628..44779b0 100644
+--- a/apps/game-studio/extension.js
++++ b/apps/game-studio/extension.js
+@@ -111,7 +111,7 @@ function parsePreviewUrl(text) {
+   try {
+     url = new URL(String(text).trim());
+   } catch {
+-    throw new Error("Enter a full URL, such as http://localhost:12000.");
++    throw new Error("It is not a full URL.");
+   }
+   if (url.protocol !== "http:" && url.protocol !== "https:") {
+     throw new Error("Only http and https game URLs can be opened.");
+@@ -216,13 +216,11 @@ function createSendForm(scope, { field = "input", name, label, placeholder, butt
+ }
+ 
+ /**
+- * The player: Play, Restart, Fullscreen, the URL field and the frame.
++ * The player: Play, Restart, Fullscreen and the frame.
+  * `conversationId` is null on the fallback page, which has no conversation to
+- * read preview URLs from. `userUrls` keeps URLs the user typed, per
+- * conversation, for this activation.
++ * read preview URLs from.
+  */
+-function createPlayer(scope, { host, conversationId, userUrls, studio }) {
+-  const key = conversationId ?? "";
++function createPlayer(scope, { host, conversationId, studio }) {
+   let resolveRun = 0;
+   let previewUrl = "";
+   let frame = null;
+@@ -232,9 +230,6 @@ function createPlayer(scope, { host, conversationId, userUrls, studio }) {
+   const fullscreen = button("Fullscreen");
+   for (const control of [play, restart, fullscreen]) control.disabled = true;
+   const controls = element("div", { className: "row" }, [play, restart, fullscreen]);
+-  const urlInput = element("input", { type: "text", name: "url", placeholder: "Game URL", autocomplete: "off" });
+-  urlInput.setAttribute("aria-label", "Game URL");
+-  const urlForm = element("form", { className: "row" }, [urlInput, element("button", { type: "submit", textContent: "Open" })]);
+   const note = element("p", { className: "note" });
+   note.setAttribute("role", "status");
+   const stage = element("div", { className: "stage" });
+@@ -274,7 +269,6 @@ function createPlayer(scope, { host, conversationId, userUrls, studio }) {
+ 
+   const show = (url, text, isError = false) => {
+     previewUrl = url;
+-    urlInput.value = url;
+     for (const control of [play, restart, fullscreen]) control.disabled = !url;
+     setNote(text, isError);
+     if (url) load();
+@@ -283,11 +277,6 @@ function createPlayer(scope, { host, conversationId, userUrls, studio }) {
+ 
+   async function resolve() {
+     const run = ++resolveRun;
+-    const userUrl = userUrls.get(key);
+-    if (userUrl) {
+-      show(userUrl, "Showing the URL you entered. Clear it and press Open to go back to the default.");
+-      return;
+-    }
+     setNote("Looking for the game...");
+     let previews = [];
+     let failure = "";
+@@ -309,7 +298,7 @@ function createPlayer(scope, { host, conversationId, userUrls, studio }) {
+       }
+     }
+     if (host.backend?.kind === "cloud") {
+-      show("", `${failure}No preview URL yet: the sandbox may still be starting. Press Retry, or enter the game's URL.`, Boolean(failure));
++      show("", `${failure}No preview URL yet: the sandbox may still be starting. Press Retry.`, Boolean(failure));
+       return;
+     }
+     const game = conversationId && studio ? await studio.find(conversationId) : undefined;
+@@ -318,11 +307,11 @@ function createPlayer(scope, { host, conversationId, userUrls, studio }) {
+     setHint(port);
+     let where = `Local Agent Server: the game is served on port ${port} of this machine.`;
+     if (game?.port) where = `Local Agent Server: this game is served on port ${port} of this machine.`;
+-    else if (game) where = `Local Agent Server: this game was made before each game got its own port, so port ${LOCAL_PORT} may show another game. Ask the agent to serve it on a free port, then enter that address.`;
++    else if (game) where = `Local Agent Server: this game was made before each game got its own port, so port ${LOCAL_PORT} may show another game.`;
+     try {
+-      show(parsePreviewUrl(`http://localhost:${port}/`), `${failure}${where} If the Agent Server runs on another machine, enter the game's URL.`, Boolean(failure));
++      show(parsePreviewUrl(`http://localhost:${port}/`), `${failure}${where}`, Boolean(failure));
+     } catch (error) {
+-      show("", `${failure}${errorMessage(error)} Enter the game's URL.`, true);
++      show("", `${failure}${errorMessage(error)}`, true);
+     }
+   }
+ 
+@@ -359,26 +348,9 @@ function createPlayer(scope, { host, conversationId, userUrls, studio }) {
+       if (!scope.disposed) setNote(`Fullscreen failed: ${errorMessage(error)}`, true);
+     });
+   });
+-  scope.on(urlForm, "submit", (event) => {
+-    event.preventDefault();
+-    const text = urlInput.value.trim();
+-    if (!text) {
+-      userUrls.delete(key);
+-      resolve();
+-      return;
+-    }
+-    try {
+-      userUrls.set(key, parsePreviewUrl(text));
+-    } catch (error) {
+-      setNote(errorMessage(error), true);
+-      return;
+-    }
+-    resolve();
+-  });
+-
+   return {
+     controls,
+-    elements: [controls, urlForm, note, stage, canServe ? element("div", { className: "row hint-row" }, [hint, serveAgain]) : hint],
++    elements: [controls, note, stage, canServe ? element("div", { className: "row hint-row" }, [hint, serveAgain]) : hint],
+     resolve,
+     setNote,
+     /** Looks for the game only when none is shown, e.g. once a paused sandbox runs again. */
+@@ -440,9 +412,9 @@ function followGame(scope, { host, conversationId, player, onItem }) {
+ }
+ 
+ /** The Game tab beside the chat, and the fallback page (`conversationId` null). */
+-function mountGame({ host, container, conversationId, userUrls, studio, intro = [] }) {
++function mountGame({ host, container, conversationId, studio, intro = [] }) {
+   const scope = createScope();
+-  const player = createPlayer(scope, { host, conversationId, userUrls, studio });
++  const player = createPlayer(scope, { host, conversationId, studio });
+   const root = element("section", { className: "oh-game-studio" }, [
+     element("style", { textContent: STYLE }),
+     ...intro,
+@@ -797,7 +769,7 @@ function mountStart({ host, container, navigate, studio }) {
+ }
+ 
+ /** The studio's game view: the chat beside the player. */
+-function mountStudioGame({ host, container, navigate, conversationId, studio, userUrls }) {
++function mountStudioGame({ host, container, navigate, conversationId, studio }) {
+   const scope = createScope();
+   const title = element("h1", { textContent: studio.games.get(conversationId)?.title ?? "Game" });
+   const savedRequest = studio.games.get(conversationId)?.request ?? "";
+@@ -852,7 +824,7 @@ function mountStudioGame({ host, container, navigate, conversationId, studio, us
+     chat.setStatus("This Agent Canvas cannot send messages from Apps: open the conversation to reply.");
+   }
+ 
+-  const player = createPlayer(scope, { host, conversationId, userUrls, studio });
++  const player = createPlayer(scope, { host, conversationId, studio });
+   const root = element("section", { className: "oh-game-studio" }, [
+     element("style", { textContent: STYLE }),
+     element("nav", { className: "bar" }, [newGame, games.list, games.note]),
+@@ -971,7 +943,6 @@ function mountUnknownPage({ container, navigate }) {
+ 
+ export function activate(host) {
+   if (host.apiVersion !== "1") throw new Error("Game Studio requires Canvas host API 1.");
+-  const userUrls = new Map();
+   const studio = createGames(host);
+   const disposers = [
+     host.registerPage("studio", ({ container, path, navigate }) => {
+@@ -980,15 +951,15 @@ export function activate(host) {
+         const intro = [
+           element("p", {
+             className: "intro",
+-            textContent: "Open the Game tab beside a conversation to play the game its agent is building and send feedback. Here you can open a served game by URL.",
++            textContent: "Open the Game tab beside a conversation to play the game its agent is building and send feedback.",
+           }),
+           element("p", { className: "note", textContent: "A newer Agent Canvas lets you describe a game here and watch the agent build it." }),
+         ];
+-        return mountGame({ host, container, conversationId: null, userUrls, intro });
++        return mountGame({ host, container, conversationId: null, intro });
+       }
+       if (!path) return mountStart({ host, container, navigate, studio });
+       if (path.includes("/")) return mountUnknownPage({ container, navigate });
+-      return mountStudioGame({ host, container, navigate, conversationId: path, studio, userUrls });
++      return mountStudioGame({ host, container, navigate, conversationId: path, studio });
+     }),
+   ];
+   if (typeof host.registerConversationPanel === "function") {
+@@ -996,7 +967,7 @@ export function activate(host) {
+       host.registerConversationPanel({
+         id: "game",
+         title: "Game",
+-        mount: ({ container, conversationId }) => mountGame({ host, container, conversationId, userUrls, studio }),
++        mount: ({ container, conversationId }) => mountGame({ host, container, conversationId, studio }),
+       }),
+     );
+   } else {
+diff --git a/apps/game-studio/package-lock.json b/apps/game-studio/package-lock.json
+index 0336992..657fe5d 100644
+--- a/apps/game-studio/package-lock.json
++++ b/apps/game-studio/package-lock.json
+@@ -1,12 +1,12 @@
+ {
+   "name": "game-studio-canvas-extension",
+-  "version": "0.6.0",
++  "version": "0.6.1",
+   "lockfileVersion": 3,
+   "requires": true,
+   "packages": {
+     "": {
+       "name": "game-studio-canvas-extension",
+-      "version": "0.6.0",
++      "version": "0.6.1",
+       "devDependencies": {
+         "linkedom": "0.18.13"
+       }
+diff --git a/apps/game-studio/package.json b/apps/game-studio/package.json
+index 2cdff81..54ee896 100644
+--- a/apps/game-studio/package.json
++++ b/apps/game-studio/package.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "game-studio-canvas-extension",
+-  "version": "0.6.0",
++  "version": "0.6.1",
+   "private": true,
+   "type": "module",
+   "scripts": {
+diff --git a/apps/game-studio/test/extension.test.mjs b/apps/game-studio/test/extension.test.mjs
+index 7f65647..2e61f60 100644
+--- a/apps/game-studio/test/extension.test.mjs
++++ b/apps/game-studio/test/extension.test.mjs
+@@ -138,12 +138,7 @@ function ui(container) {
+     status: () => q(".status")?.textContent,
+     button,
+     click: (label) => button(label).dispatchEvent(new Event("click")),
+-    urlInput: () => q("input[name=url]"),
+     feedbackInput: () => q("input[name=feedback]"),
+-    submitUrl(value) {
+-      q("input[name=url]").value = value;
+-      q("input[name=url]").parentNode.dispatchEvent(new Event("submit", { cancelable: true }));
+-    },
+     submitFeedback(value) {
+       if (value !== undefined) q("input[name=feedback]").value = value;
+       q("input[name=feedback]").parentNode.dispatchEvent(new Event("submit", { cancelable: true }));
+@@ -188,7 +183,7 @@ describe("activation", () => {
+ 
+ describe("preview URL", () => {
+   it("shows the conversation's WORKER_1 URL in a sandboxed frame", async () => {
+-    const { ui: view, calls } = await mountPanel({
++    const { ui: view, calls, container } = await mountPanel({
+       previews: async () => [{ name: "WORKER_2", url: "https://work-2.example.test/" }, { name: "WORKER_1", url: WORKER_1 }],
+     });
+     assert.deepEqual(calls.previews, [CONVERSATION]);
+@@ -197,7 +192,7 @@ describe("preview URL", () => {
+     assert.equal(frame.hasAttribute("srcdoc"), false);
+     assert.doesNotMatch(frame.getAttribute("sandbox"), /allow-top-navigation|allow-popups/);
+     assert.match(view.note(), /WORKER_1/);
+-    assert.equal(view.urlInput().value, WORKER_1);
++    assert.ok(!container.querySelector("input[name=url]") && !view.button("Open"), "the player has no address bar");
+   });
+ 
+   it("falls back to localhost:12000 on a local backend with no preview URLs", async () => {
+@@ -254,60 +249,6 @@ describe("preview URL", () => {
+     assert.match(view.note(), /unusable URL/);
+   });
+ 
+-  it("uses a URL the user enters, keeps it for that conversation, and resets on empty", async () => {
+-    const fake = makeHost({ kind: "local", previews: async () => [] });
+-    activate(fake.host);
+-    const mount = (conversationId) => {
+-      const container = document.createElement("div");
+-      const cleanup = fake.conversationPanels.get("game").mount({ container, conversationId });
+-      return { cleanup, view: ui(container) };
+-    };
+-
+-    const first = mount(CONVERSATION);
+-    await settle();
+-    first.view.submitUrl("http://127.0.0.1:8080/game/");
+-    await settle();
+-    assert.equal(first.view.frame().getAttribute("src"), "http://127.0.0.1:8080/game/");
+-    assert.match(first.view.note(), /URL you entered/);
+-    first.cleanup();
+-
+-    const again = mount(CONVERSATION);
+-    await settle();
+-    assert.equal(again.view.frame().getAttribute("src"), "http://127.0.0.1:8080/game/");
+-    const other = mount("conv-2");
+-    await settle();
+-    assert.equal(other.view.frame().getAttribute("src"), "http://localhost:12000/");
+-
+-    again.view.submitUrl("");
+-    await settle();
+-    assert.equal(again.view.frame().getAttribute("src"), "http://localhost:12000/");
+-  });
+-
+-  for (const url of ["javascript:alert(1)", "data:text/html,<script>1</script>", "file:///etc/passwd", "not a url"]) {
+-    it(`rejects the user URL ${url}`, async () => {
+-      const { ui: view } = await mountPanel();
+-      view.submitUrl(url);
+-      await settle();
+-      assert.equal(view.frame().getAttribute("src"), WORKER_1);
+-      assert.equal(view.frame().hasAttribute("srcdoc"), false);
+-      assert.match(view.note(), /Only http and https|full URL/);
+-    });
+-  }
+-
+-  it("keeps a URL the user entered while a slow WORKER_1 lookup was pending", async () => {
+-    const lookup = deferred();
+-    const { ui: view } = await mountPanel({ previews: () => lookup.promise });
+-    assert.match(view.note(), /Looking for the game/);
+-    view.submitUrl("http://127.0.0.1:8080/game/");
+-    await settle();
+-    assert.equal(view.frame().getAttribute("src"), "http://127.0.0.1:8080/game/");
+-    lookup.resolve([{ name: "WORKER_1", url: WORKER_1 }]);
+-    await settle();
+-    assert.equal(view.frame().getAttribute("src"), "http://127.0.0.1:8080/game/");
+-    assert.equal(view.urlInput().value, "http://127.0.0.1:8080/game/");
+-    assert.match(view.note(), /URL you entered/);
+-  });
+-
+   it("does not frame the local default when Agent Canvas itself runs there", async () => {
+     globalThis.location = { origin: "http://localhost:12000" };
+     const { ui: view } = await mountPanel({ kind: "local", previews: async () => [] });
+@@ -315,14 +256,6 @@ describe("preview URL", () => {
+     assert.match(view.note(), /Agent Canvas itself/);
+   });
+ 
+-  it("rejects a user URL on Canvas's own origin", async () => {
+-    globalThis.location = { origin: "https://canvas.example.test" };
+-    const { ui: view } = await mountPanel();
+-    view.submitUrl("https://canvas.example.test/settings");
+-    await settle();
+-    assert.equal(view.frame().getAttribute("src"), WORKER_1);
+-    assert.match(view.note(), /Agent Canvas itself/);
+-  });
+ });
+ 
+ describe("player controls", () => {
+diff --git a/skills/game-dev/README.md b/skills/game-dev/README.md
+index e62aa6f..90b05f1 100644
+--- a/skills/game-dev/README.md
++++ b/skills/game-dev/README.md
+@@ -30,4 +30,4 @@ python3 /tmp/game/serve.py
+ 
+ and open `http://localhost:12000/`.
+ 
+-By default the server listens on loopback only, so on a local machine the game is not reachable from the network. On OpenHands Cloud the skill tells the agent to run it with `--bind 0.0.0.0`, which the sandbox's `WORKER_1` URL needs. If the Agent Server runs on another machine than the browser (for example reached through a port forward), the user forwards port 12000 too and enters the forwarded address in the Game tab's URL field.
++By default the server listens on loopback only, so on a local machine the game is not reachable from the network. On OpenHands Cloud the skill tells the agent to run it with `--bind 0.0.0.0`, which the sandbox's `WORKER_1` URL needs. If the Agent Server runs on another machine than the browser (for example reached through a port forward), the user forwards port 12000 too and opens the forwarded address in a browser tab.
+diff --git a/skills/game-dev/SKILL.md b/skills/game-dev/SKILL.md
+index c3eaf0e..e1adb98 100644
+--- a/skills/game-dev/SKILL.md
++++ b/skills/game-dev/SKILL.md
+@@ -63,7 +63,7 @@ The user may be watching you build: in the Game tab, or in the Game Studio page,
+ 
+    `serve.py` serves `game/` on port 12000 of `127.0.0.1`, or of the `--bind` address, and makes the browser check every file on reload, so a reload shows the latest export and downloads only what changed. Never run it in the foreground: it does not exit. It serves files from disk, so a new export needs no server restart.
+ 
+-   If port 12000 is taken by something other than this game on a local machine, run `python3 game/serve.py <port>` with a free port and tell the user to enter `http://localhost:<port>` in the Game tab's URL field. On Cloud, always use port 12000: the Game tab shows `WORKER_1`.
++   If port 12000 is taken by something other than this game on a local machine, run `python3 game/serve.py <port>` with a free port and tell the user to open `http://localhost:<port>` in a browser tab: the Game tab only shows the game's own port. On Cloud, always use port 12000: the Game tab shows `WORKER_1`.
+ 
+ 3. **Write the game in `godot/`**, in GDScript for Godot **4.4**. The starter is already playable, so the user sees it while you work. Rules:
+    - Keep the Compatibility renderer, the single-thread Web export and the 800x600 `canvas_items` stretch from the starter's `project.godot` and `export_presets.cfg`: the Web player supports nothing else. No C#, no GDExtensions, no threads.
+@@ -82,7 +82,7 @@ The user may be watching you build: in the Game tab, or in the Game Studio page,
+ 
+    gives `200`. If you have a browser tool, open `http://localhost:12000/` and confirm that the game renders and the console shows no errors.
+ 
+-5. **Tell the user** to open the **Game** tab beside the chat (or to look at the game beside the chat in the Game Studio page, if they started there), press **Play** (or click the game) to give it the keyboard, and which keys to use. The game takes a few seconds to load. Without the Game Studio App, give them the URL instead: the `WORKER_1` host on Cloud, `http://localhost:12000` locally. If the Agent Server runs on another machine than the user's browser (for example reached through a port forward), the Game tab cannot find the game: tell the user to forward port 12000 as well and enter the forwarded address, such as `http://localhost:12000`, in the Game tab's URL field.
++5. **Tell the user** to open the **Game** tab beside the chat (or to look at the game beside the chat in the Game Studio page, if they started there), press **Play** (or click the game) to give it the keyboard, and which keys to use. The game takes a few seconds to load. Without the Game Studio App, give them the URL instead: the `WORKER_1` host on Cloud, `http://localhost:12000` locally. If the Agent Server runs on another machine than the user's browser (for example reached through a port forward), the Game tab cannot find the game: tell the user to forward port 12000 as well and open the forwarded address, such as `http://localhost:12000`, in a browser tab.
+ 
+ ## React to game feedback
+ 
+diff --git a/skills/game-dev/assets/serve.py b/skills/game-dev/assets/serve.py
+index a696ef3..c927c48 100755
+--- a/skills/game-dev/assets/serve.py
++++ b/skills/game-dev/assets/serve.py
+@@ -17,24 +17,34 @@ import gzip
+ import hashlib
+ import http.server
+ import io
++import threading
+ from pathlib import Path
+ 
+-# The last version of each file served: (path, size, mtime, gzipped) -> (body, etag).
+-_cache: dict[tuple, tuple[bytes, str]] = {}
++_lock = threading.Lock()
++# path -> (size, mtime, etag): each file's content hash, until the file changes on disk.
++_etags: dict[str, tuple[int, int, str]] = {}
++# path -> (etag, gzipped body): compressed once per content, so a re-export that
++# rewrites the engine with the same bytes is neither compressed nor sent again.
++_gzipped: dict[str, tuple[str, bytes]] = {}
+ 
+ 
+-def _load(path: Path, gzipped: bool) -> tuple[bytes, str]:
++def _etag(path: Path) -> str:
+     stat = path.stat()
+-    key = (str(path), stat.st_size, stat.st_mtime_ns, gzipped)
+-    if key not in _cache:
+-        for old in [k for k in _cache if k[0] == key[0] and k[3] == gzipped]:
+-            del _cache[old]
+-        data = path.read_bytes()
+-        etag = hashlib.sha256(data).hexdigest()[:32]
+-        if gzipped:
+-            data, etag = gzip.compress(data, compresslevel=6, mtime=0), etag + "-gz"
+-        _cache[key] = (data, f'"{etag}"')
+-    return _cache[key]
++    with _lock:
++        cached = _etags.get(str(path))
++        if cached is None or cached[:2] != (stat.st_size, stat.st_mtime_ns):
++            etag = hashlib.sha256(path.read_bytes()).hexdigest()[:32]
++            cached = _etags[str(path)] = (stat.st_size, stat.st_mtime_ns, etag)
++    return cached[2]
++
++
++def _gzip(path: Path, etag: str) -> bytes:
++    with _lock:
++        cached = _gzipped.get(str(path))
++        if cached is None or cached[0] != etag:
++            body = gzip.compress(path.read_bytes(), compresslevel=6, mtime=0)
++            cached = _gzipped[str(path)] = (etag, body)
++    return cached[1]
+ 
+ 
+ class GameHandler(http.server.SimpleHTTPRequestHandler):
+@@ -52,7 +62,8 @@ class GameHandler(http.server.SimpleHTTPRequestHandler):
+         if not path.is_file():
+             return super().send_head()
+         gzipped = "gzip" in self.headers.get("Accept-Encoding", "")
+-        body, etag = _load(path, gzipped)
++        content_etag = _etag(path)
++        etag = f'"{content_etag}-gz"' if gzipped else f'"{content_etag}"'
+         if etag in [
+             tag.strip() for tag in self.headers.get("If-None-Match", "").split(",")
+         ]:
+@@ -60,6 +71,7 @@ class GameHandler(http.server.SimpleHTTPRequestHandler):
+             self.send_header("ETag", etag)
+             self.end_headers()
+             return None
++        body = _gzip(path, content_etag) if gzipped else path.read_bytes()
+         self.send_response(200)
+         self.send_header("Content-Type", self.guess_type(str(path)))
+         self.send_header("Content-Length", str(len(body)))
+diff --git a/skills/index.js b/skills/index.js
+index 06f54ea..33b402f 100644
+--- a/skills/index.js
++++ b/skills/index.js
+@@ -251,7 +251,7 @@ export const SKILLS_CATALOG = [
+       "space shooter",
+       "platformer"
+     ],
+-    "content": "# Game development for the Game tab\n\nThe Game Studio App shows whatever is served on port 12000 in a **Game** tab beside the chat: the sandbox's `WORKER_1` URL on OpenHands Cloud, `http://localhost:12000` on a local Agent Server. Build games with **Godot 4.4** in GDScript: keep the project in `godot/` at the workspace root, export it for the web into `game/`, and keep a static server running on port 12000 that serves `game/`.\n\nThe user may be watching you build: in the Game tab, or in the Game Studio page, which shows this conversation's chat beside the game. A message that starts with `Make this game in Game Studio:` was sent from that page. Both reload the game when your turn ends, so export the starter and start the server early, and keep the project exportable after every change.\n\n## Make a new game\n\n1. **Install Godot and copy the starter.** This skill's `scripts/godot_setup.py` downloads the Godot 4.4.1 editor from the official release, checks its SHA-512, reads only the Web export template (about 20 MB) out of the 1 GB template archive, and prints the editor's path. It takes about 15 seconds and reuses what it installed on later runs. If you were not told where this skill is, find it with:\n\n   ```bash\n   SKILL=$(dirname \"$(find ${EXTENSIONS_PATH:+\"$EXTENSIONS_PATH\"} ~/.openhands /opt -type f -path '*/game-dev/scripts/godot_setup.py' -print -quit 2>/dev/null)\")/..\n   ```\n\n   If it is not on disk, get it from the extensions repository: `git clone --depth 1 --filter=blob:none --sparse https://github.com/OpenHands/extensions /tmp/extensions && git -C /tmp/extensions sparse-checkout set skills/game-dev`, and use `SKILL=/tmp/extensions/skills/game-dev`. Then:\n\n   ```bash\n   GODOT=$(python3 \"$SKILL/scripts/godot_setup.py\")\n   cp -R \"$SKILL/assets/godot-starter\" godot\n   mkdir -p game && cp \"$SKILL/assets/serve.py\" game/serve.py\n   ```\n\n   The starter is a small playable scene (catch the falling stars) with the Compatibility renderer and a single-thread Web export preset that writes `../game/index.html`. `GODOT` is only set in this shell: run the setup script again to get the path later.\n\n2. **Export, then serve it on port 12000 now, in the background, before you write the game.** The user then sees the starter at once and the game as it grows.\n\n   ```bash\n   \"$GODOT\" --headless --path godot --import > /tmp/godot-import.log 2>&1\n   \"$GODOT\" --headless --path godot --export-release Web ../game/index.html 2>&1 | grep -E 'SCRIPT ERROR|Failed to load script'\n   ```\n\n   Expect no output from the second command (other `ERROR:` lines, such as `Unable to load fontconfig`, are harmless). **The export succeeds even when a script does not parse**, and the game is then a blank page: fix every `SCRIPT ERROR` and export again.\n\n   **The port.** A message from the Game Studio page ends with `Port for this game on a local Agent Server: <port>`. On a local Agent Server, use that port instead of 12000 for this game, in every command and URL in this skill (`python3 game/serve.py <port>`, the `curl` checks, the address you give the user): other games may be served on 12000, and the page shows this game on its own port. Log to `/tmp/game-server-<port>.log`. On Cloud, ignore that line.\n\n   Check first; start the server only if nothing answers:\n\n   ```bash\n   curl -s -o /dev/null -w '%{http_code}\\n' http://127.0.0.1:12000/\n   ```\n\n   On OpenHands Cloud your context lists the hosts the user can reach a web application on (\"The user has access to the following hosts for accessing a web application ...\"), one of them for port 12000. There, listen on every interface so that host (the `WORKER_1` URL) reaches the server:\n\n   ```bash\n   nohup python3 game/serve.py --bind 0.0.0.0 > /tmp/game-server.log 2>&1 &\n   ```\n\n   If no host is listed for port 12000, you are on a local Agent Server: listen on loopback only, so the game is not reachable from the network:\n\n   ```bash\n   nohup python3 game/serve.py > /tmp/game-server.log 2>&1 &\n   ```\n\n   `serve.py` serves `game/` on port 12000 of `127.0.0.1`, or of the `--bind` address, and turns caching off so a reload shows the latest export. Never run it in the foreground: it does not exit. It serves files from disk, so a new export needs no server restart.\n\n   If port 12000 is taken by something other than this game on a local machine, run `python3 game/serve.py <port>` with a free port and tell the user to enter `http://localhost:<port>` in the Game tab's URL field. On Cloud, always use port 12000: the Game tab shows `WORKER_1`.\n\n3. **Write the game in `godot/`**, in GDScript for Godot **4.4**. The starter is already playable, so the user sees it while you work. Rules:\n   - Keep the Compatibility renderer, the single-thread Web export and the 800x600 `canvas_items` stretch from the starter's `project.godot` and `export_presets.cfg`: the Web player supports nothing else. No C#, no GDExtensions, no threads.\n   - Give variables whose type GDScript cannot infer an explicit type (`var hit: bool = ...`): `:=` on an untyped value is a parse error.\n   - Load nothing from the network. Draw with `_draw()` or simple nodes, or put files under `godot/` and load them with `res://`.\n   - Support the keyboard and the pointer (click or tap). Show the score and a one-line control hint on screen.\n   - On game over, show the result and restart on a key or click, without a page reload.\n   - Never edit `game/` by hand: it is the export's output, replaced on every export. Everything in `game/` is served to anyone with the URL: never put secrets or credentials in the project.\n   - Export after each change, as in step 2. An export takes about 10 seconds and each reload downloads the 40 MB engine, so batch related edits into one export, and always export before you end your turn.\n\n4. **Check before handing over.** The export prints no error, and:\n\n   ```bash\n   curl -s -o /dev/null -w '%{http_code}\\n' http://127.0.0.1:12000/index.wasm\n   ```\n\n   gives `200`. If you have a browser tool, open `http://localhost:12000/` and confirm that the game renders and the console shows no errors.\n\n5. **Tell the user** to open the **Game** tab beside the chat (or to look at the game beside the chat in the Game Studio page, if they started there), press **Play** (or click the game) to give it the keyboard, and which keys to use. The game takes a few seconds to load. Without the Game Studio App, give them the URL instead: the `WORKER_1` host on Cloud, `http://localhost:12000` locally. If the Agent Server runs on another machine than the user's browser (for example reached through a port forward), the Game tab cannot find the game: tell the user to forward port 12000 as well and enter the forwarded address, such as `http://localhost:12000`, in the Game tab's URL field.\n\n## React to game feedback\n\nThe Game tab's **Send feedback** box sends messages that start with `Game feedback from the Game tab:`. Treat the rest, and any change the user asks for in the Game Studio page's chat, as a change request for the game in `godot/`:\n\n1. Make the smallest change in `godot/` that does what the user asked, and export again as in step 2. Keep the server running.\n2. Run the checks in step 4.\n3. Reply in one or two sentences with what changed. The Game tab and the Game Studio page reload the game when your turn ends; if the user says they still see the old version, ask them to press **Restart**.",
++    "content": "# Game development for the Game tab\n\nThe Game Studio App shows whatever is served on port 12000 in a **Game** tab beside the chat: the sandbox's `WORKER_1` URL on OpenHands Cloud, `http://localhost:12000` on a local Agent Server. Build games with **Godot 4.4** in GDScript: keep the project in `godot/` at the workspace root, export it for the web into `game/`, and keep a static server running on port 12000 that serves `game/`.\n\nThe user may be watching you build: in the Game tab, or in the Game Studio page, which shows this conversation's chat beside the game. A message that starts with `Make this game in Game Studio:` was sent from that page. Both reload the game when your turn ends, so export the starter and start the server early, and keep the project exportable after every change.\n\n## Make a new game\n\n1. **Install Godot and copy the starter.** This skill's `scripts/godot_setup.py` downloads the Godot 4.4.1 editor from the official release, checks its SHA-512, reads only the Web export template (about 20 MB) out of the 1 GB template archive, and prints the editor's path. It takes about 15 seconds and reuses what it installed on later runs. If you were not told where this skill is, find it with:\n\n   ```bash\n   SKILL=$(dirname \"$(find ${EXTENSIONS_PATH:+\"$EXTENSIONS_PATH\"} ~/.openhands /opt -type f -path '*/game-dev/scripts/godot_setup.py' -print -quit 2>/dev/null)\")/..\n   ```\n\n   If it is not on disk, get it from the extensions repository: `git clone --depth 1 --filter=blob:none --sparse https://github.com/OpenHands/extensions /tmp/extensions && git -C /tmp/extensions sparse-checkout set skills/game-dev`, and use `SKILL=/tmp/extensions/skills/game-dev`. Then:\n\n   ```bash\n   GODOT=$(python3 \"$SKILL/scripts/godot_setup.py\")\n   cp -R \"$SKILL/assets/godot-starter\" godot\n   mkdir -p game && cp \"$SKILL/assets/serve.py\" game/serve.py\n   ```\n\n   The starter is a small playable scene (catch the falling stars) with the Compatibility renderer and a single-thread Web export preset that writes `../game/index.html`. `GODOT` is only set in this shell: run the setup script again to get the path later.\n\n2. **Export, then serve it on port 12000 now, in the background, before you write the game.** The user then sees the starter at once and the game as it grows.\n\n   ```bash\n   \"$GODOT\" --headless --path godot --import > /tmp/godot-import.log 2>&1\n   \"$GODOT\" --headless --path godot --export-release Web ../game/index.html 2>&1 | grep -E 'SCRIPT ERROR|Failed to load script'\n   ```\n\n   Expect no output from the second command (other `ERROR:` lines, such as `Unable to load fontconfig`, are harmless). **The export succeeds even when a script does not parse**, and the game is then a blank page: fix every `SCRIPT ERROR` and export again.\n\n   **The port.** A message from the Game Studio page ends with `Port for this game on a local Agent Server: <port>`. On a local Agent Server, use that port instead of 12000 for this game, in every command and URL in this skill (`python3 game/serve.py <port>`, the `curl` checks, the address you give the user): other games may be served on 12000, and the page shows this game on its own port. Log to `/tmp/game-server-<port>.log`. On Cloud, ignore that line.\n\n   Check first; start the server only if nothing answers:\n\n   ```bash\n   curl -s -o /dev/null -w '%{http_code}\\n' http://127.0.0.1:12000/\n   ```\n\n   On OpenHands Cloud your context lists the hosts the user can reach a web application on (\"The user has access to the following hosts for accessing a web application ...\"), one of them for port 12000. There, listen on every interface so that host (the `WORKER_1` URL) reaches the server:\n\n   ```bash\n   nohup python3 game/serve.py --bind 0.0.0.0 > /tmp/game-server.log 2>&1 &\n   ```\n\n   If no host is listed for port 12000, you are on a local Agent Server: listen on loopback only, so the game is not reachable from the network:\n\n   ```bash\n   nohup python3 game/serve.py > /tmp/game-server.log 2>&1 &\n   ```\n\n   `serve.py` serves `game/` on port 12000 of `127.0.0.1`, or of the `--bind` address, and makes the browser check every file on reload, so a reload shows the latest export and downloads only what changed. Never run it in the foreground: it does not exit. It serves files from disk, so a new export needs no server restart.\n\n   If port 12000 is taken by something other than this game on a local machine, run `python3 game/serve.py <port>` with a free port and tell the user to open `http://localhost:<port>` in a browser tab: the Game tab only shows the game's own port. On Cloud, always use port 12000: the Game tab shows `WORKER_1`.\n\n3. **Write the game in `godot/`**, in GDScript for Godot **4.4**. The starter is already playable, so the user sees it while you work. Rules:\n   - Keep the Compatibility renderer, the single-thread Web export and the 800x600 `canvas_items` stretch from the starter's `project.godot` and `export_presets.cfg`: the Web player supports nothing else. No C#, no GDExtensions, no threads.\n   - Give variables whose type GDScript cannot infer an explicit type (`var hit: bool = ...`): `:=` on an untyped value is a parse error.\n   - Load nothing from the network. Draw with `_draw()` or simple nodes, or put files under `godot/` and load them with `res://`.\n   - Support the keyboard and the pointer (click or tap). Show the score and a one-line control hint on screen.\n   - On game over, show the result and restart on a key or click, without a page reload.\n   - Never edit `game/` by hand: it is the export's output, replaced on every export. Everything in `game/` is served to anyone with the URL: never put secrets or credentials in the project.\n   - Export after each change, as in step 2. An export takes about 10 seconds, so batch related edits into one export, and always export before you end your turn.\n\n4. **Check before handing over.** The export prints no error, and:\n\n   ```bash\n   curl -s -o /dev/null -w '%{http_code}\\n' http://127.0.0.1:12000/index.wasm\n   ```\n\n   gives `200`. If you have a browser tool, open `http://localhost:12000/` and confirm that the game renders and the console shows no errors.\n\n5. **Tell the user** to open the **Game** tab beside the chat (or to look at the game beside the chat in the Game Studio page, if they started there), press **Play** (or click the game) to give it the keyboard, and which keys to use. The game takes a few seconds to load. Without the Game Studio App, give them the URL instead: the `WORKER_1` host on Cloud, `http://localhost:12000` locally. If the Agent Server runs on another machine than the user's browser (for example reached through a port forward), the Game tab cannot find the game: tell the user to forward port 12000 as well and open the forwarded address, such as `http://localhost:12000`, in a browser tab.\n\n## React to game feedback\n\nThe Game tab's **Send feedback** box sends messages that start with `Game feedback from the Game tab:`. Treat the rest, and any change the user asks for in the Game Studio page's chat, as a change request for the game in `godot/`:\n\n1. Make the smallest change in `godot/` that does what the user asked, and export again as in step 2. Keep the server running.\n2. Run the checks in step 4.\n3. Reply in one or two sentences with what changed. The Game tab and the Game Studio page reload the game when your turn ends; if the user says they still see the old version, ask them to press **Restart**.",
+     "category": "design"
+   },
+   {
+diff --git a/tests/test_game_dev_starter.py b/tests/test_game_dev_starter.py
+index 9efe38a..652ed27 100644
+--- a/tests/test_game_dev_starter.py
++++ b/tests/test_game_dev_starter.py
+@@ -98,6 +98,29 @@ def test_serve_sends_a_new_export_at_once(game_server):
+     assert (changed.status, body) == (200, b"new engine " * 10)
+ 
+ 
++def test_serve_reexport_with_the_same_engine_is_not_compressed_again(
++    game_server, monkeypatch
++):
++    folder, get = game_server
++    first, _ = get("/index.wasm", {"Accept-Encoding": "gzip"})
++    compressed = []
++    compress = gzip.compress
++    monkeypatch.setattr(
++        gzip, "compress", lambda *a, **k: compressed.append(1) or compress(*a, **k)
++    )
++
++    # Godot rewrites index.wasm on every export, with the same bytes.
++    (folder / "index.wasm").write_bytes((folder / "index.wasm").read_bytes())
++    headers = {"Accept-Encoding": "gzip", "If-None-Match": first.getheader("ETag")}
++    again, body = get("/index.wasm", headers)
++    assert (again.status, body, compressed) == (304, b"", [])
++
++    (folder / "index.wasm").write_bytes(b"new engine " * 10)
++    changed, body = get("/index.wasm", headers)
++    assert changed.status == 200
++    assert gzip.decompress(body) == b"new engine " * 10
++
++
+ def test_serve_still_serves_index_and_404(game_server):
+     folder, get = game_server
+     (folder / "index.html").write_text("<html>game</html>")
