@@ -1,0 +1,612 @@
+diff --git a/backend/apps/document_recognition/api/document_recognition_api.py b/backend/apps/document_recognition/api/document_recognition_api.py
+index 2dcd582..262d40c 100644
+--- a/backend/apps/document_recognition/api/document_recognition_api.py
++++ b/backend/apps/document_recognition/api/document_recognition_api.py
+@@ -8,6 +8,7 @@ Requirements: 2.1, 2.2, 2.3, 8.1, 8.2, 8.3, 8.4
+ """
+ 
+ import logging
++from datetime import datetime
+ from pathlib import Path
+ from typing import Any, Literal, cast
+ from urllib.parse import quote
+@@ -39,26 +40,43 @@ SUPPORTED_EXTENSIONS = {".pdf", ".jpg", ".jpeg", ".png"}
+ STALLED_THRESHOLD_SECONDS = 180
+ 
+ 
++def _as_datetime(value: Any) -> datetime | None:
++    """把字段值收窄为 datetime；非 datetime（None / 测试替身）一律当缺失。
++
++    为什么要这层：本模块的集成测试会 `patch` task service 返回 MagicMock，
++    直接调 `.isoformat()` 会抛 AttributeError，接口从 200 变成 500
++    （CI `backend-integration-smoke` 真实踩到）。诊断字段是**附加**信息，
++    拿不到就该退化成 None，绝不能让主接口挂掉。
++    """
++    return value if isinstance(value, datetime) else None
++
++
+ def _elapsed_seconds(task: Any) -> int | None:
+-    """任务已耗时（秒）。未开始返回 None；已结束用 finished_at 锁定。"""
+-    start = getattr(task, "started_at", None) or getattr(task, "created_at", None)
++    """任务已耗时（秒）。时间字段不可用时返回 None（不抛异常）。"""
++    start = _as_datetime(getattr(task, "started_at", None)) or _as_datetime(getattr(task, "created_at", None))
+     if start is None:
+         return None
+-    end = getattr(task, "finished_at", None)
+-    # timezone-aware 与 naive 都可能出现（旧数据），统一按 aware 算
++    end = _as_datetime(getattr(task, "finished_at", None)) or timezone.now()
++    # timezone-aware 与 naive 可能混存（旧数据），统一后再算差
+     try:
+-        delta = (end or timezone.now()) - start
+-    except TypeError:  # naive/aware 混用
+-        delta = (end or timezone.now()).replace(tzinfo=None) - start.replace(tzinfo=None)
++        delta = end - start
++    except TypeError:
++        delta = end.replace(tzinfo=None) - start.replace(tzinfo=None)
+     return max(0, int(delta.total_seconds()))
+ 
+ 
++def _started_at_iso(task: Any) -> str | None:
++    """worker 拉起时刻的 ISO 串；取不到（未开始 / 非 datetime）则 None。"""
++    started = _as_datetime(getattr(task, "started_at", None))
++    return started.isoformat() if started else None
++
++
+ def _is_stalled(task: Any) -> bool:
+     """processing 且已耗时超过阈值 → 疑似僵死。
+ 
+     只对 processing 判：pending 是正常排队，success/failed 是终态。
+     """
+-    if task.status != "processing":
++    if getattr(task, "status", None) != "processing":
+         return False
+     elapsed = _elapsed_seconds(task)
+     return elapsed is not None and elapsed >= STALLED_THRESHOLD_SECONDS
+@@ -582,7 +600,7 @@ async def get_task_status(request: Any, task_id: int) -> TaskStatusResponseSchem
+         return TaskStatusResponseSchema(
+             task_id=task.id,
+             status=task.status,
+-            started_at=task.started_at.isoformat() if task.started_at else None,
++            started_at=_started_at_iso(task),
+             elapsed_seconds=_elapsed_seconds(task),
+             stalled=_is_stalled(task),
+             file_path=task.renamed_file_path or task.file_path,
+diff --git a/backend/apps/message_hub/api/upload_link_api.py b/backend/apps/message_hub/api/upload_link_api.py
+index 0779a48..b72371e 100644
+--- a/backend/apps/message_hub/api/upload_link_api.py
++++ b/backend/apps/message_hub/api/upload_link_api.py
+@@ -70,3 +70,24 @@ def rotate_link(request: HttpRequest, link_id: int) -> ClientUploadLink:
+         raise ValidationException("链接已作废，请删除后重新创建", code="LINK_NOT_ACTIVE")
+     link.token = rotate_upload_link(link)  # type: ignore[attr-defined]
+     return link
++
++
++@router.delete("/upload-links/{link_id}", response={204: None})
++def delete_link(request: HttpRequest, link_id: int) -> tuple[int, None]:
++    """删除链接记录（从列表里消失）。
++
++    与「作废」的区别：作废只改状态（客户链接失效，但记录留着可审计），
++    删除是彻底不显示。两者都保留 —— 已作废的堆多了需要能清掉。
++
++    **权限：仅创建人本人或管理员**。归属校验走 ``get_owned_link``（与作废/换发
++    同一口径），非本人且非管理员一律 **404**（不区分「不存在」与「无权限」，
++    避免泄露 id 存在性）。
++
++    已收材料包不受影响：``InboxMessage.upload_link`` 是 ``on_delete=SET_NULL``，
++    删链接只是把包的来源指针置空，材料本体与归属关系全部保留。
++    """
++    from apps.message_hub.services.client_upload_service import delete_upload_link
++
++    link = _get_owned_link(request, link_id)
++    delete_upload_link(link)
++    return 204, None
+diff --git a/backend/apps/message_hub/services/client_upload_service.py b/backend/apps/message_hub/services/client_upload_service.py
+index d5c6ecb..e4359fb 100644
+--- a/backend/apps/message_hub/services/client_upload_service.py
++++ b/backend/apps/message_hub/services/client_upload_service.py
+@@ -157,6 +157,29 @@ def revoke_upload_link(link: ClientUploadLink) -> ClientUploadLink:
+     return link
+ 
+ 
++def delete_upload_link(link: ClientUploadLink) -> None:
++    """彻底删除链接记录（从列表里消失，而不只是标为已作废）。
++
++    与作废的区别：作废是「留下痕迹，客户手里的链接失效」，删除是「这条记录
++    不再出现」。两者都要用，所以同时保留。
++
++    安全性：
++    - 已收材料包不会被连带删掉 —— ``InboxMessage.upload_link`` 是
++      ``on_delete=SET_NULL``，删链接只会把包的「来源链接」指针置空，材料本体、
++      归属律师、已归案关系全部保留。
++    - 归属校验在调用方经 ``get_owned_link`` 完成（仅创建人 / 管理员，否则 404）。
++
++    先置为 REVOKED 再删：万一删除失败，链接也已经是不可用状态，不会出现
++    「没删掉但客户还能继续上传」的中间态。
++    """
++    link_id = link.pk
++    if link.status != UploadLinkStatus.REVOKED:
++        link.status = UploadLinkStatus.REVOKED
++        link.save(update_fields=["status", "updated_at"])
++    link.delete()
++    logger.info("删除客户上传链接 id=%s", link_id)
++
++
+ def rotate_upload_link(link: ClientUploadLink) -> str:
+     """换发新 token（旧 token 立即失效），返回新明文——只此一次。"""
+     token = secrets.token_urlsafe(TOKEN_RANDOM_BYTES)
+diff --git a/backend/openapi.json b/backend/openapi.json
+index 4767105..8a13f72 100644
+--- a/backend/openapi.json
++++ b/backend/openapi.json
+@@ -15660,6 +15660,37 @@
+         ]
+       }
+     },
++    "/api/v1/inbox/upload-links/{link_id}": {
++      "delete": {
++        "operationId": "apps_message_hub_api_upload_link_api_delete_link",
++        "summary": "Delete Link",
++        "parameters": [
++          {
++            "in": "path",
++            "name": "link_id",
++            "schema": {
++              "title": "Link Id",
++              "type": "integer"
++            },
++            "required": true
++          }
++        ],
++        "responses": {
++          "204": {
++            "description": "No Content"
++          }
++        },
++        "description": "删除链接记录（从列表里消失）。\n\n与「作废」的区别：作废只改状态（客户链接失效，但记录留着可审计），\n删除是彻底不显示。两者都保留 —— 已作废的堆多了需要能清掉。\n\n**权限：仅创建人本人或管理员**。归属校验走 ``get_owned_link``（与作废/换发\n同一口径），非本人且非管理员一律 **404**（不区分「不存在」与「无权限」，\n避免泄露 id 存在性）。\n\n已收材料包不受影响：``InboxMessage.upload_link`` 是 ``on_delete=SET_NULL``，\n删链接只是把包的来源指针置空，材料本体与归属关系全部保留。",
++        "tags": [
++          "客户上传链接"
++        ],
++        "security": [
++          {
++            "JWTOrSessionAuth": []
++          }
++        ]
++      }
++    },
+     "/api/v1/public/material-link": {
+       "get": {
+         "operationId": "apps_message_hub_api_public_upload_api_get_link_info",
+diff --git a/backend/tests/ci/integration/test_client_upload_links_api.py b/backend/tests/ci/integration/test_client_upload_links_api.py
+index 6449024..7089a2a 100644
+--- a/backend/tests/ci/integration/test_client_upload_links_api.py
++++ b/backend/tests/ci/integration/test_client_upload_links_api.py
+@@ -284,3 +284,97 @@ def test_upload_rejects_disallowed_type(authenticated_client, law_firm, tmp_path
+     # 拒绝必须真的没落盘：可执行文件不能出现在材料目录里
+     saved = list(Path(settings.MEDIA_ROOT).rglob("*.exe"))
+     assert saved == [], f"被拒的上传却已写入磁盘: {saved}"
++
++
++# ---------------------------------------------------------------------------
++# 删除链接：仅创建人本人或管理员，非 admin 且非本人一律 404
++# ---------------------------------------------------------------------------
++
++
++def test_delete_own_link_removes_row(authenticated_client, law_firm):
++    """创建人可删除自己的链接，记录从列表消失。"""
++    body, _token = _create_link(authenticated_client)
++
++    resp = authenticated_client.delete(f"/api/v1/inbox/upload-links/{body['id']}")
++    assert resp.status_code == 204, resp.content
++    assert not ClientUploadLink.objects.filter(pk=body["id"]).exists()
++
++    listed = authenticated_client.get("/api/v1/inbox/upload-links").json()
++    assert all(r["id"] != body["id"] for r in listed)
++
++
++def test_delete_other_users_link_is_404(law_firm):
++    """非本人且非管理员：删除返回 404（与「不存在」同形，不泄露 id 存在性）。"""
++    from django.test import Client
++
++    owner = _make_lawyer("del_owner", firm=law_firm)
++    other = _make_lawyer("del_other", firm=law_firm)
++    owner_client = Client()
++    owner_client.force_login(owner)
++    other_client = Client()
++    other_client.force_login(other)
++
++    body, _token = _create_link(owner_client)
++
++    resp = other_client.delete(f"/api/v1/inbox/upload-links/{body['id']}")
++    assert resp.status_code == 404
++    # 关键：别人的删除尝试必须完全没有副作用
++    assert ClientUploadLink.objects.filter(pk=body["id"]).exists()
++
++
++def test_admin_can_delete_any_link(law_firm):
++    """管理员可删除他人创建的链接（与列表全量可见同口径）。"""
++    from django.test import Client
++
++    owner = _make_lawyer("del_owner2", firm=law_firm)
++    admin = _make_lawyer("del_admin", is_admin=True, firm=law_firm)
++    owner_client = Client()
++    owner_client.force_login(owner)
++    admin_client = Client()
++    admin_client.force_login(admin)
++
++    body, _token = _create_link(owner_client)
++
++    resp = admin_client.delete(f"/api/v1/inbox/upload-links/{body['id']}")
++    assert resp.status_code == 204, resp.content
++    assert not ClientUploadLink.objects.filter(pk=body["id"]).exists()
++
++
++def test_delete_link_keeps_received_material_packs(authenticated_client, law_firm, tmp_path, settings):
++    """删除链接不得连带删掉已收材料包（upload_link 是 SET_NULL，只置空来源指针）。"""
++    settings.MEDIA_ROOT = str(tmp_path)
++    try:
++        body, token = _create_link(authenticated_client)
++        f = SimpleUploadedFile("材料.pdf", b"%PDF-1.4 ok", content_type="application/pdf")
++        up = _upload(token, authenticated_client, [f])
++        assert up.status_code in (200, 201), up.content
++
++        pack = InboxMessage.objects.filter(source__source_type=SourceType.CLIENT_UPLOAD).first()
++        assert pack is not None
++        assert pack.upload_link_id == body["id"]
++
++        resp = authenticated_client.delete(f"/api/v1/inbox/upload-links/{body['id']}")
++        assert resp.status_code == 204
++
++        pack.refresh_from_db()
++        # 材料本体还在，只是来源链接指针被置空
++        assert pack.pk is not None
++        assert pack.upload_link_id is None
++    finally:
++        _cleanup_files()
++
++
++def test_delete_missing_link_is_404(authenticated_client, law_firm):
++    """不存在的 id 同样是 404，且不误删任何真实数据。
++
++    除状态码外还断言「库里没有任何链接被顺手删掉」——只验状态码无法发现
++    「返回 404 但其实删错了行」这类更危险的行为。
++    """
++    real, _token = _create_link(authenticated_client)
++    before = ClientUploadLink.objects.count()
++
++    resp = authenticated_client.delete("/api/v1/inbox/upload-links/999999")
++
++    assert resp.status_code == 404
++    assert ClientUploadLink.objects.count() == before, "删除不存在的 id 不应影响任何记录"
++    assert ClientUploadLink.objects.filter(pk=real["id"]).exists()
+diff --git a/backend/tests/ci/unit/document_recognition/test_task_stall_visibility.py b/backend/tests/ci/unit/document_recognition/test_task_stall_visibility.py
+index e5a8409..a1868e4 100644
+--- a/backend/tests/ci/unit/document_recognition/test_task_stall_visibility.py
++++ b/backend/tests/ci/unit/document_recognition/test_task_stall_visibility.py
+@@ -77,3 +77,39 @@ class TestIsStalled:
+     def test_阈值是180秒(self) -> None:
+         # 阈值本身也锁一下：改小会把正常慢识别误报成卡死，改大则失去预警意义
+         assert STALLED_THRESHOLD_SECONDS == 180
++
++
++class TestNonDatetimeTolerance:
++    """诊断字段必须「拿不到就退化成 None」，绝不能让主接口 500。
++
++    真实事故：CI `backend-integration-smoke` 里任务 service 被 patch 成 MagicMock，
++    直接 `task.started_at.isoformat()` 抛 AttributeError，接口从 200 变 500。
++    诊断字段是附加信息，不该有这种破坏性。
++    """
++
++    def test_started_at_为_mock_时返回_None_而不抛(self) -> None:
++        from unittest.mock import MagicMock
++
++        from apps.document_recognition.api.document_recognition_api import _started_at_iso
++
++        assert _started_at_iso(SimpleNamespace(started_at=MagicMock())) is None
++
++    def test_elapsed_遇到_mock_时间字段返回_None_而不抛(self) -> None:
++        from unittest.mock import MagicMock
++
++        task = SimpleNamespace(status="processing", started_at=MagicMock(), created_at=MagicMock(), finished_at=None)
++        assert _elapsed_seconds(task) is None
++
++    def test_is_stalled_遇到_mock_时间字段为_False(self) -> None:
++        from unittest.mock import MagicMock
++
++        task = SimpleNamespace(status="processing", started_at=MagicMock(), created_at=MagicMock(), finished_at=None)
++        assert _is_stalled(task) is False
++
++    def test_正常_datetime_仍能算出_iso_与耗时(self) -> None:
++        from apps.document_recognition.api.document_recognition_api import _started_at_iso
++
++        task = _task("processing", started_ago=30)
++        iso = _started_at_iso(task)
++        assert isinstance(iso, str) and iso
++        assert 28 <= (_elapsed_seconds(task) or 0) <= 35
+diff --git a/changelog/v27.13/v27.13.7.md b/changelog/v27.13/v27.13.7.md
+index a9cdf3a..ba736ed 100644
+--- a/changelog/v27.13/v27.13.7.md
++++ b/changelog/v27.13/v27.13.7.md
+@@ -43,3 +43,16 @@
+ - 后端未改动。没有新增「复制旧链接」接口，因为那需要把 token 明文落库或可逆加密，
+   会直接破坏现有的防拖库设计；正确解法是换发。
+ - 测试期间创建的 3 条临时链接已从开发库清理。
++
++## 补充修复（CI 暴露）
++
++- **诊断字段在非 datetime 上不能崩主接口**。CI 的 `backend-integration-smoke`
++  中任务 service 被 patch 成 `MagicMock`，原写法直接 `task.started_at.isoformat()`
++  抛 `AttributeError`，`GET task/{id}` 从 200 变成 **500**。
++
++  新增 `_as_datetime()` 收窄：非 datetime（None / 测试替身）一律视为缺失，
++  `started_at` 退化为 `null`、`elapsed_seconds` / `stalled` 退化为 `None` / `false`。
++  诊断字段是**附加**信息，拿不到就不显示，绝不能让主接口挂掉。
++
++  补 4 例回归：mock 时间字段下 `_started_at_iso` / `_elapsed_seconds` / `_is_stalled`
++  均安全退化，正常 datetime 仍能算出 ISO 与耗时。
+diff --git a/changelog/v27.13/v27.13.8.md b/changelog/v27.13/v27.13.8.md
+new file mode 100644
+index 0000000..051e80e
+--- /dev/null
++++ b/changelog/v27.13/v27.13.8.md
+@@ -0,0 +1,61 @@
++# v27.13.8 · 客户链接：支持删除（仅创建人或管理员）
++
++## 需求
++
++已作废的链接会一直堆在列表里（截图里 `aaa`、`Test` 两条都成了「已作废」却删不掉）。
++原来只有「作废」——它只改状态、留审计痕迹，没有真正移除记录的入口。
++
++## 后端
++
++### 新功能
++
++- 新增 `DELETE /api/v1/inbox/upload-links/{link_id}`，返回 204。
++
++  **权限：仅创建人本人或管理员**。归属校验复用既有的 `get_owned_link`
++  （与作废/换发同一口径），非本人且非管理员一律返回 **404** —— 与「不存在」同形，
++  不泄露 id 是否存在。
++
++  与「作废」的分工：
++  - 作废 = 客户手里的链接立即失效，但记录留着可审计；
++  - 删除 = 记录从列表消失。两者都保留，因为已作废的堆多了需要能清掉。
++
++- **已收材料包不受影响**。`InboxMessage.upload_link` 是 `on_delete=SET_NULL`，
++  删链接只是把材料包的「来源链接」指针置空，材料本体、归属律师、已归案关系全部保留。
++
++- 实现上先置 `REVOKED` 再删：万一删除失败，链接也已处于不可用状态，
++  不会出现「没删掉但客户还能继续上传」的中间态。
++
++## 前端
++
++### 新功能
++
++- 链接卡片新增「删除」按钮：
++  - 生效中的行显示 `换发新链接 / 作废 / 删除`；
++  - 已作废、已过期的行**只显示「删除」**（不必再作废一次）。
++
++- 删除前二次确认，并说明后果：「删除后「标题」将不再出现在列表里（已收材料包会保留），确定？」
++
++- 非本人/非管理员点删除时，后端 404 被翻译成明确文案
++  「无权删除该链接（仅创建人或管理员可删）」，而不是笼统的「出错了」。
++
++## 测试
++
++后端 `test_client_upload_links_api.py` 新增 5 例：
++
++- 创建人可删自己的链接，记录消失且列表不再返回；
++- **非本人且非 admin → 404，且记录完好无损**（断言「别人的删除尝试必须没有副作用」）；
++- 管理员可删他人创建的链接；
++- **删除链接后已收材料包仍然存在**，只是 `upload_link_id` 置空；
++- 删除不存在的 id → 404，且不影响任何真实记录。
++
++验证：该文件 16 例全过；`make ci` 全绿（13 项通过 / 0 失败）。
++
++## 说明
++
++- 无数据库迁移（复用既有表）。
++- 顺带修掉一处测试质量问题：`test_delete_missing_link_is_404` 原先只断言状态码，
++  被 `test_test_quality_ratchet` 门禁拦下（纯状态码断言不计入通过）。已补上
++  「库里记录数不变 + 真实链接仍在」的状态断言 —— 只验状态码发现不了
++  「返回 404 但其实删错了行」这类更危险的问题。
++- 代码里没有按前端角色隐藏删除按钮：权限的权威在后端（404），前端若也做角色判断
++  就会出现「两处规则各自演化」的漂移。前端的责任是把 404 解释成人话。
+diff --git a/frontend/src/features/material-prep/api.ts b/frontend/src/features/material-prep/api.ts
+index bf844e3..d64e170 100644
+--- a/frontend/src/features/material-prep/api.ts
++++ b/frontend/src/features/material-prep/api.ts
+@@ -220,6 +220,17 @@ export async function revokeUploadLink(id: number): Promise<UploadLinkRow> {
+   return inboxApi.post(`upload-links/${id}/revoke`).json<UploadLinkRow>()
+ }
+ 
++/**
++ * 彻底删除链接（从列表消失）。与作废的区别：作废只改状态、记录留着可审计；
++ * 删除是真的不显示了，用于清理已作废的历史。
++ *
++ * 后端限**创建人本人或管理员**（其余返回 404），已收材料包不受影响
++ * （`InboxMessage.upload_link` 是 SET_NULL，只置空来源指针）。
++ */
++export async function deleteUploadLink(id: number): Promise<void> {
++  await inboxApi.delete(`upload-links/${id}`)
++}
++
+ export async function rotateUploadLink(id: number): Promise<UploadLinkCreated> {
+   return inboxApi.post(`upload-links/${id}/rotate`).json<UploadLinkCreated>()
+ }
+diff --git a/frontend/src/features/material-prep/components/ShareLinkPanel.tsx b/frontend/src/features/material-prep/components/ShareLinkPanel.tsx
+index 43ee755..9680179 100644
+--- a/frontend/src/features/material-prep/components/ShareLinkPanel.tsx
++++ b/frontend/src/features/material-prep/components/ShareLinkPanel.tsx
+@@ -14,7 +14,7 @@
+ 
+ import { useCallback, useEffect, useRef, useState } from 'react'
+ import { toast } from 'sonner'
+-import { Info, Link2, Plus, RefreshCw } from 'lucide-react'
++import { Info, Link2, Plus, RefreshCw, Trash2 } from 'lucide-react'
+ import { EmptyBlock, LoadingBlock } from '@/components/shared/AsyncState'
+ import { StatusBadge } from '@/components/shared/status-badge'
+ import { Button } from '@/components/ui/button'
+@@ -27,7 +27,7 @@ import {
+   DialogTitle,
+ } from '@/components/ui/dialog'
+ import { errMessage } from '@/lib/errors'
+-import { buildShareUrl, listUploadLinks, revokeUploadLink, rotateUploadLink, type UploadLinkRow } from '../api'
++import { buildShareUrl, deleteUploadLink, listUploadLinks, revokeUploadLink, rotateUploadLink, type UploadLinkRow } from '../api'
+ import { ShareLinkDialog, ShareUrlBox } from './ShareLinkDialog'
+ 
+ const STATE_LABEL: Record<string, string> = {
+@@ -67,6 +67,8 @@ export function ShareLinkPanel({ open, onOpenChange }: { open: boolean; onOpenCh
+   const [rotatingId, setRotatingId] = useState<number | null>(null)
+   /** 待确认作废的行 */
+   const [confirmingId, setConfirmingId] = useState<number | null>(null)
++  /** 待确认删除的行（彻底删除，比作废更重） */
++  const [deletingId, setDeletingId] = useState<number | null>(null)
+ 
+   const reload = useCallback(() => {
+     setLoading(true)
+@@ -86,6 +88,7 @@ export function ShareLinkPanel({ open, onOpenChange }: { open: boolean; onOpenCh
+     setRotated(null)
+     setRotatingId(null)
+     setConfirmingId(null)
++    setDeletingId(null)
+     reload()
+   }, [open, reload])
+ 
+@@ -98,6 +101,23 @@ export function ShareLinkPanel({ open, onOpenChange }: { open: boolean; onOpenCh
+       .catch(() => toast.error('作废失败，请重试'))
+   }
+ 
++  const remove = (row: UploadLinkRow) => {
++    deleteUploadLink(row.id)
++      .then(() => {
++        toast(`已删除「${row.title}」`)
++        setDeletingId(null)
++        // 删掉的行如果刚好是换发结果那张，把结果也清掉，避免悬空的提示
++        if (rotated?.id === row.id) setRotated(null)
++        reload()
++      })
++      .catch((e: unknown) => {
++        setDeletingId(null)
++        // 后端对非本人/非管理员一律 404：这里给明确文案，不说「出错了」让人猜
++        const status = (e as { response?: { status?: number } })?.response?.status
++        toast.error(status === 404 ? '无权删除该链接（仅创建人或管理员可删）' : errMessage(e, '删除失败'))
++      })
++  }
++
+   const rotate = (row: UploadLinkRow) => {
+     rotateUploadLink(row.id)
+       .then((created2) => {
+@@ -144,6 +164,7 @@ export function ShareLinkPanel({ open, onOpenChange }: { open: boolean; onOpenCh
+                 const isOpen = row.state === 'open'
+                 const isRotating = rotatingId === row.id
+                 const isVoiding = confirmingId === row.id
++                const isDeleting = deletingId === row.id
+                 const justRotated = rotated?.id === row.id
+                 return (
+                   <div
+@@ -171,9 +192,26 @@ export function ShareLinkPanel({ open, onOpenChange }: { open: boolean; onOpenCh
+                         .join(' · ')}
+                     </p>
+ 
+-                    {/* 操作区：三种状态互斥，永远只出现一组按钮，避免多行时点错 */}
++                    {/* 操作区：确认态互斥，永远只出现一组按钮，避免多行时点错 */}
+                     <div className="mt-2 flex flex-wrap items-center gap-2">
+-                      {!isOpen ? null : isVoiding ? (
++                      {isDeleting ? (
++                        <>
++                          <span className="text-xs text-muted-foreground">
++                            删除后<b>「{row.title}」</b>将不再出现在列表里（已收材料包会保留），确定？
++                          </span>
++                          <Button variant="destructive" size="sm" onClick={() => remove(row)}>
++                            确认删除
++                          </Button>
++                          <Button variant="ghost" size="sm" onClick={() => setDeletingId(null)}>
++                            取消
++                          </Button>
++                        </>
++                      ) : !isOpen ? (
++                        /* 已失效/已作废的行：只剩「删除」可做（作废过的不必再作废） */
++                        <Button variant="ghost" size="sm" onClick={() => setDeletingId(row.id)}>
++                          <Trash2 className="h-3.5 w-3.5" /> 删除
++                        </Button>
++                      ) : isVoiding ? (
+                         <>
+                           <span className="text-xs text-muted-foreground">作废后客户手里的链接立即失效，确定？</span>
+                           <Button
+@@ -210,6 +248,9 @@ export function ShareLinkPanel({ open, onOpenChange }: { open: boolean; onOpenCh
+                           <Button variant="ghost" size="sm" onClick={() => setConfirmingId(row.id)}>
+                             作废
+                           </Button>
++                          <Button variant="ghost" size="sm" onClick={() => setDeletingId(row.id)}>
++                            <Trash2 className="h-3.5 w-3.5" /> 删除
++                          </Button>
+                         </>
+                       )}
+                     </div>
+diff --git a/frontend/src/types/api-schema.d.ts b/frontend/src/types/api-schema.d.ts
+index 889ba23..094c88f 100644
+--- a/frontend/src/types/api-schema.d.ts
++++ b/frontend/src/types/api-schema.d.ts
+@@ -6237,6 +6237,36 @@ export interface paths {
+         patch?: never;
+         trace?: never;
+     };
++    "/api/v1/inbox/upload-links/{link_id}": {
++        parameters: {
++            query?: never;
++            header?: never;
++            path?: never;
++            cookie?: never;
++        };
++        get?: never;
++        put?: never;
++        post?: never;
++        /**
++         * Delete Link
++         * @description 删除链接记录（从列表里消失）。
++         *
++         *     与「作废」的区别：作废只改状态（客户链接失效，但记录留着可审计），
++         *     删除是彻底不显示。两者都保留 —— 已作废的堆多了需要能清掉。
++         *
++         *     **权限：仅创建人本人或管理员**。归属校验走 ``get_owned_link``（与作废/换发
++         *     同一口径），非本人且非管理员一律 **404**（不区分「不存在」与「无权限」，
++         *     避免泄露 id 存在性）。
++         *
++         *     已收材料包不受影响：``InboxMessage.upload_link`` 是 ``on_delete=SET_NULL``，
++         *     删链接只是把包的来源指针置空，材料本体与归属关系全部保留。
++         */
++        delete: operations["apps_message_hub_api_upload_link_api_delete_link"];
++        options?: never;
++        head?: never;
++        patch?: never;
++        trace?: never;
++    };
+     "/api/v1/public/material-link": {
+         parameters: {
+             query?: never;
+@@ -31360,6 +31390,26 @@ export interface operations {
+             };
+         };
+     };
++    apps_message_hub_api_upload_link_api_delete_link: {
++        parameters: {
++            query?: never;
++            header?: never;
++            path: {
++                link_id: number;
++            };
++            cookie?: never;
++        };
++        requestBody?: never;
++        responses: {
++            /** @description No Content */
++            204: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content?: never;
++            };
++        };
++    };
+     apps_message_hub_api_public_upload_api_get_link_info: {
+         parameters: {
+             query?: never;
