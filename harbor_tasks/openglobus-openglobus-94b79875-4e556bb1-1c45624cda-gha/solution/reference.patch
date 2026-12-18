@@ -1,0 +1,231 @@
+diff --git a/sandbox/dragAndDrop/dragAndDrop.html b/sandbox/dragAndDrop/dragAndDrop.html
+index bae7604..5929a73 100644
+--- a/sandbox/dragAndDrop/dragAndDrop.html
++++ b/sandbox/dragAndDrop/dragAndDrop.html
+@@ -5,6 +5,10 @@
+     <meta charset="utf-8">
+     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+     <link rel="stylesheet" href="../../lib/og.css" type="text/css" />
++    <script
++        type="text/javascript"
++        src="https://www.gstatic.com/draco/versioned/decoders/1.5.7/draco_decoder.js"
++    ></script>
+     <style>
+         html, body {
+             margin: 0;
+@@ -28,11 +32,16 @@
+     import {
+         Globe,
+         GlobusRgbTerrain,
++        Gltf,
+         OpenStreetMap,
+         control,
+         ui
+     } from "../../lib/og.es.js";
+ 
++    DracoDecoderModule().then((decoderModule) => {
++        Gltf.connectDracoDecoderModule(decoderModule);
++    });
++
+     const app = document.getElementById("app");
+ 
+     const dockManager = new ui.DockManager({
+diff --git a/src/control/DragAndDrop.ts b/src/control/DragAndDrop.ts
+index c20f1a8..e5f6b48 100644
+--- a/src/control/DragAndDrop.ts
++++ b/src/control/DragAndDrop.ts
+@@ -122,8 +122,8 @@ export class DragAndDrop extends Control {
+ 
+     public async addFile(file: File, lonLat?: LonLat, mtlFile?: File | null): Promise<void> {
+         const ext = getExt(file);
+-        if (ext === "glb") {
+-            lonLat && (await this._addGlb(file, lonLat));
++        if (ext === "glb" || ext === "gltf") {
++            lonLat && (await this._addGltf(file, lonLat));
+         } else if (ext === "obj") {
+             lonLat && (await this._addObj(file, lonLat, mtlFile));
+         } else if (IMAGE_EXT.includes(ext)) {
+@@ -133,10 +133,10 @@ export class DragAndDrop extends Control {
+         }
+     }
+ 
+-    protected async _addGlb(file: File, lonLat: LonLat) {
++    protected async _addGltf(file: File, lonLat: LonLat) {
+         const url = URL.createObjectURL(file);
+         try {
+-            const gltf = await Gltf.loadGlb(url);
++            const gltf = getExt(file) === "glb" ? await Gltf.loadGlb(url) : await Gltf.loadGltf(url);
+             const entity = new Entity({
+                 name: getBaseName(file),
+                 lonlat: lonLat
+diff --git a/src/control/entityEditor/EntityEditor.ts b/src/control/entityEditor/EntityEditor.ts
+index 78d063e..d70db85 100644
+--- a/src/control/entityEditor/EntityEditor.ts
++++ b/src/control/entityEditor/EntityEditor.ts
+@@ -29,6 +29,8 @@ export class EntityEditor extends EntityGizmo {
+         });
+ 
+         this._visibility = options.visibility || false;
++
++        this.events.on("unselect", this._onUnselectEntity);
+     }
+ 
+     public override oninit() {
+@@ -47,6 +49,12 @@ export class EntityEditor extends EntityGizmo {
+         this._dialog.hide();
+     }
+ 
++    protected _onUnselectEntity = () => {
++        if (!this._visibility) {
++            this._dialog.hide();
++        }
++    };
++
+     public positionDialogLeftOf(anchor: Dialog<unknown>): void {
+         this._dialog.positionNearElementOnFirstOpen(anchor.el);
+     }
+diff --git a/src/utils/gltf/gltfParser.ts b/src/utils/gltf/gltfParser.ts
+index 3b9aa93..0c91177 100644
+--- a/src/utils/gltf/gltfParser.ts
++++ b/src/utils/gltf/gltfParser.ts
+@@ -12,6 +12,7 @@ import {
+     AccessorComponentType,
+     AccessorDataType,
+     GltfData,
++    GltfMetadata,
+     TextureImage,
+     Material,
+     Mesh,
+@@ -36,6 +37,24 @@ export class Gltf {
+         return new Gltf(data, url);
+     }
+ 
++    public static async loadGltf(url: string) {
++        const response = await fetch(url);
++        if (!response.ok) {
++            throw new Error(`Unable to load '${url}'`);
++        }
++        const gltf: GltfMetadata = await response.json();
++        const bin = await Promise.all(
++            (gltf.buffers || []).map(async (buffer) => {
++                const res = await fetch(normalizeUri(buffer.uri!, url));
++                if (!res.ok) {
++                    throw new Error(`Unable to load buffer '${buffer.uri}'`);
++                }
++                return res.arrayBuffer();
++            })
++        );
++        return new Gltf({ gltf, bin }, url);
++    }
++
+     private _materials: Material[] = [];
+     private _images: TextureImage[] = [];
+     public meshes: Mesh[] = [];
+@@ -527,50 +546,67 @@ export class Gltf {
+         if (accessor.byteOffset !== undefined) {
+             offset += accessor.byteOffset;
+         }
+-        const dv = arrbuff.slice(offset, offset + bufferView.byteLength);
+         switch (accessor.type) {
+             case AccessorDataType.scalar:
+-                return this._getTensor(dv, accessor, 1, bufferView.byteStride);
++                return this._getTensor(arrbuff, offset, accessor, 1, bufferView.byteStride);
+             case AccessorDataType.vec2:
+-                return this._getTensor(dv, accessor, 2, bufferView.byteStride);
++                return this._getTensor(arrbuff, offset, accessor, 2, bufferView.byteStride);
+             case AccessorDataType.vec3:
+-                return this._getTensor(dv, accessor, 3, bufferView.byteStride);
++                return this._getTensor(arrbuff, offset, accessor, 3, bufferView.byteStride);
+             case AccessorDataType.vec4:
+             case AccessorDataType.mat2:
+-                return this._getTensor(dv, accessor, 4, bufferView.byteStride);
++                return this._getTensor(arrbuff, offset, accessor, 4, bufferView.byteStride);
+             case AccessorDataType.mat3:
+-                return this._getTensor(dv, accessor, 9, bufferView.byteStride);
++                return this._getTensor(arrbuff, offset, accessor, 9, bufferView.byteStride);
+             case AccessorDataType.mat4:
+-                return this._getTensor(dv, accessor, 16, bufferView.byteStride);
++                return this._getTensor(arrbuff, offset, accessor, 16, bufferView.byteStride);
+             default:
+                 throw new Error("Unknown accessor type");
+         }
+     }
+ 
++    private static _getTensorConstructor(componentType: AccessorComponentType) {
++        switch (componentType) {
++            case AccessorComponentType.ushort:
++                return Uint16Array;
++            case AccessorComponentType.short:
++                return Int16Array;
++            case AccessorComponentType.uint:
++                return Uint32Array;
++            case AccessorComponentType.float:
++                return Float32Array;
++            case AccessorComponentType.ubyte:
++                return Uint8Array;
++            case AccessorComponentType.byte:
++                return Int8Array;
++            default:
++                throw new Error("Unknown component type");
++        }
++    }
++
++    /**
++     * Views the accessor data in the buffer without copying, unless the data is interleaved.
++     */
+     private static _getTensor(
+         buffer: ArrayBuffer,
++        byteOffset: number,
+         accessor: Accessor,
+         numOfComponents: number,
+-        byteStride?: number // TODO: implement byteStride handling if data not tightly packed
++        byteStride?: number
+     ): TypedArray {
+-        if (accessor.componentType === AccessorComponentType.ushort) {
+-            return new Uint16Array(buffer, 0, accessor.count * numOfComponents);
+-        }
+-        if (accessor.componentType === AccessorComponentType.short) {
+-            return new Int16Array(buffer, 0, accessor.count * numOfComponents);
+-        }
+-        if (accessor.componentType === AccessorComponentType.uint) {
+-            return new Uint32Array(buffer, 0, accessor.count * numOfComponents);
+-        }
+-        if (accessor.componentType === AccessorComponentType.float) {
+-            return new Float32Array(buffer, 0, accessor.count * numOfComponents);
+-        }
+-        if (accessor.componentType === AccessorComponentType.ubyte) {
+-            return new Uint8Array(buffer, 0, accessor.count * numOfComponents);
++        const TypedArrayCtor = this._getTensorConstructor(accessor.componentType);
++        const elementSize = numOfComponents * TypedArrayCtor.BYTES_PER_ELEMENT;
++        const length = accessor.count * numOfComponents;
++
++        if (!byteStride || byteStride === elementSize) {
++            return new TypedArrayCtor(buffer, byteOffset, length);
+         }
+-        if (accessor.componentType === AccessorComponentType.byte) {
+-            return new Int8Array(buffer, 0, accessor.count * numOfComponents);
++
++        const result = new TypedArrayCtor(length);
++        for (let i = 0; i < accessor.count; i++) {
++            const element = new TypedArrayCtor(buffer, byteOffset + i * byteStride, numOfComponents);
++            result.set(element, i * numOfComponents);
+         }
+-        throw new Error("Unknown component type");
++        return result;
+     }
+ }
+diff --git a/src/utils/gltf/types.ts b/src/utils/gltf/types.ts
+index 828ce72..e01ed12 100644
+--- a/src/utils/gltf/types.ts
++++ b/src/utils/gltf/types.ts
+@@ -70,6 +70,10 @@ export interface GltfMetadata {
+         bufferView?: number;
+         name?: string;
+     }[];
++    buffers?: {
++        uri?: string;
++        byteLength: number;
++    }[];
+     scene: number;
+     scenes: {
+         nodes?: number[];
