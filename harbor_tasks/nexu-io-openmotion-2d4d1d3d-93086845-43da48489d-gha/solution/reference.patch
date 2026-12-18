@@ -1,0 +1,696 @@
+diff --git a/docs/transcripts.md b/docs/transcripts.md
+index ac768b4c..563a299e 100644
+--- a/docs/transcripts.md
++++ b/docs/transcripts.md
+@@ -103,7 +103,7 @@ Add captions accepts pasted lines with an explicit duration per cue at the playh
+ 
+ Default caption previews reuse the Inter stylesheet and bounded font-file downloads across text edits. Authored text subsets and large custom/CJK font families retain their existing subset behavior; failed downloads are retried on a later preview rather than retained as successful cache entries. This removes repeated default-font downloads without changing authored timing or fonts.
+ 
+-Timeline clip movement uses a 5-pixel snap acquisition radius and releases within 7 pixels; ruler subdivisions no longer capture drags/trims. Main-track magnet defaults off while saved user choices remain respected. Cmd/Ctrl temporarily bypasses edge snapping and magnetic collision placement. Ordinary overlaps retain pointer time and open/use a compatible layer instead of moving the clip back to a distant gap.
++Timeline clip moves use OpenReel's 40-pixel clip-edge snap radius. Music beats snap within 5 pixels. Trim edges acquire a snap at 5 pixels and release within 7 pixels. Cmd/Ctrl temporarily bypasses snapping. A drop on an occupied row preserves the requested time and uses a free upper row in the same zone or opens a row. Main-track magnet applies to delete and trim reflow and defaults off for new preferences.
+ 
+ ## Export the edited timeline
+ 
+diff --git a/studio/src/hooks/useTimelineAssetDropFeedback.test.tsx b/studio/src/hooks/useTimelineAssetDropFeedback.test.tsx
+index 45ef6168..99c9c127 100644
+--- a/studio/src/hooks/useTimelineAssetDropFeedback.test.tsx
++++ b/studio/src/hooks/useTimelineAssetDropFeedback.test.tsx
+@@ -59,7 +59,7 @@ function mountDropEditor(elements: TimelineElement[] = [], uploadProjectFiles: (
+ describe("timeline asset drop feedback", () => {
+   it.each(["picture.png", "video.mp4", "sound.mp3"])("keeps identical feedback through saving for %s", async name => {
+     vi.spyOn(studioHelpers, "resolveDroppedAssetHasAudio").mockResolvedValue(false);
+-    const view = mountDropEditor([{ id: "existing", tag: name.endsWith("mp3") ? "audio" : "div", start: 0, duration: 30, track: 0 }]);
++    const view = mountDropEditor([{ id: "existing", domId: "existing", tag: name.endsWith("mp3") ? "audio" : "div", start: 0, duration: 30, track: 0 }]);
+     let save!: () => void;
+     view.write.mockImplementation(() => new Promise<void>(resolve => { save = resolve; }));
+     let task!: Promise<void>;
+@@ -74,7 +74,7 @@ describe("timeline asset drop feedback", () => {
+     expect(view.placeholders()).toHaveLength(0);
+   });
+ 
+-  it("reserves the magnetic main-track end before delayed metadata, save and discovery", async () => {
++  it("keeps the requested time on the main track through delayed metadata, save and discovery", async () => {
+     let metadata!: (duration: number) => void;
+     vi.spyOn(studioHelpers, "resolveDroppedAssetDuration").mockImplementation(() => new Promise(resolve => { metadata = resolve; }));
+     vi.spyOn(studioHelpers, "resolveDroppedAssetHasAudio").mockResolvedValue(false);
+@@ -86,15 +86,16 @@ describe("timeline asset drop feedback", () => {
+     const view = mountDropEditor(peers);
+     let task!: Promise<void>;
+     act(() => { task = view.drop("assets/brand.svg", { start: 9, track: 1 }); });
+-    expect(usePlayerStore.getState().pendingAssetDrops[0].placement.start).toBe(7.8);
++    expect(usePlayerStore.getState().pendingAssetDrops[0].placement.start).toBe(9);
+     const original = view.placeholders()[0];
++    expect(original.style.width).toBe("48px");
+     const position = [original.style.left, original.style.top];
+     expect(view.write).not.toHaveBeenCalled();
+     await act(async () => { metadata(3); await task; });
+     expect(view.placeholders()[0]).toBe(original);
+     expect([original.style.left, original.style.top]).toEqual(position);
+     const pending = usePlayerStore.getState().pendingAssetDrops[0].element!;
+-    expect(pending).toMatchObject({ start: 7.8, track: 1, authoredTrack: 1 });
++    expect(pending).toMatchObject({ start: 9, track: 1, authoredTrack: 1 });
+     act(() => usePlayerStore.setState({ elements: [...peers.map(e => ({ ...e, authoredTrack: e.track })), pending] }));
+     expect(view.placeholders()).toHaveLength(0);
+     expect(view.host.querySelectorAll('[role="row"]')).toHaveLength(2);
+@@ -172,33 +173,33 @@ describe("timeline asset drop feedback", () => {
+       if (tag === "audio") probes.push(element as HTMLAudioElement);
+       return element;
+     });
+-    let first!: Promise<void>;
+-    let second!: Promise<void>;
++    let drops!: Promise<void>[];
+     act(() => {
+-      first = view.drop("assets/music.mp3", { start: 0, track: 0 });
+-      second = view.drop("assets/music.mp3", { start: 0, track: 0 });
++      drops = Array.from({ length: 3 }, () => view.drop("assets/music.mp3", { start: 0, track: 0 }));
+     });
+-    expect(view.placeholders()).toHaveLength(2);
+-    expect(new Set(view.placeholders().map((node) => node.style.left)).size).toBe(2);
++    expect(view.placeholders()).toHaveLength(3);
++    expect(new Set(view.placeholders().map(node => node.style.left)).size).toBe(1);
+     expect(view.placeholders().every((node) => node.getAttribute("aria-busy") === "true")).toBe(true);
+     expect(probes).toHaveLength(1);
+     expect(view.write).not.toHaveBeenCalled();
+     Object.defineProperty(probes[0], "duration", { value: 6 });
+     await act(async () => {
+       probes[0].dispatchEvent(new Event("loadedmetadata"));
+-      await Promise.all([first, second]);
++      await Promise.all(drops);
+     });
+-    expect(view.write).toHaveBeenCalledTimes(2);
+-    expect(view.recordEdit).toHaveBeenCalledTimes(2);
+-    expect(view.source().match(/<audio /g)).toHaveLength(2);
+-    expect(view.placeholders()).toHaveLength(2);
++    expect(view.write).toHaveBeenCalledTimes(3);
++    expect(view.recordEdit).toHaveBeenCalledTimes(3);
++    const saved = new DOMParser().parseFromString(view.source(), "text/html");
++    const tracks = Array.from(saved.querySelectorAll("audio"), element => element.dataset.trackIndex).sort();
++    expect(tracks).toEqual(["0", "1", "2"]);
++    expect(view.placeholders()).toHaveLength(3);
+     const inserted = usePlayerStore.getState().pendingAssetDrops.map((drop) => drop.element!);
+-    expect(inserted.map((element) => element.start)).toEqual([0, 6]);
+-    expect(new Set(inserted.map((element) => element.key)).size).toBe(2);
++    expect(inserted.map((element) => element.start)).toEqual([0, 0, 0]);
++    expect(new Set(inserted.map((element) => element.key)).size).toBe(3);
+     act(() => usePlayerStore.getState().setElements(inserted.slice(0, 1)));
+-    expect(view.placeholders()).toHaveLength(1);
++    expect(view.placeholders()).toHaveLength(2);
+     act(() => usePlayerStore.setState({ timelineReady: false, elements: inserted }));
+-    expect(view.placeholders()).toHaveLength(1);
++    expect(view.placeholders()).toHaveLength(2);
+     act(() => usePlayerStore.getState().setTimelineReady(true));
+     expect(view.placeholders()).toHaveLength(0);
+     expect(usePlayerStore.getState().pendingAssetDrops).toEqual([]);
+diff --git a/studio/src/hooks/useTimelineAssetDropOps.ts b/studio/src/hooks/useTimelineAssetDropOps.ts
+index b67dedba..9f353f6f 100644
+--- a/studio/src/hooks/useTimelineAssetDropOps.ts
++++ b/studio/src/hooks/useTimelineAssetDropOps.ts
+@@ -8,7 +8,7 @@ import { useCallback, useEffect, useRef, type MutableRefObject, type RefObject }
+ import { compositionInsertionFailureMessage } from "../i18n/editorErrors";
+ import type { TimelineElement } from "../player";
+ import type { TimelineDropPlacement } from "../player/components/timelineCallbacks";
+-import { resolveMediaDropPlacement, resolveDropTrack, topTrackZIndex } from "../utils/timelineDropTrackInsert";
++import { mediaPlacementPeers, resolveMediaDropPlacement, resolveDropTrack, topTrackZIndex } from "../utils/timelineDropTrackInsert";
+ import {
+   buildTimelineAssetId,
+   buildTimelineAssetInsertHtml,
+@@ -180,18 +180,21 @@ export function useTimelineAssetDropOps({
+           newId = buildTimelineAssetId(assetPath, ids);
+           // Include drops saved while this preview was still reloading.
+           const awaitingPreview = usePlayerStore.getState().pendingAssetDrops.flatMap((drop) =>
+-            drop.element && ids.includes(drop.element.domId ?? "")
++            drop.element?.sourceFile === targetPath && ids.includes(drop.element.domId ?? "")
+               ? [drop.element] : [],
+           );
+           if (placement.newTrack) newElementZIndex = topTrackZIndex(originalContent, [...fileElements, ...gesture.placed, ...awaitingPreview]);
+           const peers = gesture.onNewTrack ? [] : fileElements;
+           const placed = [...gesture.placed, ...awaitingPreview];
+           const dropped = { id: newId, tag, start: normalizedStart, duration: normalizedDuration };
+-          landing = resolveMediaDropPlacement([...peers, ...placed], placement, dropped);
++          const livePeers = gesture.onNewTrack || placement.insertRow != null || placement.newTrack
++            ? peers
++            : mediaPlacementPeers(originalContent, peers, placed);
++          landing = resolveMediaDropPlacement(gesture.onNewTrack ? placed : livePeers, placement, dropped);
+           const resolved = resolveDropTrack({
+             mediaPlacement: true,
+             source: originalContent,
+-            elements: peers,
++            elements: livePeers,
+             placed,
+             placement: landing,
+             dropped: { ...dropped, start: landing.start },
+diff --git a/studio/src/player/components/TimelineGestureOverlay.test.tsx b/studio/src/player/components/TimelineGestureOverlay.test.tsx
+index 5d3aeba4..f3fc42c9 100644
+--- a/studio/src/player/components/TimelineGestureOverlay.test.tsx
++++ b/studio/src/player/components/TimelineGestureOverlay.test.tsx
+@@ -53,10 +53,9 @@ describe("TimelineGestureOverlay", () => {
+   });
+ 
+   it.each([
+-    { name: "crossing into magnetic main track", magnet: true, secondary: false, start: 9.87, insertRow: null },
+-    { name: "secondary track", magnet: true, secondary: true, start: 9.87, insertRow: null },
+-    { name: "nonmagnetic main track", magnet: false, secondary: false, start: 9.87, insertRow: null },
+-  ])("keeps the actor at the pointer and commits the resolved time on $name", ({ magnet, secondary, start, insertRow }) => {
++    { name: "main track", secondary: false },
++    { name: "secondary track", secondary: true },
++  ])("keeps the actor at the pointer and commits the resolved time on $name", ({ secondary }) => {
+     const host = document.createElement("div");
+     document.body.append(host);
+     const root = createRoot(host);
+@@ -75,10 +74,10 @@ describe("TimelineGestureOverlay", () => {
+       originScrollLeft: 0, originScrollTop: 0, pointerOffsetX: 20, pointerOffsetY: 20,
+     }, 1000, 104, {
+       scroll, pps: 100, duration: 40, trackOrder: [0, 1, 2], rowGeometry: geometry,
+-      elements, selectedKeys: new Set(), buildSnapTargets: () => [], rippleEditEnabled: magnet,
++      elements, selectedKeys: new Set(), buildSnapTargets: () => [],
+     });
+-    expect(preview.previewStart).toBe(start);
+-    expect(preview.insertRow).toBe(insertRow);
++    expect(preview.previewStart).toBe(9.87);
++    expect(preview.insertRow).toBeNull();
+     expect(preview.previewTrack).toBe(0);
+     act(() => root.render(<TimelineGestureOverlay
+       drag={preview} scrollRef={{ current: scroll }} pixelsPerSecond={100}
+diff --git a/studio/src/player/components/timelineCapCut.test.ts b/studio/src/player/components/timelineCapCut.test.ts
+index 602e44bd..ee68cb3a 100644
+--- a/studio/src/player/components/timelineCapCut.test.ts
++++ b/studio/src/player/components/timelineCapCut.test.ts
+@@ -1,7 +1,7 @@
+ // @vitest-environment jsdom
+ import { describe, expect, it } from "vitest";
+ import { resolveZoneDropPlacement } from "./timelineCollision";
+-import { snapMoveToTargets, stickyTimelineTime } from "./timelineSnapping";
++import { stickyTimelineTime } from "./timelineSnapping";
+ import { linkedOverlayKeys, mainVisualTrack } from "./timelineLinkage";
+ import { compactMainTrack } from "./timelineMainMagnet";
+ import { appendUntimedText } from "../lib/timelineUntimedText";
+@@ -35,28 +35,11 @@ describe("pointer-following collision placement", () => {
+   });
+ });
+ 
+-describe("sticky edge ownership", () => {
+-  const targets = [{ time: 10, type: "clip-edge" as const }, { time: 12, type: "playhead" as const }];
+-  it("enters at 4px, holds at 6px and releases at 8px", () => {
+-    const first = snapMoveToTargets(9.96, 1, targets, 100, 30);
+-    expect(first.snapTime).toBe(10);
+-    const held = snapMoveToTargets(9.94, 1, targets, 100, 30, 0, first);
+-    expect(held.start).toBe(10);
+-    expect(snapMoveToTargets(9.92, 1, targets, 100, 30, 0, held).snapTime).toBeNull();
+-  });
+-  it("does not switch the owning edge when the opposite edge gets nearer", () => {
+-    const first = snapMoveToTargets(9.95, 1.9, targets, 100, 30);
+-    const next = snapMoveToTargets(10.06, 1.9, targets, 100, 30, 0, first);
+-    expect(next).toMatchObject({ start: 10, snapTime: 10, snapEdge: "start" });
+-  });
+-  it("releases immediately when snapping is disabled", () => {
+-    expect(snapMoveToTargets(9.9, 1, [], 100, 30, 0, {snapTime:10, snapType:"clip-edge",snapEdge:"start"}).snapTime).toBeNull();
+-  });
+-  it("uses the same release threshold for trim edges", () => {
+-    const first = stickyTimelineTime(9.96, targets, 100);
+-    expect(stickyTimelineTime(9.94, targets, 100, 0, first.target).time).toBe(10);
+-    expect(stickyTimelineTime(9.92, targets, 100, 0, first.target).target).toBeNull();
+-  });
++it("releases a held trim snap after leaving the wider radius", () => {
++  const targets = [{ time: 10, type: "clip-edge" as const }];
++  const first = stickyTimelineTime(9.96, targets, 100);
++  expect(stickyTimelineTime(9.94, targets, 100, 0, first.target).time).toBe(10);
++  expect(stickyTimelineTime(9.92, targets, 100, 0, first.target).target).toBeNull();
+ });
+ 
+ it("links overlays in the main clip span only when enabled, leaving locked layers alone", () => {
+diff --git a/studio/src/player/components/timelineClipDragGestureLifecycle.test.ts b/studio/src/player/components/timelineClipDragGestureLifecycle.test.ts
+index 21e62aa1..c8cb2833 100644
+--- a/studio/src/player/components/timelineClipDragGestureLifecycle.test.ts
++++ b/studio/src/player/components/timelineClipDragGestureLifecycle.test.ts
+@@ -188,7 +188,7 @@ it.each([
+   g.onMoveElementsRef.current = save;
+   g.updateDraggedClipPreview.mockImplementation((previous, x, clientY) => computeDragPreview(previous, x, clientY, {
+     elements: clips, pps: 100, duration: 20, trackOrder: [0], scroll: null,
+-    selectedKeys: new Set(), buildSnapTargets: () => [], rippleEditEnabled: true,
++    selectedKeys: new Set(), buildSnapTargets: () => [],
+   }));
+   window.dispatchEvent(new MouseEvent("pointermove", { clientX: painted, clientY: y }));
+   vi.advanceTimersByTime(16);
+diff --git a/studio/src/player/components/timelineClipDragPreview.test.ts b/studio/src/player/components/timelineClipDragPreview.test.ts
+index 393d8cc2..c2da162c 100644
+--- a/studio/src/player/components/timelineClipDragPreview.test.ts
++++ b/studio/src/player/components/timelineClipDragPreview.test.ts
+@@ -125,7 +125,7 @@ function horizontalDrag(
+ describe("computeDragPreview — plain horizontal drag never arms a phantom insert (BUG 1)", () => {
+   it("preserves pointer time over an occupied main track without nearest-gap jumps", () => {
+     const dragged = clip("ease", 0, 24, 4, 1);
+-    const context = { ...ctx(undefined, [clip("left", 0, 0, 6, 1), clip("block", 0, 10, 10, 1), dragged]), trackOrder: [0], rippleEditEnabled: true };
++    const context = { ...ctx(undefined, [clip("left", 0, 0, 6, 1), clip("block", 0, 10, 10, 1), dragged]), trackOrder: [0] };
+     const { drag, clientY } = horizontalDrag(dragged, 0.5, 0);
+     let current = drag;
+     const move = (time: number) => {
+@@ -1019,49 +1019,40 @@ describe("trimPreviewTime", () => {
+ });
+ 
+ 
+-describe("magnet-aware collision preview and commit", () => {
+-  it.each([10, 40, 100])("preserves target time regardless of main magnet at %s px/s", (pps) => {
++describe("collision preview and commit", () => {
++  it.each([10, 40, 100])("preserves target time at %s px/s", (pps) => {
+     const moving = clip("moving", 1, 5, 5, 1);
+     const elements = [clip("busy", 1, 0, 5, 1), moving, clip("upper", 0, 10, 20, 1)];
+     const { drag, clientY } = horizontalDrag(moving, 1.5, 0);
+-    for (const magnet of [true, false]) {
+-      const context = { ...ctx(undefined, elements), trackOrder: [0, 1], rippleEditEnabled: magnet, pps };
+-      const preview = computeDragPreview(drag, drag.originClientX - 2.5 * pps, clientY, context);
+-      expect(preview).toMatchObject({ previewStart: 2.5, previewTrack: 0, insertRow: null });
+-    }
++    const context = { ...ctx(undefined, elements), trackOrder: [0, 1], pps };
++    const preview = computeDragPreview(drag, drag.originClientX - 2.5 * pps, clientY, context);
++    expect(preview).toMatchObject({ previewStart: 2.5, previewTrack: 0, insertRow: null });
+   });
+ 
+   it.each([
+-    { name: "modifier bypass on magnetic main track", bypass: true, magnet: true, track: 1, start: 12, aim: 6, landing: 6, insertRow: 1 },
+-    { name: "secondary track", magnet: true, track: 0, start: 12, aim: 6, landing: 6, insertRow: 0 },
+-    { name: "main track with magnet enabled", magnet: true, track: 1, start: 5, aim: 4.9, landing: 4.9, insertRow: 1 },
+-    { name: "nonmagnetic main track", magnet: false, track: 1, start: 12, aim: 6, landing: 6, insertRow: 1 },
+-  ])("shares the resolved landing with commit on $name", ({ magnet, track, start, aim, landing, insertRow, bypass }) => {
++    { name: "secondary track", track: 0, start: 12, aim: 6 },
++    { name: "main track near the original start", track: 1, start: 5, aim: 4.9 },
++    { name: "main track", track: 1, start: 12, aim: 6 },
++  ])("shares the resolved landing with commit on $name", ({ track, start, aim }) => {
+     const moving = clip("moving", track, start, 5, 1);
+     const busy = clip("busy", track, start === 5 ? 0 : 5, 5, 1);
+     const other = clip("other", track === 0 ? 1 : 0, 0, 20, 1);
+     const elements = [busy, moving, other];
+     const { drag, clientX, clientY } = horizontalDrag(moving, track + 0.5, aim - start);
+-    const ghost = computeDragPreview({ ...drag, snapDisabled: bypass }, clientX, clientY, {
+-      ...ctx(undefined, elements), trackOrder: [0, 1], rippleEditEnabled: magnet,
++    const ghost = computeDragPreview(drag, clientX, clientY, {
++      ...ctx(undefined, elements), trackOrder: [0, 1],
+     });
+-    expect(ghost).toMatchObject({ previewTrack: track, previewStart: landing, insertRow });
++    expect(ghost).toMatchObject({ previewTrack: track, previewStart: aim, insertRow: track });
+     const onMoveElement = vi.fn();
+     const onMoveElements = vi.fn();
+     commitDraggedClipMove(ghost, {
+       elements, trackOrder: [0, 1], updateElement: vi.fn(), onMoveElement, onMoveElements,
+       selectedKeys: new Set(),
+     });
+-    const single = onMoveElement.mock.calls[0];
++    expect(onMoveElement).not.toHaveBeenCalled();
++    expect(onMoveElements).toHaveBeenCalledTimes(1);
+     const batch = onMoveElements.mock.calls[0]?.[0] as TimelineMoveEdit[] | undefined;
+-    const committed = single?.[1] ?? batch?.find(edit => edit.element.id === moving.id)?.updates;
+-    if (insertRow === null) {
+-      expect(onMoveElement).not.toHaveBeenCalled();
+-      expect(onMoveElements).toHaveBeenCalledTimes(1);
+-      expect(committed?.start).toBe(ghost.previewStart);
+-      expect(batch?.find(edit => edit.element.id === busy.id)?.updates.start).toBe(5);
+-    } else {
+-      expect(committed?.start).toBe(ghost.previewStart);
+-    }
++    expect(batch?.find(edit => edit.element.id === moving.id)?.updates.start).toBe(ghost.previewStart);
++    expect(batch?.find(edit => edit.element.id === busy.id)?.updates.start).toBe(busy.start);
+   });
+ });
+diff --git a/studio/src/player/components/timelineClipDragPreview.ts b/studio/src/player/components/timelineClipDragPreview.ts
+index f4b7464e..7f077d88 100644
+--- a/studio/src/player/components/timelineClipDragPreview.ts
++++ b/studio/src/player/components/timelineClipDragPreview.ts
+@@ -66,8 +66,6 @@ export interface DragPreviewContext {
+   audioTracks?: ReadonlySet<number>;
+   /** Seconds between the ruler's lines; 0 or absent when snapping is off. */
+   gridStep?: number;
+-  /** Compatibility preference; pointer placement now uses the same free-move rule on every lane. */
+-  rippleEditEnabled?: boolean;
+ }
+ 
+ export function createKeyboardClipDrag(
+diff --git a/studio/src/player/components/timelineCollision.test.ts b/studio/src/player/components/timelineCollision.test.ts
+index c5f4fbb3..c4fd7574 100644
+--- a/studio/src/player/components/timelineCollision.test.ts
++++ b/studio/src/player/components/timelineCollision.test.ts
+@@ -42,14 +42,6 @@ describe("isLaneFree", () => {
+ describe("resolveNearestFreeStart", () => {
+   const row = [el("a", 0, 2, 3), el("b", 0, 8, 2)]; // busy [2,5) and [8,10)
+ 
+-  it("never stabilizes onto an occupied or below-floor previous landing", () => {
+-    const busy = [el("block", 0, 10, 10)];
+-    expect(resolveNearestFreeStart(busy, 0, 13, 4, null, 0, null,
+-      { start: 13, switchMargin: 100 })).toBe(20);
+-    expect(resolveNearestFreeStart(busy, 0, 13, 4, null, 7, null,
+-      { start: 6, switchMargin: 100 })).toBe(20);
+-  });
+-
+   it("keeps a start whose span is already free", () => {
+     expect(resolveNearestFreeStart(row, 0, 5, 3, null)).toBe(5);
+     expect(resolveNearestFreeStart(row, 1, 3, 4, null)).toBe(3); // another row
+@@ -182,11 +174,11 @@ describe("resolveZoneDropPlacement (overlap changes lanes while preserving time)
+   };
+   const allVisualOccupied = () => [el("a", 0, 0, 10), el("b", 1, 0, 10), el("c", 2, 0, 10)];
+ 
+-  it("does not carry collision stabilization into another row or a deliberate insertion", () => {
++  it("preserves time for upper-row placement and deliberate insertion", () => {
+     const drop = { ...base, elements: [el("block", 1, 10, 10)], desiredTrack: 1,
+-      start: 13.01, duration: 4, magneticMainTrack: 1, previous: { track: 0, start: 6, switchMargin: 1 } };
++      start: 13.01, duration: 4 };
+     expect(resolveZoneDropPlacement(drop)).toEqual({ track: 0, insertRow: null, start: 13.01 });
+-    expect(resolveZoneDropPlacement({ ...drop, previous: { ...drop.previous, track: 1 },
++    expect(resolveZoneDropPlacement({ ...drop,
+       deliberateInsertRow: 1 })).toEqual({ track: 1, insertRow: 1, start: 13.01 });
+   });
+ 
+@@ -385,7 +377,7 @@ describe("vertical visual drops preserve scene timing", () => {
+ });
+ 
+ 
+-describe("OpenReel placement independent of main-track magnet", () => {
++describe("OpenReel placement on main and secondary tracks", () => {
+   const base = {
+     order: [0, 1], audioTracks: new Set<number>(), deliberateInsertRow: null,
+     start: 6, duration: 5, dragKey: "moving", isAudio: false,
+@@ -393,35 +385,35 @@ describe("OpenReel placement independent of main-track magnet", () => {
+   };
+ 
+   it("opens above a secondary track occupied at 5–10s, retaining the aimed 6s", () => {
+-    expect(resolveZoneDropPlacement({ ...base, magneticMainTrack: 1,
++    expect(resolveZoneDropPlacement({ ...base,
+       elements: [el("busy", 0, 5, 5), el("moving", 0, 12, 5), el("main", 1, 0, 20)],
+     })).toEqual({ track: 0, insertRow: 0, start: 6 });
+   });
+ 
+   it("preserves pointer time when an occupied main track has no nearby landing", () => {
+-    expect(resolveZoneDropPlacement({ ...base, desiredTrack: 1, magneticMainTrack: 1,
++    expect(resolveZoneDropPlacement({ ...base, desiredTrack: 1,
+       start: 2, origin: { track: 1, start: 5 },
+       elements: [el("busy", 1, 0, 5), el("moving", 1, 5, 5)],
+     })).toEqual({ track: 0, insertRow: null, start: 2 });
+   });
+ 
+   it("never corrects collision time even near the original main-track start", () => {
+-    const drop = { ...base, desiredTrack: 1, magneticMainTrack: 1,
++    const drop = { ...base, desiredTrack: 1,
+       origin: { track: 1, start: 5 },
+       elements: [el("busy", 1, 0, 5), el("moving", 1, 5, 5)] };
+     expect(resolveZoneDropPlacement({ ...drop, start: 4.92 })).toEqual({ track: 0, insertRow: null, start: 4.92 });
+     expect(resolveZoneDropPlacement({ ...drop, start: 4.91 })).toEqual({ track: 0, insertRow: null, start: 4.91 });
+   });
+ 
+-  it("uses a free upper lane at 6s when the main-track magnet is disabled", () => {
+-    expect(resolveZoneDropPlacement({ ...base, desiredTrack: 1, magneticMainTrack: null,
++  it("uses a free upper lane at 6s when the main track is occupied", () => {
++    expect(resolveZoneDropPlacement({ ...base, desiredTrack: 1,
+       origin: { track: 1, start: 12 },
+       elements: [el("busy", 1, 5, 5), el("moving", 1, 12, 5)],
+     })).toEqual({ track: 0, insertRow: null, start: 6 });
+   });
+ 
+-  it("opens above the nonmagnetic main track when all upper lanes are occupied", () => {
+-    expect(resolveZoneDropPlacement({ ...base, desiredTrack: 1, magneticMainTrack: null,
++  it("opens above the main track when all upper lanes are occupied", () => {
++    expect(resolveZoneDropPlacement({ ...base, desiredTrack: 1,
+       origin: { track: 1, start: 12 },
+       elements: [el("upper", 0, 0, 20), el("busy", 1, 5, 5), el("moving", 1, 12, 5)],
+     })).toEqual({ track: 1, insertRow: 1, start: 6 });
+@@ -432,11 +424,4 @@ describe("OpenReel placement independent of main-track magnet", () => {
+       allowedInsertRows: new Set([2]), elements: [el("busy", 0, 5, 5)],
+     })).toEqual({ track: 1, insertRow: null, start: 12 });
+   });
+-
+-  it("ignores previous-gap hysteresis on secondary tracks", () => {
+-    expect(resolveZoneDropPlacement({ ...base, magneticMainTrack: 1,
+-      previous: { track: 0, start: 10, switchMargin: 100 },
+-      elements: [el("busy", 0, 5, 5)],
+-    })).toEqual({ track: 0, insertRow: 0, start: 6 });
+-  });
+ });
+diff --git a/studio/src/player/components/timelineCollision.ts b/studio/src/player/components/timelineCollision.ts
+index 37301d9b..8533f1e6 100644
+--- a/studio/src/player/components/timelineCollision.ts
++++ b/studio/src/player/components/timelineCollision.ts
+@@ -101,7 +101,6 @@ export function resolveNearestFreeStart(
+   excludeKey: string | null,
+   minStart = 0,
+   origin: number | null = null,
+-  previous?: { start: number; switchMargin: number },
+ ): number {
+   const busy = collisionLane(elements, track);
+   let best = Number.POSITIVE_INFINITY;
+@@ -118,14 +117,6 @@ export function resolveNearestFreeStart(
+   }
+   if (origin !== null && origin >= minStart && isNearer(origin, best, start) && clearAt(origin))
+     best = origin;
+-  // A tiny pointer reversal around the midpoint between distant gaps must not
+-  // throw the actor back across the occupied span. Free space still follows the
+-  // pointer exactly; only competing collision landings retain their last side.
+-  if (
+-    previous && best !== start && previous.start >= minStart &&
+-    Math.abs(previous.start - start) <= Math.abs(best - start) + previous.switchMargin &&
+-    clearAt(previous.start)
+-  ) return previous.start;
+   return best;
+ 
+   function clearAt(candidate: number): boolean {
+@@ -169,9 +160,6 @@ export function resolveZoneDropPlacement(input: {
+   minStart?: number;
+   /** Where the dragged clip sits now. */
+   origin?: { track: number; start: number };
+-  /** Compatibility fields; main-track magnet no longer changes drag time or lane placement. */
+-  magneticMainTrack?: number | null;
+-  previous?: { track: number; start: number; switchMargin: number };
+ }): { track: number; insertRow: number | null; start: number } {
+   const { order, audioTracks, elements, desiredTrack, deliberateInsertRow } = input;
+   const { start, duration, dragKey, isAudio, minStart } = input;
+diff --git a/studio/src/player/components/timelineSnapping.test.ts b/studio/src/player/components/timelineSnapping.test.ts
+index 3ebef831..d671a94c 100644
+--- a/studio/src/player/components/timelineSnapping.test.ts
++++ b/studio/src/player/components/timelineSnapping.test.ts
+@@ -1,9 +1,7 @@
+ import { describe, expect, it } from "vitest";
+ import {
+   TIMELINE_SNAP_PX,
+-  stickyTimelineTime,
+   collectTimelineSnapTargets,
+-  snapMoveToTargets,
+   snapTimelineTime,
+   resolveSnapGuide,
+ } from "./timelineSnapping";
+@@ -110,80 +108,6 @@ describe("snapTimelineTime", () => {
+   });
+ });
+ 
+-describe("snapMoveToTargets", () => {
+-  // pps=100 → threshold = TIMELINE_SNAP_PX/100 = 0.08s
+-  const targets = [{ time: 5, type: "playhead" as const }];
+-
+-  it("snaps the start edge when it is the closer edge", () => {
+-    const r = snapMoveToTargets(5.05, 2, targets, 100, 60);
+-    expect(r).toEqual({ start: 5, snapTime: 5, snapType: "playhead", snapEdge: "start" });
+-  });
+-
+-  it("snaps the end edge, shifting start so the end lands on the target", () => {
+-    const r = snapMoveToTargets(3.03, 2, targets, 100, 60);
+-    expect(r.start).toBeCloseTo(3, 5);
+-    expect(r.snapTime).toBe(5);
+-    expect(r.snapType).toBe("playhead");
+-  });
+-
+-  it("drops the snap when clamping to timeline bounds pulls it off target", () => {
+-    // duration 2, timeline 6 → maxStart 4; target at 5.05 wants start 5.05 → clamped to 4
+-    const r = snapMoveToTargets(5.0, 2, [{ time: 5.05, type: "beat" }], 100, 6);
+-    expect(r.snapTime).toBeNull();
+-  });
+-
+-  it("threshold scales with pixels-per-second", () => {
+-    // pps=10 → threshold 0.8s: 5.5 snaps; pps=1000 → threshold 0.008s: it does not
+-    expect(snapMoveToTargets(5.5, 2, targets, 10, 60).snapTime).toBe(5);
+-    expect(snapMoveToTargets(5.5, 2, targets, 1000, 60).snapTime).toBeNull();
+-  });
+-
+-  it("snaps a clip edge to the ruler grid when no target is near", () => {
+-    expect(snapMoveToTargets(1.02, 2, [], 100, 60, 0.25)).toEqual({
+-      start: 1,
+-      snapEdge: "start",
+-      snapTime: 1,
+-      snapType: "grid",
+-    });
+-  });
+-
+-  it("prefers the edge on a real target over the other edge nearer a ruler line", () => {
+-    // start 2.99 is 1px from the 3s line; the end 4.94 is 6px from the playhead at 5
+-    const r = snapMoveToTargets(2.99, 1.98, targets, 100, 60, 0.25);
+-    expect(r).toEqual({ start: 3.02, snapTime: 5, snapType: "playhead", snapEdge: "end" });
+-  });
+-
+-  it("releases a held target after a small deliberate move at every zoom", () => {
+-    for (const pps of [20, 100, 800]) {
+-      const target = { time: 5, type: "clip-edge" as const };
+-      expect(stickyTimelineTime(5 + 4 / pps, [target], pps).target).toEqual(target);
+-      expect(stickyTimelineTime(5 + 6 / pps, [target], pps, 0, target).target).toEqual(target);
+-      expect(stickyTimelineTime(5 + 8 / pps, [target], pps, 0, target).target).toBeNull();
+-    }
+-  });
+-
+-  it("keeps the snap indicator for a frame-quantized duration (ms-rounding residue, no clamp)", () => {
+-    // duration 10/3 ≈ 3.3333…; end-snap onto a clip-edge at 5 gives a candidate
+-    // start of 5 - 10/3 = 1.6666…, whose ms-rounding residue (~3.3e-4) exceeds the
+-    // old 1e-6 tolerance. With a huge timeline (no bounds clamp), the snap must
+-    // survive — the clip snaps AND the indicator shows.
+-    const duration = 10 / 3;
+-    const edge = [{ time: 5, type: "clip-edge" as const }];
+-    const r = snapMoveToTargets(5 - duration + 0.001, duration, edge, 100, 1000);
+-    expect(r.snapTime).toBe(5);
+-    expect(r.snapType).toBe("clip-edge");
+-  });
+-
+-  it("still drops the snap when the bounds clamp genuinely moves a frame-quantized clip off target", () => {
+-    // Same 10/3 duration, but the timeline is short enough that clamping to maxStart
+-    // pulls the clip off the target — the indicator must still vanish (the residue
+-    // widening must not mask a real clamp).
+-    const duration = 10 / 3;
+-    const r = snapMoveToTargets(5.0, duration, [{ time: 5.05, type: "beat" }], 100, 6);
+-    expect(r.snapTime).toBeNull();
+-  });
+-});
+-
+ describe("resolveSnapGuide", () => {
+   it("prefers a started move, falls back to a trim, and is null when neither snapped", () => {
+     const move = { started: true, snapTime: 2, snapType: "playhead" as const };
+diff --git a/studio/src/player/components/timelineSnapping.ts b/studio/src/player/components/timelineSnapping.ts
+index d3c809a7..cc0076d5 100644
+--- a/studio/src/player/components/timelineSnapping.ts
++++ b/studio/src/player/components/timelineSnapping.ts
+@@ -126,65 +126,3 @@ export function snapTimelineTime(
+   best ??= nearestGridLine(time, gridStep, thresholdSecs);
+   return best ? { time: best.time, target: best } : { time, target: null };
+ }
+-
+-/**
+- * Snap a moved clip so whichever edge (start or end) is nearest a target lands
+- * on it, keeping duration fixed. Mirrors the historical beat-snap semantics:
+- * clamp to [0, timelineDuration - duration]; if clamping pulls the clip off the
+- * target, drop the highlight.
+- */
+-export function snapMoveToTargets(
+-  start: number,
+-  duration: number,
+-  targets: readonly TimelineSnapTarget[],
+-  pixelsPerSecond: number,
+-  timelineDuration: number,
+-  gridStep = 0,
+-  previous?: { snapTime: number | null; snapType: TimelineSnapType | null; snapEdge?: "start" | "end" },
+-): { start: number; snapTime: number | null; snapType: TimelineSnapType | null; snapEdge?: "start" | "end" } {
+-  if (targets.length === 0 && !(gridStep > 0)) return { start, snapTime: null, snapType: null };
+-  const thresholdSecs = TIMELINE_SNAP_PX / Math.max(pixelsPerSecond, 1);
+-  const held = previous?.snapTime != null && previous.snapType && previous.snapEdge
+-    ? { time: previous.snapTime, type: previous.snapType } : null;
+-  const heldEdgeTime = previous?.snapEdge === "end" ? start + duration : start;
+-  const heldResult = held ? stickyTimelineTime(heldEdgeTime, targets, pixelsPerSecond, gridStep, held) : null;
+-  if (held && heldResult?.target === held) {
+-    const candidate = held.time - (previous?.snapEdge === "end" ? duration : 0);
+-    if (candidate >= 0 && candidate + duration <= timelineDuration)
+-      return { start: candidate, snapTime: held.time, snapType: held.type, snapEdge: previous?.snapEdge };
+-  }
+-  const startSnap = snapTimelineTime(start, targets, thresholdSecs, gridStep);
+-  const endSnap = snapTimelineTime(start + duration, targets, thresholdSecs, gridStep);
+-  // The nearer edge wins, but a grid line only when neither edge has a real target.
+-  const rank = (snap: typeof startSnap, edgeTime: number) =>
+-    snap.target === null
+-      ? Infinity
+-      : Math.abs(snap.time - edgeTime) + (snap.target.type === "grid" ? thresholdSecs : 0);
+-  const startRank = rank(startSnap, start);
+-  const endRank = rank(endSnap, start + duration);
+-
+-  let edge: "start" | "end" | undefined;
+-  let candidate = start;
+-  let target: TimelineSnapTarget | null = null;
+-  if (startRank !== Infinity && startRank <= endRank) {
+-    edge = "start";
+-    candidate = startSnap.time;
+-    target = startSnap.target;
+-  } else if (endRank !== Infinity) {
+-    edge = "end";
+-    candidate = endSnap.time - duration;
+-    target = endSnap.target;
+-  }
+-
+-  const maxStart = Math.max(0, timelineDuration - duration);
+-  // Round the candidate to ms FIRST, then compare the clamp against that rounded
+-  // value — not the raw candidate. A frame-quantized duration (e.g. 1/30s, 10/3s)
+-  // leaves sub-ms residue after rounding that exceeds a 1e-6 tolerance, so comparing
+-  // the clamp to the raw candidate dropped the snap-line indicator on every snap
+-  // even though no clamping happened. Comparing against the rounded candidate makes
+-  // the residue exactly 0 unless the timeline-bounds clamp actually moved the clip.
+-  const roundedCandidate = Math.round(candidate * 1000) / 1000;
+-  const clamped = Math.max(0, Math.min(maxStart, roundedCandidate));
+-  if (target && Math.abs(clamped - roundedCandidate) > 1e-6) target = null;
+-  return { start: clamped, snapTime: target?.time ?? null, snapType: target?.type ?? null, ...(target && { snapEdge: edge }) };
+-}
+diff --git a/studio/src/player/components/useTimelineClipDrag.ts b/studio/src/player/components/useTimelineClipDrag.ts
+index d50aced4..70dd4c88 100644
+--- a/studio/src/player/components/useTimelineClipDrag.ts
++++ b/studio/src/player/components/useTimelineClipDrag.ts
+@@ -323,7 +323,6 @@ export function useTimelineClipDrag({
+         buildSnapTargets,
+         audioTracks: dragAudioTracksRef.current,
+         gridStep: snapGridStep(),
+-        rippleEditEnabled: usePlayerStore.getState().rippleEditEnabled,
+       });
+     },
+     [
+diff --git a/studio/src/utils/timelineDropTrackInsert.ts b/studio/src/utils/timelineDropTrackInsert.ts
+index e9185cdf..a2e0acd1 100644
+--- a/studio/src/utils/timelineDropTrackInsert.ts
++++ b/studio/src/utils/timelineDropTrackInsert.ts
+@@ -9,6 +9,7 @@ import { applyPatchByTarget, readAttributeByTarget, readTagSnippetByTarget, read
+ import { buildPatchTarget } from "../hooks/timelineEditingHelpers";
+ import { formatTimelineAttributeNumber } from "../player/components/timelineEditing";
+ import { planTimelineLanePersistence, withPersistedTimelineLanes } from "../player/components/timelineLanePersistence";
++import { normalizeToZones } from "../player/components/timelineZones";
+ 
+ export interface DropTrackInsertPlan {
+   /** Lane the dropped clip is written on. */
+@@ -77,6 +78,31 @@ export function applyTrackRenumbers(source: string, plan: DropTrackInsertPlan):
+ 
+ type DroppedClip = Pick<TimelineElement, "id" | "tag" | "start" | "duration">;
+ 
++function readSavedTrack(source: string, element: TimelineElement): number | undefined {
++  const target = buildPatchTarget(element);
++  if (!target || !readTagSnippetByTarget(source, target)) return undefined;
++  const raw = readAttributeByTarget(source, target, "track-index");
++  const track = raw === undefined ? 0 : Number(raw);
++  if (!Number.isFinite(track)) throw new Error("Invalid authored track index");
++  return track;
++}
++
++/** A preceding drop can renumber lanes before the timeline discovers the saved clips. */
++export function mediaPlacementPeers(
++  source: string,
++  elements: TimelineElement[],
++  awaitingPreview: readonly TimelineElement[],
++): TimelineElement[] {
++  const peers = new Map(elements.map(element => [element.key ?? element.id, element]));
++  const unseen = awaitingPreview.filter(element => !peers.has(element.key ?? element.id));
++  if (unseen.length === 0) return elements;
++  for (const element of unseen) peers.set(element.key ?? element.id, element);
++  return normalizeToZones([...peers.values()].map(element => {
++    const track = readSavedTrack(source, element) ?? element.authoredTrack ?? element.track;
++    return { ...element, track, authoredTrack: track };
++  }));
++}
++
+ /** The file track a drop on display row `lane` is written to, and its nearest free start there.
+  *  The timeline's own clips decide the track; `placed` clips only block, like same-kind clips there. */
+ function resolveRowDrop(
+@@ -144,12 +170,8 @@ export function resolveDropTrack(input: {
+     // already be saved while the iframe still shows the old row order.
+     const peers = new Map<string, TimelineElement>();
+     for (const element of [...elements, ...(input.placed ?? [])]) {
+-      const target = buildPatchTarget(element);
+-      const raw = target ? readAttributeByTarget(insertionSource, target, "track-index") : undefined;
+-      if (!target || !readTagSnippetByTarget(insertionSource, target)) continue;
+-      // Absent data-track-index is the authored default lane, not a missing node.
+-      const track = raw === undefined ? 0 : Number(raw);
+-      if (!Number.isFinite(track)) throw new Error("Invalid authored track index");
++      const track = readSavedTrack(insertionSource, element);
++      if (track === undefined) continue;
+       peers.set(element.key ?? element.id, { ...element, track, authoredTrack: track });
+     }
+     const current = [...peers.values()];
