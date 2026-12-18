@@ -1,0 +1,551 @@
+diff --git a/astro/scripts/walkthroughs/bball-scatter-extras.mjs b/astro/scripts/walkthroughs/bball-scatter-extras.mjs
+index 0e1c433..aa0dc92 100644
+--- a/astro/scripts/walkthroughs/bball-scatter-extras.mjs
++++ b/astro/scripts/walkthroughs/bball-scatter-extras.mjs
+@@ -11,15 +11,16 @@ export default async (page, base) => {
+   await y.selectOption(ay);
+   await page.waitForTimeout(600);
+   await x.selectOption(ax);
+-  await page.waitForTimeout(1200);
++  // bounded waits on the state itself, not a fixed sleep: the URL, then the title and summary naming both axes
++  await page.waitForFunction(([wx, wy]) => { const q = new URL(location.href).searchParams; return q.get('x') === wx && q.get('y') === wy; }, [ax, ay], { timeout: 15_000 });
+   const url = new URL(page.url());
+-  if (url.searchParams.get('x') !== ax || url.searchParams.get('y') !== ay) throw new Error(`URL did not follow the axes: ${page.url()}`);
+-  const summary = await page.locator('#nba-scatter-summary').textContent();
+-  if (!/\d+ players?\. Median /.test(summary ?? '')) throw new Error(`summary: ${summary}`);
++  const [lx, ly] = [await x.locator('option:checked').textContent(), await y.locator('option:checked').textContent()];
++  await page.waitForFunction(([tx, ty]) => document.querySelector('#nba-scatter-title')?.textContent?.startsWith(`${ty} vs ${tx}`), [lx, ly], { timeout: 15_000 });
++  const summary = (await page.locator('#nba-scatter-summary').textContent()) ?? '';
++  if (!summary.includes(`Median ${lx}:`) || !summary.includes(`Median ${ly}:`)) throw new Error(`summary does not follow the axes: ${summary}`);
+   await page.mouse.wheel(0, 500);
+   await page.waitForTimeout(1500);
+   await page.goto(url.href, { waitUntil: 'networkidle', timeout: 90_000 });
+-  await page.waitForTimeout(1200);
+-  if ((await y.inputValue()) !== ay || (await x.inputValue()) !== ax) throw new Error('a shared link did not restore its axes');
++  await page.waitForFunction(([wx, wy]) => document.querySelector('select[name="x"]')?.value === wx && document.querySelector('select[name="y"]')?.value === wy, [ax, ay], { timeout: 15_000 });
+   await page.waitForTimeout(1500);
+ };
+diff --git a/astro/src/components/nba/ScatterBuilder.svelte b/astro/src/components/nba/ScatterBuilder.svelte
+index a892db6..cc2c99a 100644
+--- a/astro/src/components/nba/ScatterBuilder.svelte
++++ b/astro/src/components/nba/ScatterBuilder.svelte
+@@ -5,7 +5,7 @@
+     // view can be shared (Copy link). The explorer itself is unchanged; with the flag off the route renders it alone.
+     import { onMount, type ComponentProps } from 'svelte';
+     import ScatterExplorer from './ScatterExplorer.svelte';
+-    import { axesFromQuery, scatterExtras } from '../../nba/scatterExtras';
++    import { axesFromQuery, scatterExtras, withAxes } from '../../nba/scatterExtras';
+     import { SCATTER_DEFAULT, SCATTER_METRICS, type AxisMetric } from '../../nba/scatterMetrics';
+ 
+     let props: ComponentProps<typeof ScatterExplorer> = $props();
+@@ -14,36 +14,60 @@
+     let x = $state<AxisMetric>((props.initial ?? SCATTER_DEFAULT).x);
+     // svelte-ignore state_referenced_locally
+     let y = $state<AxisMetric>((props.initial ?? SCATTER_DEFAULT).y);
+-    let ready = false;
+-    let copied = $state(false);
++    // the axes last in the URL (or opened with): nothing is written until a pick changes them
++    let written = '';
++    // the Copy link button's state: 'copied' after a write, else the URL itself (no clipboard: copy it by hand)
++    let copyState = $state<'' | 'copied' | 'failed'>('');
++    let timer: ReturnType<typeof setTimeout> | undefined;
++    // the season picker's options and the college conference form carry the axes too, so either keeps them (the next
++    // view drops any it lacks); the players/teams form does not: the two views have different axes
++    const carryAxes = (ax: AxisMetric, ay: AxisMetric) => {
++        for (const o of document.querySelectorAll<HTMLOptionElement>('#nba-season option')) o.value = withAxes(o.value, ax, ay);
++        const form = document.querySelector<HTMLSelectElement>('#nba-conference')?.form;
++        if (!form) return;
++        for (const [k, v] of [['x', ax], ['y', ay]] as const) {
++            let input = form.querySelector<HTMLInputElement>(`input[type="hidden"][name="${k}"]`);
++            if (!input) { input = document.createElement('input'); input.type = 'hidden'; input.name = k; form.append(input); }
++            input.value = v;
++        }
++    };
+ 
+     onMount(() => {
+         // a shared link's axes (any other value keeps the defaults)
+         const asked = axesFromQuery(window.location.search, metrics);
+         if (asked.x) x = asked.x;
+         if (asked.y) y = asked.y;
+-        ready = true;
++        written = `${x}|${y}`;
++        if (asked.x || asked.y) carryAxes(x, y);
+     });
+     // the axes ride in the URL (replaceState: no history entry per pick), every other parameter kept
+     $effect(() => {
+         const ax = x, ay = y;
+-        if (!ready) return;
+-        const url = new URL(window.location.href);
+-        url.searchParams.set('x', ax);
+-        url.searchParams.set('y', ay);
+-        history.replaceState(history.state, '', url.pathname + url.search + url.hash);
++        if (!written || written === `${ax}|${ay}`) return;
++        written = `${ax}|${ay}`;
++        history.replaceState(history.state, '', withAxes(window.location.pathname + window.location.search + window.location.hash, ax, ay));
++        carryAxes(ax, ay);
+     });
+     const extras = $derived(scatterExtras(props.points, x, y, props.subject, props.noun ?? 'player'));
+     async function copy() {
+-        try { await navigator.clipboard.writeText(window.location.href); copied = true; setTimeout(() => (copied = false), 2000); } catch { /* no clipboard: the address bar has it */ }
++        try { await navigator.clipboard.writeText(window.location.href); copyState = 'copied'; } catch { copyState = 'failed'; }
++        clearTimeout(timer);
++        timer = setTimeout(() => (copyState = ''), copyState === 'copied' ? 2000 : 8000);
+     }
+ </script>
+ 
+-<div data-flag="bball-scatter-extras">
++<div data-flag="bball-scatter-extras" role="figure" aria-labelledby="nba-scatter-title" aria-describedby="nba-scatter-summary">
+     <div class="d-flex flex-wrap align-items-baseline justify-content-between gap-2 mb-2">
+         <h2 class="h6 mb-0" id="nba-scatter-title">{extras.title}</h2>
+-        <button type="button" class="btn btn-sm btn-outline-secondary" onclick={copy} aria-live="polite">{copied ? 'Copied' : 'Copy link'}</button>
++        <button type="button" class="btn btn-sm btn-outline-secondary" onclick={copy} aria-live="polite">{copyState === 'copied' ? 'Copied' : 'Copy link'}</button>
+     </div>
++    {#if copyState === 'failed'}
++        <!-- ShareButton's fallback: no clipboard, so the link to copy by hand -->
++        <label class="d-block small text-muted mb-2">Copy this link:
++            <input type="text" class="form-control form-control-sm" readonly value={window.location.href} onfocus={(e) => e.currentTarget.select()} />
++        </label>
++    {/if}
+     <ScatterExplorer {...props} bind:x bind:y quadrants={extras.quadrants} />
+-    <p class="small text-muted mb-0" id="nba-scatter-summary">{extras.summary}</p>
++    <!-- football's #chart-summary: for screen readers; the chart's footnote already says it on screen -->
++    <p class="visually-hidden" id="nba-scatter-summary">{extras.summary}</p>
+ </div>
+diff --git a/astro/src/components/routes/NbaScatterRoute.astro b/astro/src/components/routes/NbaScatterRoute.astro
+index f040f07..bcdd60e 100644
+--- a/astro/src/components/routes/NbaScatterRoute.astro
++++ b/astro/src/components/routes/NbaScatterRoute.astro
+@@ -11,7 +11,8 @@ import type { NbaScatterParams } from '../../routes/nba/scatter';
+ import { basketball, islandLeagueProps, seasonLabelFor } from '../../basketball/config';
+ import { dashboardScope, isNcaaDashboards, NCAA_USAGE_NOTE } from '../../basketball/dashboards';
+ import { LEAGUES, leaguePath } from '../../utils/league';
+-import { IMPACT_DEFAULT, IMPACT_METRICS, SCATTER_METRICS, TEAM_DEFAULT, TEAM_METRICS } from '../../nba/scatterMetrics';
++import { IMPACT_DEFAULT, IMPACT_METRICS, SCATTER_DEFAULT, SCATTER_METRICS, TEAM_DEFAULT, TEAM_METRICS } from '../../nba/scatterMetrics';
++import { axesFromQuery } from '../../nba/scatterExtras';
+ 
+ interface Props { data: NbaScatterParams }
+ const { season, seasons, current, q, points, min, coverage, view } = Astro.props.data;
+@@ -43,6 +44,15 @@ const viewProps = !view ? {}
+     : { metrics: [...IMPACT_METRICS, ...SCATTER_METRICS], initial: IMPACT_DEFAULT, impactPopulation: `players with ${poss}+ offensive possessions`,
+         lead: `Players with ${poss}+ offensive possessions on the impact axes and ${min.fga}+ FGA on the shooting axes.`,
+         tail: 'RAPM and SPM are points per 100 possessions over the regular season; shooting is season stats where the release has them, shots otherwise.' };
++// 'bball-scatter-extras': a shared link's ?x=&y= (this view's axes only) is the server's first view too, so the page
++// opens on them rather than switching after hydration; a chosen conference names itself in the generated title
++const extrasProps = (() => {
++  if (!extras) return {};
++  const base = ('initial' in viewProps && viewProps.initial) || SCATTER_DEFAULT;
++  const asked = axesFromQuery(Astro.url.search, ('metrics' in viewProps && viewProps.metrics) || SCATTER_METRICS);
++  const conf = conference && conference.selected !== 'all' ? conference.options.find((o) => o.slug === conference.selected)?.label : undefined;
++  return { initial: { x: asked.x ?? base.x, y: asked.y ?? base.y }, ...(conf ? { subject: `${name} ${label}, ${conf}` } : {}) };
++})();
+ const title = `${name} scatter, ${label} | Game on Paper`;
+ const description = view?.kind === 'teams'
+   ? `Every ${name} team in ${label}, plotted on two ratings or four factors${ft ? `, the ${ft.menuLabel} highlighted` : ''}.`
+@@ -84,7 +94,7 @@ const breadcrumbs: PageBreadcrumb[] = [{ title: name, url: lp('/'), active: fals
+         {points.length === 0
+           ? (view?.kind === 'teams' ? (<p class="text-muted" id="nba-teams-empty">{view.failed ? 'The team numbers are temporarily unavailable.' : `No ${name} team is rated for ${label} yet.`}</p>) : (<p class="text-muted">No {scope.adj} shots in {label} yet.</p>))
+           : extras
+-            ? (<ScatterBuilder client:load points={points} subject={`${name} ${label}`} {...('highlight' in ip ? { highlight: ip.highlight } : {})} {...(ip.minFga ? { minFga: ip.minFga } : {})} {...viewProps} />)
++            ? (<ScatterBuilder client:load points={points} subject={`${name} ${label}`} {...('highlight' in ip ? { highlight: ip.highlight } : {})} {...(ip.minFga ? { minFga: ip.minFga } : {})} {...viewProps} {...extrasProps} />)
+             : (<ScatterExplorer client:load points={points} subject={`${name} ${label}`} {...('highlight' in ip ? { highlight: ip.highlight } : {})} {...(ip.minFga ? { minFga: ip.minFga } : {})} {...viewProps} />)}
+       </div>
+     </div>
+diff --git a/astro/src/nba/charts/scatterChart.ts b/astro/src/nba/charts/scatterChart.ts
+index 9e11a09..f5435fb 100644
+--- a/astro/src/nba/charts/scatterChart.ts
++++ b/astro/src/nba/charts/scatterChart.ts
+@@ -28,21 +28,22 @@ export interface ScatterOptions {
+ 
+ export interface Quadrants { topRight: string; topLeft: string; bottomRight: string; bottomLeft: string }
+ 
+-/** Under this width two labels can't share an edge, so only top right and bottom left are drawn (football's builder does the same). */
+-export const QUADRANT_ALL_MIN_WIDTH = 560;
++/** A generous estimate of a label's width at FONT_PX (the chart font's average glyph is narrower than this). */
++export const labelWidth = (text: string) => Math.ceil(text.length * FONT_PX * 0.6);
+ 
+-/** The corner labels to draw at `width`, each with its anchor; the plot's own frame, so zoom never moves them. */
+-export function quadrantMarks(q: Quadrants, width: number) {
+-  const top = M.top + 2 * FONT_PX + 6, bottom = H - M.bottom - 6, left = M.left + 6, right = width - M.right - 6;
+-  const marks = [
+-    { key: "topRight", text: q.topRight, x: right, y: top, anchor: "end" },
+-    { key: "bottomLeft", text: q.bottomLeft, x: left, y: bottom, anchor: "start" },
+-  ];
+-  if (width >= QUADRANT_ALL_MIN_WIDTH) marks.push(
+-    { key: "topLeft", text: q.topLeft, x: left, y: top, anchor: "start" },
+-    { key: "bottomRight", text: q.bottomRight, x: right, y: bottom, anchor: "end" },
+-  );
+-  return marks;
++export interface QuadrantMark { key: keyof Quadrants; text: string; x: number; y: number; anchor: "start" | "end"; width: number }
++
++/**
++ * The corner labels to draw at `width`, in the plot's own frame. Football's builder (ChartBuilder.svelte): two labels
++ * share each edge, so all four are drawn only where they fit side by side (2 x the widest + 16 inside the plot), and
++ * none on a phone-width chart. The chart hides them while zoomed, where the corners no longer mean the medians' sides.
++ */
++export function quadrantMarks(q: Quadrants, width: number): QuadrantMark[] {
++  const widest = Math.max(...Object.values(q).map(labelWidth));
++  if (!(2 * widest + 16 < width - M.left - M.right)) return [];
++  const top = M.top + 2 * FONT_PX + 6, bottom = H - M.bottom - 6, left = M.left + 4, right = width - M.right - 4;
++  const mark = (key: keyof Quadrants, x: number, y: number, anchor: "start" | "end"): QuadrantMark => ({ key, text: q[key], x, y, anchor, width: labelWidth(q[key]) });
++  return [mark("topRight", right, top, "end"), mark("topLeft", left, top, "start"), mark("bottomRight", right, bottom, "end"), mark("bottomLeft", left, bottom, "start")];
+ }
+ 
+ const H = 460;
+@@ -119,11 +120,14 @@ export function renderScatter(svg: SVGSVGElement, points: ScatterPoint[], opts:
+   root.append("defs").append("clipPath").attr("id", clip).append("rect").attr("x", M.left).attr("y", M.top).attr("width", W - M.left - M.right).attr("height", H - M.top - M.bottom);
+ 
+   const grid = root.append("g").style("font-size", `${FONT_PX}px`).style("fill", TOKENS.muted);
+-  if (opts.quadrants) {
+-    root.append("g").attr("class", "quadrants").style("font-size", `${FONT_PX}px`).style("fill", TOKENS.muted).style("opacity", "0.8").style("pointer-events", "none")
+-      .selectAll("text").data(quadrantMarks(opts.quadrants, W)).join("text")
+-      .attr("x", (d) => d.x).attr("y", (d) => d.y).attr("text-anchor", (d) => d.anchor).text((d) => d.text);
+-  }
++  const marks = opts.quadrants ? quadrantMarks(opts.quadrants, W) : [];
++  const corners = marks.length
++    ? root.append("g").attr("class", "quadrants").style("font-size", `${FONT_PX}px`).style("fill", TOKENS.muted).style("opacity", "0.8").style("pointer-events", "none")
++    : null;
++  corners?.selectAll("text").data(marks).join("text")
++    .attr("class", (d) => `quadrant ${d.key}`).attr("text-anchor", (d) => d.anchor).attr("x", (d) => d.x).attr("y", (d) => d.y).text((d) => d.text);
++  // the y median's label keeps clear of the corner rows while they show (football's chartLabelLayout medianY)
++  const cornerTop = marks.length ? marks[0].y + FONT_PX + 4 : -Infinity, cornerBottom = marks.length ? marks[2].y - FONT_PX - 4 : Infinity;
+   const plot = root.append("g").attr("clip-path", `url(#${clip})`);
+   const medians = plot.append("g");
+   const dots = plot
+@@ -239,6 +243,8 @@ export function renderScatter(svg: SVGSVGElement, points: ScatterPoint[], opts:
+     grid.selectAll("line.h").data(yt).join("line").attr("class", "h").attr("x1", M.left).attr("x2", W - M.right).attr("y1", y).attr("y2", y).style("stroke", TOKENS.line);
+     grid.selectAll("text.x").data(xt).join("text").attr("class", "x").attr("x", x).attr("y", H - M.bottom + FONT_PX + 5).attr("text-anchor", "middle").text(fx);
+     grid.selectAll("text.y").data(yt).join("text").attr("class", "y").attr("x", M.left - 6).attr("y", (v) => y(v) + 4).attr("text-anchor", "end").text(fy);
++    // zoomed in, the corners would sit over points on the wrong side of the medians: they show only at full view
++    corners?.style("display", t.k === 1 ? "" : "none");
+     medians.selectAll("*").remove();
+     if (medianX !== null) {
+       medians.append("line").attr("x1", x(medianX)).attr("x2", x(medianX)).attr("y1", M.top).attr("y2", H - M.bottom).style("stroke", TOKENS.muted).style("stroke-dasharray", "4 4");
+@@ -246,7 +252,7 @@ export function renderScatter(svg: SVGSVGElement, points: ScatterPoint[], opts:
+     }
+     if (medianY !== null) {
+       medians.append("line").attr("x1", M.left).attr("x2", W - M.right).attr("y1", y(medianY)).attr("y2", y(medianY)).style("stroke", TOKENS.muted).style("stroke-dasharray", "4 4");
+-      medians.append("text").attr("x", W - M.right - 4).attr("y", y(medianY) - 4).attr("text-anchor", "end").style("font-size", `${FONT_PX}px`).style("fill", TOKENS.muted).text(`median ${fmtMetric(ym, medianY)}`);
++      medians.append("text").attr("x", W - M.right - 4).attr("y", t.k === 1 ? Math.min(Math.max(y(medianY) - 4, cornerTop), cornerBottom) : y(medianY) - 4).attr("text-anchor", "end").style("font-size", `${FONT_PX}px`).style("fill", TOKENS.muted).text(`median ${fmtMetric(ym, medianY)}`);
+     }
+     dots.attr("cx", (d) => x(d.x)).attr("cy", (d) => y(d.y));
+     labels.attr("x", (d) => x(d.x) + (faces ? FACE_R + 3 : 8)).attr("y", (d) => y(d.y) + 4);
+diff --git a/astro/src/nba/scatterExtras.ts b/astro/src/nba/scatterExtras.ts
+index 247ed02..fabae6c 100644
+--- a/astro/src/nba/scatterExtras.ts
++++ b/astro/src/nba/scatterExtras.ts
+@@ -10,9 +10,13 @@ import { AXIS_METRICS, SCATTER_INFO, type AxisMetric, type ScatterPoint } from '
+ /** Axes with no better side (volume and context): their corners read High / Low, the rest Better / Worse. */
+ const UNRANKED: ReadonlySet<AxisMetric> = new Set<AxisMetric>(['fgaPg', 'min', 'usgPct', 'pace', 'sos']);
+ 
++/** A metric's name in the title, corners and summary: its axis already runs an inverted metric the other way, so no "(reversed)". */
++const named = (m: AxisMetric) => SCATTER_INFO[m].label.replace(/ \(reversed\)$/, '');
++
+ /** utils/chartBuilder.ts quadrantLabels. Better is always up and right: an inverted metric's axis runs the other way. */
+ export function scatterQuadrants(x: AxisMetric, y: AxisMetric): Quadrants {
+-    const xt = SCATTER_INFO[x].label, yt = SCATTER_INFO[y].label;
++    const corner = named;
++    const xt = corner(x), yt = corner(y);
+     const [up, down] = UNRANKED.has(y) ? ['High', 'Low'] : ['Better', 'Worse'];
+     const [right, left] = UNRANKED.has(x) ? ['High', 'Low'] : ['Better', 'Worse'];
+     return {
+@@ -27,14 +31,23 @@ export function scatterExtras(points: ScatterPoint[], x: AxisMetric, y: AxisMetr
+     const quadrants = scatterQuadrants(x, y);
+     const n = visible.length;
+     return {
+-        title: `${SCATTER_INFO[y].label} vs ${SCATTER_INFO[x].label} (${subject})`,
++        title: `${named(y)} vs ${named(x)} (${subject})`,
+         quadrants,
+         // utils/chartBuilder.ts chartSummary
+-        summary: `${n} ${noun}${n === 1 ? '' : 's'}. Median ${SCATTER_INFO[x].label}: ${fmtMetric(x, medianX)}. `
+-            + `Median ${SCATTER_INFO[y].label}: ${fmtMetric(y, medianY)}. Top right: ${quadrants.topRight}. Bottom left: ${quadrants.bottomLeft}.`,
++        summary: `${n} ${noun}${n === 1 ? '' : 's'}. Median ${named(x)}: ${fmtMetric(x, medianX)}. `
++            + `Median ${named(y)}: ${fmtMetric(y, medianY)}. Top right: ${quadrants.topRight}. Bottom left: ${quadrants.bottomLeft}.`,
+     };
+ }
+ 
++/** `href` (a same-site path or URL) with `?x=&y=` set, every other parameter and the hash kept; a path stays a path. */
++export function withAxes(href: string, x: AxisMetric, y: AxisMetric): string {
++    const u = new URL(href, 'https://gameonpaper.com');
++    u.searchParams.set('x', x);
++    u.searchParams.set('y', y);
++    const path = u.pathname + u.search + u.hash;
++    return /^https?:/.test(href) ? u.origin + path : path;
++}
++
+ /** A shared link's `?x=&y=`, each kept only when it is one of this view's axes. */
+ export function axesFromQuery(search: string, metrics: readonly AxisMetric[]): { x?: AxisMetric; y?: AxisMetric } {
+     const q = new URLSearchParams(search);
+diff --git a/astro/src/utils/flagEvidence.ts b/astro/src/utils/flagEvidence.ts
+index 04650b1..43358fe 100644
+--- a/astro/src/utils/flagEvidence.ts
++++ b/astro/src/utils/flagEvidence.ts
+@@ -346,7 +346,7 @@ export const FLAG_EVIDENCE: Record<string, FlagEvidence> = {
+     },
+     'bball-scatter-extras': {
+         leagues: BB, routes: ['/nba/scatter?x=tsPct&y=usgPct', '/wbb/scatter'], reads: [], sources: ['the scatter page\'s own reads'],
+-        prs: [0],
++        prs: [804],
+     },
+     'bball-season-search': {
+         leagues: BB, routes: ['/nba/search/seasons?pts=2000&ast=500', '/wnba/search/seasons?pts=500', '/wbb/search/seasons?pts=700'],
+diff --git a/astro/test/mbb/scatterConference.test.ts b/astro/test/mbb/scatterConference.test.ts
+index 437cc21..ce7a446 100644
+--- a/astro/test/mbb/scatterConference.test.ts
++++ b/astro/test/mbb/scatterConference.test.ts
+@@ -107,7 +107,7 @@ describe('the scatter loader', () => {
+         const unescape = (s: string) => s.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+         const islandPoints = async (path: string) => {
+             const html = await container.renderToString(Route, { props: { data: await prepareBasketballScatter(fakeAstro(path), 'mbb') }, locals: { league: 'mbb', preview: true } as App.Locals });
+-            const tag = [...html.matchAll(/<astro-island\b[^>]*>/g)].map((m) => m[0]).find((t) => t.includes('/ScatterExplorer.svelte"'))!;
++            const tag = [...html.matchAll(/<astro-island\b[^>]*>/g)].map((m) => m[0]).find((t) => /\/Scatter(Explorer|Builder)\.svelte"/.test(t))!; // preview on: 'bball-scatter-extras' wraps the explorer, same props
+             return JSON.parse(unescape(tag.match(/\sprops="([^"]*)"/)![1])).points[1].length as number; // Astro's [1, array] prop pair
+         };
+         const bigTen = over.filter((r) => confOf.get(r.team_id) === 'big-ten').length;
+diff --git a/astro/test/nba/scatterBuilder.dom.test.ts b/astro/test/nba/scatterBuilder.dom.test.ts
+new file mode 100644
+index 0000000..20e3a2f
+--- /dev/null
++++ b/astro/test/nba/scatterBuilder.dom.test.ts
+@@ -0,0 +1,58 @@
++// @vitest-environment jsdom
++// 'bball-scatter-extras': the island as the page mounts it. A shared link's axes reach the chart (with its corner
++// labels), a pick rewrites the address, the season picker's links and the college conference form carry the axes.
++import { zoomIdentity } from 'd3-zoom';
++import { flushSync, mount, unmount } from 'svelte';
++import { expect, test, vi } from 'vitest';
++
++vi.mock('../../src/nba/charts/scatterChart', async (importOriginal) => ({
++    ...(await importOriginal<typeof import('../../src/nba/charts/scatterChart')>()),
++    renderScatter: vi.fn((_svg: unknown, _points: unknown, opts: any) => { opts.onZoom(zoomIdentity); return () => {}; }),
++}));
++import { renderScatter } from '../../src/nba/charts/scatterChart';
++import ScatterBuilder from '../../src/components/nba/ScatterBuilder.svelte';
++
++class FakeResizeObserver {
++    static last: FakeResizeObserver | null = null;
++    cb: (entries: { contentRect: { width: number } }[]) => void;
++    constructor(cb: (entries: { contentRect: { width: number } }[]) => void) { this.cb = cb; FakeResizeObserver.last = this; }
++    observe() {}
++    disconnect() {}
++    fire(width: number) { this.cb([{ contentRect: { width } }]); }
++}
++
++test('a shared link, a pick and the links that carry the axes', () => {
++    (globalThis as any).ResizeObserver = FakeResizeObserver;
++    window.matchMedia = (() => ({ matches: false, addEventListener() {}, removeEventListener() {} })) as any;
++    history.replaceState(null, '', '/mbb/scatter?season=2025&x=tsPct&y=usgPct');
++    // the route's season picker and conference form, outside the island
++    document.body.innerHTML = `<select id="nba-season"><option value="/mbb/scatter?season=2024">2023-24</option></select>
++        <form><input type="hidden" name="season" value="2025"><select id="nba-conference" name="conference"><option value="acc">ACC</option></select></form>`;
++    const points = [{ person_id: 1, name: 'A B', team_id: 1, team: 'X', color: '#000', nets: false, headshot: null, v: [20, 10, 30, 0.45, 0.5, 0.35, 0.55, 0.2] }];
++    const target = document.body.appendChild(document.createElement('div'));
++    const app = mount(ScatterBuilder, { target, props: { points, subject: 'MBB 2024-25' } as any });
++    flushSync();
++    FakeResizeObserver.last!.fire(1000);
++    const render = vi.mocked(renderScatter);
++    const last = () => render.mock.calls.at(-1)![2];
++    expect(last()).toMatchObject({ x: 'tsPct', y: 'usgPct' });
++    expect(last().quadrants).toEqual({ topRight: 'High USG% / Better TS%', topLeft: 'High USG% / Worse TS%', bottomRight: 'Low USG% / Better TS%', bottomLeft: 'Low USG% / Worse TS%' });
++    expect(target.querySelector('#nba-scatter-title')!.textContent).toBe('USG% vs TS% (MBB 2024-25)');
++    const sel = (n: string) => [...target.querySelectorAll('select')].find((s) => s.name === n)!;
++    expect([sel('x').value, sel('y').value]).toEqual(['tsPct', 'usgPct']);
++    expect(location.search).toBe('?season=2025&x=tsPct&y=usgPct'); // opening a link writes nothing new
++    expect(document.querySelector<HTMLOptionElement>('#nba-season option')!.value).toBe('/mbb/scatter?season=2024&x=tsPct&y=usgPct');
++    const form = document.querySelector('form')!;
++    expect(new URLSearchParams(new FormData(form) as any).toString()).toBe('season=2025&conference=acc&x=tsPct&y=usgPct');
++
++    sel('y').value = 'ptsPg';
++    sel('y').dispatchEvent(new Event('change'));
++    flushSync();
++    expect(last()).toMatchObject({ x: 'tsPct', y: 'ptsPg' });
++    expect(location.search).toBe('?season=2025&x=tsPct&y=ptsPg');
++    expect(document.querySelector<HTMLOptionElement>('#nba-season option')!.value).toBe('/mbb/scatter?season=2024&x=tsPct&y=ptsPg');
++    expect(new URLSearchParams(new FormData(form) as any).toString()).toBe('season=2025&conference=acc&x=tsPct&y=ptsPg');
++    expect(target.querySelector('#nba-scatter-title')!.textContent).toBe('PTS/g vs TS% (MBB 2024-25)');
++    expect(target.querySelector('#nba-scatter-summary')!.textContent).toMatch(/^1 player\. Median TS%: .+ Median PTS\/g: /);
++    unmount(app);
++});
+diff --git a/astro/test/nba/scatterExtras.test.ts b/astro/test/nba/scatterExtras.test.ts
+index 112a718..049a1d5 100644
+--- a/astro/test/nba/scatterExtras.test.ts
++++ b/astro/test/nba/scatterExtras.test.ts
+@@ -11,9 +11,9 @@ vi.mock('../../src/resources/nbaShots', async (orig) => ({
+     retrieveSeasonPlayerRows: async () => apiSeasonPlayerRows(),
+ }));
+ 
+-import { QUADRANT_ALL_MIN_WIDTH, quadrantMarks, scatterLayout } from '../../src/nba/charts/scatterChart';
+-import { axesFromQuery, scatterExtras, scatterQuadrants } from '../../src/nba/scatterExtras';
+-import { SCATTER_METRICS, TEAM_METRICS, type ScatterPoint } from '../../src/nba/scatterMetrics';
++import { fmtMetric, labelWidth, quadrantMarks, scatterLayout } from '../../src/nba/charts/scatterChart';
++import { axesFromQuery, scatterExtras, scatterQuadrants, withAxes } from '../../src/nba/scatterExtras';
++import { IMPACT_METRICS, SCATTER_METRICS, TEAM_METRICS, type AxisMetric, type ScatterPoint } from '../../src/nba/scatterMetrics';
+ import { withoutRoot } from '../helpers/astroRoot';
+ 
+ describe('the helpers', () => {
+@@ -23,15 +23,53 @@ describe('the helpers', () => {
+             bottomRight: 'Worse PTS/g / Better TS%', bottomLeft: 'Worse PTS/g / Worse TS%',
+         });
+         expect(scatterQuadrants('fgaPg', 'usgPct').topRight).toBe('High USG% / High FGA/g');
+-        expect(scatterQuadrants('defRtg', 'offRtg').topRight).toBe('Better Off rating / Better Def rating (reversed)');
++        expect(scatterQuadrants('defRtg', 'offRtg').bottomLeft).toBe('Worse Off rating / Worse Def rating');
+     });
+ 
+-    test('a phone-width chart draws only top right and bottom left; a wide one all four, inside the plot', () => {
+-        const q = scatterQuadrants('tsPct', 'ptsPg');
+-        expect(quadrantMarks(q, 390).map((m) => m.key)).toEqual(['topRight', 'bottomLeft']);
+-        const wide = quadrantMarks(q, QUADRANT_ALL_MIN_WIDTH);
+-        expect(wide.map((m) => m.key).sort()).toEqual(['bottomLeft', 'bottomRight', 'topLeft', 'topRight']);
+-        for (const m of wide) expect(m.x > 0 && m.x < QUADRANT_ALL_MIN_WIDTH && m.y > 0 && m.y < 460).toBe(true);
++    test('corners drop "(reversed)": the axis already runs the other way', () => {
++        expect(scatterQuadrants('defRtg', 'offRtg').topRight).toBe('Better Off rating / Better Def rating');
++    });
++
++    // the plot's width at a chart width (scatterChart.ts M: left 54, right 16)
++    const plotW = (w: number) => w - 54 - 16;
++    const pairs = (ms: readonly AxisMetric[]) => ms.flatMap((x) => ms.filter((y) => y !== x).map((y) => [x, y] as const));
++    const VIEWS = [[...SCATTER_METRICS], [...SCATTER_METRICS, ...IMPACT_METRICS], [...TEAM_METRICS]];
++
++    test('football\'s rule: all four corners where two of the widest fit side by side with 16 px to spare, else none', () => {
++        let four = 0, none = 0;
++        for (const w of [350, 600, 1000, 1280]) for (const ms of VIEWS) for (const [x, y] of pairs(ms)) {
++            const q = scatterQuadrants(x, y);
++            const marks = quadrantMarks(q, w);
++            const fits = 2 * Math.max(...Object.values(q).map(labelWidth)) + 16 < plotW(w);
++            expect(marks.length, `${w} ${x} ${y}`).toBe(fits ? 4 : 0);
++            if (!fits) { none++; continue; }
++            four++;
++            const at = Object.fromEntries(marks.map((m) => [m.key, m]));
++            for (const [l, r] of [['topLeft', 'topRight'], ['bottomLeft', 'bottomRight']]) {
++                expect(at[l].x + at[l].width, `${w} ${x} ${y} ${l}`).toBeLessThan(at[r].x - at[r].width); // the pair on an edge never overlaps
++            }
++            for (const m of marks) expect(m.anchor === 'end' ? m.x - m.width >= 54 : m.x + m.width <= w - 16, `${w} ${x} ${y} ${m.key}`).toBe(true);
++        }
++        expect(none).toBeGreaterThan(0);
++        expect(four).toBeGreaterThan(0);
++        // a phone gets none, even for a short pair; a desktop all four
++        expect(quadrantMarks(scatterQuadrants('tsPct', 'ptsPg'), 350)).toHaveLength(0);
++        expect(quadrantMarks(scatterQuadrants('tsPct', 'ptsPg'), 1000)).toHaveLength(4);
++        // each in its own corner of the plot (M: top 16, right 16, bottom 46, left 54; chart height 460)
++        const at = Object.fromEntries(quadrantMarks(scatterQuadrants('tsPct', 'ptsPg'), 1000).map((m) => [m.key, m]));
++        expect([at.topLeft.x, at.topLeft.anchor, at.bottomLeft.x, at.bottomLeft.anchor]).toEqual([58, 'start', 58, 'start']);
++        expect([at.topRight.x, at.topRight.anchor, at.bottomRight.x, at.bottomRight.anchor]).toEqual([980, 'end', 980, 'end']);
++        expect(at.topLeft.y).toBe(at.topRight.y);
++        expect(at.topRight.y).toBeLessThan(60);
++        expect(at.bottomRight.y).toBe(at.bottomLeft.y);
++        expect(at.bottomLeft.y).toBeGreaterThan(400);
++    });
++
++    test('a reversed metric reads without "(reversed)" in the title and summary too', () => {
++        const e = scatterExtras([], 'adjDefRtg', 'adjNetRtg', 'NBA 2025-26', 'team');
++        expect(e.title).toBe('Adj. net rating vs Adj. def rating (NBA 2025-26)');
++        expect(e.summary).not.toContain('reversed');
++        expect(e.summary).toContain('Median Adj. def rating:');
+     });
+ 
+     test('title and summary from the plotted points: the count and both medians are the chart\'s own', async () => {
+@@ -40,13 +78,21 @@ describe('the helpers', () => {
+         const rows = apiSeasonPlayerRows();
+         const points: ScatterPoint[] = scatterPoints(playerSeasonsFromRows(rows), headshotsFromRows(rows), 1610612751);
+         const e = scatterExtras(points, 'tsPct', 'ptsPg', 'NBA 2025-26', 'player');
+-        const { visible } = scatterLayout(points, 'tsPct', 'ptsPg');
++        const { visible, medianX, medianY } = scatterLayout(points, 'tsPct', 'ptsPg');
+         expect(visible.length).toBeGreaterThan(50);
+         expect(e.title).toBe('PTS/g vs TS% (NBA 2025-26)');
+-        expect(e.summary).toMatch(new RegExp(`^${visible.length} players\\. Median TS%: [\\d.]+%\\. Median PTS/g: [\\d.]+\\. Top right: Better PTS/g / Better TS%\\. Bottom left: Worse PTS/g / Worse TS%\\.$`));
++        expect(medianX).not.toBeNull();
++        expect(e.summary).toBe(`${visible.length} players. Median TS%: ${fmtMetric('tsPct', medianX)}. Median PTS/g: ${fmtMetric('ptsPg', medianY)}. `
++            + 'Top right: Better PTS/g / Better TS%. Bottom left: Worse PTS/g / Worse TS%.');
+         expect(scatterExtras([], 'tsPct', 'ptsPg', 'x', 'team').summary.startsWith('0 teams.')).toBe(true);
+     });
+ 
++    test('the season picker\'s links and the address keep their other parameters when the axes are set', () => {
++        expect(withAxes('/nba/scatter?season=2025&view=teams', 'netRtg', 'pace')).toBe('/nba/scatter?season=2025&view=teams&x=netRtg&y=pace');
++        expect(withAxes('/preview/mbb/scatter?x=ptsPg&y=tsPct#chart', 'tsPct', 'usgPct')).toBe('/preview/mbb/scatter?x=tsPct&y=usgPct#chart');
++        expect(withAxes('https://gameonpaper.com/wbb/scatter', 'tsPct', 'ptsPg')).toBe('https://gameonpaper.com/wbb/scatter?x=tsPct&y=ptsPg');
++    });
++
+     test('a shared link\'s axes count only when they are this view\'s', () => {
+         expect(axesFromQuery('?x=tsPct&y=usgPct&season=2026', SCATTER_METRICS)).toEqual({ x: 'tsPct', y: 'usgPct' });
+         expect(axesFromQuery('?x=netRtg&y=<script>', SCATTER_METRICS)).toEqual({ x: undefined, y: undefined });
+@@ -68,11 +114,19 @@ describe('/nba/scatter with and without the flag', () => {
+         expect(html).toContain('data-flag="bball-scatter-extras"');
+         expect(html).toMatch(/<h2 class="h6 mb-0" id="nba-scatter-title">[^<]+ vs [^<]+ \(NBA 2025-26\)<\/h2>/);
+         expect(html).toContain('>Copy link</button>');
+-        expect(html).toMatch(/id="nba-scatter-summary">\d+ players\. Median /);
++        expect(html).toMatch(/<p class="visually-hidden" id="nba-scatter-summary">\d+ players\. Median /);
++        expect(html).toContain('role="figure" aria-labelledby="nba-scatter-title" aria-describedby="nba-scatter-summary"');
+         expect(html).toContain('<select name="y"');
+         expect(withoutRoot(html)).not.toMatch(/undefined|NaN/);
+     }, 60_000);
+ 
++    test('a shared link opens on its axes in the server\'s HTML (no switch after hydration); a foreign axis keeps the default', async () => {
++        const { default: Page } = await import('../../src/pages/nba/scatter.astro');
++        const at = (q: string) => container.renderToString(Page, { request: new Request(`https://gameonpaper.com/nba/scatter?season=2026${q}`), locals: { flagOverrides: { nba: true, 'bball-impact-scatter': false, 'bball-scatter-extras': true } } as App.Locals });
++        expect(await at('&x=tsPct&y=usgPct')).toMatch(/id="nba-scatter-title">USG% vs TS% \(NBA 2025-26\)</);
++        expect(await at('&x=netRtg&y=usgPct')).toMatch(/id="nba-scatter-title">USG% vs PTS\/g \(NBA 2025-26\)</);
++    }, 60_000);
++
+     test('off: none of it', async () => {
+         const html = await render({ 'bball-scatter-extras': false });
+         expect(html).not.toContain('bball-scatter-extras');
+diff --git a/astro/test/nba/scatterQuadrants.dom.test.ts b/astro/test/nba/scatterQuadrants.dom.test.ts
+new file mode 100644
+index 0000000..253d077
+--- /dev/null
++++ b/astro/test/nba/scatterQuadrants.dom.test.ts
+@@ -0,0 +1,55 @@
++// @vitest-environment jsdom
++// 'bball-scatter-extras': renderScatter draws the corner labels the page asks for (and none when it asks for none),
++// in a real DOM, as the island does after hydration. Synthetic points: only the corners are checked.
++import { zoomIdentity } from 'd3-zoom';
++import { describe, expect, test } from 'vitest';
++import { renderScatter } from '../../src/nba/charts/scatterChart';
++import { scatterQuadrants } from '../../src/nba/scatterExtras';
++import type { ScatterPoint } from '../../src/nba/scatterMetrics';
++
++import { AXIS_METRICS } from '../../src/nba/scatterMetrics';
++
++// v is indexed by AXIS_METRICS (pointValue); only the two plotted axes matter
++const POINTS = Array.from({ length: 12 }, (_, i) => {
++    const v: (number | null)[] = AXIS_METRICS.map(() => null);
++    v[AXIS_METRICS.indexOf('tsPct')] = 0.5 + i / 100;
++    v[AXIS_METRICS.indexOf('ptsPg')] = i < 4 ? 5 : 500; // skewed: the median is the maximum, under the top corner row
++    return { person_id: i + 1, name: `P${i}`, team_id: 1, color: '#333', headshot: null, highlight: false, v };
++}) as unknown as ScatterPoint[];
++
++function draw(width: number, x: 'tsPct' | 'adjDefRtg', y: 'ptsPg' | 'adjNetRtg', withCorners: boolean, transform = zoomIdentity) {
++    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
++    document.body.append(svg);
++    renderScatter(svg, POINTS, { width, x, y, faces: false, filter: '', transform, onZoom: () => {}, canvas: null, ...(withCorners ? { quadrants: scatterQuadrants(x, y) } : {}) });
++    return svg;
++}
++
++describe('the corner labels in the chart', () => {
++    test('a desktop chart draws all four, each its own text; a phone none (football\'s rule)', () => {
++        const wide = draw(1000, 'tsPct', 'ptsPg', true);
++        expect([...wide.querySelectorAll('text.quadrant')].map((t) => t.textContent).sort()).toEqual([
++            'Better PTS/g / Better TS%', 'Better PTS/g / Worse TS%', 'Worse PTS/g / Better TS%', 'Worse PTS/g / Worse TS%']);
++        expect(wide.querySelector<SVGGElement>('g.quadrants')!.style.display).toBe('');
++        expect(draw(350, 'tsPct', 'ptsPg', true).querySelectorAll('text.quadrant')).toHaveLength(0);
++    });
++
++    test('zoomed in, the corners hide: they would sit over points on the wrong side of the medians', () => {
++        const svg = draw(1000, 'tsPct', 'ptsPg', true, zoomIdentity.scale(3));
++        expect(svg.querySelector<SVGGElement>('g.quadrants')!.style.display).toBe('none');
++    });
++
++    test('the y median\'s label stays between the corner rows while they show', () => {
++        const svg = draw(1000, 'tsPct', 'ptsPg', true);
++        const rows = [...svg.querySelectorAll('text.quadrant')].map((t) => Number(t.getAttribute('y')));
++        const yLabel = [...svg.querySelectorAll('text')].filter((t) => t.textContent?.startsWith('median ') && t.getAttribute('text-anchor') === 'end')[0];
++        const at = Number(yLabel.getAttribute('y'));
++        expect(at).toBeGreaterThanOrEqual(Math.min(...rows) + 11 + 4);
++        expect(at).toBeLessThanOrEqual(Math.max(...rows) - 11 - 4);
++    });
++
++    test('no corners asked for, none drawn (the flag off)', () => {
++        const svg = draw(1000, 'tsPct', 'ptsPg', false);
++        expect(svg.querySelectorAll('text.quadrant')).toHaveLength(0);
++        expect(svg.querySelector('g.quadrants')).toBeNull();
++    });
++});
