@@ -1,0 +1,2817 @@
+diff --git a/docs/plugins/limits.md b/docs/plugins/limits.md
+index 7e43623..688d4ae 100644
+--- a/docs/plugins/limits.md
++++ b/docs/plugins/limits.md
+@@ -107,3 +107,7 @@ for (let i = 0; i < n; i++) {
+ - 改你写的东西(`author.apply`)一律不照办,回 `blocked`
+ - 安静半秒、线程空着就算跑完;20 秒还没停下来就停掉
+ - 上作品墙以后,种子 7 那张地图截图就是插件卡的封面
++
++推演插件(`role: "sim"`)换一种跑法:两个种子各推 3000 年,官方一遍、带插件一遍,和官方比现存国家、仗、灭国、分裂、改朝换代、瘟疫、人口;
++再带插件推到 1500 年存成世界文件、读回来另装一份插件接着推到 3000 年,要和一口气推的一模一样(插件把东西记在全局变量里、不放进小本子 `note`,这里就对不上)。
++截下带插件推到最后一年的地图(盖着它的第一个图层),交上插件写的编年史前 20 句。推不下去、分段推对不上都算没过;两个种子一共最多 3 分钟。
+diff --git a/scripts/gallery-helper-check.ts b/scripts/gallery-helper-check.ts
+index 5758044..f05c235 100644
+--- a/scripts/gallery-helper-check.ts
++++ b/scripts/gallery-helper-check.ts
+@@ -9,8 +9,9 @@
+  *   用了规则的世界文件 交回封面和规则摘要,摘要和同一套规则的规则作品一样;官方规则的世界文件不带摘要
+  *   第 1 版          世界存档、新建参数照旧交回封面和名字
+  *   第 3 版试跑      examples/plugins 的三个示例插件在种子 7、2024 上各跑一遍,交回的五项、日志、两张截图合理;
+- *                    改你写的被拦下、出错、清单要了网站没有的能力、文件坏了都照实交回
+- * 封面、试跑的截图和结果存在 --out(默认 snaps/gallery-helper)。--only=trial 只跑第 3 版。没过的打印「没过」,退出码非 0。
++ *                    改你写的被拦下、出错、清单要了网站没有的能力、文件坏了都照实交回;
++ *                    推演插件(示例插件厌战)两个种子各推 3000 年:和官方比的几样数、编年史、分段推和一口气推的一样、带插件的地图截图
++ * 封面、试跑的截图和结果存在 --out(默认 snaps/gallery-helper)。--only=trial 只跑第 3 版,--only=sim 只跑推演插件。没过的打印「没过」,退出码非 0。
+  */
+ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+ import path from 'node:path';
+@@ -21,6 +22,7 @@ import { makeSave, worldCheck } from '../src/gen/savefile';
+ import { rulesHash } from '../src/gen/civ/ruleShare';
+ import { presetHash } from '../src/ui/presetLink';
+ import { packPluginFile } from '../src/plugin/pluginFile';
++import type { SimTrial } from '../src/plugin/simTrial';
+ import { parseZip, writeZip } from '../src/gen/zipStore';
+ import { MANIFEST_FILE } from '../src/gen/worldFormat';
+ 
+@@ -28,7 +30,10 @@ const args = process.argv.slice(2);
+ const OUT = path.resolve(args.find((a) => a.startsWith('--out='))?.slice(6) ?? 'snaps/gallery-helper');
+ mkdirSync(OUT, { recursive: true });
+ const WAIT = 180_000;
++/** 推演插件的试跑网站自己限时 3 分钟,另加截图 */
++const SIM_WAIT = 240_000;
+ const ONLY_TRIAL = args.includes('--only=trial');
++const ONLY_SIM = args.includes('--only=sim');
+ 
+ const fails: string[] = [];
+ const check = (ok: boolean, what: string) => {
+@@ -42,8 +47,10 @@ interface TrialRunReply {
+   ms: number;
+   error?: string;
+   log: string[];
++  /** 推演插件不带 */
+   did: Record<string, string>;
+   shots: { map?: string; panel?: string };
++  sim?: SimTrial;
+ }
+ 
+ interface Reply {
+@@ -94,7 +101,7 @@ async function openHelper(page: Page, base: string): Promise<unknown> {
+ }
+ 
+ /** 交一个作品给帮手(file = 页面里 window.__blobs 的哪一个),等它回话 */
+-async function ask(page: Page, msg: Record<string, unknown>, fileKey?: string): Promise<{ reply: Reply; sent: { type: string; vault?: string }[]; ms: number }> {
++async function ask(page: Page, msg: Record<string, unknown>, fileKey?: string, wait = WAIT): Promise<{ reply: Reply; sent: { type: string; vault?: string }[]; ms: number }> {
+   return page.evaluate(
+     async ([m, key, wait]) => {
+       const w = window as any;
+@@ -110,7 +117,7 @@ async function ask(page: Page, msg: Record<string, unknown>, fileKey?: string):
+         await new Promise((ok) => setTimeout(ok, 100));
+       }
+     },
+-    [msg, fileKey ?? null, WAIT] as const,
++    [msg, fileKey ?? null, wait] as const,
+   );
+ }
+ 
+@@ -205,15 +212,15 @@ function jpegSize(url: string | undefined): string {
+ const DID = ['got', 'picked', 'drew', 'wrote', 'said'];
+ 
+ /** 交一个插件文件试跑,存下截图和结果(不带图),交回每个种子的结果 */
+-async function trial(page: Page, name: string, bytes: Uint8Array): Promise<TrialRunReply[]> {
++async function trial(page: Page, name: string, bytes: Uint8Array, wait = WAIT): Promise<TrialRunReply[]> {
+   await putBlob(page, name, Buffer.from(bytes).toString('base64'));
+-  const t = await ask(page, { type: 'civ-atlas:trial', v: 3, id: `t-${name}`, seeds: [7, 2024] }, name);
++  const t = await ask(page, { type: 'civ-atlas:trial', v: 3, id: `t-${name}`, seeds: [7, 2024] }, name, wait);
+   const r = t.reply;
+   check(r.type === 'civ-atlas:trial-done' && r.v === 3 && r.ok && r.runs?.length === 2, `${name}:交回了两个种子(${t.ms} 毫秒)${r.error ? `:${r.error}` : ''}`);
+   const runs = r.runs ?? [];
+   check(JSON.stringify(runs.map((x) => x.seed)) === '[7,2024]', `${name}:种子 7、2024`);
+   for (const x of runs) {
+-    check(DID.every((k) => typeof x.did?.[k] === 'string' && x.did[k].length > 0 && [...x.did[k]].length <= 300), `${name}@${x.seed}:五项都有、300 字以内`);
++    if (!x.sim) check(DID.every((k) => typeof x.did?.[k] === 'string' && x.did[k].length > 0 && [...x.did[k]].length <= 300), `${name}@${x.seed}:五项都有、300 字以内`);
+     check(Array.isArray(x.log) && x.log.length <= 50 && x.log.every((l) => [...l].length <= 300), `${name}@${x.seed}:日志 50 条以内`);
+     const mb = saveJpeg(`trial-${name}-${x.seed}-map`, x.shots.map);
+     const pb = saveJpeg(`trial-${name}-${x.seed}-panel`, x.shots.panel);
+@@ -272,17 +279,42 @@ async function trialChecks(page: Page) {
+   check(!!broken.reply.ok && broken.reply.runs?.length === 2 && broken.reply.runs.every((x) => !x.ok && /打不开/.test(x.error ?? '')), `文件坏了:${broken.reply.runs?.[0]?.error}`);
+ }
+ 
++/** 推演插件:示例插件厌战,两个种子各推 3000 年 */
++async function simTrialChecks(page: Page) {
++  console.log('第 3 版:试跑推演插件');
++  const weariness = new Uint8Array(readFileSync(new URL('../examples/plugins/weariness/weariness.civplugin', import.meta.url)));
++  for (const x of await trial(page, 'weariness', weariness, SIM_WAIT)) {
++    const s = x.sim;
++    console.log(`  种子 ${x.seed}:${x.ms} 毫秒;${x.log.join(';')}`);
++    console.log(`  官方 ${JSON.stringify(s?.stats.official)}\n  带插件 ${JSON.stringify(s?.stats.plugin)}\n  命令 ${JSON.stringify(s?.commands)},编年史 ${s?.lines} 句`);
++    check(
++      x.ok && !!s && s.years === 3000 && !!s.stats.official && !!s.stats.plugin && (s.commands.treaty ?? 0) > 0 && s.chronicle.length > 0 && s.turns === 3001,
++      `厌战@${x.seed}:推完 3000 年、和官方比的几样数、下了立约的命令、写了编年史:${x.error ?? ''}`,
++    );
++    check(s?.resumeSame === true, `厌战@${x.seed}:推到 1500 年存成文件读回来接着推,和一口气推的一样:${s?.resumeNote ?? ''}`);
++    check(x.did === undefined && !!x.shots.map && !x.shots.panel,`厌战@${x.seed}:不带五项和面板,有带插件的地图截图`);
++  }
++  const counter = await packPluginFile({
++    manifest: { id: 'counter', name: '全局变量', version: '1.0.0', role: 'sim', api: 1, runtime: 'quickjs', requires: ['sim.events@1', 'sim.influence@1'], sim: { every: 1, influences: ['war.odds'] }, license: 'MIT' },
++    files: { 'main.js': "let n = 0;\ncivAtlas.sim({ act(turn) { n++; const c = turn.influence('war.odds'); for (let i = 0; i < c.length; i++) c[i] = 1 + (n % 7) / 5; return { influences: { 'war.odds': c } }; } });\n", 'README.md': 'counter', LICENSE: 'MIT' },
++  });
++  for (const x of await trial(page, 'counter', counter, SIM_WAIT)) {
++    check(x.sim?.resumeSame === false && /^从第 \d+ 年起史事不一样$/.test(x.sim.resumeNote ?? ''), `用全局变量记数的@${x.seed}:分段推对不上:${x.sim?.resumeNote}`);
++  }
++}
++
+ async function main() {
+   const server = await startDevServer();
+   const browser = await chromium.launch();
+   try {
+     const page = await (await browser.newContext({ viewport: { width: 1400, height: 800 }, deviceScaleFactor: 1 })).newPage();
+     page.on('pageerror', (e) => console.log('  [pageerror]', e.message.slice(0, 200)));
+-    if (ONLY_TRIAL) {
++    if (ONLY_TRIAL || ONLY_SIM) {
+       await page.goto(server.url);
+       const ready = (await openHelper(page, server.url)) as { v: number; versions?: number[] };
+       check(ready.v === 1 && JSON.stringify(ready.versions) === '[1,2,3]', `帮手说准备好了、听得懂第 1、2、3 版:${JSON.stringify(ready)}`);
+-      await trialChecks(page);
++      if (ONLY_TRIAL) await trialChecks(page);
++      await simTrialChecks(page);
+       return;
+     }
+ 
+@@ -373,6 +405,7 @@ async function main() {
+     check(p.reply.ok && p.reply.v === 1 && p.reply.info?.seed === 5730 && (p.reply.texts?.length ?? 0) > 100, `交回封面和名字(${p.ms} 毫秒,${p.reply.texts?.length} 个名字)`);
+ 
+     await trialChecks(page);
++    await simTrialChecks(page);
+   } finally {
+     await browser.close();
+     await server.close();
+diff --git a/src/gen/civ/grow.ts b/src/gen/civ/grow.ts
+index 68f4138..f8fd576 100644
+--- a/src/gen/civ/grow.ts
++++ b/src/gen/civ/grow.ts
+@@ -15,6 +15,7 @@
+  */
+ import type { World } from '../world';
+ import { DEFAULT_CIV_PARAMS, generateCiv, startCiv, startContinue, type Continuation, type Stepper } from './index';
++import { PluginError } from './engine/plugin';
+ import type { Civ, CivParams } from './types';
+ 
+ /** 交历史的年份(最后一个 = 推到哪年为止) */
+@@ -29,9 +30,9 @@ export type GrowEvent =
+   | { kind: 'civ'; civ: Civ; done: boolean }
+   /**
+    * 推不下去了:at = 出错的那一年;civ = 到出错前最后推好的那一年为止的历史(整理好的,推到 civ.endYear;
+-   * 连第 0 年都推不出来 = null)。之后不再往后推
++   * 连第 0 年都推不出来 = null);plugin = 出错的推演插件的编号(别的错不给)。之后不再往后推
+    */
+-  | { kind: 'failed'; at: number; civ: Civ | null };
++  | { kind: 'failed'; at: number; civ: Civ | null; plugin?: string };
+ 
+ export interface Grower {
+   /** 已经推到哪一刻(交过的那份之后还在往前推的,也算上) */
+@@ -103,6 +104,8 @@ export function breakAt(year: number): GrowEngine {
+   };
+ }
+ 
++const pluginOf = (e: unknown) => (e instanceof PluginError ? { plugin: e.plugin } : {});
++
+ export interface GrowOptions {
+   /** 交历史的年份(从小到大;不给 = GROW_MARKS) */
+   marks?: readonly number[];
+@@ -137,8 +140,8 @@ export function startGrow(world: World, params: Partial<CivParams>, opt: GrowOpt
+     return { kind: 'civ', civ, done };
+   };
+ 
+-  /** 推不下去了:到 stop 年为止的历史从交过的那份接着推一遍、整理好 */
+-  const fail = (failedAt: number, stop: number): GrowEvent => {
++  /** 推不下去了:到 stop 年为止的历史从交过的那份接着推一遍、整理好;err = 推不下去时抛的错 */
++  const fail = (failedAt: number, stop: number, err: unknown): GrowEvent => {
+     done = true;
+     run = null;
+     let civ: Civ | null = last;
+@@ -154,7 +157,7 @@ export function startGrow(world: World, params: Partial<CivParams>, opt: GrowOpt
+       }
+     }
+     last = civ;
+-    return { kind: 'failed', at: Math.max(Math.floor(failedAt), civ ? civ.endYear : 0), civ };
++    return { kind: 'failed', at: Math.max(Math.floor(failedAt), civ ? civ.endYear : 0), civ, ...pluginOf(err) };
+   };
+ 
+   return {
+@@ -171,9 +174,9 @@ export function startGrow(world: World, params: Partial<CivParams>, opt: GrowOpt
+       if (!run && !last) {
+         try {
+           run = engine.start(world, at(target));
+-        } catch {
++        } catch (e) {
+           done = true;
+-          return { kind: 'failed', at: 0, civ: null };
++          return { kind: 'failed', at: 0, civ: null, ...pluginOf(e) };
+         }
+       }
+       if (!run) {
+@@ -183,8 +186,8 @@ export function startGrow(world: World, params: Partial<CivParams>, opt: GrowOpt
+           // 接不着推(长不出文明的世界):一口气推到底
+           try {
+             return deliver(engine.generate(world, at(end)));
+-          } catch {
+-            return fail(from.endYear, from.endYear);
++          } catch (e) {
++            return fail(from.endYear, from.endYear, e);
+           }
+         }
+       }
+@@ -195,16 +198,16 @@ export function startGrow(world: World, params: Partial<CivParams>, opt: GrowOpt
+         const before = r.year;
+         try {
+           r.advance(Math.min(target, Math.floor(r.year / STEP) * STEP + STEP));
+-        } catch {
+-          return fail(r.year, Math.floor(before));
++        } catch (e) {
++          return fail(r.year, Math.floor(before), e);
+         }
+         moved = true;
+       }
+       let civ: Civ;
+       try {
+         civ = r.finish();
+-      } catch {
+-        return fail(target, Math.floor(target - STEP));
++      } catch (e) {
++        return fail(target, Math.floor(target - STEP), e);
+       }
+       return deliver(civ);
+     },
+diff --git a/src/gen/civ/stuck.ts b/src/gen/civ/stuck.ts
+index bac3a06..f4e4c0c 100644
+--- a/src/gen/civ/stuck.ts
++++ b/src/gen/civ/stuck.ts
+@@ -23,7 +23,7 @@ export interface StuckOptions {
+ 
+ /**
+  * 推到 params.endYear;推不下去 = 停在出错前那一年的历史(带 stuck)。from = 同一份配方推得出来的一份(找停在哪年时从它接着找;不给 = 从第 0 年起)。
+- * 连头几年都推不出来照旧抛错
++ * 连头几年都推不出来照旧抛错(推演插件出的错除外,见 fromZero)
+  */
+ export function civOrStuck(world: World, params: Partial<CivParams>, opt: StuckOptions = {}, from: Civ | null = null): Civ {
+   const engine = opt.engine ?? growEngine;
+@@ -63,8 +63,8 @@ export function findStuck(world: World, params: Partial<CivParams>, from: Civ |
+   if (!last) {
+     try {
+       last = engine.generate(world, at(Math.min(snap(FIRST), end)));
+-    } catch {
+-      return null;
++    } catch (e) {
++      return e instanceof PluginError ? fromZero(world, params, end, engine, snap, e) : null;
+     }
+     if (last.endYear >= end) return last;
+   }
+@@ -92,6 +92,22 @@ export function findStuck(world: World, params: Partial<CivParams>, from: Civ |
+   }
+ }
+ 
++/**
++ * 推演插件在头几年就出错(装不上的头一回出手就出错):从第 0 年起按年份找。
++ * 带着插件连第 0 年都推不出来(第 0 年那一刻插件就出手了)的,第 0 年那一份不带推演插件;推不出来 = null
++ */
++function fromZero(world: World, params: Partial<CivParams>, end: number, engine: GrowEngine, snap: (year: number) => number, err: PluginError): Civ | null {
++  const zero = (p: Partial<CivParams>): Civ | null => {
++    try {
++      return engine.generate(world, { ...p, endYear: 0 });
++    } catch {
++      return null;
++    }
++  };
++  const ok = zero(params) ?? zero({ ...params, plugins: undefined });
++  return ok && bisect(world, params, ok, Math.min(FIRST, Math.ceil(end)), end, engine, snap, err);
++}
++
+ /** 按年份二分,找 ok 那年和 bad 那年之间最后一个从第 0 年推得出来的年份(有地形大事接不着推的、整理时出错的);err = 推到 bad 那年时抛的错 */
+ function bisect(world: World, params: Partial<CivParams>, ok: Civ, bad: number, end: number, engine: GrowEngine, snap: (year: number) => number, err?: unknown): Civ {
+   let good = ok;
+diff --git a/src/growThread.ts b/src/growThread.ts
+index e13be2e..4cc6e55 100644
+--- a/src/growThread.ts
++++ b/src/growThread.ts
+@@ -6,11 +6,12 @@
+  * 消息:
+  *   主线程 → 线程  { grow: 'start', map, setup, sides }
+  *     这个线程要推哪几段(sides,一段一个 side 编号 + key):同一张地图上已经在推的、key 没变的接着推(推完了的不再推),
+- *     key 变了的从头推,没列的不推了;换了地图的全部从头推。地图(map)和设定(setup)对所有段一样,每段只是规则(tuning)不同
++ *     key 变了的从头推,没列的不推了;换了地图的全部从头推。地图(map)和设定(setup)对所有段一样,每段只是规则(tuning)不同。
++ *     设定里带推演插件的,每段各装一份(各推各的,插件的全局变量不串)
+  *   线程 → 主线程
+  *     { grow: 'progress', side, key, year }      推到哪一年了(推的时候每隔一会儿报一次)
+  *     { grow: 'civ', side, key, civ, done }      交一份推到 civ.endYear 的整理好的历史;done = 最后一份
+- *     { grow: 'failed', side, key, at, civ }     推不下去了(见 grow.ts 的 failed)
++ *     { grow: 'failed', side, key, at, civ, plugin? }  推不下去了(见 grow.ts 的 failed)
+  * 主线程按 side + key 认是不是现在要的那一段(换过 key 的旧消息不管)。
+  *
+  * 几段轮流推:每段推一小会儿(SLICE_MS)就换下一段,两段一起往前长;每推一小会儿让一下,新到的消息先处理(换规则、换地图不用等推完)。
+@@ -26,6 +27,8 @@ import type { WorldTuning } from './gen/civ/tuning';
+ import type { Frontier, Origins } from './gen/civ/frontier';
+ import type { Calamity } from './gen/civ/calamity';
+ import type { NameMix } from './gen/names';
++import type { SimPluginFile } from './plugin/pluginWorld';
++import type { SimBoxer, SimPluginsOn } from './simPluginRun';
+ 
+ /** 哪张地图:参数、地形修改、草图(和世界存档里的一样) */
+ export interface GrowMap {
+@@ -41,6 +44,8 @@ export interface GrowSetup {
+   origins?: Origins;
+   calamity?: Calamity;
+   names?: NameMix;
++  /** 推演插件(按出手的先后;不给 = 没有) */
++  simPlugins?: SimPluginFile[];
+ }
+ 
+ /** 一段历史:side = 第几段(主线程定的编号),key = 这一次推的编号(规则改了换一个),tuning = 规则里改过的项和换算版本(不给 = 官方规则) */
+@@ -62,7 +67,7 @@ export interface GrowRequest {
+ export type GrowReply =
+   | { grow: 'progress'; side: number; key: number; year: number }
+   | { grow: 'civ'; side: number; key: number; civ: Civ; done: boolean }
+-  | { grow: 'failed'; side: number; key: number; at: number; civ: Civ | null };
++  | { grow: 'failed'; side: number; key: number; at: number; civ: Civ | null; plugin?: string };
+ 
+ /** 是不是边推边交的消息(别的是找世界的活) */
+ export function isGrowRequest(m: unknown): m is GrowRequest {
+@@ -75,16 +80,29 @@ const SLICE_MS = 50;
+ const PROGRESS_MS = 200;
+ 
+ const mapKey = (m: GrowMap) => JSON.stringify([Object.entries(m.params).sort(([a], [b]) => (a < b ? -1 : 1)), m.terrain ?? [], m.sketch ?? null]);
++const simKey = (list: readonly SimPluginFile[] | undefined) => (list?.length ? `|sim:${JSON.stringify(list.map((p) => [p.id, p.sum, p.params ?? null]))}` : '');
+ 
+ interface Running {
+   side: number;
+   key: number;
+-  grower: Grower;
++  /** 推演插件还没装好 = null */
++  grower: Grower | null;
++  /** 装推演插件(装好了 grower 就有了;装不上的 grower 还是 null) */
++  ready?: Promise<void>;
++  sims?: SimPluginsOn;
++  /** 不推了:装好的推演插件放掉 */
++  dropped?: boolean;
+   /** 上一次报的年份、时刻 */
+   said: number;
+   saidAt: number;
+ }
+ 
++function drop(r: Running): void {
++  r.dropped = true;
++  r.sims?.dispose();
++  r.sims = undefined;
++}
++
+ /** 这个线程手上的地图、在推的几段、推完了的几段(side → key) */
+ let here: { key: string; world: World; tempo: CivParams['tempo'] | undefined } | null = null;
+ let running: Running[] = [];
+@@ -130,17 +148,38 @@ function paramsOf(setup: GrowSetup, tuning: WorldTuning | undefined, tempo: CivP
+   };
+ }
+ 
++/** 开始推一段;带推演插件的先装插件(这一段自己的一份) */
++function begin(m: GrowRequest, s: GrowSide, world: World, tempo: CivParams['tempo'] | undefined, box: SimBoxer | undefined): Running {
++  const params = paramsOf(m.setup, s.tuning, tempo);
++  const opt = s.failAt !== undefined ? { engine: breakAt(s.failAt) } : {};
++  const r: Running = { side: s.side, key: s.key, grower: null, said: -1, saidAt: 0 };
++  const files = m.setup.simPlugins ?? [];
++  if (!files.length) {
++    r.grower = startGrow(world, params, opt);
++    return r;
++  }
++  r.ready = (async () => {
++    const run = await import('./simPluginRun');
++    const on = await run.simPluginsOn(files, m.setup.civSeed ?? m.map.params.seed, box ?? run.quickjsBox);
++    if (r.dropped) return on.dispose();
++    r.sims = on;
++    r.grower = startGrow(world, { ...params, plugins: on.plugins }, opt);
++  })().catch(() => {});
++  return r;
++}
++
+ /**
+- * 收到一条边推边交的消息。reply = 往主线程发消息的办法。
++ * 收到一条边推边交的消息。reply = 往主线程发消息的办法;box = 怎么装推演插件(单测用;不给 = 浏览器里的 QuickJS)。
+  * 返回手上的几段都推完(或者都不推了)时兑现的 Promise(单测等它;线程里不用等)
+  */
+-export function growMessage(m: GrowRequest, reply: (r: GrowReply) => void): Promise<void> {
++export function growMessage(m: GrowRequest, reply: (r: GrowReply) => void, box?: SimBoxer): Promise<void> {
+   post = reply;
+   // 改过地形的世界给不给文明种子,扩张节拍的取法不同(见 paramsOf):算在地图里
+-  const key = `${mapKey(m.map)}|${m.setup.civSeed === undefined ? 'own' : 'seed'}`;
++  const key = `${mapKey(m.map)}|${m.setup.civSeed === undefined ? 'own' : 'seed'}${simKey(m.setup.simPlugins)}`;
+   if (!here || here.key !== key) {
+     // 换了地图:先放掉旧的,生成新的时候不同时占着两张
+     here = null;
++    running.forEach(drop);
+     running = [];
+     finished = new Map();
+     const world = generateWorld(m.map.params, undefined, m.map.terrain, sketchGrid(m.map.sketch));
+@@ -157,8 +196,9 @@ export function growMessage(m: GrowRequest, reply: (r: GrowReply) => void): Prom
+       continue;
+     }
+     const old = running.find((r) => r.side === s.side && r.key === s.key);
+-    next.push(old ?? { side: s.side, key: s.key, grower: startGrow(world, paramsOf(m.setup, s.tuning, tempo), s.failAt !== undefined ? { engine: breakAt(s.failAt) } : {}), said: -1, saidAt: 0 });
++    next.push(old ?? begin(m, s, world, tempo, box));
+   }
++  running.filter((r) => !next.includes(r)).forEach(drop);
+   running = next;
+   finished = keep;
+   return (pumping ??= pump().finally(() => (pumping = null)));
+@@ -170,9 +210,20 @@ async function pump(): Promise<void> {
+   while (running.length) {
+     const r = running[turn % running.length];
+     turn++;
++    if (!r.grower) {
++      await r.ready;
++      if (!running.includes(r)) continue;
++      if (!r.grower) {
++        // 推演插件文件对不上、QuickJS 下载不了:这一段推不了
++        post({ grow: 'failed', side: r.side, key: r.key, at: 0, civ: null });
++        running = running.filter((x) => x !== r);
++        finished.set(r.side, r.key);
++      }
++      continue;
++    }
+     const e = r.grower.step(SLICE_MS);
+     if (e?.kind === 'civ') post({ grow: 'civ', side: r.side, key: r.key, civ: e.civ, done: e.done });
+-    else if (e?.kind === 'failed') post({ grow: 'failed', side: r.side, key: r.key, at: e.at, civ: e.civ });
++    else if (e?.kind === 'failed') post({ grow: 'failed', side: r.side, key: r.key, at: e.at, civ: e.civ, ...(e.plugin !== undefined ? { plugin: e.plugin } : {}) });
+     else {
+       const year = Math.floor(r.grower.year);
+       const t = performance.now();
+@@ -185,6 +236,7 @@ async function pump(): Promise<void> {
+     if (r.grower.done) {
+       running = running.filter((x) => x !== r);
+       finished.set(r.side, r.key);
++      drop(r);
+     }
+     await pause();
+   }
+diff --git a/src/plugin/simTrial.ts b/src/plugin/simTrial.ts
+new file mode 100644
+index 0000000..f4d840d
+--- /dev/null
++++ b/src/plugin/simTrial.ts
+@@ -0,0 +1,333 @@
++/**
++ * 审推演插件时的试跑(帮手第 3 版,见 ui/helperProtocol.ts):在一个示例世界上官方推一遍、带插件推一遍,和官方比几样数;
++ * 再带插件推到 SIM_TRIAL_HALF 年存成世界文件、读回来另装一份插件接着推,看和一口气推的一样不一样。
++ * 纯计算,不碰 DOM;后台线程(simTrialWorker.ts)和单测里跑。
++ */
++import type { SimPlugin } from '../gen/civ/engine/plugin';
++import { extendCiv } from '../gen/civ/extend';
++import { polityAlive, regionPopulationAt } from '../gen/civ/growth';
++import type { SimRead } from '../gen/civ/simRead';
++import { flagBook } from '../gen/civ/story/flags';
++import { chronicleBlock } from '../gen/civ/story/nameTokens';
++import { pluginEntries } from '../gen/civ/story/pluginText';
++import { civOrStuck } from '../gen/civ/stuck';
++import type { AnnalKind, Civ } from '../gen/civ/types';
++import { GENERATOR_VERSION } from '../gen/edits';
++import { READER_VERSIONS } from '../gen/readers/versions';
++import { makeSave, worldCheck } from '../gen/savefile';
++import type { World } from '../gen/world';
++import { openWorldFile, packWorldFile, readWorldContent } from '../gen/worldFile';
++import type { CellPaint } from '../render/pluginLayer';
++import { simPluginsOn, type SimBoxer } from '../simPluginRun';
++import type { SimPluginFile } from './pluginWorld';
++
++/** 推几年;推到哪年存成世界文件再接着推 */
++export const SIM_TRIAL_YEARS = 3000;
++export const SIM_TRIAL_HALF = 1500;
++/** 交回插件写的编年史前几句 */
++export const SIM_TRIAL_LINES = 20;
++
++/** 到第 year 年为止的几样数:现存几国、打了几场仗、灭了几国、分裂几次、改朝换代几次、几场瘟疫、人口(千人) */
++export interface SimStats {
++  states: number;
++  wars: number;
++  fallen: number;
++  splits: number;
++  dynasties: number;
++  plagues: number;
++  people: number;
++}
++
++/** 一个种子上推演插件的试跑结果(后台存试跑结果的接口收的 runs[].sim) */
++export interface SimTrial {
++  /** 带插件推到第几年(推完 = SIM_TRIAL_YEARS) */
++  years: number;
++  /** 推不下去:停在第几年 */
++  stuck?: number;
++  /** 带插件那一遍:插件出手几回合、一共用了多久、最长的一回合多久(毫秒) */
++  turns: number;
++  pluginMs: number;
++  worstMomentMs: number;
++  /** 插件下的命令:种类 → 条数 */
++  commands: Record<string, number>;
++  /** 插件写了几句编年史;前 SIM_TRIAL_LINES 句(名字换好了) */
++  lines: number;
++  chronicle: { year: number; text: string }[];
++  /** 插件的图层(名字) */
++  layers: string[];
++  /** 都按带插件推到的那一年算;没推出来 = null */
++  stats: { official: SimStats | null; plugin: SimStats | null };
++  /** 推到 SIM_TRIAL_HALF 年存成世界文件、读回来接着推,和一口气推的一样不一样;没查(带插件推不完、到时停掉了)= null */
++  resumeSame: boolean | null;
++  /** 不一样在哪、没查成为什么 */
++  resumeNote?: string;
++}
++
++export interface SimTrialSeed {
++  sim: SimTrial;
++  /** 每一步做了什么、多久 */
++  log: string[];
++  /** 插件装不上、推不下去 */
++  error?: string;
++}
++
++export const emptySimTrial = (): SimTrial => ({
++  years: 0,
++  turns: 0,
++  pluginMs: 0,
++  worstMomentMs: 0,
++  commands: {},
++  lines: 0,
++  chronicle: [],
++  layers: [],
++  stats: { official: null, plugin: null },
++  resumeSame: null,
++});
++
++const countAnnals = (civ: Civ, kind: AnnalKind, year: number) => civ.annals.reduce((n, a) => n + (a.kind === kind && a.year <= year ? 1 : 0), 0);
++
++export function simStats(civ: Civ, year: number): SimStats {
++  if (!civ.viable) return { states: 0, wars: 0, fallen: 0, splits: 0, dynasties: 0, plagues: 0, people: 0 };
++  let people = 0;
++  for (let r = 0; r < civ.regions.count; r++) people += regionPopulationAt(civ, r, year);
++  return {
++    states: civ.polities.filter((p) => polityAlive(p, year)).length,
++    wars: countAnnals(civ, 'war', year),
++    fallen: countAnnals(civ, 'fall', year),
++    splits: countAnnals(civ, 'split', year),
++    dynasties: countAnnals(civ, 'dynasty', year),
++    plagues: countAnnals(civ, 'plague', year),
++    people: Math.round(people),
++  };
++}
++
++interface Meter {
++  turns: number;
++  ms: number;
++  worst: number;
++}
++
++/** 量插件每一回合用了多久(只量出手那一下,不改它做的事) */
++function metered(plugins: readonly SimPlugin<SimRead>[], m: Meter, now: () => number): SimPlugin<SimRead>[] {
++  return plugins.map((p) => ({
++    ...p,
++    act(turn) {
++      const t0 = now();
++      try {
++        return p.act(turn);
++      } finally {
++        const d = now() - t0;
++        m.turns++;
++        m.ms += d;
++        if (d > m.worst) m.worst = d;
++      }
++    },
++  }));
++}
++
++const isView = (v: unknown): v is ArrayLike<number> & ArrayBufferView => ArrayBuffer.isView(v) && !(v instanceof DataView);
++
++/** a、b 第一处不一样的地方(路径;一样 = null):数按 Object.is 比(分得清 -0 和 0),对象不看键的先后,值是 undefined 的键当没有 */
++export function firstDiff(a: unknown, b: unknown, at = ''): string | null {
++  if (Object.is(a, b)) return null;
++  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return at || '(整个)';
++  if (isView(a) || isView(b)) {
++    if (!isView(a) || !isView(b) || a.constructor !== b.constructor || a.length !== b.length) return at;
++    for (let i = 0; i < a.length; i++) if (!Object.is(a[i], b[i])) return `${at}[${i}]`;
++    return null;
++  }
++  if (Array.isArray(a) || Array.isArray(b)) {
++    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return at;
++    for (let i = 0; i < a.length; i++) {
++      const d = firstDiff(a[i], b[i], `${at}[${i}]`);
++      if (d) return d;
++    }
++    return null;
++  }
++  const x = a as Record<string, unknown>;
++  const y = b as Record<string, unknown>;
++  const keys = [...new Set([...Object.keys(x), ...Object.keys(y)])].sort();
++  for (const k of keys) {
++    const d = firstDiff(x[k], y[k], at ? `${at}.${k}` : k);
++    if (d) return d;
++  }
++  return null;
++}
++
++/** 接着推的(rest)和一口气推的(full)不一样在哪:史事从哪年起不一样;史事都一样就说哪一项 */
++export function resumeDiff(rest: Civ, full: Civ): string | null {
++  const d = firstDiff(rest, full);
++  if (!d) return null;
++  const n = Math.max(rest.annals.length, full.annals.length);
++  for (let i = 0; i < n; i++) {
++    if (!firstDiff(rest.annals[i], full.annals[i])) continue;
++    const year = Math.floor(Math.min(rest.annals[i]?.year ?? Infinity, full.annals[i]?.year ?? Infinity));
++    return `从第 ${year} 年起史事不一样`;
++  }
++  return `史事一样，${d.split(/[.[]/)[0]} 不一样`;
++}
++
++/** 带插件那一遍第一个图层在 year 那年(那年以前最近存的一份)按地块铺开;没有图层 = null */
++export function simLayerPaint(civ: Civ, year: number): CellPaint | null {
++  const l = civ.simLayers?.[0];
++  if (!l?.years.length) return null;
++  let k = -1;
++  for (let i = 0; i < l.years.length; i++) if (l.years[i] <= year) k = i;
++  if (k < 0) return null;
++  const count = l.values.length / l.years.length;
++  const of = civ.regions.of;
++  const values = new Float32Array(of.length).fill(NaN);
++  for (let c = 0; c < of.length; c++) {
++    const r = of[c];
++    if (r >= 0 && r < count) values[c] = l.values[k * count + r];
++  }
++  return { values, ...(l.ramp ? { ramp: l.ramp } : {}), ...(l.classes ? { classes: l.classes } : {}), ...(l.opacity !== undefined ? { opacity: l.opacity } : {}) };
++}
++
++const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
++const sec = (ms: number) => `${(ms / 1000).toFixed(1)} 秒`;
++
++export interface SimTrialHooks {
++  /** 每做完一步交一次到这一步为止的结果(帮手到时停掉线程时用最后一次的) */
++  report?: (r: SimTrialSeed) => void;
++  /** 带插件推出来了(推不下去的停在那一年) */
++  ran?: (civ: Civ) => void;
++  now?: () => number;
++}
++
++/**
++ * 在 world 上试跑这几个推演插件(按给的先后出手):装不上、推不下去照实写进 error;
++ * 交回结果和带插件推出来的历史(截图用;装不上 = null)
++ */
++export async function trialSim(world: World, files: readonly SimPluginFile[], box: SimBoxer, hooks: SimTrialHooks = {}): Promise<SimTrialSeed & { civ: Civ | null }> {
++  const now = hooks.now ?? (() => performance.now());
++  const seed = world.params.seed;
++  const sim = emptySimTrial();
++  const log: string[] = [];
++  const out: SimTrialSeed = { sim, log };
++  const report = () => hooks.report?.({ sim: { ...sim }, log: [...log], ...(out.error ? { error: out.error } : {}) });
++  const install = async () => {
++    try {
++      return await simPluginsOn(files, seed, box);
++    } catch (e) {
++      throw new Error(`插件装不上：${msg(e)}`);
++    }
++  };
++
++  let t0 = now();
++  let on;
++  try {
++    on = await install();
++  } catch (e) {
++    out.error = msg(e);
++    log.push(out.error);
++    return { ...out, civ: null };
++  }
++  const official = civOrStuck(world, { endYear: SIM_TRIAL_YEARS });
++  log.push(`官方推 ${SIM_TRIAL_YEARS} 年：${sec(now() - t0)}`);
++  report();
++
++  t0 = now();
++  const meter: Meter = { turns: 0, ms: 0, worst: 0 };
++  let first: Meter | null = null;
++  let failure = '';
++  const failed = (e: unknown) => {
++    // 推不下去时还要从头一年年找停在哪年:用时只算第一遍
++    first ??= { ...meter };
++    failure ||= msg(e);
++  };
++  let full: Civ | null = null;
++  try {
++    full = civOrStuck(world, { endYear: SIM_TRIAL_YEARS, plugins: metered(on.plugins, meter, now) }, { failed });
++  } catch (e) {
++    failed(e);
++  } finally {
++    on.dispose();
++  }
++  const m = first ?? meter;
++  sim.turns = m.turns;
++  sim.pluginMs = Math.round(m.ms);
++  sim.worstMomentMs = Math.round(m.worst * 10) / 10;
++  if (!full) {
++    out.error = `推不出来：${failure}`;
++    log.push(out.error);
++    report();
++    return { ...out, civ: null };
++  }
++  const year = Math.floor(full.endYear);
++  sim.years = year;
++  if (full.stuck) {
++    sim.stuck = Math.floor(full.stuck.at);
++    out.error = `推到第 ${sim.stuck} 年推不下去：${failure || '出错了'}`;
++  }
++  sim.stats = { official: simStats(official, year), plugin: simStats(full, year) };
++  for (const v of full.interventions ?? []) if (v.plugin) sim.commands[v.kind] = (sim.commands[v.kind] ?? 0) + 1;
++  sim.lines = full.simChronicle?.length ?? 0;
++  sim.chronicle = pluginEntries(full, [])
++    .slice(0, SIM_TRIAL_LINES)
++    .map((e) => ({ year: Math.floor(e.year), text: e.text }));
++  sim.layers = (full.simLayers ?? []).map((l) => l.title);
++  log.push(`带插件推${full.stuck ? `到第 ${year} 年` : ` ${SIM_TRIAL_YEARS} 年`}：${sec(now() - t0)}，插件出手 ${sim.turns} 回合，一共 ${sec(sim.pluginMs)}`);
++  if (out.error) log.push(out.error);
++  hooks.ran?.(full);
++  report();
++  if (full.stuck) return { ...out, civ: full };
++
++  t0 = now();
++  const resume = await resumeCheck(world, files, box, install, full).catch((e: unknown) => `查的时候出错：${msg(e)}`);
++  sim.resumeSame = resume === null;
++  if (resume) {
++    sim.resumeNote = resume;
++    out.error = `分段推和一口气推的对不上：${resume}`;
++  }
++  log.push(`推到 ${SIM_TRIAL_HALF} 年存成世界文件、读回来接着推：${sec(now() - t0)}，${resume ? `和一口气推的对不上（${resume}）` : '和一口气推的一样'}`);
++  report();
++  return { ...out, civ: full };
++}
++
++/** 推到 SIM_TRIAL_HALF 年存成世界文件、读回来另装一份插件接着推,和 full 比:一样 = null,不一样、没接上 = 一句话 */
++async function resumeCheck(world: World, files: readonly SimPluginFile[], box: SimBoxer, install: () => ReturnType<typeof simPluginsOn>, full: Civ): Promise<string | null> {
++  let failure = '';
++  const failed = (e: unknown) => (failure ||= msg(e));
++  const on = await install();
++  let half: Civ;
++  try {
++    half = civOrStuck(world, { endYear: SIM_TRIAL_HALF, plugins: on.plugins }, { failed });
++  } finally {
++    on.dispose();
++  }
++  if (half.stuck) return `推到 ${SIM_TRIAL_HALF} 年时第 ${Math.floor(half.stuck.at)} 年推不下去：${failure}`;
++  let read: Civ;
++  try {
++    const at = new Date(0).toISOString();
++    const recipe = makeSave(world.params, { names: {}, interventions: [], terrain: [], upheavals: [] }, worldCheck(world), '试跑', at);
++    const file = await packWorldFile({
++      id: 'trial',
++      title: '试跑',
++      made: { app: 'trial', generator: GENERATOR_VERSION, commit: '', at },
++      readers: { ...READER_VERSIONS },
++      recipe,
++      plugins: on.records,
++      map: world,
++      civ: half,
++      chronicle: chronicleBlock(half),
++      flags: flagBook(world, half),
++    });
++    const opened = await openWorldFile(new Uint8Array(await file.arrayBuffer()), { readers: { ...READER_VERSIONS } });
++    const civ = (await readWorldContent(opened)).civ;
++    if (!civ) return '存成的世界文件里读不出历史';
++    read = civ;
++  } catch (e) {
++    return `存成世界文件、读回来时出错：${msg(e)}`;
++  }
++  const again = await install();
++  let rest: Civ | null;
++  try {
++    rest = await extendCiv(world, read, { endYear: SIM_TRIAL_YEARS, plugins: again.plugins }, { failed });
++  } finally {
++    again.dispose();
++  }
++  if (!rest) return '读回来接不着推';
++  if (rest.stuck) return `读回来接着推，第 ${Math.floor(rest.stuck.at)} 年推不下去：${failure}`;
++  return resumeDiff(rest, full);
++}
+diff --git a/src/plugin/simTrialWorker.ts b/src/plugin/simTrialWorker.ts
+new file mode 100644
+index 0000000..3f570e7
+--- /dev/null
++++ b/src/plugin/simTrialWorker.ts
+@@ -0,0 +1,38 @@
++/// <reference lib="webworker" />
++/**
++ * 帮手试跑推演插件的后台线程(ui/helperTrial.tsx 开,一个种子一个,跑完就关):生成示例世界(默认参数),照 simTrial.ts 跑一遍。
++ * 每做完一步交一次 step(到时被停掉时帮手用最后一次的);带插件推出来就交 civ(截图用:那段历史和它第一个图层在最后一年的样子)。
++ */
++import type { Civ } from '../gen/civ/types';
++import { DEFAULT_PARAMS, generateWorld } from '../gen/world';
++import type { CellPaint } from '../render/pluginLayer';
++import { quickjsBox } from '../simPluginRun';
++import type { SimPluginFile } from './pluginWorld';
++import { simLayerPaint, trialSim, type SimTrialSeed } from './simTrial';
++
++export interface SimTrialJob {
++  seed: number;
++  files: SimPluginFile[];
++}
++
++export type SimTrialReply =
++  | { type: 'step'; result: SimTrialSeed }
++  | { type: 'civ'; civ: Civ; paint: CellPaint | null }
++  | { type: 'done'; result: SimTrialSeed }
++  | { type: 'failed'; error: string };
++
++const post = (r: SimTrialReply) => self.postMessage(r);
++
++self.onmessage = async (e: MessageEvent<SimTrialJob>) => {
++  try {
++    const world = generateWorld({ ...DEFAULT_PARAMS, seed: e.data.seed });
++    const { civ: _civ, ...result } = await trialSim(world, e.data.files, quickjsBox, {
++      report: (r) => post({ type: 'step', result: r }),
++      ran: (civ) => post({ type: 'civ', civ, paint: simLayerPaint(civ, Math.floor(civ.endYear)) }),
++    });
++    void _civ;
++    post({ type: 'done', result });
++  } catch (err) {
++    post({ type: 'failed', error: err instanceof Error ? err.message : String(err) });
++  }
++};
+diff --git a/src/simPluginRun.ts b/src/simPluginRun.ts
+index 2a26f72..96341ef 100644
+--- a/src/simPluginRun.ts
++++ b/src/simPluginRun.ts
+@@ -6,32 +6,55 @@ import { PluginError, type SimPlugin } from './gen/civ/engine/plugin';
+ import type { SimRead } from './gen/civ/simRead';
+ import type { QuickJSPlugin, QuickJSPluginSpec, SimSetup } from './gen/civ/quickjs/plugin';
+ import type { WorldPlugin } from './gen/worldFormat';
+-import type { OpenedPlugin } from './plugin/pluginFile';
++import { openPluginFile, type OpenedPlugin } from './plugin/pluginFile';
+ import { undeclaredCommand } from './plugin/pluginSim';
+-import { openPluginFileFully } from './plugin/pluginSimTables';
++import { checkSimTables } from './plugin/pluginSimTables';
+ import { simParamsOf, simPluginOf, type SimPluginFile } from './plugin/pluginWorld';
+ 
+ /** 装好一个插件(浏览器里经 import() 取 QuickJS 和它的 wasm,Node 里直接给) */
+ export type SimBoxer = (spec: QuickJSPluginSpec) => Promise<QuickJSPlugin>;
+ 
++/** 浏览器里:QuickJS 和它的 wasm 用到才下载 */
++export const quickjsBox: SimBoxer = async (spec) => {
++  const q = await import('./gen/civ/quickjs');
++  return q.quickjsPlugin(await q.quickjsWasm(), spec);
++};
++
+ /** 一段推演带的推演插件 */
+ export interface SimPluginsOn {
++  /** 装不上的(代码出错、表的公式不对)换成头一回出手就抛那个错的,推演停在那里、说是它 */
+   plugins: SimPlugin<SimRead>[];
+   /** 世界清单里记它们的那几条(按出手的先后) */
+   records: WorldPlugin[];
+   dispose(): void;
+ }
+ 
+-/** 读过、核对过的插件文件(键 = 指纹) */
+-const opened = new Map<string, Promise<OpenedPlugin>>();
++/** 读过、核对过的插件文件;tables = 表的公式哪里不对(没毛病 = null) */
++interface Read {
++  o: OpenedPlugin;
++  tables: string | null;
++}
++
++/** 读过的插件文件(键 = 指纹) */
++const opened = new Map<string, Promise<Read>>();
+ const OPENED_KEEP = 8;
+ 
+-function openOnce(f: SimPluginFile): Promise<OpenedPlugin> {
++function tablesProblem(o: OpenedPlugin): string | null {
++  if (o.manifest.role !== 'sim' || !o.manifest.sim) return null;
++  try {
++    checkSimTables(o.manifest.sim);
++    return null;
++  } catch (e) {
++    return e instanceof Error ? e.message : String(e);
++  }
++}
++
++function openOnce(f: SimPluginFile): Promise<Read> {
+   let p = opened.get(f.sum);
+   if (!p) {
+-    p = openPluginFileFully(f.bytes).then((o) => {
++    p = openPluginFile(f.bytes).then((o) => {
+       if (o.sum !== f.sum) throw new Error(`推演插件 ${f.id} 的文件和指纹对不上`);
+-      return o;
++      return { o, tables: tablesProblem(o) };
+     });
+     opened.set(f.sum, p);
+     p.catch(() => opened.delete(f.sum));
+@@ -41,24 +64,39 @@ function openOnce(f: SimPluginFile): Promise<OpenedPlugin> {
+ }
+ 
+ /** 插件文件读出来、核对:是推演插件、编号对得上 */
+-async function openSim(f: SimPluginFile): Promise<OpenedPlugin> {
+-  const o = await openOnce(f);
++async function openSim(f: SimPluginFile): Promise<Read> {
++  const r = await openOnce(f);
++  const o = r.o;
+   if (o.manifest.id !== f.id) throw new Error(`推演插件 ${f.id} 的文件里是 ${o.manifest.id}`);
+   if (o.manifest.role !== 'sim' || !o.manifest.sim) throw new Error(`${f.id} 不是推演插件`);
+-  return o;
++  return r;
+ }
+ 
+ /** 世界清单里记这几个推演插件的那几条(只读文件,不装) */
+ export async function simRecordsOf(files: readonly SimPluginFile[]): Promise<WorldPlugin[]> {
+   const out: WorldPlugin[] = [];
+   for (const f of files) {
+-    const o = await openSim(f);
++    const { o } = await openSim(f);
+     out.push(simPluginOf(o, simParamsOf(o.manifest.sim!.params, f.params)));
+   }
+   return out;
+ }
+ 
+-/** 装好这一段推演带的推演插件(按给的先后出手);seed = 文明种子。装不上抛错,装好的放掉 */
++/** 装不上的插件:设定照清单(接着推时和存下的状态对得上;表本身不对的不带设定),头一回出手就抛装的时候那个错 */
++function cantLoad(id: string, err: PluginError, setup?: SimSetup): SimPlugin<SimRead> {
++  return {
++    ...setup,
++    id,
++    act() {
++      throw err;
++    },
++  };
++}
++
++/**
++ * 装好这一段推演带的推演插件(按给的先后出手);seed = 文明种子。
++ * 插件自己的毛病(代码出错、表的公式不对)不抛,见 SimPluginsOn.plugins;文件对不上、给错了、QuickJS 下载不了的抛错,装好的放掉
++ */
+ export async function simPluginsOn(files: readonly SimPluginFile[], seed: number, box: SimBoxer): Promise<SimPluginsOn> {
+   const boxes: QuickJSPlugin[] = [];
+   const dispose = () => boxes.splice(0).forEach((b) => b.dispose());
+@@ -67,16 +105,27 @@ export async function simPluginsOn(files: readonly SimPluginFile[], seed: number
+     const plugins: SimPlugin<SimRead>[] = [];
+     for (const f of files) {
+       if (records.some((r) => r.id === f.id)) throw new Error(`推演插件 ${f.id} 给了两次`);
+-      const o = await openSim(f);
++      const { o, tables } = await openSim(f);
+       const sim = o.manifest.sim!;
+       const params = simParamsOf(sim.params, f.params);
+       const { commands: declared, params: _p, ...rest } = sim;
+       void _p;
+       // 史事种类读插件文件时查过了(这一版不认得的读不进来)
+       const setup = rest as SimSetup;
+-      const b = await box({ id: f.id, code: o.code, setup, params, seed });
+-      boxes.push(b);
+       records.push(simPluginOf(o, params));
++      if (tables !== null) {
++        plugins.push(cantLoad(f.id, new PluginError(f.id, tables)));
++        continue;
++      }
++      let b: QuickJSPlugin;
++      try {
++        b = await box({ id: f.id, code: o.code, setup, params, seed });
++      } catch (e) {
++        if (!(e instanceof PluginError)) throw e;
++        plugins.push(cantLoad(f.id, e, setup));
++        continue;
++      }
++      boxes.push(b);
+       plugins.push({
+         ...setup,
+         id: f.id,
+diff --git a/src/ui/App.tsx b/src/ui/App.tsx
+index 861f9b3..3794ee2 100644
+--- a/src/ui/App.tsx
++++ b/src/ui/App.tsx
+@@ -280,7 +280,6 @@ import { useOpenRefs, type CivRefs, type GenProgress, type GenRefs, type MapFirs
+ import {
+   draftModeOf,
+   presetDialog,
+-  setupOpt,
+   writeGalleryUrl,
+   type CivSetup,
+   type Landing,
+@@ -290,6 +289,7 @@ import {
+   type WallView,
+   type WorkFor,
+ } from './world/worldTarget';
++import { simsOf } from './world/simNow';
+ 
+ type Replay = { w: number; h: number; frames: Uint8ClampedArray[]; mya: number[]; idx: number };
+ 
+@@ -1160,7 +1160,7 @@ function AppBody({ fromHome }: { fromHome?: HomeStart }) {
+   // ---- 存档(阶段 4):自动存、自动恢复、读档;建好的世界推完以后把结果(原件)存进浏览器(./world/useWorldSave.ts) ----
+   useAutoSave();
+   // 世界仓库(./worldStore.ts)要知道用的人是不是在推演(转存旧世界时让路),要关页面时叫线程把等着的内容打好
+-  useEffect(() => setWorldStoreSim({ busy: () => sim.busy > 0, packNow: () => sim.tell({ type: 'packNow', id: reqId.current }), packParts: (ask) => sim.packParts({ ...ask, ...setupOpt({ simPlugins: civSetup.current?.simPlugins }), id: reqId.current }) }), []);
++  useEffect(() => setWorldStoreSim({ busy: () => sim.busy > 0, packNow: () => sim.tell({ type: 'packNow', id: reqId.current }), packParts: (ask) => sim.packParts({ ...ask, id: reqId.current }), sims: () => simsOf(currentWorld()?.id) }), []);
+   // AI(阶段 5):登记服务商、恢复设置、调用记录存本地
+   useEffect(() => setupAi(), []);
+   // 「使用 AI 功能」关了:助手停下、回到现在、收起;正在写的史书停下(写到一半的不存),写史书的窗口、阅读页关上
+diff --git a/src/ui/helperProtocol.ts b/src/ui/helperProtocol.ts
+index 023da9c..e34b59e 100644
+--- a/src/ui/helperProtocol.ts
++++ b/src/ui/helperProtocol.ts
+@@ -14,8 +14,10 @@
+  *      画不出来: { type: 'civ-atlas:rendered', v, id, ok: false, error: '中文的原因' }
+  *   第 3 版(审插件的试跑):
+  *      后台 → 网站 { type: 'civ-atlas:trial', v: 3, id, file(插件文件,Blob 或 ArrayBuffer), seeds?(只认 7、2024,不给 = 两个都跑) }
+- *      网站 → 后台 { type: 'civ-atlas:trial-done', v: 3, id, ok: true, runs: [{ seed, ok, ms, error?, log, did, shots: { map?, panel? } }] }
++ *      网站 → 后台 { type: 'civ-atlas:trial-done', v: 3, id, ok: true, runs: [{ seed, ok, ms, error?, log, did?, shots: { map?, panel? }, sim? }] }
+  *                  (runs 和后台存试跑结果的接口收的一样;插件自己出错、没开成都算一份 ok = false 的 run)
++ *                  推演插件(清单 role: 'sim')不带 did,带 sim(plugin/simTrial.ts 的 SimTrial):各推 3000 年和官方比的几样数、
++ *                  插件写的编年史前 20 句、分段推和一口气推一不一样;map 是带插件推到最后一年的政区图盖上它的第一个图层
+  *                  { type: 'civ-atlas:trial-done', v: 3, id, ok: false, error }(网站这边没跑成,比如生成不了示例世界)
+  *
+  * - 只认网站所配服务器(VITE_AI_SERVER)那个来源、从上一层框发来的消息;回话也只发给那个来源。没配服务器 = 不帮(不出声)
+@@ -31,6 +33,7 @@
+  * 一次画一个,后到的排在后面。
+  */
+ import { RULES_NAME_MAX, UNNAMED_RULES } from '../gen/civ/ruleSet';
++import type { SimTrial } from '../plugin/simTrial';
+ 
+ export const HELPER_V = 1;
+ export const HELPER_V2 = 2;
+@@ -91,9 +94,12 @@ export interface TrialRun {
+   ms: number;
+   error?: string;
+   log: string[];
+-  did: { got: string; picked: string; drew: string; wrote: string; said: string };
++  /** 工具插件做了什么 */
++  did?: { got: string; picked: string; drew: string; wrote: string; said: string };
+   /** JPEG 的 data: 网址;没截到 = 不带 */
+   shots: { map?: string; panel?: string };
++  /** 推演插件 */
++  sim?: SimTrial;
+ }
+ 
+ export interface HelperInfo {
+diff --git a/src/ui/helperTrial.tsx b/src/ui/helperTrial.tsx
+index d6c7180..5286140 100644
+--- a/src/ui/helperTrial.tsx
++++ b/src/ui/helperTrial.tsx
+@@ -2,11 +2,17 @@
+  * 帮手第 3 版:后台审插件时的试跑(传话见 helperProtocol.ts)。每个种子生成一个示例世界(默认参数),
+  * 用和用的人从文件装上时同一套沙箱临时开这个插件(不进插件仓库,存的数据只在内存里),照 plugin/trial.ts 的固定办法替它点、
+  * 拦下改你写的东西;跑完(或到了限时)截地图(1200×600,带它的图层)和面板,交回它做了什么。用到时才下载。
++ * 推演插件另走一条(simTrial):推 3000 年和官方比,见 plugin/simTrial.ts。
+  */
+ import { flushSync } from 'react-dom';
+ import { createRoot } from 'react-dom/client';
++import type { Civ } from '../gen/civ/types';
+ import { DEFAULT_PARAMS } from '../gen/params';
+ import type { World } from '../gen/world';
++import type { SimPluginFile } from '../plugin/pluginWorld';
++import type { SimTrialSeed } from '../plugin/simTrial';
++import type { SimTrialJob, SimTrialReply } from '../plugin/simTrialWorker';
++import type { CellPaint } from '../render/pluginLayer';
+ import { PluginRefused, startPluginHost, type PluginHost } from '../plugin/host';
+ import { SandboxStopped } from '../plugin/sandbox';
+ import { PLUGIN_ICON, PluginFileError, openPluginFile, type OpenedPlugin } from '../plugin/pluginFile';
+@@ -43,6 +49,7 @@ export async function runTrial(req: TrialRequest): Promise<TrialRun[]> {
+   } catch (e) {
+     refusal = e instanceof PluginFileError && e.kind === 'newer' ? e.message : `插件文件打不开：${e instanceof Error ? e.message : String(e)}`;
+   }
++  if (opened?.manifest.role === 'sim') return simTrial(req, opened);
+   const runs: TrialRun[] = [];
+   for (const seed of req.seeds) {
+     runs.push(
+@@ -103,6 +110,81 @@ async function trialSeed(p: OpenedPlugin, seed: number): Promise<TrialRun> {
+   }
+ }
+ 
++/** 推演插件两个种子一共最多跑多久(推得慢,不按工具插件的 TRIAL_MS) */
++const SIM_TRIAL_MS = 180_000;
++
++/** 推演插件:每个种子在一个后台线程里推(plugin/simTrial.ts),截带插件推到最后一年的政区图、盖上它的第一个图层 */
++async function simTrial(req: TrialRequest, p: OpenedPlugin): Promise<TrialRun[]> {
++  const files: SimPluginFile[] = [{ id: p.manifest.id, sum: p.sum, bytes: new Uint8Array(await req.file.arrayBuffer()) }];
++  const until = performance.now() + SIM_TRIAL_MS;
++  const runs: TrialRun[] = [];
++  for (const seed of req.seeds) {
++    const t0 = performance.now();
++    if (t0 >= until) {
++      runs.push({ seed, ok: false, ms: 0, error: `${SIM_TRIAL_MS / 60_000} 分钟限时到了，没轮到这个种子`, log: [], shots: {} });
++      continue;
++    }
++    const got = await simInWorker({ seed, files }, until);
++    const shots: TrialRun['shots'] = {};
++    if (got.civ) {
++      try {
++        shots.map = await simMapShot(seed, got.civ, got.paint);
++      } catch {
++        // 截不到就不带(后台写「没截到地图」)
++      }
++    }
++    const r = got.result;
++    const error = got.error ?? r?.error;
++    runs.push({ seed, ok: !error, ms: Math.round(performance.now() - t0), ...(error ? { error: error.slice(0, 300) } : {}), log: r?.log ?? [], shots, ...(r ? { sim: r.sim } : {}) });
++  }
++  return runs;
++}
++
++/** 在后台线程里试跑一个种子;到了 until 停掉线程,交回到那时为止的结果(error 写停在哪一步) */
++function simInWorker(job: SimTrialJob, until: number): Promise<{ result: SimTrialSeed | null; error?: string; civ: Civ | null; paint: CellPaint | null }> {
++  return new Promise((resolve) => {
++    const w = new Worker(new URL('../plugin/simTrialWorker.ts', import.meta.url), { type: 'module' });
++    let result: SimTrialSeed | null = null;
++    let civ: Civ | null = null;
++    let paint: CellPaint | null = null;
++    const finish = (error?: string) => {
++      clearTimeout(timer);
++      w.terminate();
++      resolve({ result, ...(error ? { error } : {}), civ, paint });
++    };
++    const timer = setTimeout(() => {
++      const stage = !result ? '官方推的时候' : !result.sim.stats.plugin ? '带插件推的时候' : '查分段推的时候';
++      finish(`${SIM_TRIAL_MS / 60_000} 分钟限时到了，停在${stage}`);
++    }, until - performance.now());
++    w.onmessage = (e: MessageEvent<SimTrialReply>) => {
++      const m = e.data;
++      if (m.type === 'step') result = m.result;
++      else if (m.type === 'civ') ({ civ, paint } = m);
++      else if (m.type === 'done') {
++        result = m.result;
++        finish();
++      } else finish(`没跑成：${m.error}`);
++    };
++    w.onerror = (e) => finish(`后台线程出错：${e.message || '不知道为什么'}`);
++    w.postMessage(job satisfies SimTrialJob);
++  });
++}
++
++/** 带插件推到最后一年的政区图,盖上它的第一个图层,缩到 1200×600 */
++async function simMapShot(seed: number, civ: Civ, paint: CellPaint | null): Promise<string> {
++  const g = await run({ type: 'generate', params: { ...DEFAULT_PARAMS, seed }, scale: 1, skipCiv: true });
++  try {
++    const big = await politicalCanvas({ ...g, civ }, Math.floor(civ.endYear), undefined, paint ?? undefined);
++    try {
++      return coverJpeg(big);
++    } finally {
++      big.width = big.height = 0;
++    }
++  } finally {
++    g.stop();
++  }
++}
++
+ /** 跑完了 = 安静了 TRIAL_QUIET_MS、线程也空着(在算的插件 ping 要等它算完);到了 until 还没完 = false */
+ async function settle(h: PluginHost, rec: TrialRecorder, until: number): Promise<boolean> {
+   while (performance.now() < until) {
+diff --git a/src/ui/plugins/SimPick.tsx b/src/ui/plugins/SimPick.tsx
+index 803ccf9..5c096fc 100644
+--- a/src/ui/plugins/SimPick.tsx
++++ b/src/ui/plugins/SimPick.tsx
+@@ -19,10 +19,10 @@ import { currentWorld } from '../saveStore';
+ import { PuzzleIcon, openPlugins, subscribePluginsOpen } from './entry';
+ import { PluginIcon, useIcons } from './pluginIcons';
+ import { versionLabel } from './pluginWords';
+-import { chooseSims, chosenSims, type SimChoice } from './simWorld';
++import { chooseSims, chosenSims, type SimChoice } from './worldPlugins';
+ import { paramDigits, paramStep, paramsBrief, sharedNotes, simBrief } from './simPickText';
+ import { useVerdicts, verdictOf } from './verdict';
+-import './simPick.css';
++import './plugins.css';
+ 
+ export interface SimPickProps {
+   phone: boolean;
+@@ -81,9 +81,9 @@ export function SimPick({ phone, onBack, onCollapse }: SimPickProps) {
+     setPicks(next);
+     if (worldId) void chooseSims(worldId, next, installed ?? undefined);
+   };
+-  // 插件删掉了、被停用了:选上的里去掉
++  // 插件删掉了、被停用了:选上的里去掉;更新了版本:换成现在那一版的文件
+   useEffect(() => {
+-    if (installed && chosen.length !== picks.length) commit(chosen.map((x) => x.c));
++    if (installed) commit(chosen.map((x) => x.c));
+     // eslint-disable-next-line react-hooks/exhaustive-deps
+   }, [installed]);
+ 
+@@ -95,12 +95,11 @@ export function SimPick({ phone, onBack, onCollapse }: SimPickProps) {
+     let at = from;
+     const onMove = (ev: PointerEvent) => {
+       const rows = [...(listRef.current?.querySelectorAll<HTMLElement>('[data-sim-row]') ?? [])];
+-      let to = rows.findIndex((r) => {
++      // 拖到第几个:别的几行里中线在指针上面的有几行
++      const to = rows.filter((r, k) => {
+         const b = r.getBoundingClientRect();
+-        return ev.clientY < b.top + b.height / 2;
+-      });
+-      if (to < 0) to = rows.length - 1;
+-      if (to > at) to = Math.max(at, to - 1);
++        return k !== at && ev.clientY > b.top + b.height / 2;
++      }).length;
+       if (to !== at) {
+         setPicks((l) => move(l, at, to));
+         at = to;
+diff --git a/src/ui/plugins/plugins.css b/src/ui/plugins/plugins.css
+index 885c7e3..f0ebf0e 100644
+--- a/src/ui/plugins/plugins.css
++++ b/src/ui/plugins/plugins.css
+@@ -1166,3 +1166,248 @@
+ .phone .plg-newer {
+   margin: 12px 16px 0;
+ }
++
++/* ==== 新建世界里选推演插件的那一页(SimPick.tsx;和选规则那一页同一种,换掉左边) ==== */
++.sp {
++  display: flex;
++  flex-direction: column;
++  gap: 12px;
++}
++.sp-sec {
++  display: flex;
++  align-items: baseline;
++  padding: 0 4px;
++  margin-bottom: -4px;
++  font-size: 13px;
++  font-weight: 600;
++  color: var(--ink-2);
++}
++.sp-sec span {
++  margin-left: auto;
++  font-weight: 400;
++}
++.sp-grp {
++  display: flex;
++  flex-direction: column;
++  border-radius: 10px;
++  background: var(--btn);
++  overflow: hidden;
++}
++.sp-item + .sp-item,
++.sp-grp > .sp-row + .sp-row {
++  border-top: 0.5px solid var(--line);
++}
++.sp-row {
++  display: flex;
++  align-items: center;
++  gap: 10px;
++  padding: 9px 12px;
++}
++.sp-row.dis .sp-nm,
++.sp-row.dis .plg-pi {
++  opacity: 0.45;
++}
++.sp-nm {
++  flex: 1;
++  min-width: 0;
++}
++.sp-nm b {
++  display: flex;
++  align-items: center;
++  gap: 6px;
++  font-size: 14px;
++  font-weight: 600;
++}
++.sp-nm small {
++  display: block;
++  margin-top: 1px;
++  font-size: 12px;
++  line-height: 1.45;
++  color: var(--ink-2);
++}
++.sp-grip,
++.sp-rm,
++.sp-add,
++.sp-tog,
++.sp-lnk,
++.sp-more {
++  border: 0;
++  background: transparent;
++  cursor: pointer;
++}
++.studio .sp-grip {
++  flex: none;
++  display: grid;
++  place-items: center;
++  width: 22px;
++  height: 28px;
++  margin: 0 -4px 0 -2px;
++  padding: 0;
++  color: var(--ink-3);
++  cursor: grab;
++  touch-action: none;
++}
++.sp-grip:active {
++  cursor: grabbing;
++}
++.sp-ord {
++  flex: none;
++  display: grid;
++  place-items: center;
++  width: 18px;
++  height: 18px;
++  border-radius: 50%;
++  background: rgba(118, 118, 128, 0.4);
++  font-size: 11px;
++  font-weight: 700;
++}
++.sp-rm,
++.sp-add {
++  flex: none;
++  display: grid;
++  place-items: center;
++  width: 28px;
++  height: 28px;
++  margin-right: -4px;
++  padding: 0;
++}
++.studio .sp-rm {
++  color: var(--err);
++}
++.studio .sp-add {
++  color: var(--accent);
++}
++.studio .sp-add:disabled {
++  color: var(--ink-3);
++  cursor: default;
++}
++.studio .sp-tog {
++  display: inline-flex;
++  align-items: center;
++  gap: 2px;
++  margin-top: 2px;
++  padding: 0;
++  font-size: 12.5px;
++  color: var(--accent);
++  white-space: nowrap;
++}
++.sp-slh {
++  display: flex;
++  align-items: center;
++  gap: 12px;
++  padding: 6px 12px 6px 40px;
++  border-top: 0.5px solid var(--line);
++  background: rgba(0, 0, 0, 0.12);
++  font-size: 12px;
++  color: var(--ink-2);
++}
++.sp-slh .sp-lnk:first-of-type {
++  margin-left: auto;
++}
++.studio .sp-lnk {
++  padding: 0;
++  font-size: 12px;
++  color: var(--accent);
++}
++.sp .param-slider.sp-sl {
++  padding: 6px 12px 10px 40px;
++  border-top: 0.5px solid var(--line);
++  border-bottom: 0;
++  background: rgba(0, 0, 0, 0.12);
++  font-size: 13px;
++  font-weight: 600;
++}
++.sp-def {
++  margin-left: 8px;
++  font-size: 12px;
++  font-weight: 400;
++  color: var(--ink-2);
++}
++.sp-info {
++  display: flex;
++  gap: 8px;
++  padding: 9px 12px;
++  border-radius: 10px;
++  background: rgba(118, 118, 128, 0.18);
++  font-size: 12.5px;
++  line-height: 1.55;
++}
++.sp-info > .icon {
++  flex: none;
++  margin-top: 2px;
++  color: var(--ink-2);
++}
++.sp-info > span > span {
++  display: block;
++}
++.studio .sp-more {
++  align-self: flex-start;
++  padding: 0 4px;
++  font-size: 13px;
++  color: var(--accent);
++}
++.sp-empty {
++  display: flex;
++  flex-direction: column;
++  align-items: center;
++  gap: 8px;
++  padding: 16px 16px 14px;
++  border-radius: 10px;
++  background: var(--btn);
++  text-align: center;
++}
++.sp-empty b {
++  font-size: 14.5px;
++}
++.sp-empty span {
++  font-size: 12.5px;
++  line-height: 1.6;
++  color: var(--ink-2);
++  text-align: left;
++}
++.st-in .nw-intro.sp-intro {
++  margin: 4px 0 4px;
++  line-height: 1.6;
++}
++.sp-note {
++  margin: -4px 4px 0;
++  line-height: 1.6;
++}
++.studio .sp-btn {
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  gap: 5px;
++  height: 34px;
++  margin-top: 4px;
++  padding: 0 14px;
++  border: 0;
++  border-radius: 8px;
++  background: var(--btn);
++  color: var(--ink);
++  font-size: 13.5px;
++  font-weight: 500;
++  white-space: nowrap;
++  cursor: pointer;
++}
++.studio .sp-btn:hover {
++  background: var(--hover-bg);
++}
++/* 手机:字大一号 */
++.st-sheet .sp-nm b {
++  font-size: 15.5px;
++}
++.st-sheet .sp-nm small,
++.st-sheet .sp-tog {
++  font-size: 13.5px;
++}
++.st-sheet .sp-row {
++  padding: 11px 14px;
++}
++.st-sheet .sp-sec {
++  font-size: 14px;
++}
++.st-sheet .sp-info,
++.st-sheet .sp-more {
++  font-size: 14px;
++}
+diff --git a/src/ui/plugins/simPick.css b/src/ui/plugins/simPick.css
+deleted file mode 100644
+index fe237ea..0000000
+--- a/src/ui/plugins/simPick.css
++++ /dev/null
+@@ -1,244 +0,0 @@
+-/* ==== 新建世界里选推演插件的那一页(SimPick.tsx;和选规则那一页同一种,换掉左边) ==== */
+-.sp {
+-  display: flex;
+-  flex-direction: column;
+-  gap: 12px;
+-}
+-.sp-sec {
+-  display: flex;
+-  align-items: baseline;
+-  padding: 0 4px;
+-  margin-bottom: -4px;
+-  font-size: 13px;
+-  font-weight: 600;
+-  color: var(--ink-2);
+-}
+-.sp-sec span {
+-  margin-left: auto;
+-  font-weight: 400;
+-}
+-.sp-grp {
+-  display: flex;
+-  flex-direction: column;
+-  border-radius: 10px;
+-  background: var(--btn);
+-  overflow: hidden;
+-}
+-.sp-item + .sp-item,
+-.sp-grp > .sp-row + .sp-row {
+-  border-top: 0.5px solid var(--line);
+-}
+-.sp-row {
+-  display: flex;
+-  align-items: center;
+-  gap: 10px;
+-  padding: 9px 12px;
+-}
+-.sp-row.dis .sp-nm,
+-.sp-row.dis .plg-pi {
+-  opacity: 0.45;
+-}
+-.sp-nm {
+-  flex: 1;
+-  min-width: 0;
+-}
+-.sp-nm b {
+-  display: flex;
+-  align-items: center;
+-  gap: 6px;
+-  font-size: 14px;
+-  font-weight: 600;
+-}
+-.sp-nm small {
+-  display: block;
+-  margin-top: 1px;
+-  font-size: 12px;
+-  line-height: 1.45;
+-  color: var(--ink-2);
+-}
+-.sp-grip,
+-.sp-rm,
+-.sp-add,
+-.sp-tog,
+-.sp-lnk,
+-.sp-more {
+-  border: 0;
+-  background: transparent;
+-  cursor: pointer;
+-}
+-.studio .sp-grip {
+-  flex: none;
+-  display: grid;
+-  place-items: center;
+-  width: 22px;
+-  height: 28px;
+-  margin: 0 -4px 0 -2px;
+-  padding: 0;
+-  color: var(--ink-3);
+-  cursor: grab;
+-  touch-action: none;
+-}
+-.sp-grip:active {
+-  cursor: grabbing;
+-}
+-.sp-ord {
+-  flex: none;
+-  display: grid;
+-  place-items: center;
+-  width: 18px;
+-  height: 18px;
+-  border-radius: 50%;
+-  background: rgba(118, 118, 128, 0.4);
+-  font-size: 11px;
+-  font-weight: 700;
+-}
+-.sp-rm,
+-.sp-add {
+-  flex: none;
+-  display: grid;
+-  place-items: center;
+-  width: 28px;
+-  height: 28px;
+-  margin-right: -4px;
+-  padding: 0;
+-}
+-.studio .sp-rm {
+-  color: var(--err);
+-}
+-.studio .sp-add {
+-  color: var(--accent);
+-}
+-.studio .sp-add:disabled {
+-  color: var(--ink-3);
+-  cursor: default;
+-}
+-.studio .sp-tog {
+-  display: inline-flex;
+-  align-items: center;
+-  gap: 2px;
+-  margin-top: 2px;
+-  padding: 0;
+-  font-size: 12.5px;
+-  color: var(--accent);
+-  white-space: nowrap;
+-}
+-.sp-slh {
+-  display: flex;
+-  align-items: center;
+-  gap: 12px;
+-  padding: 6px 12px 6px 40px;
+-  border-top: 0.5px solid var(--line);
+-  background: rgba(0, 0, 0, 0.12);
+-  font-size: 12px;
+-  color: var(--ink-2);
+-}
+-.sp-slh .sp-lnk:first-of-type {
+-  margin-left: auto;
+-}
+-.studio .sp-lnk {
+-  padding: 0;
+-  font-size: 12px;
+-  color: var(--accent);
+-}
+-.sp .param-slider.sp-sl {
+-  padding: 6px 12px 10px 40px;
+-  border-top: 0.5px solid var(--line);
+-  border-bottom: 0;
+-  background: rgba(0, 0, 0, 0.12);
+-  font-size: 13px;
+-  font-weight: 600;
+-}
+-.sp-def {
+-  margin-left: 8px;
+-  font-size: 12px;
+-  font-weight: 400;
+-  color: var(--ink-2);
+-}
+-.sp-info {
+-  display: flex;
+-  gap: 8px;
+-  padding: 9px 12px;
+-  border-radius: 10px;
+-  background: rgba(118, 118, 128, 0.18);
+-  font-size: 12.5px;
+-  line-height: 1.55;
+-}
+-.sp-info > .icon {
+-  flex: none;
+-  margin-top: 2px;
+-  color: var(--ink-2);
+-}
+-.sp-info > span > span {
+-  display: block;
+-}
+-.studio .sp-more {
+-  align-self: flex-start;
+-  padding: 0 4px;
+-  font-size: 13px;
+-  color: var(--accent);
+-}
+-.sp-empty {
+-  display: flex;
+-  flex-direction: column;
+-  align-items: center;
+-  gap: 8px;
+-  padding: 16px 16px 14px;
+-  border-radius: 10px;
+-  background: var(--btn);
+-  text-align: center;
+-}
+-.sp-empty b {
+-  font-size: 14.5px;
+-}
+-.sp-empty span {
+-  font-size: 12.5px;
+-  line-height: 1.6;
+-  color: var(--ink-2);
+-  text-align: left;
+-}
+-.st-in .nw-intro.sp-intro {
+-  margin: 4px 0 4px;
+-  line-height: 1.6;
+-}
+-.sp-note {
+-  margin: -4px 4px 0;
+-  line-height: 1.6;
+-}
+-.studio .sp-btn {
+-  display: inline-flex;
+-  align-items: center;
+-  justify-content: center;
+-  gap: 5px;
+-  height: 34px;
+-  margin-top: 4px;
+-  padding: 0 14px;
+-  border: 0;
+-  border-radius: 8px;
+-  background: var(--btn);
+-  color: var(--ink);
+-  font-size: 13.5px;
+-  font-weight: 500;
+-  white-space: nowrap;
+-  cursor: pointer;
+-}
+-.studio .sp-btn:hover {
+-  background: var(--hover-bg);
+-}
+-/* 手机:字大一号 */
+-.st-sheet .sp-nm b {
+-  font-size: 15.5px;
+-}
+-.st-sheet .sp-nm small,
+-.st-sheet .sp-tog {
+-  font-size: 13.5px;
+-}
+-.st-sheet .sp-row {
+-  padding: 11px 14px;
+-}
+-.st-sheet .sp-sec {
+-  font-size: 14px;
+-}
+-.st-sheet .sp-info,
+-.st-sheet .sp-more {
+-  font-size: 14px;
+-}
+diff --git a/src/ui/plugins/simWorld.ts b/src/ui/plugins/simWorld.ts
+deleted file mode 100644
+index 0663cd2..0000000
+--- a/src/ui/plugins/simWorld.ts
++++ /dev/null
+@@ -1,58 +0,0 @@
+-/**
+- * 地图上这个世界用的推演插件(world/simNow.ts 记着):打开的世界从世界清单读、和本机插件仓库核对;新建中选上的从插件仓库取文件
+- */
+-import type { WorldPlugin } from '../../gen/worldFormat';
+-import { listPlugins, pluginFileBytes, type InstalledPlugin } from '../../plugin/pluginStore';
+-import { recordParams, simParamsOf, simPluginOf, simPluginsIn, type SimPluginFile } from '../../plugin/pluginWorld';
+-import { simPluginsReady } from '../../plugin/simPlugins';
+-import { getSimNow, setSimNow } from '../world/simNow';
+-import { vaultCall } from '../worldStore';
+-
+-/** 世界仓库里这个世界记的推演插件读进来、和本机核对;仓库里还没有这个世界 = 不动(新建中选的、另存的那一份记着) */
+-export async function loadSimNow(id: string): Promise<void> {
+-  const m = await vaultCall('worldPluginsOf', [id]).catch(() => null);
+-  if (!m) return;
+-  const list = simPluginsIn(m.plugins);
+-  if (!list.length) return setSimNow(null);
+-  const r = await simPluginsReady(m.plugins).catch(() => null);
+-  setSimNow({ id, list, files: r?.ok ? r.files : null, checks: r && !r.ok ? r.checks : [] });
+-}
+-
+-/** 选上的一个推演插件:编号、滑条拨到几(没拨过的按默认) */
+-export interface SimChoice {
+-  id: string;
+-  params?: Readonly<Record<string, number>>;
+-}
+-
+-const bytesOf = new Map<string, Promise<Uint8Array | null>>();
+-const fileOf = (sum: string) => {
+-  let b = bytesOf.get(sum);
+-  if (!b) bytesOf.set(sum, (b = pluginFileBytes(sum).catch(() => null)));
+-  return b;
+-};
+-
+-/** 选上的推演插件(按出手的先后)交给推演:各用本机现在的那一版;没装、文件没了的不算 */
+-export async function chooseSims(worldId: string, picks: readonly SimChoice[], installed?: readonly InstalledPlugin[]): Promise<void> {
+-  const have = installed ?? (await listPlugins().catch(() => [] as InstalledPlugin[]));
+-  const list: WorldPlugin[] = [];
+-  const files: SimPluginFile[] = [];
+-  for (const c of picks) {
+-    const p = have.find((x) => x.id === c.id && x.current.manifest.role === 'sim');
+-    const bytes = p && (await fileOf(p.current.sum));
+-    if (!p || !bytes) continue;
+-    const params = simParamsOf(p.current.manifest.sim?.params, c.params);
+-    list.push(simPluginOf(p.current, params));
+-    files.push({ id: p.id, sum: p.current.sum, bytes, ...(Object.keys(params).length ? { params } : {}) });
+-  }
+-  setSimNow(list.length ? { id: worldId, list, files, checks: [] } : null);
+-}
+-
+-/** 新建中选上的(没选、记着的是别的世界的 = 空) */
+-export function chosenSims(worldId: string | undefined): SimChoice[] {
+-  const s = getSimNow();
+-  if (!s || s.id !== worldId) return [];
+-  return s.list.map((p) => {
+-    const params = recordParams(p);
+-    return { id: p.id, ...(params ? { params } : {}) };
+-  });
+-}
+diff --git a/src/ui/plugins/worldPlugins.ts b/src/ui/plugins/worldPlugins.ts
+index d78137a..ae84671 100644
+--- a/src/ui/plugins/worldPlugins.ts
++++ b/src/ui/plugins/worldPlugins.ts
+@@ -1,15 +1,17 @@
+ /**
+  * 打开着的世界和插件:用到了哪些插件、哪些存了自己的数据(存了的世界不能公开分享)、本机没装的;
+- * 插件往世界里存自己的数据(store.world):每个世界第一次存时先问一句;去掉插件存的数据。
++ * 插件往世界里存自己的数据(store.world):每个世界第一次存时先问一句;去掉插件存的数据;推演插件推演时带哪几个。
+  */
+ import { PLUGIN_DATA_PREFIX, type WorldPlugin } from '../../gen/worldFormat';
+ import { PluginApiError } from '../../plugin/check';
+ import { worldDataStore } from '../../plugin/pluginData';
+-import { listPlugins, type InstalledPlugin } from '../../plugin/pluginStore';
+-import { pluginsInWorld, type WorldPluginUse } from '../../plugin/pluginWorld';
++import { listPlugins, pluginFileBytes, type InstalledPlugin } from '../../plugin/pluginStore';
++import { pluginsInWorld, recordParams, simParamsOf, simPluginOf, simPluginsIn, type SimPluginFile, type WorldPluginUse } from '../../plugin/pluginWorld';
++import { simPluginsReady } from '../../plugin/simPlugins';
+ import { approxBytes } from '../../plugin/protocol';
+ import type { PluginDataStore } from '../../plugin/store';
+ import { currentWorld, keepWorld } from '../saveStore';
++import { getSimNow, setSimNow } from '../world/simNow';
+ import { settleWorld, vaultCall } from '../worldStore';
+ import { askData, kbText } from './askState';
+ import './worldData.css';
+@@ -115,3 +117,58 @@ export function askingWorldStore(record: WorldPlugin, name: string): PluginDataS
+     },
+   };
+ }
++
++// ---------------------------------------------------------------------------
++// 推演插件:地图上这个世界用的(world/simNow.ts 记着);打开的世界从世界清单读、和本机插件仓库核对,新建中选上的从插件仓库取文件
++
++/** 世界仓库里这个世界记的推演插件读进来、和本机核对;仓库里还没有这个世界 = 不动(新建中选的、另存的那一份记着) */
++export async function loadSimNow(id: string): Promise<void> {
++  const m = await vaultCall('worldPluginsOf', [id]).catch(() => null);
++  if (!m) return;
++  const list = simPluginsIn(m.plugins);
++  if (!list.length) return setSimNow(null);
++  const r = await simPluginsReady(m.plugins).catch(() => null);
++  setSimNow({ id, list, files: r?.ok ? r.files : null, checks: r && !r.ok ? r.checks : [] });
++}
++
++/** 选上的一个推演插件:编号、滑条拨到几(没拨过的按默认) */
++export interface SimChoice {
++  id: string;
++  params?: Readonly<Record<string, number>>;
++}
++
++const bytesOf = new Map<string, Promise<Uint8Array | null>>();
++const fileOf = (sum: string) => {
++  let b = bytesOf.get(sum);
++  if (!b) bytesOf.set(sum, (b = pluginFileBytes(sum).catch(() => null)));
++  return b;
++};
++
++/** 选上的推演插件(按出手的先后)交给推演:各用本机现在的那一版;没装、文件没了的不算 */
++let chooseSeq = 0;
++export async function chooseSims(worldId: string, picks: readonly SimChoice[], installed?: readonly InstalledPlugin[]): Promise<void> {
++  // 文件还在读时又改了选的:只认最后一次
++  const seq = ++chooseSeq;
++  const have = installed ?? (await listPlugins().catch(() => [] as InstalledPlugin[]));
++  const list: WorldPlugin[] = [];
++  const files: SimPluginFile[] = [];
++  for (const c of picks) {
++    const p = have.find((x) => x.id === c.id && x.current.manifest.role === 'sim');
++    const bytes = p && (await fileOf(p.current.sum));
++    if (!p || !bytes) continue;
++    const params = simParamsOf(p.current.manifest.sim?.params, c.params);
++    list.push(simPluginOf(p.current, params));
++    files.push({ id: p.id, sum: p.current.sum, bytes, ...(Object.keys(params).length ? { params } : {}) });
++  }
++  if (seq === chooseSeq) setSimNow(list.length ? { id: worldId, list, files, checks: [] } : null);
++}
++
++/** 新建中选上的(没选、记着的是别的世界的 = 空) */
++export function chosenSims(worldId: string | undefined): SimChoice[] {
++  const s = getSimNow();
++  if (!s || s.id !== worldId) return [];
++  return s.list.map((p) => {
++    const params = recordParams(p);
++    return { id: p.id, ...(params ? { params } : {}) };
++  });
++}
+diff --git a/src/ui/world/simNow.ts b/src/ui/world/simNow.ts
+index 86f242e..52eb9e7 100644
+--- a/src/ui/world/simNow.ts
++++ b/src/ui/world/simNow.ts
+@@ -55,3 +55,9 @@ export function sameSims(a: readonly SimPluginFile[] | undefined, b: readonly Si
+   const key = (l: readonly SimPluginFile[] | undefined) => JSON.stringify((l ?? []).map((p) => [p.id, p.sum, Object.entries(p.params ?? {}).sort(([x], [y]) => (x < y ? -1 : 1))]));
+   return key(a) === key(b);
+ }
++
++/** 页面里这个世界(id)推演带的推演插件:没用 = undefined;本机对不上 = null */
++export function simsOf(id: string | undefined): SimPluginFile[] | null | undefined {
++  if (!now || now.id !== id) return undefined;
++  return now.files;
++}
+diff --git a/src/ui/world/useWorldLoad.ts b/src/ui/world/useWorldLoad.ts
+index 9b8bac7..c0408a2 100644
+--- a/src/ui/world/useWorldLoad.ts
++++ b/src/ui/world/useWorldLoad.ts
+@@ -283,7 +283,8 @@ export function useWorldLoad(deps: WorldLoadDeps) {
+       civNames.current = t.edits.nameMix;
+       // 推演年数同样直接带着(新建中的世界先推 3000 年)
+       civYears.current = yearsFor(t.kind === 'draft' && !t.fullCiv, t.edits);
+-      simNowFor(t.id);
++      // 照故事找的世界不带推演插件(找的时候没带)
++      simNowFor(t.fullCiv ? null : t.id);
+       civSetup.current = setupFor(t.kind === 'draft' && !t.fullCiv, t.edits);
+       storyAfterYears.current = null;
+       // 新建的世界能编辑地形:线程留着整张主图,第一笔就能只重铺变了的那块。
+@@ -432,7 +433,7 @@ export function useWorldLoad(deps: WorldLoadDeps) {
+           const original = !!heads && !heads.some((h) => h.generator === stored.generator && h.recipe === recipe);
+           // 用了推演插件的世界:带着插件读进来,接着推才不用从第 0 年重推
+           if (pluginsUiOn()) {
+-            await import('../plugins/simWorld').then((m) => m.loadSimNow(t.id)).catch(() => {});
++            await import('../plugins/worldPlugins').then((m) => m.loadSimNow(t.id)).catch(() => {});
+             if (id !== reqId.current) return;
+             civSetup.current = setupFor(t.kind === 'draft' && !t.fullCiv, t.edits);
+           }
+diff --git a/src/ui/worldStore.ts b/src/ui/worldStore.ts
+index 04f47b1..088ffd9 100644
+--- a/src/ui/worldStore.ts
++++ b/src/ui/worldStore.ts
+@@ -45,6 +45,8 @@ import { READER_VERSIONS } from '../gen/readers/versions';
+ import { parseSave, type SaveFile } from '../gen/savefile';
+ import { recipeKey, recipeOfSave, recipeText } from '../gen/snapshot';
+ import type { AuthorContent, WorldMade } from '../gen/worldFormat';
++import type { SimPluginsReady } from '../plugin/simPlugins';
++import type { SimPluginFile } from '../plugin/pluginWorld';
+ import type { ConvertJob } from '../worldConvert';
+ import type { ConvertReply } from '../worldConvertWorker';
+ import { pendingEdit, type CommitRequest, type CommitResult, type DraftedFile, type PendingEdit, type VaultErrorKind, type VaultOps, type WorldPartsOffer } from '../worldVault';
+@@ -483,6 +485,8 @@ export interface WorldStoreSim {
+   packNow: () => void;
+   /** 叫它把这份配方的世界打成几块交回来,不存(见 worker.ts 的 packParts);打不成 reject,错上带 kind */
+   packParts?: (ask: Omit<PackAsk, 'id'>) => Promise<WorldPartsOffer>;
++  /** 页面里这个世界推演带的推演插件(没用 = undefined;本机对不上、推不出来 = null) */
++  sims?: () => SimPluginFile[] | null | undefined;
+ }
+ 
+ /** 接上生成世界的线程 */
+@@ -495,6 +499,14 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+ /** 手机(不在后台算世界) */
+ const onPhone = () => isNarrow() || isCoarse();
+ 
++/** 这个世界最新的修订记的推演插件本机有没有同一版(没用推演插件、没有修订 = null) */
++async function simFilesOf(id: string, read: <T>(p: Promise<T>) => Promise<T | null>): Promise<SimPluginsReady | null> {
++  const m = await read(call('worldPluginsOf', [id]));
++  if (!m?.plugins.some((p) => p.role === 'sim')) return null;
++  const { simPluginsReady } = await import('../plugin/simPlugins');
++  return simPluginsReady(m.plugins);
++}
++
+ /**
+  * 这个世界下一步要转什么;没有要转的 = null。
+  * 先转比现在的存档更旧的那份原件(留底),再转现在的样子。没有原件的更旧版本只记下来。
+@@ -506,7 +518,8 @@ async function jobFor(id: string, asked = false, noArchive = false): Promise<Con
+   // 用的人等着要文件:仓库打不开(硬盘真的满了时 WebKit 连库都打不开)也算得出来,算好了写不下就直接装成文件
+   const read = <T>(p: Promise<T>): Promise<T | null> => (asked ? p.catch(() => null) : p);
+   const state = await read(call('stateOf', [id]));
+-  if (state?.status === 'failed' && state.app === APP_VERSION) return null;
++  // 等推演插件的不算转失败:装上了照样转
++  if (state?.status === 'failed' && state.app === APP_VERSION && !state.simWait) return null;
+   const heads = await resultHeads(id);
+   const body = { id, thumb: thumbBytes(w.thumb) };
+ 
+@@ -527,9 +540,15 @@ async function jobFor(id: string, asked = false, noArchive = false): Promise<Con
+   if (w.save.generator === GENERATOR_VERSION) {
+     // 打开着的世界线程自己会交内容;手机上打开哪个转哪个
+     if (!asked && (onPhone() || currentWorld()?.id === id)) return null;
++    // 用了推演插件的带着世界记的那一版推;本机没有就不推(推出来是另一段历史),照原样留着,记下在等哪几个
++    const sims = await simFilesOf(id, read);
++    const wait = sims && !sims.ok ? sims.checks.filter((c) => c.status !== 'ready').map((c) => c.id) : undefined;
++    if (JSON.stringify(state?.simWait) !== JSON.stringify(wait)) await call('patchState', [id, { simWait: wait }]).catch(() => {});
++    if (wait) return null;
++    const more = sims?.ok && sims.files.length ? { simPlugins: sims.files } : {};
+     // 地图留着的世界不按种子算:先看它自己、再看它出自的世界,再看别的世界有没有存着那张地图
+-    if (keptMapOf(w.save.edits)) return { ...body, kind: 'keptMap', save: w.save, from: [id, ...(w.save.edits.map?.from ? [w.save.edits.map.from] : []), ...allWorldIds()], app: APP_VERSION, commit: APP_COMMIT };
+-    return { ...body, kind: 'recompute', save: w.save, app: APP_VERSION, commit: APP_COMMIT };
++    if (keptMapOf(w.save.edits)) return { ...body, ...more, kind: 'keptMap', save: w.save, from: [id, ...(w.save.edits.map?.from ? [w.save.edits.map.from] : []), ...allWorldIds()], app: APP_VERSION, commit: APP_COMMIT };
++    return { ...body, ...more, kind: 'recompute', save: w.save, app: APP_VERSION, commit: APP_COMMIT };
+   }
+   // 只是记一笔:存储满了记不下也没事
+   if (state?.status !== 'old' || state.generator !== w.save.generator) await call('patchState', [id, { status: 'old', generator: w.save.generator }]).catch(() => {});
+@@ -774,8 +793,12 @@ export async function settleForFile(id: string): Promise<SettledForFile> {
+ /** 线程把页面里的这个世界打成几块,不存(存成文件、腾出地方以后补存用)。这一版算不出来的世界(照原样打开的旧世界)= null;打不成 reject,错上带 kind */
+ export function packPage(save: SaveFile): Promise<WorldPartsOffer> | null {
+   if (!sim.packParts || save.generator !== GENERATOR_VERSION) return null;
++  // 用了推演插件的带着它们打;本机对不上的算不出来(按官方推出来是另一段历史,还会把世界记的插件冲掉)
++  const sims = sim.sims?.();
++  if (sims === null) return null;
+   const r = recipeOfSave(save);
+   return sim.packParts({
++    ...(sims?.length ? { simPlugins: sims } : {}),
+     params: r.params,
+     terrain: r.terrain as TerrainOp[] | undefined,
+     sketch: r.sketch,
+diff --git a/src/worker.ts b/src/worker.ts
+index 5d9bf97..83d787d 100644
+--- a/src/worker.ts
++++ b/src/worker.ts
+@@ -46,7 +46,7 @@ import { generateWorld, generateWorldSteps, type BaseCache, type World, type Wor
+ import { dropGullyBuffers, rasterizeDeferred, rasterizeDeferredSteps, type Raster } from './gen/raster';
+ import { GullyPool } from './gullyPool';
+ import { buildHistoryFrames, type HistoryFrames } from './gen/history';
+-import { DEFAULT_CIV_PARAMS, civBase, generateCiv, civTransferables, planetTempo, type Civ, type CivBase, type PlanetTempo, type Regions } from './gen/civ';
++import { DEFAULT_CIV_PARAMS, civBase, civTransferables, planetTempo, type Civ, type CivBase, type PlanetTempo, type Regions } from './gen/civ';
+ import { extendCiv } from './gen/civ/extend';
+ import { breakAt, growEngine } from './gen/civ/grow';
+ import { civOrStuck, continueOrStuck, type StuckOptions } from './gen/civ/stuck';
+@@ -80,7 +80,7 @@ import { eraWorlds as eraWorldsOf, keyOf, mapValue, namesOpt, playOpt, setupOpt,
+ import type { WorldPartsOffer } from './worldVault';
+ import type { WorldPlugin } from './gen/worldFormat';
+ import type { SimPluginFile } from './plugin/pluginWorld';
+-import type { SimBoxer, SimPluginsOn } from './simPluginRun';
++import type { SimPluginsOn } from './simPluginRun';
+ import { olderTerrainOf } from './gen/readers/older';
+ import type { TerrainReader } from './gen/readers/terrainReader';
+ import { FIRST_READERS, READER_VERSIONS, UnknownReaderError, type ReaderVersions } from './gen/readers/versions';
+@@ -136,7 +136,7 @@ interface CivInput {
+   renames?: Record<string, string>;
+   /** 作者的人物(gen/edits.ts 的 WorldEdits.characters):存进世界的编年史按人物卡的性别写 */
+   characters?: readonly AuthorCharacter[];
+-  /** 推演插件(按出手的先后;不给 = 没有)。新建、重推、补推、再推、打内容时带着推 */
++  /** 推演插件(按出手的先后;不给 = 没有)。用到推演的活都带着推 */
+   simPlugins?: SimPluginFile[];
+ }
+ 
+@@ -639,11 +639,6 @@ function civOf(world: World, m: CivInput & { interventions?: Intervention[] }, s
+   return c;
+ }
+ 
+-/** 推演插件关进 QuickJS(QuickJS 和它的 wasm 用到才下载) */
+-const boxQuickJS: SimBoxer = async (spec) => {
+-  const q = await import('./gen/civ/quickjs');
+-  return q.quickjsPlugin(await q.quickjsWasm(), spec);
+-};
+ /** 这件活装好的推演插件:推完放掉;半路不推了没放的,下一件活装之前放掉 */
+ let simsLive: SimPluginsOn | null = null;
+ function dropSims() {
+@@ -654,8 +649,8 @@ function dropSims() {
+ async function simsFor(m: Pick<CivInput, 'simPlugins' | 'params' | 'civSeed'>): Promise<SimPluginsOn | null> {
+   dropSims();
+   if (!m.simPlugins?.length) return null;
+-  const { simPluginsOn } = await import('./simPluginRun');
+-  return (simsLive = await simPluginsOn(m.simPlugins, m.civSeed ?? m.params.seed, boxQuickJS));
++  const { simPluginsOn, quickjsBox } = await import('./simPluginRun');
++  return (simsLive = await simPluginsOn(m.simPlugins, m.civSeed ?? m.params.seed, quickjsBox));
+ }
+ /** 推文明时带的推演插件 */
+ const simOpt = (s: SimPluginsOn | null) => (s ? { plugins: s.plugins } : {});
+@@ -1485,15 +1480,18 @@ async function handle(m: Queued): Promise<void> {
+     const t0 = performance.now();
+     const world = worldOf(m.params, m.terrain, m.sketch);
+     const steps = stepsOf(m.params, m.terrain, m.sketch, m.upheavals);
+-    const params = { interventions: m.interventions, tempo: tempoOf(m.params, m.terrain, m.sketch, m.civSeed), ...upOpt(steps), ...namesOpt(m.names), ...yearsOpt(m.endYear), ...setupOpt(m), ...frozenOpt(m) };
++    const sims = await simsFor(m);
++    const params = { interventions: m.interventions, tempo: tempoOf(m.params, m.terrain, m.sketch, m.civSeed), ...upOpt(steps), ...namesOpt(m.names), ...yearsOpt(m.endYear), ...setupOpt(m), ...simOpt(sims), ...frozenOpt(m) };
+     // 上一步的结果对不上这份进度(线程被重开过、换了世界):先从第 0 年推到这一步年初
+-    const from = (await heldCiv(m, m.play)) ?? generateCiv(world, { ...params, ...playOpt(m), base: baseOf(world, m.civSeed) });
++    const from = (await heldCiv(m, m.play)) ?? civOrStuck(world, { ...params, ...playOpt(m), base: baseOf(world, m.civSeed) }, stuckOpt(m.play));
+     const opt = { ...params, ...memoOpt(world, m.civSeed) };
+     const cont: PlayContinue = (w, c, p) => continueOrStuck(w, c, p, stuckOpt(m.play));
+     const out = m.ticks !== undefined ? playTicks(world, from, opt, m.play, m.commands, m.ticks, cont) : playTurn(world, from, opt, m.play, m.commands, m.years, cont);
++    dropSims();
++    const records = simRecords(sims);
+     const ms = performance.now() - t0;
+     const cloned = cloneCiv(out.civ);
+-    keepCiv(m, out.play, cloned);
++    keepCiv(m, out.play, cloned, records);
+     const chron = await postChronicle(m.id, out.civ, m);
+     postCiv({ type: 'turn', id: m.id, civ: out.civ, chron, play: out.play, rejected: out.rejected, ms, tempo: noteOf(m.params, m.sketch), eras: eraWorlds(steps), baseKey: keyOf(m.params, m.terrain, m.sketch) }, civTransferables(out.civ));
+     queuePatches(m.id, m, steps);
+@@ -1501,7 +1499,7 @@ async function handle(m: Queued): Promise<void> {
+     dropTurnSnap();
+     turnSnapNow = () => {
+       dropTurnSnap();
+-      queueSnapshot(m.id, { ...m, play: out.play }, world, steps, cloned);
++      queueSnapshot(m.id, { ...m, play: out.play }, world, steps, cloned, records);
+       void pump();
+     };
+     turnSnap = setTimeout(turnSnapNow, TURN_SNAPSHOT_IDLE);
+@@ -1538,7 +1536,8 @@ async function handle(m: Queued): Promise<void> {
+     const world = worldOf(m.params, m.terrain, m.sketch);
+     const steps = stepsOf(m.params, m.terrain, m.sketch, m.upheavals);
+     const own = ownInterventions(m.interventions ?? []);
+-    const params = { tempo: tempoOf(m.params, m.terrain, m.sketch, m.civSeed), ...upOpt(steps), ...namesOpt(m.names), ...yearsOpt(m.endYear), ...setupOpt(m), ...frozenOpt(m), base: baseOf(world, m.civSeed) };
++    const sims = await simsFor(m);
++    const params = { tempo: tempoOf(m.params, m.terrain, m.sketch, m.civSeed), ...upOpt(steps), ...namesOpt(m.names), ...yearsOpt(m.endYear), ...setupOpt(m), ...simOpt(sims), ...frozenOpt(m), base: baseOf(world, m.civSeed) };
+     // 后面排着会换掉这份历史的请求,或者叫停这一次的:不推了
+     const stop = () => fg.some((r) => r.type === 'generate' || r.type === 'load' || r.type === 'resim' || r.type === 'turn' || r.type === 'extend' || r.type === 'outline' || (r.type === 'outlineStop' && r.oid >= m.oid));
+     // 这个世界、这组参数的键(不算干预、推演年数:runOutline 自己加上作者的干预、人物、标记)
+@@ -1564,6 +1563,7 @@ async function handle(m: Queued): Promise<void> {
+         ...stuckOpt(),
+       },
+     );
++    dropSims();
+     if (!out) {
+       post({ type: 'outlineStopped', id: m.id, oid: m.oid });
+       return;
+@@ -1573,11 +1573,11 @@ async function handle(m: Queued): Promise<void> {
+     const ms = performance.now() - t0;
+     const done = { ...m, interventions: out.interventions };
+     const cloned = cloneCiv(civ);
+-    keepCiv(done, undefined, cloned);
++    keepCiv(done, undefined, cloned, simRecords(sims));
+     const chron = await postChronicleUnlessSuperseded(m.id, civ, m, stop);
+     postCiv({ type: 'outlined', id: m.id, oid: m.oid, civ, ...(chron !== undefined ? { chron } : {}), interventions: out.interventions, review: out.review, ms, tempo: noteOf(m.params, m.sketch), eras: eraWorlds(steps), baseKey: keyOf(m.params, m.terrain, m.sketch) }, civTransferables(civ));
+     queuePatches(m.id, m, steps);
+-    queueSnapshot(m.id, done, world, steps, cloned);
++    queueSnapshot(m.id, done, world, steps, cloned, simRecords(sims));
+   } else if (m.type === 'outlineStop') {
+     // 只在照大纲推演的时候有用(每查完一条看排着的消息);这时候没在推,什么也不做
+   } else if (m.type === 'extendStop') {
+diff --git a/src/worldConvert.ts b/src/worldConvert.ts
+index b6f2234..56a89a8 100644
+--- a/src/worldConvert.ts
++++ b/src/worldConvert.ts
+@@ -3,7 +3,8 @@
+  *
+  * - original:浏览器里有它的原件(ui/resultStore.ts)。地图、各段世界、历史的字节直接拿来,不重算生成和推演;
+  *   编年史、国旗用现在的代码算(用的人今天打开看到的就是这样)。原件只读,一个字不动
+- * - recompute:没有原件,但世界就是当前版本建的:当前版本算一遍就是它原来的样子。和生成世界的线程走同一段推演代码(worldRun.ts)
++ * - recompute:没有原件,但世界就是当前版本建的:当前版本算一遍就是它原来的样子。和生成世界的线程走同一段推演代码(worldRun.ts)。
++ *   用了推演插件的带着世界记的那一版插件推(本机没有就不转,见 ui/worldStore.ts 的 jobFor)
+  * - keptMap:地图留着的世界(gen/edits.ts 文件头"地图留着的世界"):地图、各段世界的块照原样从仓库里拿,历史按现在的规则从第 0 年推一遍。
+  *   哪个世界存着那张地图(和要的各段世界)就从哪拿,原来那个世界删了也行。读不到、对不上、推出来校验不过的报错,不算出一个怪东西
+  *
+@@ -12,6 +13,10 @@
+  * 用的人等着存成文件时(fileIfFull)写不进仓库也不白算:算好的内容直接装成文件,跟着 full 的错交回去(FullWithFile)。
+  */
+ import { generateCiv, planetTempo, type Civ } from './gen/civ';
++import type { SimPlugin } from './gen/civ/engine/plugin';
++import { playStop } from './gen/civ/play';
++import type { SimRead } from './gen/civ/simRead';
++import { civOrStuck } from './gen/civ/stuck';
+ import { mergeUpheavals } from './gen/civ/upheaval';
+ import { worldTuning } from './gen/civ/ruleSet';
+ import { GENERATOR_VERSION, type TerrainOp } from './gen/edits';
+@@ -21,9 +26,11 @@ import { sketchGrid } from './gen/sketch';
+ import { SNAPSHOT_FORMAT, makePart, partOf, readLocalPart, recipeKey, recipeOfSave, type Recipe, type SnapshotPart } from './gen/snapshot';
+ import { generateWorld, type World } from './gen/world';
+ import { openStoredParts, readTrustedParts, type PackedPart, type WorldEras } from './gen/worldFile';
+-import type { AuthorContent, WorldMade } from './gen/worldFormat';
++import type { AuthorContent, WorldMade, WorldPlugin } from './gen/worldFormat';
+ import { validateCiv, validateEras, validateWorld } from './gen/worldValidate';
+ import { indexedDbResults, type ResultBackend } from './resultDb';
++import type { SimPluginFile } from './plugin/pluginWorld';
++import type { SimBoxer, SimPluginsOn } from './simPluginRun';
+ import { eraWorlds, keyOf, mapValue, namesOpt, playOpt, setupOpt, upOpt, worldChronicle, worldFlags, yearsOpt } from './worldRun';
+ import { VaultError, asVaultError, commitWorld, draftFile, readRevision, type CommitRequest, type CommitResult, type DraftedFile, type RevisionSource, type StoredRevision } from './worldVault';
+ 
+@@ -35,6 +42,8 @@ interface JobBase {
+   thumb?: Uint8Array;
+   /** 用的人等着存成文件:写不进仓库就直接装成文件。author = 页面里有、还没写进仓库的 AI 正文 */
+   fileIfFull?: { author?: AuthorContent };
++  /** 按配方推的(recompute、keptMap):世界记的推演插件,本机装着的同一版(按出手的先后);不给 = 没用 */
++  simPlugins?: SimPluginFile[];
+ }
+ 
+ /** 写不进仓库,但内容已经装成文件了 */
+@@ -94,8 +103,11 @@ export interface KeptWorlds {
+   eras: WorldEras | null;
+ }
+ 
+-/** 按存档算一遍:地图、各段世界、整段历史。结果和生成世界的线程按这份存档推出来的一样。kept = 地图留着的世界存下的地图、各段世界,只推历史 */
+-export function recomputeWorld(save: SaveFile, kept?: KeptWorlds): { world: World; civ: Civ; steps: { key: string; world: World }[] } {
++/**
++ * 按存档算一遍:地图、各段世界、整段历史。结果和生成世界的线程按这份存档推出来的一样。kept = 地图留着的世界存下的地图、各段世界,只推历史。
++ * plugins = 推演插件(带着的推不下去时和生成世界的线程一样停在那一年)
++ */
++export function recomputeWorld(save: SaveFile, kept?: KeptWorlds, plugins?: readonly SimPlugin<SimRead>[]): { world: World; civ: Civ; steps: { key: string; world: World }[] } {
+   const r = recipeOfSave(save);
+   if (r.keptMap && !kept) throw new VaultError('failed', '地图留着的世界不按种子重新长');
+   const params = r.params;
+@@ -118,7 +130,7 @@ export function recomputeWorld(save: SaveFile, kept?: KeptWorlds): { world: Worl
+   });
+   // 改过地形的:扩张节拍按没改地形时的同一颗星球(和生成世界的线程一样);另起文明种子的、地图留着的按地图本身
+   const tempo = kept || !terrain.length || r.civSeed !== undefined ? undefined : (planetTempo(params, undefined, sketch) ?? null);
+-  const civ = generateCiv(world, {
++  const civParams = {
+     interventions: r.interventions?.length ? [...r.interventions] : undefined,
+     tempo,
+     ...upOpt(steps),
+@@ -128,15 +140,34 @@ export function recomputeWorld(save: SaveFile, kept?: KeptWorlds): { world: Worl
+     ...playOpt({ play: r.play, interventions: r.interventions }),
+     // 地名不照"没改过地形的星球"起:按现在的版本长的那一颗不是它
+     ...(kept ? { placeRef: false as const } : {}),
+-  });
++  };
++  const civ = plugins?.length ? civOrStuck(world, { ...civParams, plugins: [...plugins] }, r.play ? { snap: (y) => playStop(y) } : {}) : generateCiv(world, civParams);
+   return { world, civ, steps };
+ }
+ 
++/** 装好任务带的推演插件(没带 = null);seed = 文明种子 */
++async function simsOf(job: JobBase, box: SimBoxer | undefined): Promise<SimPluginsOn | null> {
++  if (!job.simPlugins?.length) return null;
++  const r = recipeOfSave(job.save);
++  const run = await import('./simPluginRun');
++  return run.simPluginsOn(job.simPlugins, r.civSeed ?? r.params.seed, box ?? run.quickjsBox);
++}
++
++/** 带着推演插件按存档算一遍,算完放掉 */
++async function recomputeWith(job: JobBase, kept: KeptWorlds | undefined, box: SimBoxer | undefined): Promise<ReturnType<typeof recomputeWorld> & { sims: WorldPlugin[] | null }> {
++  const sims = await simsOf(job, box);
++  try {
++    return { ...recomputeWorld(job.save, kept, sims?.plugins), sims: sims ? sims.records : null };
++  } finally {
++    sims?.dispose();
++  }
++}
++
+ /** 按当前版本算一遍 */
+-async function fromRecipe(job: Extract<ConvertJob, { kind: 'recompute' }>): Promise<CommitResult> {
++async function fromRecipe(job: Extract<ConvertJob, { kind: 'recompute' }>, box?: SimBoxer): Promise<CommitResult> {
+   if (job.save.generator !== GENERATOR_VERSION) throw new VaultError('failed', '存档不是当前版本');
+   const r = recipeOfSave(job.save);
+-  const { world, civ, steps } = recomputeWorld(job.save);
++  const { world, civ, steps, sims } = await recomputeWith(job, undefined, box);
+   const parts = [
+     await makePart('map', mapValue(world)),
+     ...(steps.length ? [await makePart('eras', { baseKey: keyOf(r.params, r.terrain, r.sketch), eras: eraWorlds(steps) ?? [] })] : []),
+@@ -144,7 +175,7 @@ async function fromRecipe(job: Extract<ConvertJob, { kind: 'recompute' }>): Prom
+     ...(await storyParts(world, civ, job.save)),
+   ];
+   const made: WorldMade = { app: job.app, generator: GENERATOR_VERSION, commit: job.commit, at: new Date().toISOString() };
+-  return keep({ id: job.id, recipe: job.save, recipeKey: await recipeKey(r), parts, made, readers: { ...READER_VERSIONS }, thumb: job.thumb, source: 'migrated' }, job);
++  return keep({ id: job.id, recipe: job.save, recipeKey: await recipeKey(r), parts, made, readers: { ...READER_VERSIONS }, thumb: job.thumb, source: 'migrated', ...(sims ? { simPlugins: sims } : {}) }, job);
+ }
+ 
+ const asSnapshotPart = (p: PackedPart): SnapshotPart => ({ name: p.info.name, bytes: p.info.bytes, sum: p.info.sum, zip: p.info.zip as SnapshotPart['zip'], data: p.data instanceof Uint8Array ? (p.data.slice().buffer as ArrayBuffer) : p.data });
+@@ -195,17 +226,18 @@ async function keptSource(from: readonly string[], r: Recipe): Promise<{ src: St
+ }
+ 
+ /** 地图留着的世界:存下的地图上按现在的规则推一遍 */
+-async function fromKeptMap(job: Extract<ConvertJob, { kind: 'keptMap' }>): Promise<CommitResult> {
++async function fromKeptMap(job: Extract<ConvertJob, { kind: 'keptMap' }>, box?: SimBoxer): Promise<CommitResult> {
+   if (job.save.generator !== GENERATOR_VERSION) throw new VaultError('failed', '存档不是当前版本');
+   const r = recipeOfSave(job.save);
+   if (!r.keptMap) throw new VaultError('failed', '不是地图留着的世界');
+   let src: StoredRevision;
+   let civ: Civ;
+   let world: World;
++  let sims: WorldPlugin[] | null;
+   try {
+     const found = await keptSource(job.from, r);
+     src = found.src;
+-    ({ civ, world } = recomputeWorld(job.save, found.kept));
++    ({ civ, world, sims } = await recomputeWith(job, found.kept, box));
+     validateCiv(civ, world);
+   } catch (e) {
+     throw e instanceof VaultError ? e : new VaultError('failed', `这张地图上推不出历史:${e instanceof Error ? e.message : String(e)}`);
+@@ -227,15 +259,16 @@ async function fromKeptMap(job: Extract<ConvertJob, { kind: 'keptMap' }>): Promi
+       // 地形按地图长出来时那一版读,放大的细部才不变;历史是现在算的,查询用现在的
+       readers: { terrain: src.manifest.readers.terrain, query: READER_VERSIONS.query },
+       thumb: job.thumb,
++      ...(sims ? { simPlugins: sims } : {}),
+     },
+     job,
+   );
+ }
+ 
+-/** 转一个世界;转不了抛错 */
+-export function runConvert(job: ConvertJob, results?: ResultBackend): Promise<CommitResult> {
+-  if (job.kind === 'recompute') return fromRecipe(job);
+-  if (job.kind === 'keptMap') return fromKeptMap(job);
++/** 转一个世界;转不了抛错。box = 怎么装推演插件(单测用;不给 = 浏览器里的 QuickJS) */
++export function runConvert(job: ConvertJob, results?: ResultBackend, box?: SimBoxer): Promise<CommitResult> {
++  if (job.kind === 'recompute') return fromRecipe(job, box);
++  if (job.kind === 'keptMap') return fromKeptMap(job, box);
+   const db = results ?? indexedDbResults();
+   if (!db) return Promise.reject(new VaultError('unavailable', '没有 IndexedDB'));
+   return fromOriginal(job, db);
+diff --git a/src/worldVault.ts b/src/worldVault.ts
+index 490c802..335285c 100644
+--- a/src/worldVault.ts
++++ b/src/worldVault.ts
+@@ -162,6 +162,8 @@ export interface WorldState extends RosterMarks {
+   checked?: string;
+   /** 打开时发现这一份修订的块坏了(修订号):下一次存完整的内容时块全部重写 */
+   corrupt?: number;
++  /** 要按配方重推,但本机没有世界记的那一版推演插件(插件编号):不重推,照原样留着,装上了再推 */
++  simWait?: string[];
+   /** 放进来时校验没过的 author 块(指纹):字节留着,不当正文读 */
+   authorSkip?: string;
+   /** 只有 SIZES_ROW 这一行有:块的键 → 压缩后的字节数 */
+diff --git a/tests/plugin-sandbox.test.ts b/tests/plugin-sandbox.test.ts
+index 4df0e1f..0c81eb9 100644
+--- a/tests/plugin-sandbox.test.ts
++++ b/tests/plugin-sandbox.test.ts
+@@ -217,6 +217,7 @@ describe('首页不带沙箱', () => {
+       'src/ui/plugins/DevCard.tsx',
+       'src/ui/plugins/GalleryPlugins.tsx',
+       'src/ui/plugins/PluginWindow.tsx',
++      'src/ui/plugins/SimPick.tsx',
+       'src/ui/plugins/WorldDataAsk.tsx',
+       'src/ui/plugins/WorldPluginsSection.tsx',
+       'src/ui/plugins/dev.ts',
+@@ -226,6 +227,7 @@ describe('首页不带沙箱', () => {
+       'src/ui/plugins/layers/layerRun.ts',
+       'src/ui/plugins/pluginIcons.tsx',
+       'src/ui/plugins/pluginText.ts',
++      'src/ui/plugins/simPickText.ts',
+       'src/ui/plugins/tools/ToolsLayer.tsx',
+       'src/ui/plugins/tools/toolRun.ts',
+       'src/ui/plugins/worldPlugins.ts',
+diff --git a/tests/sim-plugins-run.test.ts b/tests/sim-plugins-run.test.ts
+index 973eb3c..2e1a44c 100644
+--- a/tests/sim-plugins-run.test.ts
++++ b/tests/sim-plugins-run.test.ts
+@@ -22,7 +22,6 @@ import { quickjsWasm } from '../scripts/lib/quickjsNode';
+ import { civDiff } from '../scripts/lib/resumeFuzz';
+ import { faithEffect, weariness } from './lib/simV1Plugins';
+ import { simV1File, simV1Input } from './lib/simV1Files';
+-import { PLUGIN_SAMPLES } from './lib/pluginFileSample';
+ import { MADE, READERS, bytesOf } from './lib/worldFileSample';
+ 
+ const box: SimBoxer = (spec) => quickjsPlugin(quickjsWasm(), spec);
+@@ -169,8 +168,5 @@ describe('装插件', () => {
+     await expect(simPluginsOn([f, f], 7, box)).rejects.toThrow(/给了两次/);
+     const tool = await fileOf(await packPluginFile({ ...simV1Input('weariness'), manifest: { ...simV1Input('weariness').manifest, role: 'tool', runtime: 'worker', requires: [], sim: undefined } }));
+     await expect(simPluginsOn([tool], 7, box)).rejects.toThrow(/不是推演插件/);
+-    // 表的公式网页主线程不查,推演线程装的时候查
+-    const formula = await fileOf(await PLUGIN_SAMPLES.find((s) => s.name === 'sim-table-formula')!.build());
+-    await expect(simPluginsOn([formula], 7, box)).rejects.toThrow(/清单的 sim\.tables:.*mana/);
+   }, 60_000);
+ });
+diff --git a/tests/sim-plugins-steps.test.ts b/tests/sim-plugins-steps.test.ts
+new file mode 100644
+index 0000000..8e2b967
+--- /dev/null
++++ b/tests/sim-plugins-steps.test.ts
+@@ -0,0 +1,224 @@
++/**
++ * 推演插件带进逐年推演、照大纲推演、并排试推、推不下去找年份(和推演线程一样:一段推演各装一份插件):
++ * 一步步推、照大纲推、两段轮流推,都和带着插件一口气推完一样;
++ * 插件装不上(代码有语法错、表的公式不对)不算推演线程出错,停在它头一回出手那年、说是哪个插件;推到半路出错的,找停在哪年时带着同一套插件
++ */
++import { beforeAll, describe, expect, it } from 'vitest';
++import { generateCiv, type Civ } from '../src/gen/civ';
++import { PluginError } from '../src/gen/civ/engine/plugin';
++import { extendCiv } from '../src/gen/civ/extend';
++import { playCiv, playStop, playTicks, playTurn, type PlayContinue } from '../src/gen/civ/play';
++import { quickjsPlugin } from '../src/gen/civ/quickjs/plugin';
++import { civOrStuck, continueOrStuck } from '../src/gen/civ/stuck';
++import { TUNING_CALC } from '../src/gen/civ/tuning';
++import { worldPatch } from '../src/gen/civ/tuningPatch';
++import { polityKey, type Intervention, type PlayState, type Plot } from '../src/gen/edits';
++import { runOutline } from '../src/gen/outline';
++import { packValue, unpackValue } from '../src/gen/snapshot';
++import { DEFAULT_PARAMS, generateWorld, type World } from '../src/gen/world';
++import { openPluginFile, packPluginFile } from '../src/plugin/pluginFile';
++import type { SimPluginFile } from '../src/plugin/pluginWorld';
++import { growMessage, type GrowReply } from '../src/growThread';
++import { simPluginsOn, type SimBoxer, type SimPluginsOn } from '../src/simPluginRun';
++import { quickjsWasm } from '../scripts/lib/quickjsNode';
++import { civDiff } from '../scripts/lib/resumeFuzz';
++import { PLUGIN_SAMPLES } from './lib/pluginFileSample';
++import { simV1File } from './lib/simV1Files';
++import { faithEffect, weariness } from './lib/simV1Plugins';
++
++const box: SimBoxer = (spec) => quickjsPlugin(quickjsWasm(), spec);
++const roundTrip = (c: Civ) => unpackValue(packValue(c)) as Civ;
++const snapPlay = { snap: (y: number) => playStop(y) };
++
++let files: SimPluginFile[];
++
++/** 装好、推、放掉(和推演线程一样:一段推演装一次) */
++async function withPlugins<T>(seed: number, run: (on: SimPluginsOn) => T | Promise<T>, list: readonly SimPluginFile[] = files): Promise<T> {
++  const on = await simPluginsOn(list, seed, box);
++  try {
++    return await run(on);
++  } finally {
++    on.dispose();
++  }
++}
++
++const fileOf = async (bytes: Uint8Array): Promise<SimPluginFile> => {
++  const o = await openPluginFile(bytes);
++  return { id: o.manifest.id, sum: o.sum, bytes };
++};
++
++/** 每 every 年出手一次、小本子里记下年份的插件;code 换成别的写法 */
++const probe = (code = 'civAtlas.sim({ act(turn) { return { note: turn.year }; } });\n', every = 10) =>
++  packPluginFile({
++    manifest: { id: 'probe', name: '探针', version: '1.0.0', role: 'sim', api: 1, runtime: 'quickjs', requires: ['sim.events@1', 'sim.state@1'], sim: { every }, license: 'MIT' },
++    files: { 'main.js': code, 'README.md': '# 探针\n', LICENSE: 'MIT License\n' },
++  });
++
++/** 推到第 year 年那一刻出错的插件 */
++const breaksAt = (year: number, every = 10) => probe(`civAtlas.sim({ act(turn) { if (turn.year >= ${year}) throw new Error("坏了"); return { note: turn.year }; } });\n`, every);
++
++const SYNTAX = 'civAtlas.sim({ act(turn) { return { note: ; } });\n';
++
++/** 推不下去的那份去掉 stuck,和一口气推到那年的比 */
++const stuckless = (c: Civ): Civ => {
++  const { stuck: _s, ...rest } = c;
++  void _s;
++  return rest as Civ;
++};
++
++beforeAll(async () => {
++  files = [await fileOf(await simV1File('weariness')), await fileOf(await simV1File('faith'))];
++}, 60_000);
++
++describe('逐年推演、照大纲推演带着推演插件', () => {
++  const seed = 2024;
++  let w: World;
++
++  beforeAll(() => {
++    w = generateWorld({ ...DEFAULT_PARAMS, cells: 12000, seed });
++  });
++
++  it('每一步各装一份插件、中间下命令、走几格:一步步推到第 1200 年 = 带着同样的命令一口气推到同一刻', async () => {
++    let play: PlayState = { year: 300, commands: [] };
++    let civ = roundTrip(await withPlugins(seed, (on) => civOrStuck(w, { plugins: on.plugins, interventions: [], endYear: playStop(play.year) }, snapPlay)));
++    const cont: PlayContinue = (ww, c, p) => continueOrStuck(ww, c, p, snapPlay);
++    let declared = false;
++    while (play.year < 1200) {
++      const now = play;
++      const from = civ;
++      let commands: Intervention[] = [];
++      if (now.year >= 700 && !declared) {
++        const alive = from.polities.filter((p) => p.ended === undefined);
++        expect(alive.length).toBeGreaterThan(1);
++        commands = [{ kind: 'declare', a: polityKey(from, alive[0].id), b: polityKey(from, alive[1].id), from: now.year, ...(now.tick ? { fromTick: now.tick } : {}) } as Intervention];
++        declared = true;
++      }
++      const step = await withPlugins(seed, (on) => (now.year === 500 ? playTicks(w, from, { plugins: on.plugins }, now, commands, 3, cont) : playTurn(w, from, { plugins: on.plugins }, now, commands, 100, cont)));
++      expect(step.rejected).toEqual([]);
++      expect(step.civ.stuck).toBeUndefined();
++      civ = roundTrip(step.civ);
++      play = step.play;
++    }
++    expect(play.commands.length).toBe(1);
++    expect(civ.simPlugins?.map((s) => s.id)).toEqual(['weariness', 'faith']);
++    const one = await withPlugins(seed, (on) => playCiv(w, { plugins: on.plugins }, play));
++    expect(civDiff(civ, one)).toBeNull();
++    // 插件真的起了作用:不带插件推出来的不一样
++    expect(civDiff(civ, playCiv(w, {}, play))).not.toBeNull();
++  }, 240_000);
++
++  it('照大纲推演:每条情节的试推都带着插件,推到第 1400 年 = 带着硬改出来的干预一口气推完', async () => {
++    const base = generateCiv(w, { plugins: [weariness(), faithEffect()], endYear: 1400 });
++    const alive = base.polities.filter((p) => p.founded <= 700 && (p.ended === undefined || p.ended > 1200));
++    expect(alive.length).toBeGreaterThan(2);
++    const [A, B, C] = alive.slice(0, 3).map((p) => polityKey(base, p.id));
++    const plots: Plot[] = [
++      { id: 1, kind: 'war', year: 900, a: A, b: B },
++      { id: 2, kind: 'ally', year: 1100, a: A, b: C },
++    ];
++    const out = (await withPlugins(seed, (on) => runOutline(w, { plugins: on.plugins, endYear: 1400 }, { plots, interventions: [] })))!;
++    expect(out.review.map((r) => r.id)).toEqual([1, 2]);
++    expect(out.civ.stuck).toBeUndefined();
++    expect(out.civ.simPlugins?.map((s) => s.id)).toEqual(['weariness', 'faith']);
++    const one = await withPlugins(seed, (on) => generateCiv(w, { plugins: on.plugins, interventions: out.interventions, endYear: 1400 }));
++    expect(civDiff(out.civ, one)).toBeNull();
++  }, 240_000);
++});
++
++describe('并排试推带着推演插件', () => {
++  const MAP = { params: { ...DEFAULT_PARAMS, cells: 4000, seed: 7 } };
++  const tuning = { values: { 'war.odds': 4 }, calc: TUNING_CALC };
++
++  it('两段各装一份插件、轮流推:各自最后交的那份 = 带着插件、按各自的规则一口气推完', async () => {
++    const got: GrowReply[] = [];
++    await growMessage({ grow: 'start', map: MAP, setup: { simPlugins: files }, sides: [{ side: 0, key: 1 }, { side: 1, key: 2, tuning }] }, (r) => got.push(r), box);
++    const last = (side: number) => got.find((r): r is Extract<GrowReply, { grow: 'civ' }> => r.grow === 'civ' && r.side === side && r.done)!.civ;
++    expect(got.filter((r) => r.grow === 'failed')).toEqual([]);
++    const w = generateWorld(MAP.params);
++    const a = generateCiv(w, { plugins: [weariness(), faithEffect()] });
++    const b = generateCiv(w, { plugins: [weariness(), faithEffect()], knobs: worldPatch(tuning) });
++    expect(civDiff(last(0), a)).toBeNull();
++    expect(civDiff(last(1), b)).toBeNull();
++    expect(civDiff(a, b)).not.toBeNull();
++  }, 240_000);
++
++  it('插件装不上:那段推不下去,说是哪个插件', async () => {
++    const got: GrowReply[] = [];
++    await growMessage({ grow: 'start', map: MAP, setup: { simPlugins: [await fileOf(await probe(SYNTAX))] }, sides: [{ side: 0, key: 5 }] }, (r) => got.push(r), box);
++    expect(got.filter((r) => r.grow !== 'progress')).toEqual([{ grow: 'failed', side: 0, key: 5, at: 0, civ: null, plugin: 'probe' }]);
++  }, 60_000);
++});
++
++describe('推不下去:推演插件出的错停在那一年、说是哪个插件', () => {
++  let small: World;
++  beforeAll(() => {
++    small = generateWorld({ ...DEFAULT_PARAMS, cells: 4000, seed: 7 });
++  });
++
++  it('插件代码有语法错:装的时候不抛错,推到第 0 年停下、说是它;出错的说法记着', async () => {
++    const bad = await fileOf(await probe(SYNTAX));
++    const errs: unknown[] = [];
++    const civ = await withPlugins(7, (on) => civOrStuck(small, { plugins: on.plugins, endYear: 200 }, { failed: (e) => errs.push(e) }), [files[0], bad]);
++    expect(civ.stuck).toEqual({ at: 0, to: 200, plugin: 'probe' });
++    expect(civ.endYear).toBe(0);
++    expect(civDiff(stuckless(civ), generateCiv(small, { endYear: 0 }))).toBeNull();
++    expect(errs[0]).toBeInstanceOf(PluginError);
++    expect((errs[0] as Error).message).toMatch(/^推演插件 probe:插件代码出错/);
++    // 逐年推演从第 0 年起推也一样(停在年初)
++    const play = await withPlugins(7, (on) => civOrStuck(small, { plugins: on.plugins, endYear: playStop(120) }, snapPlay), [bad]);
++    expect(play.stuck).toMatchObject({ at: 0, plugin: 'probe' });
++  }, 60_000);
++
++  it('表的公式不对(网页主线程不查):同样停在第 0 年、说是它', async () => {
++    const formula = await fileOf(await PLUGIN_SAMPLES.find((s) => s.name === 'sim-table-formula')!.build());
++    const errs: unknown[] = [];
++    const civ = await withPlugins(7, (on) => civOrStuck(small, { plugins: on.plugins, endYear: 200 }, { failed: (e) => errs.push(e) }), [formula]);
++    expect(civ.stuck).toEqual({ at: 0, to: 200, plugin: formula.id });
++    expect((errs[0] as Error).message).toMatch(/清单的 sim\.tables:.*mana/);
++  }, 60_000);
++
++  it('接着推、再推时才装不上:推到接着推以后它头一回出手那年停下', async () => {
++    const good = await fileOf(await probe());
++    const base = roundTrip(await withPlugins(7, (on) => generateCiv(small, { plugins: on.plugins, endYear: 100 }), [good]));
++    const bad = await fileOf(await probe(SYNTAX));
++    const go = await withPlugins(7, (on) => continueOrStuck(small, base, { plugins: on.plugins, endYear: 200 }), [bad]);
++    expect(go.stuck).toEqual({ at: 110, to: 200, plugin: 'probe' });
++    expect(go.endYear).toBe(109);
++    const ext = (await withPlugins(7, (on) => extendCiv(small, base, { plugins: on.plugins, endYear: 200 }), [bad]))!;
++    expect(ext.stuck).toEqual(go.stuck);
++    expect(civDiff(ext, go)).toBeNull();
++  }, 60_000);
++
++  it('头几年里出错的(以前算推演线程出错):照样停在出错前那年', async () => {
++    const list = [await fileOf(await breaksAt(3, 1))];
++    const civ = await withPlugins(7, (on) => civOrStuck(small, { plugins: on.plugins, endYear: 200 }), list);
++    expect(civ.stuck).toEqual({ at: 2, to: 200, plugin: 'probe' });
++    expect(civ.endYear).toBe(2);
++    expect(civDiff(stuckless(civ), await withPlugins(7, (on) => generateCiv(small, { plugins: on.plugins, endYear: 2 }), list))).toBeNull();
++    // 第 0 年那一刻出手过、第 1 年就出错:停在第 0 年,第 0 年插件写下的照样留着
++    const first = [await fileOf(await breaksAt(1, 1))];
++    const zero = await withPlugins(7, (on) => civOrStuck(small, { plugins: on.plugins, endYear: 200 }), first);
++    expect(zero.stuck).toEqual({ at: 0, to: 200, plugin: 'probe' });
++    expect(zero.simPlugins?.[0].note).toBe(0);
++    expect(civDiff(stuckless(zero), await withPlugins(7, (on) => generateCiv(small, { plugins: on.plugins, endYear: 0 }), first))).toBeNull();
++  }, 60_000);
++
++  it('推到半路出错:找停在哪年时带着同一套插件,停住的历史和带着插件一口气推到那年一样;再推、照大纲推演也一样', async () => {
++    const list = [...files, await fileOf(await breaksAt(150))];
++    const errs: unknown[] = [];
++    const civ = await withPlugins(7, (on) => civOrStuck(small, { plugins: on.plugins, endYear: 300 }, { failed: (e) => errs.push(e) }), list);
++    expect(civ.stuck).toMatchObject({ to: 300, plugin: 'probe' });
++    expect((errs[0] as Error).message).toBe('推演插件 probe:坏了');
++    expect(civ.stuck!.at).toBe(150);
++    expect(civ.endYear).toBe(149);
++    expect(civ.simPlugins?.map((s) => s.id)).toEqual(['weariness', 'faith', 'probe']);
++    const one = await withPlugins(7, (on) => generateCiv(small, { plugins: on.plugins, endYear: 149 }), list);
++    expect(civDiff(stuckless(civ), one)).toBeNull();
++
++    const base = roundTrip(await withPlugins(7, (on) => generateCiv(small, { plugins: on.plugins, endYear: 60 }), list));
++    const ext = (await withPlugins(7, (on) => extendCiv(small, base, { plugins: on.plugins, endYear: 300 }), list))!;
++    expect(civDiff(ext, civ)).toBeNull();
++    const outlined = (await withPlugins(7, (on) => runOutline(small, { plugins: on.plugins, endYear: 300 }, { plots: [], interventions: [] }), list))!;
++    expect(civDiff(outlined.civ, civ)).toBeNull();
++  }, 120_000);
++});
+diff --git a/tests/sim-trial.test.ts b/tests/sim-trial.test.ts
+new file mode 100644
+index 0000000..6bf8b3a
+--- /dev/null
++++ b/tests/sim-trial.test.ts
+@@ -0,0 +1,165 @@
++/**
++ * 审推演插件时的试跑(src/plugin/simTrial.ts):和官方比几样数、插件写的编年史、图层,推到 1500 年存成世界文件读回来接着推和一口气推比;
++ * 推不下去、装不上照实交回。插件从文件装进 QuickJS,和网站上一样
++ */
++import { beforeAll, describe, expect, it } from 'vitest';
++import { generateCiv, type Civ } from '../src/gen/civ';
++import { quickjsPlugin } from '../src/gen/civ/quickjs/plugin';
++import { DEFAULT_PARAMS, generateWorld, type World } from '../src/gen/world';
++import { openPluginFile, packPluginFile, type PluginPackInput } from '../src/plugin/pluginFile';
++import type { SimPluginFile } from '../src/plugin/pluginWorld';
++import { firstDiff, resumeDiff, simLayerPaint, simStats, trialSim, type SimTrialSeed } from '../src/plugin/simTrial';
++import type { SimBoxer } from '../src/simPluginRun';
++import { quickjsWasm } from '../scripts/lib/quickjsNode';
++import { simV1File } from './lib/simV1Files';
++
++const box: SimBoxer = (spec) => quickjsPlugin(quickjsWasm(), spec);
++const LICENSE = 'MIT License\n\nCopyright (c) 2026\n\nPermission is hereby granted, free of charge, to any person obtaining a copy of this software.\n';
++
++async function fileOf(bytes: Uint8Array): Promise<SimPluginFile> {
++  const o = await openPluginFile(bytes);
++  return { id: o.manifest.id, sum: o.sum, bytes };
++}
++
++/** 一个现写的推演插件文件 */
++async function simFile(id: string, sim: Record<string, unknown>, requires: string[], code: string): Promise<SimPluginFile> {
++  const manifest = { id, name: id, version: '1.0.0', role: 'sim', api: 1, runtime: 'quickjs', requires, sim, license: 'MIT' } as PluginPackInput['manifest'];
++  return fileOf(await packPluginFile({ manifest, files: { 'main.js': code, 'README.md': `# ${id}\n`, LICENSE } }));
++}
++
++let w: World;
++let official: Civ;
++
++beforeAll(() => {
++  w = generateWorld({ ...DEFAULT_PARAMS, cells: 12000, seed: 2024 });
++  official = generateCiv(w);
++}, 60_000);
++
++describe('推演插件试跑', () => {
++  it('厌战:和官方比几样数、插件下的命令、写的编年史;推到 1500 年存成文件读回来接着推和一口气推的一样', async () => {
++    const steps: SimTrialSeed[] = [];
++    let ran: Civ | null = null;
++    const r = await trialSim(w, [await fileOf(await simV1File('weariness'))], box, { report: (x) => steps.push(x), ran: (c) => (ran = c) });
++    const s = r.sim;
++    expect(r.error).toBeUndefined();
++    expect(s.years).toBe(3000);
++    expect(s.stuck).toBeUndefined();
++    expect(s.turns).toBe(3001);
++    expect(s.pluginMs).toBeGreaterThan(0);
++    expect(s.worstMomentMs).toBeGreaterThan(0);
++    expect(s.worstMomentMs).toBeLessThanOrEqual(s.pluginMs);
++    expect(Object.keys(s.commands)).toEqual(['treaty']);
++    expect(s.commands.treaty).toBeGreaterThan(0);
++    expect(s.lines).toBe(r.civ!.simChronicle!.length);
++    expect(s.chronicle.length).toBe(Math.min(20, s.lines));
++    expect(s.chronicle.every((l, i) => i === 0 || l.year >= s.chronicle[i - 1].year)).toBe(true);
++    expect(s.chronicle.some((l) => /[{}]/.test(l.text))).toBe(false);
++    expect(s.layers).toEqual([]);
++    expect(s.stats.official).toEqual(simStats(official, 3000));
++    expect(s.stats.plugin).toEqual(simStats(r.civ!, 3000));
++    expect(s.stats.plugin!.wars).not.toBe(s.stats.official!.wars);
++    expect(s.resumeSame).toBe(true);
++    expect(s.resumeNote).toBeUndefined();
++    expect(r.log).toHaveLength(3);
++    expect(r.log[2]).toMatch(/和一口气推的一样/);
++    // 每做完一步交一次:官方、带插件、查分段推
++    expect(steps.map((x) => x.log.length)).toEqual([1, 2, 3]);
++    expect(steps[0].sim.stats.plugin).toBeNull();
++    expect(steps[1].sim.resumeSame).toBeNull();
++    expect(ran).toBe(r.civ);
++  }, 180_000);
++
++  it('插件用全局变量记数:分段推的接不上一口气推的,算出错,说从哪年起不一样', async () => {
++    const code = "let n = 0;\ncivAtlas.sim({ act(turn) { n++; const c = turn.influence('war.odds'); for (let i = 0; i < c.length; i++) c[i] = 1 + (n % 7) / 5; return { influences: { 'war.odds': c } }; } });\n";
++    const f = await simFile('counter', { every: 1, influences: ['war.odds'] }, ['sim.events@1', 'sim.influence@1'], code);
++    const r = await trialSim(w, [f], box);
++    expect(r.error).toBe(`分段推和一口气推的对不上：${r.sim.resumeNote}`);
++    expect(r.sim.years).toBe(3000);
++    expect(r.sim.resumeSame).toBe(false);
++    expect(r.sim.resumeNote).toMatch(/^从第 \d+ 年起史事不一样$/);
++    expect(Number(/第 (\d+) 年/.exec(r.sim.resumeNote!)![1])).toBeGreaterThan(1500);
++    expect(r.log[2]).toMatch(/和一口气推的对不上/);
++  }, 180_000);
++
++  it('推不下去:停在哪年、出的错;几样数按那年和官方比;不查分段推,截图用推到那年的历史', async () => {
++    const f = await simFile('broken', { every: 100 }, ['sim.events@1'], "civAtlas.sim({ act(turn) { if (turn.year >= 1200) throw new Error('故意出错'); return {}; } });\n");
++    let ran: Civ | null = null;
++    const r = await trialSim(w, [f], box, { ran: (c) => (ran = c) });
++    expect(r.sim.stuck).toBe(1200);
++    expect(r.sim.years).toBeLessThan(1200);
++    expect(r.error).toMatch(/^推到第 1200 年推不下去：.*故意出错/);
++    expect(r.sim.turns).toBe(13);
++    expect(r.sim.stats.official).toEqual(simStats(official, r.sim.years));
++    expect(r.sim.resumeSame).toBeNull();
++    expect(r.log.at(-1)).toBe(r.error);
++    expect(ran).toBe(r.civ);
++    expect(r.civ!.stuck?.at).toBe(1200);
++  }, 180_000);
++
++  it('图层:交回名字;第一个图层在最后一年的样子按地块铺开,水上不画', async () => {
++    const sim = {
++      every: 100,
++      tables: [{ id: 'heat', name: '热度', unit: 'region', input: true, min: 0, max: 100, off: 0 }],
++      layers: [{ id: 'heat', table: 'heat', keep: 500, title: '热度', ramp: { colors: ['#000000', '#ffffff'], min: 0, max: 100 } }],
++    };
++    const code = "civAtlas.sim({ act(turn) { const t = turn.table('heat'); for (let r = 0; r < t.length; r++) t[r] = r % 100; return { tables: { heat: t } }; } });\n";
++    const r = await trialSim(w, [await simFile('heat', sim, ['sim.events@1', 'sim.tables@1'], code)], box);
++    expect(r.error).toBeUndefined();
++    expect(r.sim.layers).toEqual(['热度']);
++    expect(r.sim.resumeSame).toBe(true);
++    const civ = r.civ!;
++    const paint = simLayerPaint(civ, 3000)!;
++    expect(paint.ramp).toEqual({ colors: ['#000000', '#ffffff'], min: 0, max: 100 });
++    const of = civ.regions.of;
++    expect(paint.values.length).toBe(of.length);
++    for (let c = 0; c < of.length; c++) {
++      if (of[c] < 0) expect(paint.values[c]).toBeNaN();
++      else expect(paint.values[c]).toBe(of[c] % 100);
++    }
++    expect(simLayerPaint(official, 3000)).toBeNull();
++  }, 180_000);
++
++  it('装不上(文件和指纹对不上):说装不上,不推', async () => {
++    const f = await fileOf(await simV1File('weariness'));
++    let called = 0;
++    const r = await trialSim(w, [{ ...f, sum: 'x'.repeat(f.sum.length) }], box, { report: () => called++, ran: () => called++ });
++    expect(r.error).toMatch(/^插件装不上：/);
++    expect(r.civ).toBeNull();
++    expect(r.sim.stats).toEqual({ official: null, plugin: null });
++    expect(r.log).toEqual([r.error]);
++    expect(called).toBe(0);
++  });
++});
++
++describe('比两份历史、几样数', () => {
++  it('firstDiff:数按 Object.is 比、类型化数组逐个比、对象不看键的先后、值是 undefined 的键当没有', () => {
++    expect(firstDiff({ a: 1, b: [1, 2] }, { b: [1, 2], a: 1 })).toBeNull();
++    expect(firstDiff({ a: 1, c: undefined }, { a: 1 })).toBeNull();
++    expect(firstDiff({ a: NaN }, { a: NaN })).toBeNull();
++    expect(firstDiff({ a: 0 }, { a: -0 })).toBe('a');
++    expect(firstDiff({ a: { b: [1, 2] } }, { a: { b: [1, 3] } })).toBe('a.b[1]');
++    expect(firstDiff(new Float32Array([1, 2]), new Float32Array([1, 2]))).toBeNull();
++    expect(firstDiff({ v: new Float32Array([1, 2]) }, { v: new Float32Array([1, 3]) })).toBe('v[1]');
++    expect(firstDiff({ v: new Float32Array([1, 2]) }, { v: new Float64Array([1, 2]) })).toBe('v');
++    expect(firstDiff({ v: [1] }, { v: [1, 2] })).toBe('v');
++  });
++
++  it('resumeDiff:史事从哪年起不一样;史事一样时说哪一项', () => {
++    const a = official;
++    expect(resumeDiff(a, { ...a })).toBeNull();
++    const i = a.annals.findIndex((x) => x.year >= 1700);
++    const annals = a.annals.map((x, k) => (k === i ? { ...x, a: x.a + 1 } : x));
++    expect(resumeDiff({ ...a, annals }, a)).toBe(`从第 ${Math.floor(a.annals[i].year)} 年起史事不一样`);
++    expect(resumeDiff({ ...a, endYear: 2999 }, a)).toBe('史事一样，endYear 不一样');
++  });
++
++  it('simStats:只算到那一年;那年现存几国、人口', () => {
++    const at = (y: number) => simStats(official, y);
++    expect(at(0)).toMatchObject({ wars: 0, fallen: 0, splits: 0, dynasties: 0, plagues: 0 });
++    const s = at(3000);
++    expect(s.wars).toBe(official.annals.filter((x) => x.kind === 'war').length);
++    expect(s.states).toBeGreaterThan(0);
++    expect(s.people).toBeGreaterThan(at(500).people);
++    for (const k of ['wars', 'fallen', 'splits', 'dynasties', 'plagues'] as const) expect(at(1500)[k]).toBeLessThanOrEqual(s[k]);
++  });
++});
+diff --git a/tests/world-full-storage.test.ts b/tests/world-full-storage.test.ts
+index 6f23025..dba9034 100644
+--- a/tests/world-full-storage.test.ts
++++ b/tests/world-full-storage.test.ts
+@@ -21,7 +21,8 @@ import * as saveStore from '../src/ui/saveStore';
+ import { _resetToasts, clearToast, peekToast, showToast } from '../src/ui/toastStore';
+ import { _setWorldFiles, lookWorldFile, keepWorldFile, saveAllWorldFiles, saveWorldFile, type LookedWorldFile } from '../src/ui/worldFiles';
+ import { _setHolds, holdWorld, ifNotHeld, isHeld } from '../src/ui/worldHolds';
+-import { NEAR_FULL_BYTES, TRASH_KEEP_MS, _setWorldStore, _settled, clearTrashNow, fullWorldIds, holdTrashed, notesVault, offerWorldParts, setWorldStoreSim, spaceBoard, startWorldStore, trashFreed, trashInfo, vaultCall, vaultIsFull, type ConvertRunner, type WorldStoreSim } from '../src/ui/worldStore';
++import { setSimNow, simsOf } from '../src/ui/world/simNow';
++import { NEAR_FULL_BYTES, TRASH_KEEP_MS, _setWorldStore, _settled, clearTrashNow, fullWorldIds, holdTrashed, notesVault, offerWorldParts, packPage, setWorldStoreSim, spaceBoard, startWorldStore, trashFreed, trashInfo, vaultCall, vaultIsFull, type ConvertRunner, type WorldStoreSim } from '../src/ui/worldStore';
+ import { runConvert, type FullWithFile } from '../src/worldConvert';
+ import type { ConvertReply } from '../src/worldConvertWorker';
+ import { lookFile } from '../src/worldFileLook';
+@@ -430,6 +431,27 @@ describe('一个世界存成文件', () => {
+     expect((await looks(out.file)).save.edits.endYear).toBe(500);
+   });
+ 
++  it('正开着的世界用了推演插件:打页面里的内容(存成文件、腾出地方补存)带着插件;本机对不上的不打', async () => {
++    const id = await makeWorld('插件世界');
++    const sim = simThatPacks();
++    setWorldStoreSim({ ...sim, sims: () => simsOf(saveStore.currentWorld()?.id) });
++    const file = { id: 'weariness', sum: 'a'.repeat(64), bytes: new Uint8Array([1, 2]), params: { k: 2 } };
++    const list = [{ id: 'weariness', version: '1.0.0', sum: file.sum, role: 'sim', name: '厌战', params: { k: 2 } }];
++    try {
++      setSimNow({ id, list, files: [file], checks: [] });
++      const save = saveStore.loadWorld(id)!.save;
++      await packPage(save);
++      expect((sim.asks[0] as { simPlugins?: unknown }).simPlugins).toEqual([file]);
++      setSimNow({ id, list, files: null, checks: [{ id: 'weariness', plugin: list[0], status: 'missing' }] });
++      expect(packPage(save)).toBeNull();
++      setSimNow({ id: 'another', list, files: [file], checks: [] });
++      await packPage(save);
++      expect((sim.asks[1] as { simPlugins?: unknown }).simPlugins).toBeUndefined();
++    } finally {
++      setSimNow(null);
++    }
++  });
++
+   it('没开着的世界,内容从没存进去:现算一遍,写不下就直接装成文件;写得下的还是存进去', async () => {
+     const id = saveStore.importSave(makeSave(PARAMS, { ...EMPTY_EDITS, endYear: 200 }, check, '没开着'))!;
+     saveStore.detachWorld();
+diff --git a/tests/world-store.test.ts b/tests/world-store.test.ts
+index c9abb16..0c822e0 100644
+--- a/tests/world-store.test.ts
++++ b/tests/world-store.test.ts
+@@ -20,12 +20,19 @@ import { _notesSettled, _resetNotes } from '../src/ai/libraryVault';
+ import { clearEdits, getEdits, setEdits } from '../src/ui/editsStore';
+ import { _setResultBackend, memoryResults, offerSnapshot, resultHeads } from '../src/ui/resultStore';
+ import * as saveStore from '../src/ui/saveStore';
+-import { APP_COMMIT } from '../src/ui/version';
++import { APP_COMMIT, APP_VERSION } from '../src/ui/version';
+ import { TRASH_KEEP_MS, notesVault, _setWorldStore, _settled, _syncLight, clearWorldStore, contentTrouble, maintain, offerWorldParts, pendingEdit, pendingOf, sameHistory, saveContentAgain, setWorldStoreSim, startConversions, startWorldStore, thumbBytes, trashFreed, worldMark, type ConvertRunner } from '../src/ui/worldStore';
+ import { recomputeWorld, runConvert, type ConvertJob } from '../src/worldConvert';
+ import { eraWorlds, keyOf, mapValue, worldChronicle, worldFlags } from '../src/worldRun';
+ import { _resetVault, changeAuthor, latestOf, patchState, purgeWorld, readAuthor, readRevision, revisionFile, revisionsOf, stateOf, vaultOps, type VaultOps, type WorldPartsOffer } from '../src/worldVault';
++import { quickjsPlugin } from '../src/gen/civ/quickjs/plugin';
++import { openPluginFile } from '../src/plugin/pluginFile';
++import { _resetPluginStore, installPlugin } from '../src/plugin/pluginStore';
++import { simRecordsOf, type SimBoxer } from '../src/simPluginRun';
++import { quickjsWasm } from '../scripts/lib/quickjsNode';
+ import { FIXTURE_DIR, readSamples } from './lib/savedWorlds';
++import { simV1File } from './lib/simV1Files';
++import { faithEffect, weariness } from './lib/simV1Plugins';
+ import { bytesOf } from './lib/worldFileSample';
+ 
+ class FakeStorage {
+@@ -757,6 +764,49 @@ describe('把现有的世界转进来', () => {
+     expect(isDeepStrictEqual(c.civ, generateCiv(generateWorld(PARAMS), { endYear: 300 }))).toBe(true);
+   }, 120_000);
+ 
++  it('用了推演插件的要按存档重推(块坏了):本机没有世界记的那一版就不推、照原样留着,记下在等哪几个(记成转失败的也一样);装上了带着插件推,清单照旧记着插件', async () => {
++    _resetPluginStore();
++    const box: SimBoxer = (spec) => quickjsPlugin(quickjsWasm(), spec);
++    const save = makeSave(PARAMS, { ...EMPTY_EDITS, endYear: 300 }, check, 'x', '2026-11-01T00:00:00.000Z');
++    const id = storeSave(save);
++    const bytes = [await simV1File('weariness'), await simV1File('faith')];
++    const files = await Promise.all(
++      bytes.map(async (b) => {
++        const o = await openPluginFile(b);
++        return { id: o.manifest.id, sum: o.sum, bytes: b };
++      }),
++    );
++    const records = await simRecordsOf(files);
++    // 页面带着插件推好的那一份存进了仓库,后来打开时发现块坏了
++    const withSims = generateCiv(world, { endYear: 300, plugins: [weariness(), faithEffect()] });
++    const parts = [await makePart('map', mapValue(world)), await makePart('civ', withSims), await makePart('chronicle', worldChronicle(withSims, undefined)), await makePart('flags', worldFlags(world, withSims))];
++    const made = { app: '1.9.0', generator: GENERATOR_VERSION, commit: '', at: '2026-11-01T00:00:00.000Z' };
++    await vaultOps.commitWorld({ id, recipe: save, recipeKey: await recipeKey(recipeOfSave(save)), parts, made, readers: { ...READER_VERSIONS }, simPlugins: records });
++    await patchState(id, { corrupt: 1 });
++    const jobs: ConvertJob[] = [];
++    _setWorldStore({ runner: (job) => (jobs.push(job), { done: runConvert(job, results, box).then((result) => ({ ok: true as const, result })), stop: () => {} }) });
++    await startConversions();
++    expect(jobs).toEqual([]);
++    expect(await stateOf(id)).toMatchObject({ corrupt: 1, simWait: ['weariness', 'faith'] });
++    expect((await revisionsOf(id)).length).toBe(1);
++    // 用的人点了再存一次、没存上(记成这一版转失败)
++    await patchState(id, { status: 'failed', app: APP_VERSION });
++    await startConversions();
++    expect(jobs).toEqual([]);
++
++    for (const b of bytes) await installPlugin(b);
++    await startConversions();
++    expect(jobs.map((j) => [j.kind, j.simPlugins?.map((f) => f.id)])).toEqual([['recompute', ['weariness', 'faith']]]);
++    const st = await stateOf(id);
++    expect(st?.simWait).toBeUndefined();
++    expect(st?.corrupt).toBeUndefined();
++    expect(st?.status).toBeUndefined();
++    const file = await openWorldFile(await bytesOf((await revisionFile(id))!), OPEN);
++    expect(file.manifest.plugins).toEqual(records);
++    expect(isDeepStrictEqual((await readWorldContent(file)).civ, withSims)).toBe(true);
++    _resetPluginStore();
++  }, 120_000);
++
+   it('按存档算一遍:和生成世界的线程走同一段代码,带干预、地形大事、地形修改、逐年推演都对得上配方', async () => {
+     const terrain = [{ kind: 'volcano', pts: [812, 403], r: 60, s: 1.5 }] as WorldEdits['terrain'];
+     const params = PARAMS;
