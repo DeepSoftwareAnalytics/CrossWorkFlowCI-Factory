@@ -2925,7 +2925,21 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                     seen.pop(key, None)
                 failed_adms = failed_adm_counts.get(_pair_evidence_prefix(row), 0)
                 has_repair_delta = (package / "gha-model-repair.json").is_file()
-                if status and not has_repair_delta and quarantine_after > 0 and failed_adms >= quarantine_after:
+                if not has_repair_delta and quarantine_after > 0 and failed_adms >= quarantine_after:
+                    if status.get("state") != "filtered_out" or not status.get("gha_prefiltered_v6"):
+                        try:
+                            save(
+                                package / "status.json",
+                                dict(
+                                    state="filtered_out",
+                                    gha_prefiltered_v6=True,
+                                    pair=key,
+                                    reason=f"already_evaluated_rejected (failed_admissions={failed_adms})",
+                                    updated=time.time(),
+                                ),
+                            )
+                        except OSError:
+                            pass
                     seen[key] = stamp
                     continue
                 if seen.get(key)==stamp and not retry_due:
@@ -4994,10 +5008,11 @@ def run_eval_queue(cli, follow, workers=6):
                             save(receipt, image)
                         elif img_missing and live_img_map_fresh:
                             acc_file = campaign / "accepted" / row["repository"].replace("/", "__") / (row["right"] + ".json")
-                            pair_pfx = row["repository"].lower().replace("/", "-") + "-" + row["wrong"][:8] + "-" + row["right"][:8]
+                            if acc_file.exists() or is_pair_published_in_harbor_tasks(row):
+                                continue
+                            pair_pfx = _pair_evidence_prefix(row)
                             ev_root_chk = campaign / "evidence"
-                            has_post_adm = False
-                            st_mtime = receipt.stat().st_mtime
+                            terminal_adm_status = ""
                             if ev_root_chk.is_dir():
                                 try:
                                     adm_iter = list(ev_root_chk.glob(f"{pair_pfx}*/evaluations/*/admission.json"))
@@ -5005,19 +5020,48 @@ def run_eval_queue(cli, follow, workers=6):
                                     adm_iter = []
                                 for adm_p in adm_iter:
                                     try:
-                                        if adm_p.stat().st_mtime >= st_mtime - 5:
-                                            has_post_adm = True
+                                        adm_st = str((read(adm_p) or {}).get("status") or "").strip()
+                                        if adm_st and adm_st not in ("evaluating",):
+                                            terminal_adm_status = adm_st
                                             break
+                                    except (OSError, ValueError):
+                                        pass
+                            if terminal_adm_status:
+                                if terminal_adm_status != "accepted":
+                                    try:
+                                        image["state"] = "filtered_out"
+                                        image["gha_prefiltered_v6"] = True
+                                        image["reason"] = f"already_evaluated_rejected ({terminal_adm_status})"
+                                        image["updated"] = time.time()
+                                        save(receipt, image)
                                     except OSError:
                                         pass
-                            if not acc_file.exists() and not has_post_adm:
-                                bak_p = receipt.parent / f"status.json.orphan_missing_img_{int(time.time())}"
-                                logging.warning("Auto-invalidating orphaned image_ready receipt for %s (missing Docker image %s) so image-build rebuilds it", image["pair"], img_tag)
+                                continue
+                            orphan_prev = list(receipt.parent.glob("status.json.orphan_missing_img_*"))
+                            max_orphan_rebuilds = int(os.environ.get("CWCI_MAX_ORPHAN_IMAGE_REBUILDS", "1") or 1)
+                            if len(orphan_prev) >= max_orphan_rebuilds:
+                                logging.warning(
+                                    "Quenching dead orphan_missing_img loop for %s after %d rebuild(s) (missing %s)",
+                                    image["pair"],
+                                    len(orphan_prev),
+                                    img_tag,
+                                )
                                 try:
-                                    receipt.replace(bak_p)
+                                    image["state"] = "filtered_out"
+                                    image["gha_prefiltered_v6"] = True
+                                    image["reason"] = f"orphan_missing_image_rebuild_cap_exceeded ({len(orphan_prev)}x)"
+                                    image["updated"] = time.time()
+                                    save(receipt, image)
                                 except OSError:
                                     pass
                                 continue
+                            bak_p = receipt.parent / f"status.json.orphan_missing_img_{int(time.time())}"
+                            logging.warning("Auto-invalidating orphaned image_ready receipt for %s (missing Docker image %s) so image-build rebuilds it", image["pair"], img_tag)
+                            try:
+                                receipt.replace(bak_p)
+                            except OSError:
+                                pass
+                            continue
                     pub_key = (image["pair"], image["image"])
                     if pub_key in skipped_publish:
                         continue
