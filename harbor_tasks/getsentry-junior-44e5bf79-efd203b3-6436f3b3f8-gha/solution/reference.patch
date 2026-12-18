@@ -1,0 +1,204 @@
+diff --git a/packages/junior-dashboard/src/client/components/layout/PaneNav.tsx b/packages/junior-dashboard/src/client/components/layout/PaneNav.tsx
+index 3e9730e..8ed595d 100644
+--- a/packages/junior-dashboard/src/client/components/layout/PaneNav.tsx
++++ b/packages/junior-dashboard/src/client/components/layout/PaneNav.tsx
+@@ -24,7 +24,7 @@ import {
+   useSidebarFits,
+ } from "../../threads/threadSidebarLayout";
+ import { isPlatformShortcut, platformShortcut } from "../../keyboard";
+-import { DESKTOP_LAYOUT_QUERY } from "../../layoutMedia";
++import { isDesktopLayout } from "../../layoutMedia";
+ import { FOCUS_REPLY_STATE, COMPOSER_PATH } from "../../threads/threadRoutes";
+ import { useNewThreadShortcutText } from "../../threads/newThreadShortcut";
+ import { paneRowLinkState } from "../../inbox/threadOrigin";
+@@ -152,7 +152,7 @@ export function PaneNavProvider(props: {
+   useEffect(() => {
+     const onKeyDown = (event: KeyboardEvent) => {
+       if (event.repeat) return;
+-      if (!window.matchMedia(DESKTOP_LAYOUT_QUERY).matches) return;
++      if (!isDesktopLayout()) return;
+       if (isPlatformShortcut(event, "y", { alt: true })) {
+         if (!zenAvailable) return;
+         event.preventDefault();
+diff --git a/packages/junior-dashboard/src/client/keyboardBand.ts b/packages/junior-dashboard/src/client/keyboardBand.ts
+index 252fa01..b350773 100644
+--- a/packages/junior-dashboard/src/client/keyboardBand.ts
++++ b/packages/junior-dashboard/src/client/keyboardBand.ts
+@@ -1,6 +1,6 @@
+ import { useEffect, useState, type CSSProperties } from "react";
+ 
+-import { DESKTOP_LAYOUT_QUERY } from "./layoutMedia";
++import { isMobileLayout } from "./layoutMedia";
+ import {
+   isEditableElement,
+   mobileViewportMetrics,
+@@ -35,7 +35,6 @@ export function useKeyboardBand(): MobileViewportMetrics | undefined {
+   useEffect(() => {
+     const viewport = window.visualViewport;
+     if (!viewport) return;
+-    const desktop = window.matchMedia(DESKTOP_LAYOUT_QUERY);
+     let restingLayoutHeight = Math.round(
+       Math.max(window.innerHeight, document.documentElement.clientHeight),
+     );
+@@ -50,7 +49,7 @@ export function useKeyboardBand(): MobileViewportMetrics | undefined {
+             document.documentElement.clientHeight || layoutHeight,
+           editableFocused: isEditableElement(document.activeElement),
+           layoutHeight,
+-          mobile: !desktop.matches,
++          mobile: isMobileLayout(),
+           restingLayoutHeight,
+           visualHeight: viewport.height,
+           visualOffsetTop: viewport.offsetTop,
+diff --git a/packages/junior-dashboard/src/client/layoutMedia.ts b/packages/junior-dashboard/src/client/layoutMedia.ts
+index 3c41519..f793efb 100644
+--- a/packages/junior-dashboard/src/client/layoutMedia.ts
++++ b/packages/junior-dashboard/src/client/layoutMedia.ts
+@@ -2,16 +2,27 @@ import { useState, useSyncExternalStore } from "react";
+ 
+ import { SPLIT_VIEWPORT_QUERY } from "../splitViewport";
+ 
+-export const DESKTOP_LAYOUT_QUERY = `(width >= 48rem) and ((width >= 64rem) or (height >= 30rem)), ${SPLIT_VIEWPORT_QUERY}`;
++const DESKTOP_LAYOUT_QUERIES = [
++  "(width >= 48rem) and ((width >= 64rem) or (height >= 30rem))",
++  SPLIT_VIEWPORT_QUERY,
++];
++
++export function isDesktopLayout(): boolean {
++  return DESKTOP_LAYOUT_QUERIES.some(
++    (query) => window.matchMedia(query).matches,
++  );
++}
+ 
+ export function isMobileLayout(): boolean {
+-  return !window.matchMedia(DESKTOP_LAYOUT_QUERY).matches;
++  return !isDesktopLayout();
+ }
+ 
+-function subscribeToLayout(onChange: () => void) {
+-  const media = window.matchMedia(DESKTOP_LAYOUT_QUERY);
+-  media.addEventListener("change", onChange);
+-  return () => media.removeEventListener("change", onChange);
++export function subscribeToLayout(onChange: () => void): () => void {
++  const media = DESKTOP_LAYOUT_QUERIES.map((query) => window.matchMedia(query));
++  for (const list of media) list.addEventListener("change", onChange);
++  return () => {
++    for (const list of media) list.removeEventListener("change", onChange);
++  };
+ }
+ 
+ export function useMobileLayout(): boolean {
+diff --git a/packages/junior-dashboard/src/client/mobileViewport.ts b/packages/junior-dashboard/src/client/mobileViewport.ts
+index b5aadfd..dd0090d 100644
+--- a/packages/junior-dashboard/src/client/mobileViewport.ts
++++ b/packages/junior-dashboard/src/client/mobileViewport.ts
+@@ -1,7 +1,7 @@
+ import { useEffect, type RefObject } from "react";
+ 
+ import { acquireBodyScrollLock, releaseBodyScrollLock } from "./bodyScrollLock";
+-import { DESKTOP_LAYOUT_QUERY } from "./layoutMedia";
++import { isMobileLayout, subscribeToLayout } from "./layoutMedia";
+ 
+ const viewportHeightProperty = "--dashboard-viewport-height";
+ const viewportOffsetTopProperty = "--dashboard-viewport-offset-top";
+@@ -86,7 +86,6 @@ export function useMobileViewportHeight(
+     const root = rootRef.current;
+     if (!enabled || !root || typeof window === "undefined") return;
+ 
+-    const desktop = window.matchMedia(DESKTOP_LAYOUT_QUERY);
+     const viewport = window.visualViewport;
+     let frame: number | undefined;
+     let lastHeight = "";
+@@ -94,7 +93,7 @@ export function useMobileViewportHeight(
+     let lastKeyboardOpen = "";
+     let lastDockPadding = "";
+     let restingLayoutHeight = Math.round(window.innerHeight);
+-    let wasMobile = !desktop.matches;
++    let wasMobile = isMobileLayout();
+     let documentScrollLocked = false;
+ 
+     const setDocumentScrollLocked = (locked: boolean) => {
+@@ -138,7 +137,7 @@ export function useMobileViewportHeight(
+         const visualHeight = viewport?.height ?? layoutHeight;
+         const visualOffsetTop = viewport?.offsetTop ?? 0;
+         const editableFocused = isEditableElement(document.activeElement);
+-        const isMobile = !desktop.matches;
++        const isMobile = isMobileLayout();
+         if (!isMobile) {
+           restingLayoutHeight = nextRestingLayoutHeight({
+             keyboardOpen: false,
+@@ -210,7 +209,7 @@ export function useMobileViewportHeight(
+     };
+ 
+     syncHeight();
+-    desktop.addEventListener("change", syncHeight);
++    const unsubscribeLayout = subscribeToLayout(syncHeight);
+     window.addEventListener("resize", syncHeight);
+     viewport?.addEventListener("resize", syncHeight);
+     viewport?.addEventListener("scroll", syncHeight);
+@@ -218,7 +217,7 @@ export function useMobileViewportHeight(
+     document.addEventListener("focusout", syncHeight);
+     return () => {
+       if (frame !== undefined) cancelAnimationFrame(frame);
+-      desktop.removeEventListener("change", syncHeight);
++      unsubscribeLayout();
+       window.removeEventListener("resize", syncHeight);
+       viewport?.removeEventListener("resize", syncHeight);
+       viewport?.removeEventListener("scroll", syncHeight);
+diff --git a/packages/junior-dashboard/src/client/shell/components/layout/DashboardHeader.tsx b/packages/junior-dashboard/src/client/shell/components/layout/DashboardHeader.tsx
+index 540d3c3..d4e1f90 100644
+--- a/packages/junior-dashboard/src/client/shell/components/layout/DashboardHeader.tsx
++++ b/packages/junior-dashboard/src/client/shell/components/layout/DashboardHeader.tsx
+@@ -15,7 +15,7 @@ import {
+ } from "../../../components/layout/DashboardChrome";
+ import { PaneDestinations } from "../../../inbox/PaneDestinations";
+ import { cn, dashboardInteractiveTextClass } from "../../../styles";
+-import { DESKTOP_LAYOUT_QUERY } from "../../../layoutMedia";
++import { isDesktopLayout, subscribeToLayout } from "../../../layoutMedia";
+ import { fadeOverflowClass, fadeWhenOverflowing } from "../../../textFade";
+ import { NAV_PAGES } from "../../../navPages";
+ 
+@@ -62,13 +62,11 @@ export function DashboardHeader(props: {
+   useEffect(() => {
+     if (!props.mobileNavigationOpen) return;
+ 
+-    const desktop = window.matchMedia(DESKTOP_LAYOUT_QUERY);
+     const closeWhenDesktop = () => {
+-      if (desktop.matches) onOpenChangeRef.current(false);
++      if (isDesktopLayout()) onOpenChangeRef.current(false);
+     };
+     closeWhenDesktop();
+-    desktop.addEventListener("change", closeWhenDesktop);
+-    return () => desktop.removeEventListener("change", closeWhenDesktop);
++    return subscribeToLayout(closeWhenDesktop);
+   }, [props.mobileNavigationOpen]);
+ 
+   return (
+diff --git a/packages/junior-dashboard/src/client/threads/threadSidebarLayout.ts b/packages/junior-dashboard/src/client/threads/threadSidebarLayout.ts
+index 1af7056..70b164f 100644
+--- a/packages/junior-dashboard/src/client/threads/threadSidebarLayout.ts
++++ b/packages/junior-dashboard/src/client/threads/threadSidebarLayout.ts
+@@ -1,6 +1,6 @@
+ import { useState, useSyncExternalStore } from "react";
+ import type { PanelSize, RemSize } from "../components/ui/resizable";
+-import { DESKTOP_LAYOUT_QUERY } from "../layoutMedia";
++import { isDesktopLayout, subscribeToLayout } from "../layoutMedia";
+ 
+ import { hasPanelSpace, useDetailsPanel } from "../components/DetailsPanel";
+ 
+@@ -103,15 +103,7 @@ function writeWidth(key: string, px: number) {
+ }
+ 
+ export function useSidebarFits(): boolean {
+-  return useSyncExternalStore(
+-    (onChange) => {
+-      const media = window.matchMedia(DESKTOP_LAYOUT_QUERY);
+-      media.addEventListener("change", onChange);
+-      return () => media.removeEventListener("change", onChange);
+-    },
+-    () => window.matchMedia(DESKTOP_LAYOUT_QUERY).matches,
+-    () => false,
+-  );
++  return useSyncExternalStore(subscribeToLayout, isDesktopLayout, () => false);
+ }
+ 
+ const DETAILS_DEFAULT_OPEN_QUERY = "(min-width: 90rem)";
