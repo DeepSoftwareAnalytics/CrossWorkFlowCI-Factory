@@ -1,0 +1,719 @@
+diff --git a/anymap_ts/analysis.py b/anymap_ts/analysis.py
+index 49fcc91..8198d02 100644
+--- a/anymap_ts/analysis.py
++++ b/anymap_ts/analysis.py
+@@ -55,8 +55,18 @@ def buffer_features(data: Any, distance_meters: float) -> dict[str, Any]:
+         return {"type": "FeatureCollection", "features": []}
+ 
+     gdf = gpd.GeoDataFrame.from_features(features, crs="EPSG:4326")
+-    utm_crs = gdf.estimate_utm_crs()
+-    buffered = gdf.to_crs(utm_crs)
++    if gdf.geometry.isna().all() or gdf.geometry.is_empty.all():
++        return {"type": "FeatureCollection", "features": []}
++    try:
++        metric_crs: Any = gdf.estimate_utm_crs()
++    except RuntimeError:
++        minx, miny, maxx, maxy = gdf.total_bounds
++        lon0 = max(-180.0, min(180.0, (float(minx) + float(maxx)) / 2.0))
++        lat0 = max(-90.0, min(90.0, (float(miny) + float(maxy)) / 2.0))
++        metric_crs = (
++            f"+proj=aeqd +lat_0={lat0} +lon_0={lon0} +datum=WGS84 +units=m +no_defs"
++        )
++    buffered = gdf.to_crs(metric_crs)
+     buffered["geometry"] = buffered.geometry.buffer(distance_meters)
+     out = buffered.to_crs("EPSG:4326")
+     from .utils import gdf_to_geojson
+diff --git a/anymap_ts/export.py b/anymap_ts/export.py
+index e012f57..d4f1407 100644
+--- a/anymap_ts/export.py
++++ b/anymap_ts/export.py
+@@ -344,8 +344,13 @@ class HeadlessRenderer:
+     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+         self.close()
+ 
+-    def _run_on_worker(self, fn: Callable[[_WorkerState], _T]) -> _T:
++    def _run_on_worker(
++        self,
++        fn: Callable[[_WorkerState, threading.Event, threading.Lock], _T],
++    ) -> _T:
+         """Execute ``fn`` serially on this renderer's dedicated worker thread."""
++        cancelled = threading.Event()
++        publish_lock = threading.Lock()
+         with self._lock:
+             if self._closing:
+                 raise RuntimeError("HeadlessRenderer is currently closing")
+@@ -354,10 +359,12 @@ class HeadlessRenderer:
+             if self._state is None:
+                 self._state = self._new_worker_state()
+             state = self._state
+-            future = state.executor.submit(fn, state)
++            future = state.executor.submit(fn, state, cancelled, publish_lock)
+         try:
+             return future.result(timeout=self.task_timeout_s)
+         except FuturesTimeoutError as exc:
++            with publish_lock:
++                cancelled.set()
+             with self._lock:
+                 if self._state is state:
+                     self._state = None
+@@ -589,9 +596,14 @@ class HeadlessRenderer:
+         device_scale_factor: float = 1.0,
+         wait_ms: int = 1000,
+         image_type: str | None = None,
++        clamp_viewport: bool = True,
+     ) -> Path:
+         """Render standalone HTML (or an HTML file path) to a PNG/JPEG image."""
+-        w, h = _validate_viewport_dimensions(width, height)
++        w, h = (
++            _validate_viewport_dimensions(width, height)
++            if clamp_viewport
++            else _validate_positive_dimensions(width, height)
++        )
+         scale = self._validate_scale(device_scale_factor)
+         wait = max(0, int(wait_ms))
+         out = Path(output_path)
+@@ -609,16 +621,26 @@ class HeadlessRenderer:
+             )
+         resolved_type: Literal["jpeg", "png"] = "jpeg" if raw_type == "jpeg" else "png"
+ 
+-        def _task(state: _WorkerState) -> Path:
++        def _task(
++            state: _WorkerState,
++            cancelled: threading.Event,
++            publish_lock: threading.Lock,
++        ) -> Path:
+             with tempfile.TemporaryDirectory(prefix="anymap_render_") as tmpdir:
+                 html_path = self._prepare_html_path(html_or_path, tmpdir)
++                staged_out = Path(tmpdir) / f"staged.{resolved_type}"
+                 context, page = self._open_page_and_load(
+                     state, html_path, w, h, scale, wait
+                 )
+                 try:
+-                    page.screenshot(path=str(out), type=resolved_type, full_page=False)
++                    page.screenshot(
++                        path=str(staged_out), type=resolved_type, full_page=False
++                    )
+                 finally:
+                     context.close()
++                with publish_lock:
++                    if not cancelled.is_set() and staged_out.exists():
++                        shutil.copyfile(staged_out, out)
+             return out
+ 
+         return self._run_on_worker(_task)
+@@ -641,21 +663,29 @@ class HeadlessRenderer:
+         out = Path(output_path)
+         out.parent.mkdir(parents=True, exist_ok=True)
+ 
+-        def _task(state: _WorkerState) -> Path:
++        def _task(
++            state: _WorkerState,
++            cancelled: threading.Event,
++            publish_lock: threading.Lock,
++        ) -> Path:
+             with tempfile.TemporaryDirectory(prefix="anymap_render_") as tmpdir:
+                 html_path = self._prepare_html_path(html_or_path, tmpdir)
++                staged_out = Path(tmpdir) / "staged.pdf"
+                 context, page = self._open_page_and_load(
+                     state, html_path, vp_w, vp_h, scale, wait
+                 )
+                 try:
+                     page.pdf(
+-                        path=str(out),
++                        path=str(staged_out),
+                         width=f"{paper_w}px",
+                         height=f"{paper_h}px",
+                         print_background=True,
+                     )
+                 finally:
+                     context.close()
++                with publish_lock:
++                    if not cancelled.is_set() and staged_out.exists():
++                        shutil.copyfile(staged_out, out)
+             return out
+ 
+         return self._run_on_worker(_task)
+@@ -673,7 +703,11 @@ class HeadlessRenderer:
+         w, h = _validate_viewport_dimensions(width, height)
+         wait = max(0, int(wait_ms))
+ 
+-        def _task(state: _WorkerState) -> str:
++        def _task(
++            state: _WorkerState,
++            _cancelled: threading.Event,
++            _publish_lock: threading.Lock,
++        ) -> str:
+             with tempfile.TemporaryDirectory(prefix="anymap_render_") as tmpdir:
+                 html_path = self._prepare_html_path(html_or_path, tmpdir)
+                 context, page = self._open_page_and_load(
+@@ -693,8 +727,9 @@ class HeadlessRenderer:
+     def close(self, *, timeout: float = 30.0) -> None:
+         """Close the shared Chromium browser and shut down the worker thread.
+ 
+-        Bounds both cleanup and executor shutdown by ``timeout`` seconds so a
+-        stalled browser shutdown cannot hang the caller indefinitely.
++        Bounds both cleanup and executor shutdown by ``timeout`` seconds while
++        keeping teardown queued if a task is still active so browser cleanup
++        still runs once the active task finishes.
+         """
+         with self._lock:
+             if self._closed and self._state is None:
+@@ -718,7 +753,8 @@ class HeadlessRenderer:
+                     if completed:
+                         state.executor.shutdown(wait=True)
+                     else:
+-                        state.executor.shutdown(wait=False, cancel_futures=True)
++                        # Keep queued teardown scheduled on the retiring worker
++                        state.executor.shutdown(wait=False)
+         finally:
+             with self._lock:
+                 self._closing = False
+@@ -765,6 +801,7 @@ def _render_via_playwright_python(
+                     height=height,
+                     device_scale_factor=device_scale_factor,
+                     wait_ms=wait_ms,
++                    clamp_viewport=False,
+                 )
+         return True, ""
+     except Exception as exc:
+diff --git a/anymap_ts/mcp_server.py b/anymap_ts/mcp_server.py
+index 4f37d56..30b2090 100644
+--- a/anymap_ts/mcp_server.py
++++ b/anymap_ts/mcp_server.py
+@@ -64,7 +64,7 @@ from .print_composer import PrintLayout
+ from .protocols import BACKEND_CAPABILITIES, recommend_backend
+ from .solar import compute_viewshed
+ from .stac import search_stac_catalog
+-from .storymap import StoryChapter, StoryMap
++from .storymap import _SAFE_DATA_IMAGE_RE, StoryChapter, StoryMap
+ from .utils import _FETCH_URL_VALIDATOR
+ 
+ SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-03-26", "2024-11-05")
+@@ -549,6 +549,7 @@ class MapMcpServer:
+                     continue
+                 seen_ids.add(id(trait_vals))
+                 saved: dict[str, Any] = {}
++                saved_all.append((trait_vals, saved))
+                 for secret_key in cls._DIRECT_SECRET_TRAITS:
+                     if secret_key in trait_vals and trait_vals[secret_key]:
+                         saved[secret_key] = trait_vals[secret_key]
+@@ -565,7 +566,6 @@ class MapMcpServer:
+                             trait_vals[key] = _redact_sensitive_value(list(val))
+                         elif isinstance(val, str):
+                             trait_vals[key] = _redact_url_secrets(val)
+-                saved_all.append((trait_vals, saved))
+             yield
+         finally:
+             for trait_vals, saved in reversed(saved_all):
+@@ -1971,8 +1971,10 @@ class MapMcpServer:
+             # protected Chromium rendering) or redacted SVG under lock, then render outside lock.
+             vector_only = bool(args.get("vector_only", False))
+             capture_html = "" if vector_only else layout.to_html(use_capture=True)
+-            with self._redacted_widgets(widgets):
+-                fallback_svg = layout.to_svg()
++            fallback_svg = ""
++            if vector_only:
++                with self._redacted_widgets(widgets):
++                    fallback_svg = layout.to_svg()
+ 
+         playwright_err: Exception | None = None
+         if not vector_only:
+@@ -1997,6 +1999,9 @@ class MapMcpServer:
+         try:
+             import weasyprint  # type: ignore[import-untyped]
+ 
++            if not fallback_svg:
++                with self._lock, self._redacted_widgets(widgets):
++                    fallback_svg = layout.to_svg()
+             html_wrap = (
+                 "<!DOCTYPE html><html><body style='margin:0;padding:0'>"
+                 f"{fallback_svg}</body></html>"
+@@ -2379,11 +2384,11 @@ class MapMcpServer:
+                     raise ValueError(
+                         "viewshed elevations must be a non-empty 2D list of numbers"
+                     )
+-                if len(elev) > 512 or any(
+-                    not isinstance(row, list) or len(row) > 512 for row in elev
++                if len(elev) > 256 or any(
++                    not isinstance(row, list) or len(row) > 256 for row in elev
+                 ):
+                     raise ValueError(
+-                        "viewshed elevations grid exceeds maximum allowed size of 512x512"
++                        "viewshed elevations grid exceeds maximum allowed size of 256x256"
+                     )
+                 vs_bounds = _validate_bbox(args["bounds"])
+                 vs_res = compute_viewshed(
+@@ -2608,8 +2613,10 @@ class MapMcpServer:
+                     img_str = str(img_raw).strip()
+                     img_low = img_str.lower()
+                     if img_low.startswith(("http://", "https://")):
+-                        safe_img = _validate_http_remote_url(img_str)
+-                    elif img_low.startswith("data:image/"):
++                        safe_img = _redact_url_secrets(
++                            _validate_http_remote_url(img_str)
++                        )
++                    elif _SAFE_DATA_IMAGE_RE.fullmatch(img_str):
+                         safe_img = img_str
+                     else:
+                         raise ValueError(
+@@ -2642,7 +2649,7 @@ class MapMcpServer:
+                 theme=story_theme,
+             )
+             with self._redacted_widgets([widget]):
+-                html_text = str(_redact_url_secrets(story.to_html()))
++                html_text = story.to_html()
+ 
+             if out_path is not None:
+                 out_path.parent.mkdir(parents=True, exist_ok=True)
+diff --git a/anymap_ts/mixins/raster_overlay.py b/anymap_ts/mixins/raster_overlay.py
+index 3954d46..2724476 100644
+--- a/anymap_ts/mixins/raster_overlay.py
++++ b/anymap_ts/mixins/raster_overlay.py
+@@ -202,7 +202,9 @@ class RasterOverlayMixin:
+                 params = inspect.signature(add_fn).parameters
+                 if "fly_to" in params and "fit_bounds" not in params:
+                     add_fn(fc, name=layer_name, fly_to=fit_bounds)
+-                elif "fit_bounds" in params:
++                elif "fit_bounds" in params or any(
++                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
++                ):
+                     add_fn(fc, name=layer_name, fit_bounds=fit_bounds)
+                 else:
+                     add_fn(fc, name=layer_name)
+diff --git a/anymap_ts/ogc.py b/anymap_ts/ogc.py
+index 787d347..dfad5d5 100644
+--- a/anymap_ts/ogc.py
++++ b/anymap_ts/ogc.py
+@@ -243,8 +243,15 @@ def fetch_osm_overpass(
+     timeout: int = 25,
+ ) -> dict[str, Any]:
+     """Query OpenStreetMap Overpass API and return a GeoJSON FeatureCollection."""
++    from urllib.parse import parse_qsl, urlsplit, urlunsplit
++
+     ql = build_overpass_query(tags, bbox, timeout=timeout)
+-    url = f"{endpoint}?{urlencode({'data': ql})}"
++    parts = urlsplit(endpoint)
++    params = parse_qsl(parts.query, keep_blank_values=True)
++    params.append(("data", ql))
++    url = urlunsplit(
++        (parts.scheme, parts.netloc, parts.path, urlencode(params), parts.fragment)
++    )
+     return overpass_json_to_geojson(_http_get_json(url, timeout=timeout + 5))
+ 
+ 
+diff --git a/anymap_ts/timeline.py b/anymap_ts/timeline.py
+index e368170..a13c562 100644
+--- a/anymap_ts/timeline.py
++++ b/anymap_ts/timeline.py
+@@ -222,7 +222,9 @@ def _stitch_frames_to_gif(
+     try:
+         for fp in frame_paths:
+             with Image.open(Path(fp)) as src:
+-                converted.append(src.convert("RGBA"))
++                converted.append(
++                    src.convert("RGB").convert("P", palette=Image.Palette.ADAPTIVE)
++                )
+         converted[0].save(
+             out,
+             save_all=True,
+@@ -315,6 +317,28 @@ def export_timeline_gif(
+     original_js_calls = list(widget._js_calls) if had_js_calls else None
+     had_layers = hasattr(widget, "_layers")
+     original_layers = dict(widget._layers) if had_layers else None
++
++    prev_filter_found = False
++    prev_filter_value: Any = None
++    if (
++        controller.mode == "filter"
++        and controller.target_layer
++        and original_js_calls is not None
++    ):
++        for call in original_js_calls:
++            if not isinstance(call, dict) or call.get("method") != "setFilter":
++                continue
++            kw = call.get("kwargs") or {}
++            args = call.get("args") or []
++            lid = kw.get("layerId") or (args[0] if args else None)
++            if lid == controller.target_layer:
++                prev_filter_found = True
++                prev_filter_value = (
++                    kw.get("filter")
++                    if "filter" in kw
++                    else (args[1] if len(args) > 1 else None)
++                )
++
+     captured_paths: list[Path] = []
+ 
+     with tempfile.TemporaryDirectory(prefix="anymap_timeline_gif_") as tmpdir:
+@@ -370,15 +394,40 @@ def export_timeline_gif(
+                 loop=loop,
+             )
+         finally:
+-            if was_applied:
+-                controller.set_step(original_index)
+-            else:
+-                controller._current_index = original_index
+-                controller._has_applied_step = False
+-                if had_js_calls and original_js_calls is not None:
+-                    widget._js_calls = original_js_calls
+-                if had_layers and original_layers is not None:
+-                    widget._layers = original_layers
++            controller._current_index = original_index
++            controller._has_applied_step = was_applied
++            if had_js_calls and original_js_calls is not None:
++                widget._js_calls = original_js_calls
++            if had_layers and original_layers is not None:
++                widget._layers = original_layers
++            # If the widget is attached to a live frontend comm, send a non-recorded
++            # compensating filter/step update so the displayed map matches restored Python state.
++            if (
++                getattr(widget, "comm", None) is not None
++                and hasattr(widget, "send")
++                and hasattr(widget, "_build_js_call")
++            ):
++                if controller.mode == "filter" and controller.target_layer:
++                    restore_call = widget._build_js_call(
++                        "setFilter",
++                        (),
++                        {
++                            "layerId": controller.target_layer,
++                            "filter": prev_filter_value if prev_filter_found else None,
++                        },
++                    )
++                    widget.send({"type": "js_call", "call": restore_call})
++                if was_applied:
++                    step_call = widget._build_js_call(
++                        "setTimeControlStep",
++                        (),
++                        {
++                            "index": original_index,
++                            "value": controller.steps[original_index],
++                            "label": controller.labels[original_index],
++                        },
++                    )
++                    widget.send({"type": "js_call", "call": step_call})
+ 
+ 
+ __all__ = [
+diff --git a/src/cesium/CesiumRenderer.ts b/src/cesium/CesiumRenderer.ts
+index 1cd365d..7083ef8 100644
+--- a/src/cesium/CesiumRenderer.ts
++++ b/src/cesium/CesiumRenderer.ts
+@@ -601,8 +601,16 @@ export class CesiumRenderer extends BaseMapRenderer<Cesium.Viewer> {
+     const [name, visible] = args as [string, boolean];
+ 
+     const imageryLayer = this.imageryLayers.get(name);
++    const hasPendingImagery = this.pendingAsyncOps.has(`imagery:${name}`);
+     if (imageryLayer) {
+       imageryLayer.show = visible;
++    }
++    if (hasPendingImagery) {
++      const pending = this.pendingImageryState.get(name) ?? {};
++      pending.show = visible;
++      this.pendingImageryState.set(name, pending);
++    }
++    if (imageryLayer || hasPendingImagery) {
+       return;
+     }
+ 
+@@ -615,13 +623,6 @@ export class CesiumRenderer extends BaseMapRenderer<Cesium.Viewer> {
+     const dataSource = this.dataSources.get(name);
+     if (dataSource) {
+       dataSource.show = visible;
+-      return;
+-    }
+-
+-    if (this.pendingAsyncOps.has(`imagery:${name}`)) {
+-      const pending = this.pendingImageryState.get(name) ?? {};
+-      pending.show = visible;
+-      this.pendingImageryState.set(name, pending);
+     }
+   }
+ 
+@@ -633,7 +634,6 @@ export class CesiumRenderer extends BaseMapRenderer<Cesium.Viewer> {
+     const imageryLayer = this.imageryLayers.get(name);
+     if (imageryLayer) {
+       imageryLayer.alpha = opacity;
+-      return;
+     }
+ 
+     if (this.pendingAsyncOps.has(`imagery:${name}`)) {
+diff --git a/tests/python/test_strategic_features.py b/tests/python/test_strategic_features.py
+index 5b9a103..4602401 100644
+--- a/tests/python/test_strategic_features.py
++++ b/tests/python/test_strategic_features.py
+@@ -12,7 +12,6 @@ from typing import Any
+ 
+ import numpy as np
+ import pytest
+-from PIL import Image
+ 
+ import anymap_ts
+ from anymap_ts import (
+@@ -84,9 +83,10 @@ def _make_fake_playwright() -> tuple[types.ModuleType, dict[str, Any]]:
+         def screenshot(
+             self, path: str, type: str = "png", **_kwargs: Any
+         ) -> None:  # noqa: A002
++            pil_image = pytest.importorskip("PIL.Image")
+             out = Path(path)
+             idx = len(state["screenshots"])
+-            img = Image.new(
++            img = pil_image.new(
+                 "RGB",
+                 (32, 24),
+                 color=((10 + idx * 60) % 256, (120 + idx * 35) % 256, 200),
+@@ -558,20 +558,22 @@ class TestHeadlessRendererAndTimelineGif:
+         )
+         assert aborted == ["blockedbyclient"]
+ 
+-        # Timed-out render tears down browser and Playwright once the hung task finishes
++        # Timed-out render does NOT overwrite destination file & tears down browser cleanly
+         block_evt.clear()
+         renderer = HeadlessRenderer(block_private_network=True, task_timeout_s=0.1)
+         renderer.task_timeout_s = 0.1
++        slow_out = tmp_path / "slow.png"
+         with pytest.raises(TimeoutError, match="timed out"):
+-            renderer.render_image(
+-                "<html><body>slow</body></html>", tmp_path / "slow.png", wait_ms=0
+-            )
++            renderer.render_image("<html><body>slow</body></html>", slow_out, wait_ms=0)
++        # Retry/fallback writes to the destination path; the late worker must NOT overwrite it
++        slow_out.write_bytes(b"FALLBACK-WINNER")
+         block_evt.set()
+         deadline = time.monotonic() + 3.0
+         while time.monotonic() < deadline and state["stop_count"] < 2:
+             time.sleep(0.02)
+         assert state["close_count"] == 2
+         assert state["stop_count"] == 2
++        assert slow_out.read_bytes() == b"FALLBACK-WINNER"
+ 
+     def test_headless_renderer_and_print_layout_pdf_inside_asyncio_loop(
+         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@@ -595,6 +597,7 @@ class TestHeadlessRendererAndTimelineGif:
+         assert all(tid != caller_thread for tid in state["thread_ids"])
+ 
+     def test_export_timeline_gif_and_controller_method(self, tmp_path: Path) -> None:
++        pil_image = pytest.importorskip("PIL.Image")
+         m = MapLibreMap(center=[-122.4, 37.8], zoom=10, controls={})
+         seen_steps: list[tuple[int, Any]] = []
+         ctrl = TimelineController(
+@@ -614,7 +617,7 @@ class TestHeadlessRendererAndTimelineGif:
+         ]
+ 
+         def _fake_frame(_widget: Any, idx: int, _step: Any, frame_path: Path) -> Path:
+-            img = Image.new("RGB", (64, 48), color=colors[idx])
++            img = pil_image.new("RGB", (64, 48), color=colors[idx])
+             try:
+                 img.save(frame_path, format="PNG")
+             finally:
+@@ -636,7 +639,7 @@ class TestHeadlessRendererAndTimelineGif:
+         # Restores original step index after export
+         assert ctrl.current_index == 2
+ 
+-        with Image.open(gif_path) as gif_img:
++        with pil_image.open(gif_path) as gif_img:
+             assert gif_img.format == "GIF"
+             assert gif_img.size == (64, 48)
+             assert getattr(gif_img, "n_frames", 1) == 4
+@@ -645,6 +648,7 @@ class TestHeadlessRendererAndTimelineGif:
+     def test_export_timeline_gif_reuses_headless_renderer(
+         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+     ) -> None:
++        pil_image = pytest.importorskip("PIL.Image")
+         fake_mod, state = _make_fake_playwright()
+         monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_mod)
+ 
+@@ -665,13 +669,14 @@ class TestHeadlessRendererAndTimelineGif:
+         # Chromium launched only ONCE for all 3 frames
+         assert state["launch_count"] == 1
+         assert len(state["screenshots"]) == 3
+-        with Image.open(out) as gif_img:
++        with pil_image.open(out) as gif_img:
+             assert gif_img.format == "GIF"
+             assert getattr(gif_img, "n_frames", 1) == 3
+ 
+     def test_export_timeline_gif_rejects_mismatched_widget_snapshots_callback_and_restores_unfiltered(
+         self, tmp_path: Path
+     ) -> None:
++        pil_image = pytest.importorskip("PIL.Image")
+         m_a = MapLibreMap(center=[-122.4, 37.8], zoom=10, controls={})
+         m_b = MapLibreMap(center=[-122.4, 37.8], zoom=10, controls={})
+         ctrl = TimelineController(
+@@ -690,7 +695,7 @@ class TestHeadlessRendererAndTimelineGif:
+         frame_colors = [(255, 0, 0), (0, 0, 255)]
+ 
+         def _reuse_scratch(_widget: Any, idx: int, _step: Any, _fp: Path) -> Path:
+-            img = Image.new("RGB", (16, 16), color=frame_colors[idx])
++            img = pil_image.new("RGB", (16, 16), color=frame_colors[idx])
+             try:
+                 img.save(scratch, format="PNG")
+             finally:
+@@ -702,7 +707,7 @@ class TestHeadlessRendererAndTimelineGif:
+         export_timeline_gif(m_a, ctrl, gif_path, frame_renderer=_reuse_scratch)
+ 
+         # Both distinct colors preserved in the GIF frames
+-        with Image.open(gif_path) as gif_img:
++        with pil_image.open(gif_path) as gif_img:
+             assert getattr(gif_img, "n_frames", 1) == 2
+             gif_img.seek(0)
+             px0 = gif_img.convert("RGB").getpixel((8, 8))
+@@ -719,6 +724,16 @@ class TestHeadlessRendererAndTimelineGif:
+         m_a.call_js_method("setZoom", 12)
+         assert m_a._js_calls[-1]["id"] > counter_after
+ 
++        # Manual filter edit after controller.set_step(0) is preserved across GIF export
++        ctrl.set_step(0)
++        m_a.set_filter("events", None)
++        calls_with_cleared_filter = list(m_a._js_calls)
++        export_timeline_gif(
++            m_a, ctrl, tmp_path / "manual_filter.gif", frame_renderer=_reuse_scratch
++        )
++        assert m_a._js_calls == calls_with_cleared_filter
++        assert ctrl.current_index == 0
++
+ 
+ # ---------------------------------------------------------------------------
+ # Pillar 2: Universal RasterOverlayMixin & explore(xarray_da)
+@@ -1178,6 +1193,30 @@ class TestExpandedAgenticMcpTools:
+         )
+         assert empty_sj["feature_count"] == 0
+ 
++        # Empty GeometryCollection and polar geometry outside UTM coverage do not raise
++        empty_gc = server.call_tool(
++            "run_spatial_analysis",
++            {
++                "operation": "buffer",
++                "data": {"type": "GeometryCollection", "geometries": []},
++                "distance_meters": 100,
++            },
++        )
++        assert empty_gc["feature_count"] == 0
++
++        polar_line = server.call_tool(
++            "run_spatial_analysis",
++            {
++                "operation": "buffer",
++                "data": {
++                    "type": "LineString",
++                    "coordinates": [[0.0, 89.9], [1.0, 89.9]],
++                },
++                "distance_meters": 100,
++            },
++        )
++        assert polar_line["feature_count"] == 1
++
+     def test_mcp_export_print_layout_svg_html_pdf_and_confinement(
+         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+     ) -> None:
+@@ -1284,6 +1323,7 @@ class TestExpandedAgenticMcpTools:
+         assert (tmp_path / "prints" / "single.pdf").read_bytes().startswith(b"%PDF-")
+         assert pdf_state["pdfs"][-1][1]["width"] == "4096px"
+         assert pdf_state["pdfs"][-1][1]["height"] == "4096px"
++        assert len(pdf_state["route_handlers"]) >= 1
+ 
+         # Workspace path escape rejected
+         with pytest.raises(ValueError, match="escapes configured workspace"):
+@@ -1380,11 +1420,12 @@ class TestExpandedAgenticMcpTools:
+                 },
+             )
+ 
+-        # Reject malicious or private-network chapter image URLs
++        # Reject malicious, SVG data URI, or private-network chapter image URLs
+         for bad_img in (
+             "file:///etc/passwd",
+             "javascript:alert(1)",
+             "http://127.0.0.1:8080/img.png",
++            "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
+         ):
+             with pytest.raises(ValueError):
+                 server.call_tool(
+@@ -1395,6 +1436,23 @@ class TestExpandedAgenticMcpTools:
+                     },
+                 )
+ 
++        # Chapter image URL with trailing token redacts cleanly without breaking HTML attributes
++        img_story = server.call_tool(
++            "create_storymap",
++            {
++                "map_id": "m1",
++                "title": "Token Img Story",
++                "chapters": [
++                    {
++                        "title": "Chapter 1",
++                        "image": "https://cdn.example.com/photo.jpg?token=IMGSECRET",
++                    }
++                ],
++            },
++        )
++        assert "IMGSECRET" not in img_story["html"]
++        assert '" alt="Chapter 1"' in img_story["html"]
++
+         # Standalone provider traits (e.g. Cesium access_token) redacted in create_storymap & restored
+         cesium_w = CesiumMap(access_token="CESIUM_STORY_SECRET")
+         server.maps["c1"] = cesium_w
+diff --git a/tests/typescript/cesium.test.ts b/tests/typescript/cesium.test.ts
+index 0e3b829..236479b 100644
+--- a/tests/typescript/cesium.test.ts
++++ b/tests/typescript/cesium.test.ts
+@@ -261,6 +261,42 @@ describe('CesiumRenderer', () => {
+     expect(createdLayers[0].show).toBe(false);
+     expect(createdLayers[0].alpha).toBeCloseTo(0.25);
+ 
++    // Replacing the existing layer while mutations arrive mid-load applies them to the replacement
++    let resolveReplacement!: (provider: any) => void;
++    const replacementPromise = new Promise((resolve) => {
++      resolveReplacement = resolve;
++    });
++    vi.mocked((Cesium as any).SingleTileImageryProvider.fromUrl).mockReturnValueOnce(
++      replacementPromise as any
++    );
++
++    model.set('_js_calls', [
++      ...model.get('_js_calls'),
++      {
++        id: 4,
++        method: 'addImageryLayer',
++        args: [],
++        kwargs: {
++          name: 'raster',
++          url: 'data:image/png;base64,BB==',
++          type: 'single_tile',
++          bounds: [-123, 37, -121, 39],
++          alpha: 0.8,
++        },
++      },
++      { id: 5, method: 'setVisibility', args: ['raster', false], kwargs: {} },
++      { id: 6, method: 'setOpacity', args: ['raster', 0.15], kwargs: {} },
++    ]);
++    model.trigger('change:_js_calls');
++
++    resolveReplacement({ kind: 'single_tile_v2' });
++    await vi.waitFor(() => {
++      expect(createdLayers).toHaveLength(2);
++    });
++
++    expect(createdLayers[1].show).toBe(false);
++    expect(createdLayers[1].alpha).toBeCloseTo(0.15);
++
+     renderer.destroy();
+   });
+ });
+diff --git a/tests/typescript/setup.ts b/tests/typescript/setup.ts
+index 6956c55..62a2b36 100644
+--- a/tests/typescript/setup.ts
++++ b/tests/typescript/setup.ts
+@@ -360,9 +360,11 @@ vi.mock('maplibre-gl-lidar/style.css', () => ({}));
+ vi.mock('maplibre-gl/dist/maplibre-gl.css', () => ({}));
+ vi.mock('../../src/styles/maplibre.css', () => ({}));
+ 
+-// Mock window.URL.createObjectURL
+-if (typeof global.URL.createObjectURL === 'undefined') {
+-  global.URL.createObjectURL = vi.fn();
++// Mock window.URL.createObjectURL unconditionally (newer jsdom/vitest builds define a
++// native bridge that throws "Vitest cannot read the bytes of a jsdom Blob" on jsdom Blobs).
++global.URL.createObjectURL = vi.fn(() => 'blob:mock');
++if (typeof global.URL.revokeObjectURL === 'undefined') {
++  global.URL.revokeObjectURL = vi.fn();
+ }
+ 
+ // Mock ResizeObserver (not available in jsdom)
