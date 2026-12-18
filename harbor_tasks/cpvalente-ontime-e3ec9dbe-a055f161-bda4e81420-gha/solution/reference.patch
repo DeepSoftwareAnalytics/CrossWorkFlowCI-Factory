@@ -1,0 +1,355 @@
+diff --git a/apps/client/src/common/stores/clientStore.ts b/apps/client/src/common/stores/clientStore.ts
+index 72125ca..448a404 100644
+--- a/apps/client/src/common/stores/clientStore.ts
++++ b/apps/client/src/common/stores/clientStore.ts
+@@ -40,7 +40,7 @@ export const useClientStore = create<ClientStore>((set) => ({
+   redirect: '',
+   setRedirect: (redirect: string) => set({ redirect }),
+ 
+-  access: 'read', // default to read accede
++  access: 'read',
+   setAccess: (access: AccessScope) => set({ access }),
+ 
+   clients: {},
+diff --git a/apps/client/src/common/utils/__tests__/socket.test.ts b/apps/client/src/common/utils/__tests__/socket.test.ts
+index a8bd5c7..d6cd3b5 100644
+--- a/apps/client/src/common/utils/__tests__/socket.test.ts
++++ b/apps/client/src/common/utils/__tests__/socket.test.ts
+@@ -1,5 +1,5 @@
+ // @vitest-environment happy-dom
+-import { MessageTag } from 'ontime-types';
++import { Access, MessageTag } from 'ontime-types';
+ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+ 
+ import { getRundownQueryKey } from '../../api/constants';
+@@ -102,11 +102,37 @@ describe('socket connection watchdog', () => {
+       vi.advanceTimersByTime(PUBLISH_INTERVAL);
+       socket.receive(MessageTag.RuntimeData, { clock: elapsed });
+     }
+-
+-    expect(socket.sent.filter((packet) => JSON.parse(packet).tag === MessageTag.ClientSet)).toHaveLength(1);
++    socket.receive(MessageTag.ClientInit, {
++      clientId: '1234',
++      clientName: 'TEST',
++      version: '5.0.0',
++      access: Access.write,
++    });
++    expect(socket.sent.filter((packet) => JSON.parse(packet).tag === MessageTag.ClientAck)).toHaveLength(1);
+     expect(MockWebSocket.instances).toHaveLength(1);
+   });
+ 
++  it('keeps the access the server grants on init', async () => {
++    const { useClientStore } = await import('../../stores/clientStore');
++    const socket = openConnection();
++
++    socket.receive(MessageTag.ClientInit, {
++      clientId: '1234',
++      clientName: 'TEST',
++      version: '5.0.0',
++      access: Access.write,
++    });
++    expect(useClientStore.getState().access).toBe(Access.write);
++
++    socket.receive(MessageTag.ClientInit, {
++      clientId: '1234',
++      clientName: 'TEST',
++      version: '5.0.0',
++      access: Access.read,
++    });
++    expect(useClientStore.getState().access).toBe(Access.read);
++  });
++
+   it('samples the server clock quickly after connecting, then rarely once the offset is known', async () => {
+     const { useAutoTickingClock } = await import('../../stores/clockStore');
+     const socket = openConnection();
+diff --git a/apps/client/src/common/utils/socket.ts b/apps/client/src/common/utils/socket.ts
+index 41d5c9e..5035a93 100644
+--- a/apps/client/src/common/utils/socket.ts
++++ b/apps/client/src/common/utils/socket.ts
+@@ -166,17 +166,11 @@ export const connectSocket = () => {
+           setClientId(payload.clientId);
+           setClientAccess(payload.access);
+ 
+-          // in case the version doesn't match then reload
+-          if (payload.version !== ONTIME_VERSION) {
+-            location.reload();
+-            break;
+-          }
+-
+           sendSocket(MessageTag.ClientAck, {
+             type: 'ontime',
+             origin: window.location.origin,
+             path: window.location.pathname + window.location.search,
+-            name: preferredClientName ?? undefined,
++            name: preferredClientName ?? payload.clientName,
+             version: ONTIME_VERSION,
+           });
+ 
+diff --git a/apps/server/src/adapters/OscAdapter.ts b/apps/server/src/adapters/OscAdapter.ts
+index d3c6f1a..4a81711 100644
+--- a/apps/server/src/adapters/OscAdapter.ts
++++ b/apps/server/src/adapters/OscAdapter.ts
+@@ -23,7 +23,7 @@ class OscServer implements IAdapter {
+     logger.info(LogOrigin.Api, 'OSC input started', { port });
+     this.udpSocket = dgram.createSocket('udp4');
+     this.udpSocket.on('error', (error) => logger.error(LogOrigin.Api, 'OSC input failed', { error: error.message }));
+-    this.udpSocket.on('message', async (buf) => {
++    this.udpSocket.on('message', async (buf, rinfo) => {
+       // message should look like /ontime/{command}/{params?} {args} where
+       // ontime: fixed message for app
+       // command: command to be called
+@@ -68,7 +68,8 @@ class OscServer implements IAdapter {
+       }
+ 
+       try {
+-        await dispatchFromAdapter(command, transformedPayload, 'osc');
++        // OSC on upd port is assumed to be on privileged local network
++        await dispatchFromAdapter(command, transformedPayload, 'osc', rinfo.address, true);
+       } catch (error) {
+         logger.error(LogOrigin.Api, 'OSC message failed', { address, error: getErrorMessage(error) });
+       }
+diff --git a/apps/server/src/adapters/WebsocketAdapter.ts b/apps/server/src/adapters/WebsocketAdapter.ts
+index 6cf499c..8590cc9 100644
+--- a/apps/server/src/adapters/WebsocketAdapter.ts
++++ b/apps/server/src/adapters/WebsocketAdapter.ts
+@@ -154,16 +154,14 @@ class SocketServer implements IAdapter {
+             default: {
+               tag satisfies never;
+               // Protocol specific stuff handled above
+-              // commands change things, so read sockets may not send them
+-              if (!this.hasWriteAccess(clientId)) {
+-                logger.warning(LogOrigin.Client, 'Command not allowed', {
+-                  tag,
+-                  client: this.clients.get(clientId)?.name,
+-                });
+-                break;
+-              }
+               try {
+-                const reply = await dispatchFromAdapter(tag, payload, 'ws', this.clients.get(clientId)?.name);
++                const reply = await dispatchFromAdapter(
++                  tag,
++                  payload,
++                  'ws',
++                  this.clients.get(clientId)?.name ?? '',
++                  this.hasWriteAccess(clientId),
++                );
+                 if (reply) {
+                   ws.send(
+                     JSON.stringify({
+diff --git a/apps/server/src/adapters/__tests__/WebsocketAdapter.test.ts b/apps/server/src/adapters/__tests__/WebsocketAdapter.test.ts
+index 22d60c6..ee03d0f 100644
+--- a/apps/server/src/adapters/__tests__/WebsocketAdapter.test.ts
++++ b/apps/server/src/adapters/__tests__/WebsocketAdapter.test.ts
+@@ -81,6 +81,7 @@ vi.mock('../../api-integration/integration.controller.js', () => ({
+ import { MessageTag } from 'ontime-types';
+ 
+ import { now } from '../../lib/time-core/timeCore.js';
++import { ONTIME_VERSION } from '../../ONTIME_VERSION.js';
+ import { socket } from '../WebsocketAdapter.js';
+ 
+ describe('WebsocketAdapter', () => {
+@@ -135,10 +136,24 @@ describe('WebsocketAdapter', () => {
+     );
+   });
+ 
++  it.each(['read', 'write'] as const)('tells a %s client its access and the server version on connect', (scope) => {
++    authenticationMocks.reject = false;
++    authenticationMocks.scope = scope;
++    socket.init({} as Server, null);
++    const client = new websocketMocks.FakeWebSocket();
++    websocketMocks.getConnectionHandler()?.(client, {});
++
++    const init = JSON.parse(client.send.mock.calls[0][0]);
++    expect(init).toEqual({
++      tag: MessageTag.ClientInit,
++      payload: expect.objectContaining({ access: scope, version: ONTIME_VERSION }),
++    });
++  });
++
+   it.each([
+-    ['read', 0],
+-    ['write', 1],
+-  ] as const)('with %s scope, dispatches %i commands', async (scope, calls) => {
++    ['read', false],
++    ['write', true],
++  ] as const)('with %s scope, dispatches with write access %s', async (scope, hasWriteAccess) => {
+     authenticationMocks.reject = false;
+     authenticationMocks.scope = scope;
+     socket.init({} as Server, null);
+@@ -148,12 +163,12 @@ describe('WebsocketAdapter', () => {
+     client.emit('message', JSON.stringify({ tag: 'start', payload: null }));
+     await Promise.resolve();
+ 
+-    expect(dispatchMock).toHaveBeenCalledTimes(calls);
++    expect(dispatchMock).toHaveBeenCalledWith('start', null, 'ws', expect.any(String), hasWriteAccess);
+   });
+ 
+   it.each([
+     [
+-      MessageTag.ClientSet,
++      MessageTag.ClientAck,
+       {
+         type: 'ontime',
+         origin: 'http://ontime',
+diff --git a/apps/server/src/api-integration/__tests__/integration.controller.test.ts b/apps/server/src/api-integration/__tests__/integration.controller.test.ts
+index 2e7ce73..2e58654 100644
+--- a/apps/server/src/api-integration/__tests__/integration.controller.test.ts
++++ b/apps/server/src/api-integration/__tests__/integration.controller.test.ts
+@@ -2,6 +2,7 @@ import { LogOrigin } from 'ontime-types';
+ 
+ import * as logger from '../../api-data/logs/logs.service.js';
+ import type { LogLine } from '../../api-data/logs/logs.utils.js';
++import { runtimeService } from '../../services/runtime-service/runtime.service.js';
+ import { dispatchFromAdapter } from '../integration.controller.js';
+ 
+ vi.mock('../../utils/console.js', () => ({
+@@ -16,6 +17,7 @@ vi.mock('../../services/runtime-service/runtime.service.js', () => ({
+ let entries: LogLine[] = [];
+ 
+ beforeEach(() => {
++  vi.clearAllMocks();
+   entries = [];
+   logger.init({ append: (entry) => entries.push(entry) });
+ });
+@@ -24,24 +26,36 @@ afterEach(() => logger.shutdown());
+ 
+ describe('dispatchFromAdapter()', () => {
+   it('logs who sent an action which changes playback', () => {
+-    void dispatchFromAdapter('pause', undefined, 'ws', 'Stage manager');
+-    void dispatchFromAdapter('PAUSE', undefined, 'osc');
++    void dispatchFromAdapter('pause', undefined, 'ws', 'Stage manager', true);
++    void dispatchFromAdapter('PAUSE', undefined, 'osc', '127.0.0.1', true);
+ 
+     expect(entries.map(({ origin, text }) => ({ origin, text }))).toEqual([
+       { origin: LogOrigin.Api, text: 'Action received action=pause source=ws client="Stage manager"' },
+-      { origin: LogOrigin.Api, text: 'Action received action=pause source=osc' },
++      { origin: LogOrigin.Api, text: 'Action received action=pause source=osc client=127.0.0.1' },
+     ]);
+   });
+ 
+   it('does not log reads', () => {
+-    void dispatchFromAdapter('version', undefined, 'http');
++    void dispatchFromAdapter('version', undefined, 'http', '127.0.0.1', true);
+ 
+     expect(entries).toEqual([]);
+   });
+ 
+   it('does not log unknown actions as received', () => {
+-    expect(() => dispatchFromAdapter('unknown', undefined, 'http')).toThrow('Unhandled message unknown');
++    expect(() => dispatchFromAdapter('unknown', undefined, 'http', '127.0.0.1', true)).toThrow(
++      'Unhandled message unknown',
++    );
+ 
+     expect(entries).toEqual([]);
+   });
++
++  it('refuses commands without write access', () => {
++    expect(() => dispatchFromAdapter('pause', undefined, 'http', '127.0.0.1', false)).toThrow('Command not allowed');
++
++    expect(runtimeService.pause).not.toHaveBeenCalled();
++  });
++
++  it.each(['version', 'poll'])('allows %s without write access', (action) => {
++    expect(dispatchFromAdapter(action, undefined, 'http', '127.0.0.1', false)).toHaveProperty('payload');
++  });
+ });
+diff --git a/apps/server/src/api-integration/integration.controller.ts b/apps/server/src/api-integration/integration.controller.ts
+index b5c5c6d..9432910 100644
+--- a/apps/server/src/api-integration/integration.controller.ts
++++ b/apps/server/src/api-integration/integration.controller.ts
+@@ -42,21 +42,32 @@ const attributedActions = new Set<ApiActionTag>([
+   'offsetmode',
+ ]);
+ 
++const readActions = new Set<ApiActionTag>(['version', 'poll']);
++
+ /**
+  * @param client - name of the websocket client which sent the action
+  */
+-export function dispatchFromAdapter(tag: string, payload: unknown, source: 'osc' | 'ws' | 'http', client?: string) {
+-  const action = tag.toLowerCase();
+-  const handler = actionHandlers[action as ApiActionTag];
++export function dispatchFromAdapter(
++  tag: string,
++  payload: unknown,
++  source: 'osc' | 'ws' | 'http',
++  client: string,
++  hasWriteAccess: boolean,
++) {
++  const action = tag.toLowerCase() as ApiActionTag;
++  const handler = actionHandlers[action];
+   lastRequest = new Date();
+ 
+   if (handler) {
+-    if (attributedActions.has(action as ApiActionTag)) {
++    if (attributedActions.has(action)) {
+       logger.info(LogOrigin.Api, 'Action received', { action, source, client });
+     }
++    if (!hasWriteAccess && !readActions.has(action)) {
++      throw new Error(`Command not allowed with read access level ${action}`);
++    }
+     return handler(payload);
+   } else {
+-    throw new Error(`Unhandled message ${tag}`);
++    throw new Error(`Unhandled message ${action}`);
+   }
+ }
+ 
+diff --git a/apps/server/src/api-integration/integration.router.ts b/apps/server/src/api-integration/integration.router.ts
+index 81bbe61..6ad08db 100644
+--- a/apps/server/src/api-integration/integration.router.ts
++++ b/apps/server/src/api-integration/integration.router.ts
+@@ -6,7 +6,7 @@
+  */
+ 
+ import express, { Router, type Request, type Response } from 'express';
+-import { ErrorResponse, LogOrigin } from 'ontime-types';
++import { Access, ErrorResponse, LogOrigin } from 'ontime-types';
+ import { getErrorMessage } from 'ontime-utils';
+ 
+ import { integrationPayloadFromPath } from '../adapters/utils/parse.js';
+@@ -32,6 +32,9 @@ integrationRouter.get('/*splat', async (req: Request, res: Response<ErrorRespons
+     return;
+   }
+ 
++  const hasWriteAccess = res.locals.scope === Access.write;
++  const remoteIp = req.ip ?? '- unknown ip -';
++
+   try {
+     const actionArray = action.split('/');
+     const query = isEmptyObject(req.query) ? undefined : (req.query as object);
+@@ -43,7 +46,7 @@ integrationRouter.get('/*splat', async (req: Request, res: Response<ErrorRespons
+     } else {
+       payload = query;
+     }
+-    const reply = await dispatchFromAdapter(action, payload, 'http');
++    const reply = await dispatchFromAdapter(action, payload, 'http', remoteIp, hasWriteAccess);
+     res.status(202).json(reply);
+   } catch (error) {
+     const errorMessage = getErrorMessage(error);
+diff --git a/apps/server/src/server.ts b/apps/server/src/server.ts
+index 281fbd9..091be38 100644
+--- a/apps/server/src/server.ts
++++ b/apps/server/src/server.ts
+@@ -116,7 +116,7 @@ app.get(`${prefix}/ready`, (_req, res) => {
+ // Implement route endpoints
+ app.use(`${prefix}/login`, loginRouter); // router for login flow
+ app.use(`${prefix}/data`, authenticate, scopedAccess(Access.read), compressData, appRouter); // router for application data
+-app.use(`${prefix}/api`, authenticate, scopedAccess(Access.write), integrationRouter); // router for integrations
++app.use(`${prefix}/api`, authenticate, scopedAccess(Access.read), integrationRouter); // router for integrations
+ app.use(`${prefix}/mcp`, authenticate, scopedAccess(Access.write), async (req, res, next) => {
+   const { mcpRouter } = await import('./api-mcp/mcp.router.js');
+   mcpRouter(req, res, next);
+diff --git a/packages/types/src/api/websocket/data.type.ts b/packages/types/src/api/websocket/data.type.ts
+index 981cf1e..7864f85 100644
+--- a/packages/types/src/api/websocket/data.type.ts
++++ b/packages/types/src/api/websocket/data.type.ts
+@@ -21,7 +21,7 @@ export enum MessageTag {
+ // CLIENT TO SERVER
+ // payload: the client send time, echoed back in the Pong
+ type PingPacket = { tag: MessageTag.Ping; payload: number };
+-type AckClientPacket = { tag: MessageTag.ClientAck; payload: Partial<Client> & { version: string } };
++type AckClientPacket = { tag: MessageTag.ClientAck; payload: Omit<Client, 'identify'> & { version: string } };
+ type SetClientPathPacket = { tag: MessageTag.ClientSetPath; payload: string };
+ 
+ // SERVER TO CLIENT
