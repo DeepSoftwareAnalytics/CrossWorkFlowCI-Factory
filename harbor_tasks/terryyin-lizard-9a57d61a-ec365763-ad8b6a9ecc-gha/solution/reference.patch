@@ -1,0 +1,140 @@
+diff --git a/lizard_ext/cognitive_brace.py b/lizard_ext/cognitive_brace.py
+index 63c5ed4..4f72ce3 100644
+--- a/lizard_ext/cognitive_brace.py
++++ b/lizard_ext/cognitive_brace.py
+@@ -50,6 +50,8 @@ class _BraceCounter(_BraceActions, _Counter):  # pylint: disable=R0904
+                 return
+             self._logical_operator(token)
+         elif token in _EXPRESSION_BREAKERS:
++            if token == ':' and getattr(token, 'is_conditional_colon', False):
++                self._conditional_alternate()
+             state.logical.pop(state.pdepth, None)
+             if token == ',':
+                 self._pop_expression_frames(peer_comma=True)
+@@ -172,6 +174,20 @@ class _BraceCounter(_BraceActions, _Counter):  # pylint: disable=R0904
+             return True
+         return False
+ 
++    def _conditional_alternate(self):
++        """Close complete conditionals in the current true arm."""
++        state = self.state
++        frames = state.frames
++        for index in range(len(frames) - 1, -1, -1):
++            frame = frames[index]
++            if (frame.kind != 'ternary' or frame.pdepth != state.pdepth
++                    or frame.depth != state.depth):
++                return
++            if not frame.conditional_alternate:
++                del frames[index + 1:]
++                frame.conditional_alternate = True
++                return
++
+     def _bind(self, kinds):
+         """Pop the innermost finished frame of the given kinds, and the
+         finished frames above it.  Returns False if there is none."""
+diff --git a/lizard_ext/cognitive_counter.py b/lizard_ext/cognitive_counter.py
+index 081b07b..781e81a 100644
+--- a/lizard_ext/cognitive_counter.py
++++ b/lizard_ext/cognitive_counter.py
+@@ -34,7 +34,7 @@ class _Frame(object):  # pylint: disable=R0903
+     """An open control structure (or lambda / ternary) nesting its body."""
+ 
+     __slots__ = ('kind', 'phase', 'braced', 'depth', 'pdepth', 'level',
+-                 'closing')
++                 'closing', 'conditional_alternate')
+ 
+     def __init__(self, kind, phase, depth=0, pdepth=0, level=0):
+         self.kind = kind
+@@ -44,6 +44,7 @@ class _Frame(object):  # pylint: disable=R0903
+         self.pdepth = pdepth    # bracket depth where the frame was opened
+         self.level = level      # lizard nesting level (indentation engine)
+         self.closing = False    # body finished; waiting for else/catch/...
++        self.conditional_alternate = False
+ 
+ 
+ class _FunctionState(object):  # pylint: disable=R0902,R0903
+@@ -112,7 +113,9 @@ class _Counter(object):  # pylint: disable=R0902
+                 in_brackets = (candidates and
+                                len(self.openers) >= candidates[-1].depth)
+                 read = token
+-                if token in _BRACKETS:
++                if token == ':' and getattr(token, 'ends_arrow_body', False):
++                    function = context.stacked_functions[-1]
++                elif token in _BRACKETS:
+                     function, token = self._route(function, token)
+                 held = candidates and self._involved(function)
+                 if held:
+diff --git a/lizard_languages/javascript_functions.py b/lizard_languages/javascript_functions.py
+index d820e79..5686d0e 100644
+--- a/lizard_languages/javascript_functions.py
++++ b/lizard_languages/javascript_functions.py
+@@ -12,6 +12,22 @@ __all__ = (
+     'starts_statement', 'parameter_group', 'JavaScriptFunctionsMixin')
+ 
+ 
++class _ConditionalColon(str):
++    """The separator between a conditional expression's two arms."""
++
++    is_conditional_colon = True
++
++
++class _ArrowEndingColon(_ConditionalColon):
++    """A conditional separator that also ends the preceding arrow body."""
++
++    ends_arrow_body = True
++
++
++_CONDITIONAL_COLON = _ConditionalColon(':')
++_ARROW_ENDING_COLON = _ArrowEndingColon(':')
++
++
+ class JavaScriptFunctionsMixin:
+     def _read_parenthesis_group(self):
+         """Only possible signatures need provisional binding frames."""
+@@ -32,6 +48,17 @@ class JavaScriptFunctionsMixin:
+                     group._empty_parenthesis or getattr(group, '_typed_parameters', False))
+         return None
+ 
++    def conditional_colon(self, token):
++        """Mark the runtime colon and whether it ends an expression arrow."""
++        state = active_js_state(self)
++        if (state._state == state._state_global
++                and state._ternary_depth and state.last_tokens != 'default'):
++            if (state._expression_body and
++                    state._ternary_depth == state._expression_ternary_depth):
++                return _ARROW_ENDING_COLON
++            return _CONDITIONAL_COLON
++        return token
++
+     def _push_function_to_stack(self):
+         if self._in_abstract_context:
+             return
+diff --git a/lizard_languages/typescript.py b/lizard_languages/typescript.py
+index 1cd8447..bbc4bc2 100644
+--- a/lizard_languages/typescript.py
++++ b/lizard_languages/typescript.py
+@@ -283,9 +283,12 @@ class TypeScriptReader(CodeReader, CCppCommentsMixin):
+                             if (self.context.class_field_annotations
+                                     and state.optional_member_context()):
+                                 token = _OPTIONAL_MEMBER_QUESTION
+-                        elif token == ':' and state.last_token == ')':
+-                            annotation = state.return_annotation_context()
+-                            if annotation is not None:
++                        elif token == ':':
++                            annotation = (state.return_annotation_context()
++                                          if state.last_token == ')' else None)
++                            if annotation is None:
++                                token = state.conditional_colon(token)
++                            else:
+                                 depth, unambiguous_signature = annotation
+                                 if unambiguous_signature:
+                                     token = ReturnTypeColon(token)
+@@ -293,6 +296,8 @@ class TypeScriptReader(CodeReader, CCppCommentsMixin):
+                                     tokens, lookahead = tee(tokens)
+                                     if return_type_colon(lookahead, depth):
+                                         token = ReturnTypeColon(token)
++                                    else:
++                                        token = state.conditional_colon(token)
+                                     del lookahead
+                                     yield token
+                                     # Resume with the buffered iterator.
