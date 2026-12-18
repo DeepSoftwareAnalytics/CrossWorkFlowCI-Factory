@@ -1,0 +1,550 @@
+diff --git a/.githooks/pre-push b/.githooks/pre-push
+index 4bd55317..41d43b93 100755
+--- a/.githooks/pre-push
++++ b/.githooks/pre-push
+@@ -101,11 +101,12 @@ while read -r _ local_sha _ remote_sha; do
+   while IFS= read -r sha_subject; do
+     sha="${sha_subject%% *}"
+     subject="${sha_subject#* }"
+-    # Commits already reachable from a remote-tracking branch (an upstream
+-    # branch merged or rebased in) were accepted under that repository's own
+-    # gates; re-litigating their subjects here would block any push that
+-    # carries upstream history, which is exactly how a fork branch updates.
+-    if git branch -r --contains "$sha" 2>/dev/null | grep -q .; then
++    # Commits already reachable from a project remote's branches (origin or
++    # upstream, never a contributor fork) were accepted under the project's
++    # own gates; re-litigating their subjects here would block any push that
++    # carries upstream history. A fork's branches prove nothing, so history
++    # that only ever reached a fork is still checked.
++    if [[ -n $(git for-each-ref --count=1 --contains "$sha" refs/remotes/origin refs/remotes/upstream 2>/dev/null) ]]; then
+       continue
+     fi
+     case "$subject" in
+diff --git a/ryoku-shell-installer/engine.go b/ryoku-shell-installer/engine.go
+index e3646198..4b7fea4c 100644
+--- a/ryoku-shell-installer/engine.go
++++ b/ryoku-shell-installer/engine.go
+@@ -1480,9 +1480,13 @@ func stepVoidRepo(e *engine) error {
+ 	}
+ 	// Umbriel comes from the UniversalRepository third-party repository;
+ 	// enable it alongside Ryoku's own so the package transaction can
+-	// resolve it and updates keep flowing after install.
+-	if e.p != nil && e.p.compositor == wm.ProviderUmbriel {
+-		universalConf := filepath.Join(filepath.Dir(voidRepoConfig), "10-universalrepository.conf")
++	// resolve it and updates keep flowing after install. Its sync imports
++	// the repository key automatically, so the keyring is audited after
++	// the sync and the repository is rolled back on a mismatch.
++	universal := e.p != nil && e.p.compositor == wm.ProviderUmbriel
++	universalConf := filepath.Join(filepath.Dir(voidRepoConfig), "10-universalrepository.conf")
++	keysBefore := voidKeyNames()
++	if universal {
+ 		if err := e.sudo("mkdir", "-p", filepath.Dir(universalConf)); err != nil {
+ 			return err
+ 		}
+@@ -1493,10 +1497,69 @@ func stepVoidRepo(e *engine) error {
+ 			return err
+ 		}
+ 	}
++	syncArgs := []string{"xbps-install", "--repository", repository, "-S"}
+ 	if writeOverride {
+-		return e.sudo("xbps-install", "-S")
++		syncArgs = []string{"xbps-install", "-S"}
++	}
++	if universal {
++		syncArgs = append(syncArgs, "-y")
++	}
++	syncErr := e.sudo(syncArgs...)
++	if universal && !e.dry {
++		if err := e.auditUniversalKey(universalConf, keysBefore); err != nil {
++			return err
++		}
++	}
++	return syncErr
++}
++
++// universalRepoKeyFile is the keyring file XBPS writes for the
++// UniversalRepository signing key: it names each key file after the key's
++// own fingerprint, the one published in the repository's Void guide.
++const universalRepoKeyFile = "0f:fa:c3:8e:fd:cd:c9:52:88:f0:34:ca:df:6c:c6:fa.plist"
++
++func voidKeyNames() map[string]bool {
++	names := map[string]bool{}
++	entries, err := os.ReadDir(voidTrustedKeyDir)
++	if err != nil {
++		return names
++	}
++	for _, entry := range entries {
++		if strings.HasSuffix(entry.Name(), ".plist") {
++			names[entry.Name()] = true
++		}
++	}
++	return names
++}
++
++// auditUniversalKey requires the documented UniversalRepository key to be
++// in the keyring and every key the sync added to be that key. Otherwise
++// the added keys and the repository entry are removed so nothing the
++// sync accepted stays trusted.
++func (e *engine) auditUniversalKey(conf string, before map[string]bool) error {
++	after := voidKeyNames()
++	ok := after[universalRepoKeyFile]
++	var added []string
++	for name := range after {
++		if !before[name] {
++			added = append(added, filepath.Join(voidTrustedKeyDir, name))
++			if name != universalRepoKeyFile {
++				ok = false
++			}
++		}
++	}
++	if ok {
++		return nil
++	}
++	for _, path := range added {
++		if err := e.sudo("rm", "-f", path); err != nil {
++			return err
++		}
++	}
++	if err := e.sudo("rm", "-f", conf); err != nil {
++		return err
+ 	}
+-	return e.sudo("xbps-install", "--repository", repository, "-S")
++	return fmt.Errorf("%s", i18n.T("UniversalRepository signing key does not match the documented fingerprint; refusing to trust it"))
+ }
+ 
+ type fedoraCopr struct {
+diff --git a/ryoku/cli/internal/host/repo.go b/ryoku/cli/internal/host/repo.go
+index 68cbda14..af825fde 100644
+--- a/ryoku/cli/internal/host/repo.go
++++ b/ryoku/cli/internal/host/repo.go
+@@ -2,7 +2,6 @@ package host
+ 
+ import (
+ 	"bufio"
+-	"bytes"
+ 	"errors"
+ 	"fmt"
+ 	"net"
+@@ -890,13 +889,18 @@ const universalRepoFingerprint = "0f:fa:c3:8e:fd:cd:c9:52:88:f0:34:ca:df:6c:c6:f
+ 
+ // enableUniversalRepo writes the UniversalRepository xbps config when it
+ // differs and syncs, which also imports the repository signing key on
+-// first use. The imported key is then verified against the documented
+-// fingerprint before success is reported. Shared by the repo verb and the
+-// install-time enabler.
++// first use. The sync's import is accepted automatically, so the result is
++// audited afterwards: every key the sync added must be the documented one,
++// and the documented key must be present. On any mismatch the keys the sync
++// added and the config change are rolled back so the rejected key is never
++// left trusted. Shared by the repo verb and the install-time enabler.
+ func (a *App) enableUniversalRepo() int {
+ 	path := filepath.Join(a.cfg.XBPSConfigDir, "10-universalrepository.conf")
+ 	want := "repository=https://universalrepo.pages.dev/void\n"
+-	if current, err := os.ReadFile(path); err != nil || string(current) != want {
++	previous, readErr := os.ReadFile(path)
++	changed := readErr != nil || string(previous) != want
++	before := a.xbpsKeyNames()
++	if changed {
+ 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+ 			return a.failf("write %s: %v", path, err)
+ 		}
+@@ -904,27 +908,63 @@ func (a *App) enableUniversalRepo() int {
+ 			return a.failf("write %s: %v", path, err)
+ 		}
+ 	}
++	rollback := func() {
++		for name := range a.xbpsKeyNames() {
++			if !before[name] {
++				_ = os.Remove(filepath.Join(a.cfg.XBPSKeyDir, name))
++			}
++		}
++		if !changed {
++			return
++		}
++		if readErr != nil {
++			_ = os.Remove(path)
++		} else {
++			_ = os.WriteFile(path, previous, 0o644)
++		}
++	}
+ 	if code := commandExit(a.run("xbps-install", "-Sy")); code != ExitOK {
++		rollback()
+ 		return code
+ 	}
+-	if !a.universalKeyTrusted() {
++	if !a.universalKeysTrusted(before) {
++		rollback()
+ 		return a.failf("UniversalRepository signing key does not match the documented fingerprint %s; refusing to trust it", universalRepoFingerprint)
+ 	}
+ 	return ExitOK
+ }
+ 
+-// universalKeyTrusted reports whether the local XBPS keyring holds the
+-// documented UniversalRepository key.
+-func (a *App) universalKeyTrusted() bool {
+-	plists, err := filepath.Glob(filepath.Join(a.cfg.XBPSKeyDir, "*.plist"))
++// xbpsKeyNames lists the key files in the XBPS keyring. XBPS names each
++// key file after the key's own fingerprint, so the name is what identifies
++// the key; the file body holds the public key, its size and the signer.
++func (a *App) xbpsKeyNames() map[string]bool {
++	names := map[string]bool{}
++	entries, err := os.ReadDir(a.cfg.XBPSKeyDir)
+ 	if err != nil {
++		return names
++	}
++	for _, entry := range entries {
++		if strings.HasSuffix(entry.Name(), ".plist") {
++			names[entry.Name()] = true
++		}
++	}
++	return names
++}
++
++// universalKeysTrusted reports whether the documented UniversalRepository
++// key is in the keyring and the sync added no other key beside it. A key
++// that was already present before the sync is not this sync's doing and is
++// left alone; only new keys must match.
++func (a *App) universalKeysTrusted(before map[string]bool) bool {
++	expected := universalRepoFingerprint + ".plist"
++	after := a.xbpsKeyNames()
++	if !after[expected] {
+ 		return false
+ 	}
+-	for _, plist := range plists {
+-		body, err := os.ReadFile(plist)
+-		if err == nil && bytes.Contains(body, []byte(universalRepoFingerprint)) {
+-			return true
++	for name := range after {
++		if !before[name] && name != expected {
++			return false
+ 		}
+ 	}
+-	return false
++	return true
+ }
+diff --git a/ryoku/cli/internal/host/repo_test.go b/ryoku/cli/internal/host/repo_test.go
+index 9cfa29cd..a3d3db1b 100644
+--- a/ryoku/cli/internal/host/repo_test.go
++++ b/ryoku/cli/internal/host/repo_test.go
+@@ -721,7 +721,7 @@ func TestRepoEnableUniversalWritesConfAndSyncs(t *testing.T) {
+ 	app, _, _ := testApp(runner, map[string]string{"RYOKU_HOST_PKGMGR": "xbps"})
+ 	app.cfg.XBPSConfigDir = dir
+ 	app.cfg.XBPSKeyDir = dir
+-	if err := os.WriteFile(filepath.Join(dir, "universal.plist"), []byte("fingerprint "+universalRepoFingerprint), 0o644); err != nil {
++	if err := os.WriteFile(filepath.Join(dir, universalRepoFingerprint+".plist"), []byte("key"), 0o644); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	if code := app.Repo([]string{"enable", "universal"}); code != ExitOK {
+@@ -788,7 +788,7 @@ func TestRepoEnableUniversalCreatesMissingDir(t *testing.T) {
+ 	if err := os.MkdirAll(keys, 0o755); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if err := os.WriteFile(filepath.Join(keys, "universal.plist"), []byte("fingerprint "+universalRepoFingerprint), 0o644); err != nil {
++	if err := os.WriteFile(filepath.Join(keys, universalRepoFingerprint+".plist"), []byte("key"), 0o644); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	runner := &fakeRunner{}
+@@ -813,7 +813,7 @@ func TestRepoEnableUniversalRejectsWrongKey(t *testing.T) {
+ 	if err := os.MkdirAll(keys, 0o755); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if err := os.WriteFile(filepath.Join(keys, "universal.plist"), []byte("fingerprint 00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff"), 0o644); err != nil {
++	if err := os.WriteFile(filepath.Join(keys, "00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff.plist"), []byte("key"), 0o644); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	runner := &fakeRunner{}
+@@ -824,3 +824,41 @@ func TestRepoEnableUniversalRejectsWrongKey(t *testing.T) {
+ 		t.Fatal("a mismatched signing key was trusted")
+ 	}
+ }
++
++// A sync that imports a key beside the documented one must be rolled back
++// even though the documented key is present, so the extra key is not left
++// trusted and the new repository config does not stay.
++func TestRepoEnableUniversalRollsBackUnexpectedKey(t *testing.T) {
++	dir := t.TempDir()
++	keys := filepath.Join(dir, "keys")
++	if err := os.MkdirAll(keys, 0o755); err != nil {
++		t.Fatal(err)
++	}
++	expected := filepath.Join(keys, universalRepoFingerprint+".plist")
++	if err := os.WriteFile(expected, []byte("key"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	rogue := filepath.Join(keys, "00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff.plist")
++	runner := &fakeRunner{answer: func(command Command) Result {
++		if command.Name == "xbps-install" {
++			_ = os.WriteFile(rogue, []byte("rogue"), 0o644)
++		}
++		return Result{}
++	}}
++	app, _, _ := testApp(runner, map[string]string{"RYOKU_HOST_PKGMGR": "xbps"})
++	conf := filepath.Join(dir, "xbps.d")
++	app.cfg.XBPSConfigDir = conf
++	app.cfg.XBPSKeyDir = keys
++	if code := app.Repo([]string{"enable", "universal"}); code == ExitOK {
++		t.Fatal("an unexpected imported key was trusted")
++	}
++	if _, err := os.Stat(rogue); !os.IsNotExist(err) {
++		t.Fatalf("rogue key left in the keyring: %v", err)
++	}
++	if _, err := os.Stat(expected); err != nil {
++		t.Fatalf("previously trusted key was removed: %v", err)
++	}
++	if _, err := os.Stat(filepath.Join(conf, "10-universalrepository.conf")); !os.IsNotExist(err) {
++		t.Fatalf("repository config left in place: %v", err)
++	}
++}
+diff --git a/ryoku/hyprland/modules/binds.lua b/ryoku/hyprland/modules/binds.lua
+index 4c8b1a2f..8c6f0952 100644
+--- a/ryoku/hyprland/modules/binds.lua
++++ b/ryoku/hyprland/modules/binds.lua
+@@ -136,9 +136,6 @@ hl.bind(K(mod .. " + W"),         hl.dsp.exec_cmd("ryogami wallpaper ui"))     -
+ hl.bind(K(mod .. " + SHIFT + W"), hl.dsp.exec_cmd("ryogami wallpaper random")) -- random wallpaper, random transition
+ hl.bind(K(mod .. " + SHIFT + V"), hl.dsp.exec_cmd("ryoku-summon --app-id dev.ryoku.ryoport ryoport")) -- Ryoport fleet dashboard
+ hl.bind(K(mod .. " + V"),         hl.dsp.global("ryoku:clipboard")) -- clipboard (sidebar deep link)
+-hl.bind(K(mod .. " + SHIFT + O"), hl.dsp.exec_cmd("ryoku-shell ipc call oni open"))
+-hl.bind(K("ALT + mouse:273"),     hl.dsp.exec_cmd("ryoku-shell ipc call oni point"))
+-hl.bind(K("ALT + Alt_R"),         hl.dsp.exec_cmd("ryoku-shell ipc call oni tap"), { release = true, non_consuming = true })
+ hl.bind(K(mod .. " + Tab"),       hl.dsp.global("ryoku:overview")) -- workspace overview (expo: live previews, drag windows between workspaces, cycle)
+ hl.bind(K(mod .. " + ALT + Tab"), hl.dsp.global("ryoku:overview")) -- workspace overview, stepping desktops (Alt+Tab again inside cycles desktops)
+ hl.bind(K(mod .. " + M"),         hl.dsp.global("ryoku:visualizer"))        -- toggle the desktop audio visualiser
+diff --git a/ryoku/wm/umbriel/apply_animation.go b/ryoku/wm/umbriel/apply_animation.go
+index 6d164a9c..9dd9d4e0 100644
+--- a/ryoku/wm/umbriel/apply_animation.go
++++ b/ryoku/wm/umbriel/apply_animation.go
+@@ -210,9 +210,26 @@ func animationSettings(store map[string]any) (map[string]map[string]string, []wm
+ 		}
+ 		return ""
+ 	}
++	// A saved draft carries every provider default, so an exclusive leaf
++	// still holding its default must not undo a neutral choice (dimming
++	// toggles, the animated-border toggle) already written to the same key.
++	yieldsToNeutral := func(storeKey, table, out string, seed any) bool {
++		if !neutralWritten[table+"."+out] {
++			return false
++		}
++		raw, ok := storeGet(store, storeKey)
++		if !ok || raw != seed {
++			return false
++		}
++		mapped[storeKey] = true
++		return true
++	}
++	dimSeed := map[string]any{"dimUnfocused": float64(0), "dialogs": 0.3, "scratchpad": float64(0)}
+ 	for _, k := range kinds {
+ 		base := "wm.umbriel.anim." + k.store
+-		boolKey(base+".enabled", k.table, "enabled")
++		if !yieldsToNeutral(base+".enabled", k.table, "enabled", true) {
++			boolKey(base+".enabled", k.table, "enabled")
++		}
+ 		// A spring curve sets its own length, so a duration written beside
+ 		// it is dead config the validator warns about; skip it.
+ 		springCurve := false
+@@ -254,7 +271,7 @@ func animationSettings(store map[string]any) (map[string]map[string]string, []wm
+ 			}
+ 		}
+ 		if k.dimField {
+-			if v, ok := storeGet(store, base+".dim"); ok {
++			if v, ok := storeGet(store, base+".dim"); ok && !yieldsToNeutral(base+".dim", k.table, "dim", dimSeed[k.store]) {
+ 				value(base+".dim", k.table, "dim", boundedNumber(v, 0, 1))
+ 			}
+ 		}
+diff --git a/ryoku/wm/umbriel/apply_appearance.go b/ryoku/wm/umbriel/apply_appearance.go
+index 0e42850f..1e2d9b1f 100644
+--- a/ryoku/wm/umbriel/apply_appearance.go
++++ b/ryoku/wm/umbriel/apply_appearance.go
+@@ -113,9 +113,9 @@ func appearanceSettings(store map[string]any) (map[string]map[string]string, []w
+ 	if v, ok := storeGet(store, "desktop.appearance.fullscreenOpacity"); ok {
+ 		f, isNum := v.(float64)
+ 		switch {
+-		case isNum && f >= 1:
++		case isNum && f == 1:
+ 			put("appearance", "opaque_fullscreen", "true")
+-		case isNum && f >= 0:
++		case isNum && f >= 0 && f < 1:
+ 			put("appearance", "opaque_fullscreen", "false")
+ 			unhonored = append(unhonored, wm.Unhonored{Key: "desktop.appearance.fullscreenOpacity", Reason: "Umbriel cannot set one global fullscreen opacity; with opaque fullscreen off, each window rule decides."})
+ 		default:
+diff --git a/ryoku/wm/umbriel/apply_input.go b/ryoku/wm/umbriel/apply_input.go
+index d1e381bf..efd2f52d 100644
+--- a/ryoku/wm/umbriel/apply_input.go
++++ b/ryoku/wm/umbriel/apply_input.go
+@@ -108,7 +108,7 @@ func inputSettings(store map[string]any) (map[string]map[string]string, []wm.Unh
+ 	consume("desktop.input.disableWhileTyping", "input.touchpad", "disable_while_typing", boolean)
+ 	consume("desktop.input.mouseScrollFactor", "input.mouse", "scroll_factor", func(v any) string {
+ 		f, ok := v.(float64)
+-		if !ok || f < 0.1 || f > 10 {
++		if !ok || math.IsNaN(f) || math.IsInf(f, 0) || f < 0.1 || f > 10 {
+ 			return ""
+ 		}
+ 		return strconv.FormatFloat(f, 'f', -1, 64)
+@@ -213,7 +213,14 @@ func inputSettings(store map[string]any) (map[string]map[string]string, []wm.Unh
+ 		put("input.touchpad.gestures."+word+"_finger", direction, tomlString(action))
+ 	}
+ 	gestureDirs := map[string]bool{"up": true, "down": true, "left": true, "right": true}
+-	_, gesturesPresent := val("desktop.input.gestures")
++	gesturesPresent := false
++	if gv, ok := val("desktop.input.gestures"); ok {
++		// An empty list falls back to the swipe toggles, as the Hub's own
++		// list reader does.
++		if l, isList := gv.([]any); !isList || len(l) > 0 {
++			gesturesPresent = true
++		}
++	}
+ 	if gesturesPresent {
+ 		mapped["desktop.input.gestures"] = true
+ 		// The list replaces the swipe toggles, as on Hyprland, so the
+@@ -246,11 +253,26 @@ func inputSettings(store map[string]any) (map[string]map[string]string, []wm.Unh
+ 				}
+ 				direction, _ := entry["direction"].(string)
+ 				action, _ := gestureActions[func() string { s, _ := entry["action"].(string); return s }()]
+-				if (fingers != 3 && fingers != 4) || !gestureDirs[direction] || action == "" {
++				dirs := []string{direction}
++				switch direction {
++				case "horizontal":
++					dirs = []string{"left", "right"}
++				case "vertical":
++					dirs = []string{"up", "down"}
++				}
++				validDir := true
++				for _, d := range dirs {
++					if !gestureDirs[d] {
++						validDir = false
++					}
++				}
++				if (fingers != 3 && fingers != 4) || !validDir || action == "" {
+ 					unhonored = append(unhonored, wm.Unhonored{Key: fmt.Sprintf("desktop.input.gestures[%d]", i), Reason: "Umbriel touchpad gestures only switch workspaces or open the overview, so this gesture cannot be carried over."})
+ 					continue
+ 				}
+-				setGesture(fingers, direction, action)
++				for _, d := range dirs {
++					setGesture(fingers, d, action)
++				}
+ 			}
+ 		}
+ 	} else if v, ok := val("desktop.input.workspaceSwipe"); ok {
+diff --git a/ryoku/wm/umbriel/apply_layout.go b/ryoku/wm/umbriel/apply_layout.go
+index fa4c8d88..dc0d8dc6 100644
+--- a/ryoku/wm/umbriel/apply_layout.go
++++ b/ryoku/wm/umbriel/apply_layout.go
+@@ -1,6 +1,7 @@
+ package main
+ 
+ import (
++	"math"
+ 	"strconv"
+ 	"strings"
+ 
+@@ -131,7 +132,7 @@ func layoutSettings(store map[string]any) (map[string]map[string]string, []wm.Un
+ 			for _, tok := range strings.Split(s, ",") {
+ 				tok = strings.TrimSpace(tok)
+ 				f, err := strconv.ParseFloat(tok, 64)
+-				if err != nil || f < 0.1 || f > 4 {
++				if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0.1 || f > 4 {
+ 					valid = false
+ 					break
+ 				}
+diff --git a/ryoku/wm/umbriel/apply_rules.go b/ryoku/wm/umbriel/apply_rules.go
+index a4f0b20d..5f70ed26 100644
+--- a/ryoku/wm/umbriel/apply_rules.go
++++ b/ryoku/wm/umbriel/apply_rules.go
+@@ -30,8 +30,12 @@ func rulesSettings(store map[string]any) (string, []wm.Unhonored, map[string]boo
+ 	} {
+ 		if v, ok := storeGet(store, tc.key); ok {
+ 			mapped[tc.key] = true
+-			if f, isNum := v.(float64); isNum && f > 0 && f < 1 {
+-				fmt.Fprintf(&b, "[[window_rule]]\nmatch.is_focused = %t\nopacity = %s\n\n", tc.focus, strconv.FormatFloat(f, 'f', -1, 64))
++			if f, isNum := v.(float64); isNum && f >= 0 && f <= 1 {
++				if f < 1 {
++					fmt.Fprintf(&b, "[[window_rule]]\nmatch.is_focused = %t\nopacity = %s\n\n", tc.focus, strconv.FormatFloat(f, 'f', -1, 64))
++				}
++			} else {
++				unhonored = append(unhonored, wm.Unhonored{Key: tc.key, Reason: "Umbriel cannot express the saved opacity value."})
+ 			}
+ 		}
+ 	}
+diff --git a/ryoku/wm/umbriel/binds.toml b/ryoku/wm/umbriel/binds.toml
+index c0c0d728..385f3f51 100644
+--- a/ryoku/wm/umbriel/binds.toml
++++ b/ryoku/wm/umbriel/binds.toml
+@@ -179,9 +179,6 @@
+ "Mod+Shift+W" = "spawn ryogami wallpaper random"
+ "Mod+Shift+V" = "spawn ryoku-summon --app-id dev.ryoku.ryoport ryoport"
+ "Mod+V" = "spawn ryoku-shell clipboard"
+-"Mod+Shift+O" = { action = "spawn ryoku-shell ipc call oni open", repeat = false }
+-"Alt+Alt_R" = { action = "spawn ryoku-shell ipc call oni tap", repeat = false }
+-"Alt+MouseRight" = { action = "spawn ryoku-shell ipc call oni point", repeat = false }
+ "Mod+Shift+M" = "spawn ryoku-shell visualizer-overlay"
+ "Mod+Alt+M" = "spawn ryoku-shell visualizer-place"
+ "Mod+grave" = { action = "spawn ryoku-shell voice", repeat = false }
+diff --git a/ryoku/wm/umbriel/binds_test.go b/ryoku/wm/umbriel/binds_test.go
+index 2c91f63f..8abd83ab 100644
+--- a/ryoku/wm/umbriel/binds_test.go
++++ b/ryoku/wm/umbriel/binds_test.go
+@@ -141,28 +141,6 @@ func TestLegendSeparatesAnUnusableChordFromAnUnboundOne(t *testing.T) {
+ 	}
+ }
+ 
+-// Oni System's chords reach the shell over the same ipc call the other
+-// compositors use. Its mouse chord binds as Alt+MouseRight, the spelling
+-// Umbriel's keybind table accepts for the right button.
+-func TestOniBinds(t *testing.T) {
+-	rows := legendRows(t, `{}`)
+-	for _, id := range []string{"shell.oni", "shell.oniTap", "shell.oniMouse"} {
+-		if r := rows[id]; r.Unhonored != "" || r.Disabled {
+-			t.Fatalf("%s is not bound: %+v", id, r)
+-		}
+-	}
+-	table, _ := renderBinds(nil, nil, nil)
+-	for _, want := range []string{
+-		`"Mod+Shift+O" = { action = "spawn ryoku-shell ipc call oni open"`,
+-		`"Alt+Alt_R" = { action = "spawn ryoku-shell ipc call oni tap"`,
+-		`"Alt+MouseRight" = { action = "spawn ryoku-shell ipc call oni point"`,
+-	} {
+-		if !strings.Contains(table, want) {
+-			t.Fatalf("shipped table missing %q", want)
+-		}
+-	}
+-}
+-
+ // Custom binds from desktop.keybinds list after the catalogue, marked when
+ // Umbriel cannot express them, so the Hub and Super+K show them as carried over.
+ func TestLegendListsCustomBinds(t *testing.T) {
+diff --git a/void/iso/offline-repo.sh b/void/iso/offline-repo.sh
+index 758e95fa..133e191a 100755
+--- a/void/iso/offline-repo.sh
++++ b/void/iso/offline-repo.sh
+@@ -130,15 +130,9 @@ fetch_closure target "${target_packages[@]}"
+ # that signed the index. Verify the documented fingerprint before the
+ # downloaded archives are copied into the offline repository.
+ UNIVERSAL_FINGERPRINT='0f:fa:c3:8e:fd:cd:c9:52:88:f0:34:ca:df:6c:c6:fa'
+-found_universal_key=''
+-for plist in "$WORK"/root-target/var/db/xbps/keys/*.plist; do
+-	[[ -f $plist ]] || continue
+-	if grep -q "$UNIVERSAL_FINGERPRINT" "$plist"; then
+-		found_universal_key=$plist
+-		break
+-	fi
+-done
+-[[ -n $found_universal_key ]] \
++# XBPS names each key file after the key's fingerprint; the file body holds
++# only the public key, size and signer, so match on the name.
++[[ -f $WORK/root-target/var/db/xbps/keys/$UNIVERSAL_FINGERPRINT.plist ]] \
+ 	|| die "UniversalRepository signing key fingerprint mismatch; refusing its packages"
+ 
+ # Fetch conflicting NVIDIA branches through separate roots into the shared cache.
+diff --git a/void/packages/srcpkgs/ryoku-shell/template b/void/packages/srcpkgs/ryoku-shell/template
+index 2c3b8a14..b7f4f851 100644
+--- a/void/packages/srcpkgs/ryoku-shell/template
++++ b/void/packages/srcpkgs/ryoku-shell/template
+@@ -11,7 +11,8 @@ hostmakedepends="go pkg-config wayland-devel wayland-protocols"
+ makedepends="wayland-devel ffmpeg6-devel"
+ depends="quickshell ffmpeg6 wayland libxkbcommon jq python3 python3-gobject uv socat gum qrencode upower
+  brightnessctl ddcutil wtype grim wl-clipboard zenity power-profiles-daemon
+- NetworkManager curl libnotify inotify-tools easyeffects lsp-plugins-lv2 calf yt-dlp prowl-bin bubblewrap libsecret"
++ NetworkManager curl libnotify inotify-tools easyeffects lsp-plugins-lv2 calf yt-dlp
++ bubblewrap libsecret"
+ distfiles="https://repo.ryoku.dev/sources/ryoku-${version}.tar.gz"
+ checksum=SKIP
+ wrksrc="ryoku-${version}"
