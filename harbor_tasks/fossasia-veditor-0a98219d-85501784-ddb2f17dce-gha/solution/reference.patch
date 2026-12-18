@@ -1,0 +1,718 @@
+diff --git a/app/review_handlers.py b/app/review_handlers.py
+index 107c7d9..d4e860c 100644
+--- a/app/review_handlers.py
++++ b/app/review_handlers.py
+@@ -8,7 +8,6 @@ from sqlalchemy.orm import Session
+ from app import models, schemas
+ from app.states import advance
+ from app.storage import StorageBackend, cleanup_intermediates
+-from app.tasks import dispatch_assembly
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -48,25 +47,9 @@ def handle_approve(
+     storage: StorageBackend | None = None,
+     user_id: int | None = None,
+ ) -> schemas.ReviewResponse:
+-    response = _record_review_and_advance(
+-        talk, payload, "assembling", db, user_id=user_id
++    return _record_review_and_advance(
++        talk, payload, "pending_intro_outro", db, user_id=user_id
+     )
+-    if storage is not None:
+-        cut_keys = storage.list_keys(f"{talk.id}/cut/")
+-        default_cut_key = f"{talk.id}/cut/cut.mp4"
+-        if cut_keys:
+-            cut_key = cut_keys[0]
+-        elif storage.exists(default_cut_key):
+-            cut_key = default_cut_key
+-        else:
+-            cut_key = default_cut_key  # fallback
+-        try:
+-            dispatch_assembly(talk.id, cut_key)
+-        except Exception as e:  # noqa: BLE001
+-            talk.status = "broken"
+-            db.commit()
+-            logger.error("Failed to dispatch assembly for talk %s: %s", talk.id, e)
+-    return response
+ 
+ 
+ def handle_needs_work(
+@@ -91,7 +74,7 @@ def handle_reject(
+     talk.cut_start = None
+     talk.cut_end = None
+     response = _record_review_and_advance(
+-        talk, payload, "pending_bounds", db, user_id=user_id
++        talk, payload, "rejected", db, user_id=user_id
+     )
+     if storage is not None:
+         cleanup_intermediates(storage, talk.id)
+diff --git a/app/routes/auth.py b/app/routes/auth.py
+index 0cb768c..f790c12 100644
+--- a/app/routes/auth.py
++++ b/app/routes/auth.py
+@@ -64,6 +64,15 @@ def _get_safe_redirect_target(target: str | None, default: str = "/studio") -> s
+     return cleaned
+ 
+ 
++def _sync_speaker_role(user: models.User, db: Session, email: str) -> None:
++    if (
++        user.role == "user"
++        and db.query(models.Talk).filter(models.Talk.speaker_email == email).first()
++    ):
++        user.role = "speaker"
++        db.commit()
++
++
+ def _get_authenticated_user_from_cookie(
+     request: Request, db: Session
+ ) -> models.User | None:
+@@ -135,15 +144,7 @@ def login_submit(
+             status_code=status.HTTP_400_BAD_REQUEST,
+         )
+ 
+-    if user.role == "user":
+-        has_talk = (
+-            db.query(models.Talk)
+-            .filter(models.Talk.speaker_email == clean_email)
+-            .first()
+-        )
+-        if has_talk:
+-            user.role = "speaker"
+-            db.commit()
++    _sync_speaker_role(user, db, clean_email)
+ 
+     token = create_session_token(user.id, user.role)
+     redirect_target = _get_safe_redirect_target(next, default="/studio")
+@@ -358,15 +359,7 @@ async def api_auth_token(
+             headers={"WWW-Authenticate": "Bearer"},
+         )
+ 
+-    if user.role == "user":
+-        has_talk = (
+-            db.query(models.Talk)
+-            .filter(models.Talk.speaker_email == clean_email)
+-            .first()
+-        )
+-        if has_talk:
+-            user.role = "speaker"
+-            db.commit()
++    _sync_speaker_role(user, db, clean_email)
+ 
+     token = create_access_token(
+         user_id=user.id,
+diff --git a/app/routes/reviews.py b/app/routes/reviews.py
+index 1adc1be..ef98f85 100644
+--- a/app/routes/reviews.py
++++ b/app/routes/reviews.py
+@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
+ from app import models, schemas
+ from app.auth import (
+     CurrentUser,
++    check_event_access,
+     check_talk_access,
+     get_current_user,
+ )
+@@ -43,8 +44,15 @@ def review_talk(
+             detail="Talk not found",
+         )
+ 
+-    if not user.is_machine:
++    if user.source == "sso" or user.role == "speaker":
+         check_talk_access(talk, user, db)
++    else:
++        if user.role not in ("organizer", "admin") and not user.is_machine:
++            raise HTTPException(
++                status_code=status.HTTP_403_FORBIDDEN,
++                detail="Operation requires minimum role 'organizer'",
++            )
++        check_event_access(talk.event_id, user, db)
+ 
+     if talk.status != "preview":
+         raise HTTPException(
+diff --git a/app/routes/studio.py b/app/routes/studio.py
+index 78ada1e..2ecb946 100644
+--- a/app/routes/studio.py
++++ b/app/routes/studio.py
+@@ -134,34 +134,29 @@ def _authorize_studio_talk(
+                 status_code=status.HTTP_404_NOT_FOUND,
+                 detail=not_found_detail,
+             )
+-        authorized = False
+-        if (
++        authorized = (
+             user.role == "admin"
+-            or user.role == "speaker"
+-            and talk.speaker_email
+-            and user.email
+-            and talk.speaker_email.lower() == user.email.lower()
+-        ):
+-            authorized = True
+-        else:
+-            event = (
+-                db.query(models.Event).filter(models.Event.id == talk.event_id).first()
++            or (
++                user.role == "speaker"
++                and talk.speaker_email
++                and user.email
++                and talk.speaker_email.lower() == user.email.lower()
+             )
+-            if event and event.created_by_user_id == user.id:
+-                authorized = True
+-            else:
+-                api_key = request.headers.get("X-API-Key") or request.cookies.get(
+-                    "veditor_api_key"
++            or bool(talk.event and talk.event.created_by_user_id == user.id)
++        )
++        if not authorized:
++            api_key = request.headers.get("X-API-Key") or request.cookies.get(
++                "veditor_api_key"
++            )
++            if api_key:
++                hashed_key = hash_api_key(api_key)
++                client = (
++                    db.query(models.Client)
++                    .filter(models.Client.hashed_key == hashed_key)
++                    .first()
+                 )
+-                if api_key:
+-                    hashed_key = hash_api_key(api_key)
+-                    client = (
+-                        db.query(models.Client)
+-                        .filter(models.Client.hashed_key == hashed_key)
+-                        .first()
+-                    )
+-                    if client and talk.event_id in client.event_ids:
+-                        authorized = True
++                if client and talk.event_id in client.event_ids:
++                    authorized = True
+         if not authorized:
+             raise HTTPException(
+                 status_code=status.HTTP_404_NOT_FOUND,
+@@ -221,8 +216,8 @@ ALL_STATUSES = [
+ MILESTONES_DEF = [
+     {
+         "num": 1,
+-        "title": "Upload & Detect",
+-        "desc": "Receive recording and detect talk duration",
++        "title": "Ingest & Detect",
++        "desc": "Recording ingestion & talk bounds detection",
+     },
+     {
+         "num": 2,
+@@ -244,18 +239,18 @@ MILESTONES_DEF = [
+ STAGE_MILESTONE_MAP = {
+     "waiting_for_files": 0,
+     "detecting": 0,
+-    "pending_approval": 0,
+-    "pending_intro_outro": 0,
++    "pending_approval": 1,
+     "pending_bounds": 1,
++    "rejected": 1,
+     "cutting": 2,
+     "generating_previews": 2,
+     "preview": 2,
+     "needs_work": 2,
++    "pending_intro_outro": 3,
+     "assembling": 3,
+     "transcoding": 3,
+     "uploading": 3,
+     "done": 4,  # All milestones complete
+-    "rejected": 1,
+     "broken": 3,
+ }
+ 
+@@ -783,8 +778,7 @@ def studio(
+             "final_asset": final_asset,
+             "preview_urls": preview_urls,
+             "all_statuses": ALL_STATUSES,
+-            "is_speaker": getattr(request.state, "user", None)
+-            and request.state.user.role == "speaker",
++            "is_speaker": not user or user.role not in ("organizer", "admin"),
+         },
+         headers={"Cache-Control": "no-store"},
+     )
+diff --git a/app/routes/talks.py b/app/routes/talks.py
+index f9f9fea..582c439 100644
+--- a/app/routes/talks.py
++++ b/app/routes/talks.py
+@@ -2,6 +2,7 @@ import json
+ import logging
+ import math
+ import tempfile
++import traceback
+ import uuid
+ from datetime import UTC, datetime, timedelta
+ from pathlib import Path
+@@ -46,6 +47,7 @@ from app.states import advance
+ from app.storage import StorageBackend, cleanup_intermediates, get_storage_backend
+ from app.tasks import (
+     STAGE_CONFIG,
++    dispatch_assembly,
+     job_cut,
+     job_deliver_webhook,
+     job_detect,
+@@ -301,7 +303,7 @@ def approve_talk(
+     if decision == "reject":
+         advance(talk, "rejected")
+     else:
+-        advance(talk, "pending_intro_outro")
++        advance(talk, "pending_bounds")
+ 
+     db.commit()
+     db.refresh(talk)
+@@ -472,8 +474,15 @@ def submit_cut_bounds(
+         raise HTTPException(
+             status_code=status.HTTP_404_NOT_FOUND, detail="Talk not found"
+         )
+-    if not user.is_machine:
++    if user.source == "sso" or user.role == "speaker":
+         check_talk_access(talk, user, db)
++    else:
++        if user.role not in ("organizer", "admin") and not user.is_machine:
++            raise HTTPException(
++                status_code=status.HTTP_403_FORBIDDEN,
++                detail="Operation requires minimum role 'organizer'",
++            )
++        check_event_access(talk.event_id, user, db)
+ 
+     if talk.status != "pending_bounds":
+         raise HTTPException(
+@@ -637,6 +646,18 @@ def configure_assembly(
+             detail=f"Cannot configure intro/outro for talk in status '{talk.status}'; talk must be in 'pending_intro_outro'",
+         )
+ 
++    cut_keys = storage.list_keys(f"{talk.id}/cut/")
++    default_cut_key = f"{talk.id}/cut/cut.mp4"
++    if cut_keys:
++        cut_key = cut_keys[0]
++    elif storage.exists(default_cut_key):
++        cut_key = default_cut_key
++    else:
++        raise HTTPException(
++            status_code=status.HTTP_400_BAD_REQUEST,
++            detail="No cut recording found for talk",
++        )
++
+     # Validate and stage custom clips before any DB mutation
+     if payload.include_intro and payload.intro_source == "custom":
+         try:
+@@ -671,10 +692,33 @@ def configure_assembly(
+         else None
+     )
+ 
+-    advance(talk, "pending_bounds")
++    advance(talk, "assembling")
+     db.commit()
+     db.refresh(talk)
+ 
++    try:
++        dispatch_assembly(talk.id, cut_key)
++    except Exception:
++        advance(talk, "broken")
++        log_key = f"{talk.id}/logs/assembly.log"
++        log_content = traceback.format_exc()
++        try:
++            storage.put(log_key, log_content.encode("utf-8"))
++        except Exception as log_err:  # noqa: BLE001
++            logger.warning(
++                "Failed to persist dispatch failure log to storage: %s", log_err
++            )
++            log_key = None
++        job = models.Job(
++            talk_id=talk.id,
++            kind="assembly",
++            status="failed",
++            log_path=log_key,
++        )
++        db.add(job)
++        db.commit()
++        raise
++
+     return schemas.TalkRead.model_validate(talk)
+ 
+ 
+diff --git a/app/states.py b/app/states.py
+index 01ae7c6..5e7f725 100644
+--- a/app/states.py
++++ b/app/states.py
+@@ -8,18 +8,18 @@ class InvalidTransitionError(Exception):
+ TRANSITIONS = {
+     "waiting_for_files": ["detecting", "broken"],
+     "detecting": ["pending_approval", "broken"],
+-    "pending_approval": ["pending_intro_outro", "rejected", "broken"],
+-    "pending_intro_outro": ["pending_bounds", "broken"],
++    "pending_approval": ["pending_bounds", "rejected", "broken"],
+     "pending_bounds": ["cutting", "broken"],
+     "cutting": ["generating_previews", "broken"],
+     "generating_previews": ["preview", "broken"],
+     "preview": [
+-        "assembling",
++        "pending_intro_outro",
+         "needs_work",
+         "pending_bounds",
+         "rejected",
+         "broken",
+     ],
++    "pending_intro_outro": ["assembling", "broken"],
+     "assembling": ["transcoding", "broken"],
+     "transcoding": ["uploading", "broken"],
+     "uploading": ["done", "broken"],
+diff --git a/app/ui/static/css/app.css b/app/ui/static/css/app.css
+index b55bd60..c96d0bc 100644
+--- a/app/ui/static/css/app.css
++++ b/app/ui/static/css/app.css
+@@ -315,8 +315,6 @@ body.is-studio-mode.is-speaker .main-content {
+   overflow: hidden;
+ }
+ 
+-
+-
+ .modal-header {
+   padding: 16px 20px;
+   border-bottom: 1px solid var(--v-border-subtle);
+diff --git a/app/ui/static/css/studio.css b/app/ui/static/css/studio.css
+index 16fbc7f..c02d3f0 100644
+--- a/app/ui/static/css/studio.css
++++ b/app/ui/static/css/studio.css
+@@ -46,7 +46,54 @@
+   overflow: hidden;
+ }
+ 
++/* ── Speaker Preview Quality Notice (Floating Area) ───────────── */
++.preview-quality-notice {
++  position: absolute;
++  top: 14px;
++  left: 16px;
++  z-index: 10;
++  display: inline-flex;
++  align-items: center;
++  gap: 8px;
++  padding: 6px 14px;
++  background: rgba(15, 23, 42, 0.82);
++  backdrop-filter: blur(8px);
++  -webkit-backdrop-filter: blur(8px);
++  border: 1px solid rgba(255, 255, 255, 0.16);
++  border-radius: 9999px;
++  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
++  color: #e2e8f0;
++  font-size: 0.78rem;
++  line-height: 1.3;
++  pointer-events: none;
++  max-width: calc(100% - 32px);
++  white-space: nowrap;
++}
++
++.preview-quality-icon {
++  color: #60a5fa;
++  flex-shrink: 0;
++}
++
++.preview-quality-text strong {
++  color: #ffffff;
++  font-weight: 600;
++}
++
++@media (max-width: 768px) {
++  .preview-quality-notice {
++    left: 12px;
++    right: 12px;
++    white-space: normal;
++    text-align: left;
++    font-size: 0.72rem;
++    padding: 6px 12px;
++    top: 8px;
++  }
++}
++
+ .player-viewport {
++  position: relative;
+   flex: 1 1 auto;
+   min-height: 0;
+   display: flex;
+@@ -973,6 +1020,28 @@
+   margin-top: 0.5rem;
+ }
+ 
++.assigned-speaker-display {
++  display: flex;
++  align-items: center;
++  gap: 8px;
++  margin-top: 0.5rem;
++  padding: 8px 12px;
++  background: var(--v-bg-card);
++  border: 1px solid var(--v-border-subtle);
++  border-radius: var(--v-radius-sm);
++  color: var(--v-text-primary);
++  font-size: 0.82rem;
++}
++
++.assigned-speaker-icon {
++  color: var(--v-text-muted);
++  flex-shrink: 0;
++}
++
++.assigned-speaker-email {
++  font-weight: 500;
++  word-break: break-all;
++}
+ .bumper-studio-title {
+   font-size: 0.72rem;
+   font-weight: 700;
+diff --git a/app/ui/static/js/studio.js b/app/ui/static/js/studio.js
+index ef6ccf4..4a85b79 100644
+--- a/app/ui/static/js/studio.js
++++ b/app/ui/static/js/studio.js
+@@ -613,9 +613,9 @@ document.addEventListener('keydown', e => {
+ });
+ 
+ // ── Interactive Pipeline Actions ────────────────────────────────
+-async function postAPI(path, body = {}) {
++async function postAPI(path, body = {}, method = 'POST') {
+   const res = await (window.authFetch || fetch)(path, {
+-    method: 'POST',
++    method,
+     headers: { 'Content-Type': 'application/json' },
+     body: JSON.stringify(body),
+   });
+@@ -710,15 +710,10 @@ window.approveTalk = async function(id) {
+       if (includeOutro && outroSource === 'custom') customOutroPath = await uploadCustomBumper('outro', customOutroPath);
+ 
+       const speakerEmailInput = document.getElementById('handoff-speaker-email');
+-      if (speakerEmailInput) {
+-        const emailVal = speakerEmailInput.value.trim();
+-        await (window.authFetch || fetch)(`/talks/${id}`, {
+-          method: 'PATCH',
+-          headers: { 'Content-Type': 'application/json' },
+-          body: JSON.stringify({ speaker_email: emailVal })
+-        });
++      const emailVal = speakerEmailInput ? speakerEmailInput.value.trim() : '';
++      if (emailVal) {
++        await postAPI(`/talks/${id}`, { speaker_email: emailVal }, 'PATCH');
+       }
+-
+       await postAPI(`/talks/${id}/assemble`, {
+         include_intro: includeIntro,
+         include_outro: includeOutro,
+@@ -752,10 +747,7 @@ window.abortTalk = function(id) {
+ };
+ 
+ window.closeAbortModal = function() {
+-  const modal = document.getElementById('modal-abort');
+-  if (modal) {
+-    modal.classList.remove('active');
+-  }
++  document.getElementById('modal-abort')?.classList.remove('active');
+ };
+ 
+ window.confirmAbortTalk = async function() {
+diff --git a/app/ui/templates/studio.html.jinja b/app/ui/templates/studio.html.jinja
+index 7f25220..b59d323 100644
+--- a/app/ui/templates/studio.html.jinja
++++ b/app/ui/templates/studio.html.jinja
+@@ -56,6 +56,7 @@
+ {% endblock %}
+ 
+ {% block content %}
++{% set awaiting_speaker = talk.speaker_email and not is_speaker %}
+ <div class="studio-shell" data-talk-id="{{ talk.id }}" data-talk-status="{{ talk.status }}" data-cut-start="{{ talk.cut_start if talk.cut_start is not none else '' }}" data-cut-end="{{ talk.cut_end if talk.cut_end is not none else '' }}" data-preview-urls="{{ preview_urls | tojson | forceescape }}">
+ 
+   <!-- ── CENTER: Video Player or Upload Dropzone ─────────────── -->
+@@ -99,6 +100,18 @@
+     {% else %}
+     <!-- Video Viewport -->
+     <div class="player-viewport">
++      {% if talk.status == 'preview' and is_speaker %}
++      <div class="preview-quality-notice" id="preview-quality-notice" role="note" aria-label="Preview quality notice">
++        <svg class="preview-quality-icon" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true">
++          <circle cx="12" cy="12" r="10"/>
++          <line x1="12" y1="8" x2="12" y2="12"/>
++          <line x1="12" y1="16" x2="12.01" y2="16"/>
++        </svg>
++        <span class="preview-quality-text">
++          <strong>Low-Quality Preview:</strong> This preview is generated for reviewing edits and timing. It does not reflect the final video quality.
++        </span>
++      </div>
++      {% endif %}
+       <video id="main-video" preload="metadata">
+         Your browser does not support HTML5 video.
+       </video>
+@@ -189,7 +202,7 @@
+ 
+       <div class="timeline-track" id="timeline-track">
+         <canvas id="tl-waveform" class="tl-waveform" aria-hidden="true"></canvas>
+-        {% if talk.status in ['pending_bounds', 'needs_work'] and not (talk.speaker_email and not is_speaker) %}
++        {% if talk.status in ['pending_bounds', 'needs_work'] and not awaiting_speaker %}
+         <div class="tl-block tl-content" id="tl-content"></div>
+         <div class="tl-marker" id="tl-start-marker" title="Drag Start Point (or press I)"></div>
+         <div class="tl-marker end-marker" id="tl-end-marker" title="Drag End Point (or press O)"></div>
+@@ -205,7 +218,7 @@
+         <span class="tl-tick">—</span>
+       </div>
+ 
+-      {% if talk.status in ['pending_bounds', 'needs_work'] and not (talk.speaker_email and not is_speaker) %}
++      {% if talk.status in ['pending_bounds', 'needs_work'] and not awaiting_speaker %}
+       <!-- In/Out Bounds Setting Controls -->
+       <div class="timeline-inputs-bar">
+         <div class="bounds-inputs-group">
+@@ -264,14 +277,14 @@
+           Review Actions
+         </div>
+ 
+-        {% if talk.status in ['pending_bounds', 'preview', 'needs_work'] and not (talk.speaker_email and not is_speaker) %}
++        {% if talk.status in ['pending_bounds', 'preview', 'needs_work'] and not awaiting_speaker %}
+         <div class="review-notes-wrap">
+           <label for="review-notes-input" class="review-notes-label">Reviewer Notes</label>
+           <textarea id="review-notes-input" class="input-field" rows="2" placeholder="Optional note for organizer"></textarea>
+         </div>
+         {% endif %}
+ 
+-        {% if talk.status in ['pending_bounds', 'needs_work'] and not (talk.speaker_email and not is_speaker) %}
++        {% if talk.status in ['pending_bounds', 'needs_work'] and not awaiting_speaker %}
+         <div class="submission-timestamps-card" id="submission-timestamps-card">
+           <div class="submission-timestamps-header">
+             <svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+@@ -317,7 +330,7 @@
+               Reject Raw Video
+             </button>
+           {% elif talk.status == 'pending_bounds' %}
+-            {% if talk.speaker_email and not is_speaker %}
++            {% if awaiting_speaker %}
+               <div class="badge badge-waiting badge-status-full">
+                 Awaiting Speaker to Submit Timestamps
+               </div>
+@@ -332,7 +345,7 @@
+               </button>
+             {% endif %}
+           {% elif talk.status == 'needs_work' %}
+-            {% if talk.speaker_email and not is_speaker %}
++            {% if awaiting_speaker %}
+               <div class="badge badge-waiting badge-status-full">
+                 Awaiting Speaker to Submit Revised Timestamps
+               </div>
+@@ -347,7 +360,7 @@
+               </button>
+             {% endif %}
+           {% elif talk.status == 'preview' %}
+-            {% if talk.speaker_email and not is_speaker %}
++            {% if awaiting_speaker %}
+               <div class="badge badge-waiting badge-status-full">
+                 Awaiting Speaker to Review Preview
+               </div>
+@@ -456,10 +469,23 @@
+               <div class="bumper-studio-card bumper-handoff-card">
+                 <div class="bumper-studio-title">SPEAKER HANDOFF</div>
+                 <div class="bumper-group">
+-                  <div class="bumper-group-header">
+-                    <span class="bumper-group-title">Assign Speaker (Email)</span>
+-                  </div>
+-                  <input type="email" id="handoff-speaker-email" class="input-field handoff-email-input" placeholder="speaker@example.com" value="{{ talk.speaker_email or '' }}">
++                  {% if talk.speaker_email %}
++                    <div class="bumper-group-header">
++                      <span class="bumper-group-title">Assigned Speaker</span>
++                    </div>
++                    <div class="assigned-speaker-display">
++                      <svg class="assigned-speaker-icon" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true">
++                        <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/>
++                        <circle cx="12" cy="7" r="4"/>
++                      </svg>
++                      <span class="assigned-speaker-email" id="assigned-speaker-email">{{ talk.speaker_email }}</span>
++                    </div>
++                  {% else %}
++                    <div class="bumper-group-header">
++                      <span class="bumper-group-title">Assign Speaker (Email)</span>
++                    </div>
++                    <input type="email" id="handoff-speaker-email" class="input-field handoff-email-input" placeholder="speaker@example.com" value="">
++                  {% endif %}
+                 </div>
+               </div>
+ 
+diff --git a/tests/test_studio.py b/tests/test_studio.py
+index 77ce2f0..ec90271 100644
+--- a/tests/test_studio.py
++++ b/tests/test_studio.py
+@@ -1557,8 +1557,18 @@ def test_studio_organizer_bumper_studio_in_pending_intro_outro(
+     assert 'id="check-include-outro"' in res.text
+     assert 'name="outro_source"' in res.text
+     assert 'id="custom-outro-file"' in res.text
+-    assert 'id="custom-outro-path"' in res.text
+-    assert "Start Master Assembly & Transcode" in res.text
++    assert "Handoff to Speaker" in res.text
++    assert 'id="handoff-speaker-email"' in res.text
++    assert "Assign Speaker (Email)" in res.text
++
++    # Verify talk with speaker_email already set renders assigned email display (no input)
++    talk.speaker_email = "presenter@example.com"
++    db_session.commit()
++    res_with_speaker = client.get(f"/studio/talks/{talk.id}")
++    assert res_with_speaker.status_code == 200
++    assert 'id="handoff-speaker-email"' not in res_with_speaker.text
++    assert "Assigned Speaker" in res_with_speaker.text
++    assert "presenter@example.com" in res_with_speaker.text
+ 
+     # 2. SSO Organizer session
+     sso_org_token = create_sso_token(
+@@ -2052,3 +2062,63 @@ def test_talk_studio_speaker_mode_body_class(client: TestClient, db_session):
+     res_org = client.get(f"/studio/talks/{talk.id}")
+     assert res_org.status_code == 200
+     assert "is-speaker" not in res_org.text
++
++
++def test_talk_studio_speaker_preview_quality_notice(client: TestClient, db_session):
++    """Test low-quality preview notice is displayed when viewing preview in speaker mode."""
++    from app.security import create_session_token
++
++    org_user = models.User(
++        email=f"org_{uuid.uuid4().hex[:8]}@example.com",
++        hashed_password="hash",
++        role="organizer",
++    )
++    speaker_user = models.User(
++        email="speaker@domain.com",
++        hashed_password="hash",
++        role="speaker",
++    )
++    db_session.add(org_user)
++    db_session.add(speaker_user)
++    db_session.commit()
++    db_session.refresh(org_user)
++    db_session.refresh(speaker_user)
++
++    event = models.Event(
++        name=f"Preview Notice Event {uuid.uuid4().hex}",
++        created_by_user_id=org_user.id,
++    )
++    db_session.add(event)
++    db_session.commit()
++    db_session.refresh(event)
++
++    now = datetime.now(tz=UTC)
++    talk = models.Talk(
++        event_id=event.id,
++        title="Preview Quality Talk",
++        room="Hall P",
++        start=now,
++        end=now + timedelta(minutes=30),
++        status="preview",
++        speaker_email="speaker@domain.com",
++    )
++    db_session.add(talk)
++    db_session.commit()
++    db_session.refresh(talk)
++
++    # 1. Speaker session -> preview quality notice is displayed
++    speaker_token = create_session_token(
++        user_id=speaker_user.id, role=speaker_user.role
++    )
++    client.cookies.set("veditor_session", speaker_token)
++    res_speaker = client.get(f"/studio/talks/{talk.id}")
++    assert res_speaker.status_code == 200
++    assert 'id="preview-quality-notice"' in res_speaker.text
++    assert "Low-Quality Preview" in res_speaker.text
++
++    # 2. Organizer session -> preview quality notice is omitted
++    org_token = create_session_token(user_id=org_user.id, role=org_user.role)
++    client.cookies.set("veditor_session", org_token)
++    res_org = client.get(f"/studio/talks/{talk.id}")
++    assert res_org.status_code == 200
++    assert 'id="preview-quality-notice"' not in res_org.text
