@@ -1,0 +1,1642 @@
+diff --git a/daemon-go/codexbridge/bridge.go b/daemon-go/codexbridge/bridge.go
+index a847bff..76a4915 100644
+--- a/daemon-go/codexbridge/bridge.go
++++ b/daemon-go/codexbridge/bridge.go
+@@ -1475,7 +1475,7 @@ func (b *Bridge) postChatItem(params map[string]any) {
+ 	p.mu.Unlock()
+ 	postCtx, cancel := context.WithTimeout(b.ctx, 3*time.Second)
+ 	defer cancel()
+-	if _, err := b.daemonRequest(postCtx, http.MethodPost, "/events/chat", body); err != nil {
++	if _, err := b.daemonRequest(postCtx, http.MethodPost, "/events/chat", proto.BoundChatPost(body, proto.ChatPostLimit)); err != nil {
+ 		log.Printf("codex bridge: post chat item for %s: %v", p.id, err)
+ 	}
+ }
+diff --git a/daemon-go/hooks/common.go b/daemon-go/hooks/common.go
+index 044b5a4..0e6f7dc 100644
+--- a/daemon-go/hooks/common.go
++++ b/daemon-go/hooks/common.go
+@@ -318,14 +318,29 @@ func daemonGet(path string) map[string]any {
+ 	return result
+ }
+ 
++// daemonPost posts payload and returns the daemon's JSON answer, or nil and a
++// log line on anything but a 2xx.
+ func daemonPost(path string, payload any) map[string]any {
+ 	status, result := daemonRequest(http.MethodPost, path, payload, 2*time.Second)
+ 	if status < 200 || status >= 300 {
++		if status == 0 {
++			errf("POST %s: daemon unreachable", path)
++		} else {
++			errf("POST %s: daemon answered %d%s", path, status, detailOf(result))
++		}
+ 		return nil
+ 	}
+ 	return result
+ }
+ 
++// detailOf is ": <detail>" from a daemon error body, or "".
++func detailOf(result map[string]any) string {
++	if detail := stringValue(result, "detail"); detail != "" {
++		return ": " + detail
++	}
++	return ""
++}
++
+ // updateStatus reports status and turn state; native carries the runtime's
+ // session name and title (nativeFields) on the same request.
+ func updateStatus(identifier, status, turnState, model string, byPane bool, native map[string]any) bool {
+diff --git a/daemon-go/hooks/handlers.go b/daemon-go/hooks/handlers.go
+index 5d2f0d7..5cd6965 100644
+--- a/daemon-go/hooks/handlers.go
++++ b/daemon-go/hooks/handlers.go
+@@ -506,7 +506,7 @@ func postChatTurn(peer, role, text string, calls []toolCall, paneID, sessionID,
+ 		}
+ 		payload["tool_calls"] = items
+ 	}
+-	daemonPost("/events/chat", payload)
++	daemonPost("/events/chat", proto.BoundChatPost(payload, proto.ChatPostLimit))
+ }
+ 
+ func summarizeToolInput(input map[string]any) string {
+diff --git a/daemon-go/hooks/hooks_test.go b/daemon-go/hooks/hooks_test.go
+index d26ac67..291b1c6 100644
+--- a/daemon-go/hooks/hooks_test.go
++++ b/daemon-go/hooks/hooks_test.go
+@@ -15,6 +15,8 @@ import (
+ 	"sync"
+ 	"testing"
+ 	"time"
++
++	"github.com/repowire/repowire/daemon-go/proto"
+ )
+ 
+ func TestDescriptionReminder(t *testing.T) {
+@@ -657,3 +659,71 @@ func TestStopTurnDropsRecallFromTheUserTurn(t *testing.T) {
+ 		t.Fatalf("user = %q, assistant = %q", user, assistant)
+ 	}
+ }
++
++// TestChatTurnPostsAreBoundedBySender: the Stop hook cuts each chat post to
++// proto.ChatPostLimit and marks the cut (rfcs/text-limits.md rule 2).
++func TestChatTurnPostsAreBoundedBySender(t *testing.T) {
++	bodies := make(chan []byte, 4)
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		raw, _ := io.ReadAll(r.Body)
++		bodies <- raw
++		_, _ = w.Write([]byte(`{"ok":true}`))
++	}))
++	defer server.Close()
++	t.Setenv("HOME", t.TempDir())
++	configureHookTestDaemon(t, server.URL)
++
++	many := make([]toolCall, 20000)
++	for i := range many {
++		many[i] = toolCall{Name: "Bash", Input: map[string]any{"command": strconv.Itoa(i) + " " + strings.Repeat("x", 100)}} // summarized to 80 bytes
++	}
++	for name, turn := range map[string]struct {
++		role, text string
++		calls      []toolCall
++	}{
++		"2 MiB user":       {"user", strings.Repeat("u", 2<<20), nil},
++		"2 MiB assistant":  {"assistant", strings.Repeat("<", 2<<20), nil},
++		"20000 tool calls": {"assistant", "done", many},
++	} {
++		postChatTurn("peer", turn.role, turn.text, turn.calls, "%1", "s1", "t1")
++		raw := <-bodies
++		var got map[string]any
++		if err := json.Unmarshal(raw, &got); err != nil {
++			t.Fatal(err)
++		}
++		if len(raw) > proto.ChatPostLimit {
++			t.Errorf("%s: posted %d bytes", name, len(raw))
++		}
++		if turn.calls == nil && (got["text_truncated"] != true || got["text_bytes"] != float64(len(turn.text))) {
++			t.Errorf("%s: marks %v %v", name, got["text_truncated"], got["text_bytes"])
++		}
++		if turn.calls != nil && (got["text"] != "done" || got["tool_calls_omitted"] == nil) {
++			t.Errorf("%s: text %v, omitted %v", name, got["text"], got["tool_calls_omitted"])
++		}
++	}
++}
++
++// TestDaemonPostLogsAFailure: a refused post is logged, not dropped silently.
++func TestDaemonPostLogsAFailure(t *testing.T) {
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.WriteHeader(http.StatusRequestEntityTooLarge)
++		_, _ = w.Write([]byte(`{"detail":"chat turn is larger than 16777216 bytes"}`))
++	}))
++	defer server.Close()
++	t.Setenv("HOME", t.TempDir())
++	configureHookTestDaemon(t, server.URL)
++
++	read, write, err := os.Pipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	stderr := os.Stderr
++	os.Stderr = write
++	result := daemonPost("/events/chat", map[string]any{"text": "x"})
++	os.Stderr = stderr
++	write.Close()
++	logged, _ := io.ReadAll(read)
++	if result != nil || !strings.Contains(string(logged), "POST /events/chat: daemon answered 413: chat turn is larger than 16777216 bytes") {
++		t.Fatalf("result %v, log %q", result, logged)
++	}
++}
+diff --git a/daemon-go/hooks/streamer.go b/daemon-go/hooks/streamer.go
+index be6a146..af871e4 100644
+--- a/daemon-go/hooks/streamer.go
++++ b/daemon-go/hooks/streamer.go
+@@ -12,6 +12,8 @@ import (
+ 	"strings"
+ 	"syscall"
+ 	"time"
++
++	"github.com/repowire/repowire/daemon-go/proto"
+ )
+ 
+ func streamerPIDPath(paneID string) string {
+@@ -141,7 +143,7 @@ func tailTranscript(path, peer, paneID, sessionID, pidPath string) int {
+ 			if sessionID != "" {
+ 				payload["session_id"] = sessionID
+ 			}
+-			if daemonPost("/events/chat_delta", payload) != nil {
++			if daemonPost("/events/chat_delta", proto.BoundChatPost(payload, proto.ChatPostLimit)) != nil {
+ 				chunkIndex++
+ 			}
+ 		}
+diff --git a/daemon-go/hub/direct.go b/daemon-go/hub/direct.go
+index 80c00e2..2cc42ac 100644
+--- a/daemon-go/hub/direct.go
++++ b/daemon-go/hub/direct.go
+@@ -60,24 +60,30 @@ func writeTextTooLong(w http.ResponseWriter, err error) bool {
+ // envelope while bounding memory.
+ const maxJSONBody = 1 << 20
+ 
+-// readJSONBody decodes a request body of at most maxJSONBody. A larger body is
+-// a 413, other decode errors a 400; it reports whether dst was filled.
+-func readJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
+-	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBody)
++// decodeWholeBody decodes a body that must be exactly one JSON value of at
++// most limit bytes. Anything after the value, even a long run of whitespace,
++// is read too, so the limit covers the whole body; a larger body fails with
++// an *http.MaxBytesError.
++func decodeWholeBody(w http.ResponseWriter, r *http.Request, dst any, limit int64) error {
++	r.Body = http.MaxBytesReader(w, r.Body, limit)
+ 	dec := json.NewDecoder(r.Body)
+-	err := dec.Decode(dst)
+-	if err == nil {
+-		// The whole body is one JSON value: anything after it, even a long
+-		// run of whitespace, is read too, so the size limit covers it.
+-		var extra json.RawMessage
+-		if next := dec.Decode(&extra); next != io.EOF {
+-			err = next
+-			if err == nil {
+-				err = errors.New("unexpected data after the JSON value")
+-			}
++	if err := dec.Decode(dst); err != nil {
++		return err
++	}
++	var extra json.RawMessage
++	if next := dec.Decode(&extra); next != io.EOF {
++		if next == nil {
++			return errors.New("unexpected data after the JSON value")
+ 		}
++		return next
+ 	}
+-	if err != nil {
++	return nil
++}
++
++// readJSONBody decodes a request body of at most maxJSONBody. A larger body is
++// a 413, other decode errors a 400; it reports whether dst was filled.
++func readJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
++	if err := decodeWholeBody(w, r, dst, maxJSONBody); err != nil {
+ 		var tooBig *http.MaxBytesError
+ 		if errors.As(err, &tooBig) {
+ 			writeJSONError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("request body is larger than %d bytes", maxJSONBody))
+diff --git a/daemon-go/hub/routes_events.go b/daemon-go/hub/routes_events.go
+index 13dbe8c..9c5bcf2 100644
+--- a/daemon-go/hub/routes_events.go
++++ b/daemon-go/hub/routes_events.go
+@@ -2,7 +2,8 @@ package hub
+ 
+ import (
+ 	"context"
+-	"encoding/json"
++	"errors"
++	"fmt"
+ 	"net/http"
+ 	"sync"
+ 
+@@ -80,6 +81,7 @@ type chatTurnRequest struct {
+ 	TurnID    *string        `json:"turn_id,omitempty"`
+ 	PeerID    *string        `json:"peer_id,omitempty"`
+ 	PaneID    *string        `json:"pane_id,omitempty"`
++	chatPostMarks
+ }
+ 
+ // ingestChatTurn handles POST /events/chat: a finalised chat turn from the Stop
+@@ -92,8 +94,7 @@ type chatTurnRequest struct {
+ // recorded via reg.AddEvent("chat_turn", data).
+ func (h *Hub) ingestChatTurn(w http.ResponseWriter, r *http.Request) {
+ 	var req chatTurnRequest
+-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+-		writeJSONError(w, http.StatusUnprocessableEntity, "malformed chat turn: "+err.Error())
++	if !decodeChatBody(w, r, &req, "chat turn") {
+ 		return
+ 	}
+ 	if req.Role != "user" && req.Role != "assistant" {
+@@ -114,6 +115,7 @@ func (h *Hub) ingestChatTurn(w http.ResponseWriter, r *http.Request) {
+ 	if req.ToolCalls != nil {
+ 		data["tool_calls"] = req.ToolCalls
+ 	}
++	req.chatPostMarks.addTo(data)
+ 	if req.TurnID != nil {
+ 		data["turn_id"] = *req.TurnID
+ 	}
+@@ -194,6 +196,7 @@ type chatTurnDeltaRequest struct {
+ 	IsFinal    bool          `json:"is_final"`
+ 	PeerID     *string       `json:"peer_id,omitempty"`
+ 	PaneID     *string       `json:"pane_id,omitempty"`
++	chatPostMarks
+ }
+ 
+ // ingestChatTurnDelta handles POST /events/chat_delta: a streaming chat-turn
+@@ -205,8 +208,7 @@ type chatTurnDeltaRequest struct {
+ // reg.AddEvent("chat_turn_delta", data).
+ func (h *Hub) ingestChatTurnDelta(w http.ResponseWriter, r *http.Request) {
+ 	var req chatTurnDeltaRequest
+-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+-		writeJSONError(w, http.StatusUnprocessableEntity, "malformed chat delta: "+err.Error())
++	if !decodeChatBody(w, r, &req, "chat delta") {
+ 		return
+ 	}
+ 	if req.Role == "" {
+@@ -253,6 +255,7 @@ func (h *Hub) ingestChatTurnDelta(w http.ResponseWriter, r *http.Request) {
+ 	if req.ToolCall != nil {
+ 		data["tool_call"] = req.ToolCall
+ 	}
++	req.chatPostMarks.addTo(data)
+ 	if req.PeerID != nil {
+ 		data["peer_id"] = *req.PeerID
+ 	}
+@@ -331,3 +334,41 @@ func isTurnFinalized(turnID string, sessionID *string) bool {
+ 	_, seen := finalizedKeys[key]
+ 	return seen
+ }
++
++// chatPostMarks are what a sender cut from a chat post (proto.BoundChatPost);
++// the event carries them, so a cut turn never looks complete.
++type chatPostMarks struct {
++	TextTruncated    bool `json:"text_truncated,omitempty"`
++	TextBytes        int  `json:"text_bytes,omitempty"`
++	ToolCallsOmitted int  `json:"tool_calls_omitted,omitempty"`
++}
++
++func (m chatPostMarks) addTo(data map[string]any) {
++	if m.TextTruncated {
++		data["text_truncated"] = true
++		data["text_bytes"] = m.TextBytes
++	}
++	if m.ToolCallsOmitted > 0 {
++		data["tool_calls_omitted"] = m.ToolCallsOmitted
++	}
++}
++
++// maxChatBody bounds what a chat post may take in memory. Senders cut their
++// posts to proto.ChatPostLimit (1 MiB); this is the daemon's own ceiling, so
++// it never refuses an ordinary turn for its length (rfcs/text-limits.md rule 2).
++const maxChatBody = 16 << 20
++
++// decodeChatBody reads a chat post, one JSON value of at most maxChatBody in
++// all: 413 above it, 422 for anything malformed or trailing.
++func decodeChatBody(w http.ResponseWriter, r *http.Request, dst any, what string) bool {
++	if err := decodeWholeBody(w, r, dst, maxChatBody); err != nil {
++		var tooBig *http.MaxBytesError
++		if errors.As(err, &tooBig) {
++			writeJSONError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("%s is larger than %d bytes", what, maxChatBody))
++			return false
++		}
++		writeJSONError(w, http.StatusUnprocessableEntity, "malformed "+what+": "+err.Error())
++		return false
++	}
++	return true
++}
+diff --git a/daemon-go/hub/routes_events_test.go b/daemon-go/hub/routes_events_test.go
+index 4b3bec6..b5f4278 100644
+--- a/daemon-go/hub/routes_events_test.go
++++ b/daemon-go/hub/routes_events_test.go
+@@ -5,6 +5,7 @@ import (
+ 	"encoding/json"
+ 	"net/http"
+ 	"net/http/httptest"
++	"strings"
+ 	"testing"
+ 
+ 	"github.com/repowire/repowire/daemon-go/peer"
+@@ -218,3 +219,80 @@ func TestNameOnlyChatEventsCarryThePeerID(t *testing.T) {
+ 		t.Fatalf("an unknown name was stamped or lost: %v", stamped)
+ 	}
+ }
++
++// TestChatBodiesUpTo16MiBAreRead: the daemon never refuses an ordinary turn
++// for its length (an old sender can post 2 MiB), and bounds memory at 16 MiB.
++func TestChatBodiesUpTo16MiBAreRead(t *testing.T) {
++	_, srv := newEventsRig(t)
++	for _, path := range []string{"/events/chat", "/events/chat_delta"} {
++		resp := postJSON(t, srv.URL+path, map[string]any{"peer": "nobody", "role": "assistant", "text": strings.Repeat("a", 2<<20), "turn_id": "turn-big"})
++		resp.Body.Close()
++		if resp.StatusCode != http.StatusOK {
++			t.Fatalf("%s with 2 MiB: status %d", path, resp.StatusCode)
++		}
++		resp = postJSON(t, srv.URL+path, map[string]any{"peer": "nobody", "role": "assistant", "text": strings.Repeat("a", 17<<20), "turn_id": "turn-huge"})
++		resp.Body.Close()
++		if resp.StatusCode != http.StatusRequestEntityTooLarge {
++			t.Fatalf("%s with 17 MiB: status %d, want 413", path, resp.StatusCode)
++		}
++	}
++}
++
++// TestChatPostMarksReachTheEvent: a turn its sender cut says so in the event.
++func TestChatPostMarksReachTheEvent(t *testing.T) {
++	_, srv := newEventsRig(t)
++	for _, post := range []struct {
++		path string
++		body map[string]any
++	}{
++		{"/events/chat", map[string]any{"peer": "nobody", "role": "assistant", "text": "head", "turn_id": "turn-cut", "text_truncated": true, "text_bytes": 2097152, "tool_calls_omitted": 7}},
++		{"/events/chat_delta", map[string]any{"peer": "nobody", "role": "assistant", "text": "head", "turn_id": "turn-cut-delta", "text_truncated": true, "text_bytes": 2097152, "tool_calls_omitted": 1}},
++	} {
++		resp := postJSON(t, srv.URL+post.path, post.body)
++		resp.Body.Close()
++		if resp.StatusCode != http.StatusOK {
++			t.Fatalf("%s: status %d", post.path, resp.StatusCode)
++		}
++	}
++	found := 0
++	for _, ev := range getEventsT(t, srv.URL+"/events") {
++		data, _ := ev["data"].(map[string]any)
++		if data == nil {
++			data = ev
++		}
++		switch data["turn_id"] {
++		case "turn-cut", "turn-cut-delta":
++			if data["text_truncated"] != true || data["text_bytes"] != float64(2097152) || data["tool_calls_omitted"] == nil {
++				t.Fatalf("event %v lost the marks", data)
++			}
++			found++
++		}
++	}
++	if found != 2 {
++		t.Fatalf("found %d marked events, want 2", found)
++	}
++}
++
++// TestChatBodyIsOneJSONValue: trailing content is refused, and the size limit
++// covers the whole body, not just the first value.
++func TestChatBodyIsOneJSONValue(t *testing.T) {
++	_, srv := newEventsRig(t)
++	post := func(body string) int {
++		resp, err := http.Post(srv.URL+"/events/chat", "application/json", strings.NewReader(body))
++		if err != nil {
++			t.Fatal(err)
++		}
++		resp.Body.Close()
++		return resp.StatusCode
++	}
++	turn := `{"peer":"nobody","role":"assistant","text":"hi","turn_id":"turn-one"}`
++	if got := post(turn + ` {"more":1}`); got != http.StatusUnprocessableEntity {
++		t.Fatalf("trailing value: %d, want 422", got)
++	}
++	if got := post(turn + strings.Repeat(" ", 17<<20)); got != http.StatusRequestEntityTooLarge {
++		t.Fatalf("trailing 17 MiB of whitespace: %d, want 413", got)
++	}
++	if got := post(turn + "\n"); got != http.StatusOK {
++		t.Fatalf("one value and a newline: %d, want 200", got)
++	}
++}
+diff --git a/daemon-go/hub/routes_session.go b/daemon-go/hub/routes_session.go
+index ef2cb89..e448608 100644
+--- a/daemon-go/hub/routes_session.go
++++ b/daemon-go/hub/routes_session.go
+@@ -301,8 +301,7 @@ func (h *Hub) handleDeliveriesPending(w http.ResponseWriter, r *http.Request) {
+ 		writeJSON(w, http.StatusOK, PendingDeliveriesResponse{Deliveries: []PendingDelivery{}, DroppedNotAddressable: dropped, Reason: "peer_not_addressable"})
+ 		return
+ 	}
+-	h.parkUnreadable(r.Context(), resolved, maxResults)
+-	drained, err := h.session.store.DrainDeliveries(r.Context(), string(resolved), maxResults, time.Time{})
++	drained, err := h.drainReadable(r.Context(), resolved, maxResults)
+ 	if err != nil {
+ 		writeJSONError(w, http.StatusInternalServerError, err.Error())
+ 		return
+@@ -348,28 +347,34 @@ func (h *Hub) pendingDelivery(d state.QueuedDelivery) PendingDelivery {
+ 	}
+ }
+ 
+-// queuedParker parks queued rows no peer could read; *state.Store is one.
+-type queuedParker interface {
+-	ListDeliveries(ctx context.Context, peerID string, maxResults int, now time.Time) ([]state.QueuedDelivery, error)
+-	ParkDelivery(ctx context.Context, deliveryID string, size int) (bool, error)
++// readableDrainer drains only rows a reader can take, parking the rest in the
++// same transaction; *state.Store is one.
++type readableDrainer interface {
++	DrainReadable(ctx context.Context, peerID string, maxResults int, now time.Time,
++		unreadable func(state.QueuedDelivery) (int, bool)) (drained, parked []state.QueuedDelivery, err error)
+ }
+ 
+-// parkUnreadable parks the rows a drain would hand out that are too large for
+-// the hook to read, before the drain deletes them: one such row would make
+-// the whole response unreadable, losing every row drained with it
+-// (rfcs/text-limits.md rule 3). Parked rows are never drained.
+-func (h *Hub) parkUnreadable(ctx context.Context, id proto.PeerID, maxResults int) {
+-	store, ok := h.session.store.(queuedParker)
++// drainReadable drains a peer's queue for the Stop hook. A row too large for
++// the hook to read is parked, not handed out: one would make the whole
++// response unreadable, losing every row drained with it (rfcs/text-limits.md
++// rule 3). The check and the delete are one transaction, so no row leaves
++// the queue unchecked.
++func (h *Hub) drainReadable(ctx context.Context, id proto.PeerID, maxResults int) ([]state.QueuedDelivery, error) {
++	store, ok := h.session.store.(readableDrainer)
+ 	if !ok {
+-		return
+-	}
+-	rows, err := store.ListDeliveries(ctx, string(id), maxResults, time.Time{})
+-	if err != nil {
+-		return
++		return h.session.store.DrainDeliveries(ctx, string(id), maxResults, time.Time{})
+ 	}
+-	for _, d := range rows {
+-		if _, err := proto.EncodeFrame(h.pendingDelivery(d)); err != nil {
+-			parkQueued(ctx, store, h.reg, id, d, err)
++	causes := map[string]error{}
++	drained, parked, err := store.DrainReadable(ctx, string(id), maxResults, time.Time{}, func(d state.QueuedDelivery) (int, bool) {
++		_, err := proto.EncodeFrame(h.pendingDelivery(d))
++		if err == nil {
++			return 0, false
+ 		}
++		causes[d.DeliveryID] = err
++		return frameSize(err), true
++	})
++	for _, d := range parked {
++		journalParked(ctx, h.reg, id, d, causes[d.DeliveryID])
+ 	}
++	return drained, err
+ }
+diff --git a/daemon-go/hub/ws.go b/daemon-go/hub/ws.go
+index 179762c..8ff313e 100644
+--- a/daemon-go/hub/ws.go
++++ b/daemon-go/hub/ws.go
+@@ -471,26 +471,41 @@ func parkQueued(ctx context.Context, store interface {
+ }, events interface {
+ 	AddEvent(ctx context.Context, typ string, payload map[string]any) string
+ }, id proto.PeerID, d state.QueuedDelivery, cause error) {
+-	size := 0
+-	var tooBig *proto.FrameTooLargeError
+-	if errors.As(cause, &tooBig) {
+-		size = tooBig.Size
+-	}
+-	parked, err := store.ParkDelivery(ctx, d.DeliveryID, size)
++	parked, err := store.ParkDelivery(ctx, d.DeliveryID, frameSize(cause))
+ 	if err != nil {
+ 		log.Printf("ws: park undeliverable %s for %s failed: %v", d.DeliveryID, id, err)
+ 		return
+ 	}
+-	if !parked {
+-		return
++	if parked {
++		journalParked(ctx, events, id, d, cause)
++	}
++}
++
++// journalParked logs and journals a row this daemon just parked; callers
++// journal only rows their own update parked, so it happens once.
++func journalParked(ctx context.Context, events interface {
++	AddEvent(ctx context.Context, typ string, payload map[string]any) string
++}, id proto.PeerID, d state.QueuedDelivery, cause error) {
++	reason := "unreadable frame"
++	if cause != nil {
++		reason = cause.Error()
+ 	}
+-	log.Printf("ws: parked queued %s for %s: %v", d.DeliveryID, id, cause)
++	log.Printf("ws: parked queued %s for %s: %s", d.DeliveryID, id, reason)
+ 	events.AddEvent(ctx, "delivery_parked", map[string]any{
+ 		"delivery_id": d.DeliveryID, "peer_id": string(id), "kind": string(d.Kind),
+-		"from_peer_id": d.FromPeerID, "bytes": size, "reason": cause.Error(),
++		"from_peer_id": d.FromPeerID, "bytes": frameSize(cause), "reason": reason,
+ 	})
+ }
+ 
++// frameSize is the encoded size a FrameTooLargeError reports, or 0.
++func frameSize(err error) int {
++	var tooBig *proto.FrameTooLargeError
++	if errors.As(err, &tooBig) {
++		return tooBig.Size
++	}
++	return 0
++}
++
+ // replayGate is dropQueuedIfNotAddressable unless a test installed an
+ // override (to demote deterministically between two replay writes).
+ func (h *Hub) replayGate(ctx context.Context, id proto.PeerID, via string) bool {
+diff --git a/daemon-go/hub/ws_park_test.go b/daemon-go/hub/ws_park_test.go
+index aea1f73..c6da1b9 100644
+--- a/daemon-go/hub/ws_park_test.go
++++ b/daemon-go/hub/ws_park_test.go
+@@ -67,12 +67,14 @@ func parkedEvents(h *Hub) int {
+ }
+ 
+ // connectAndCollect connects as the peer and returns the delivery ids
+-// replayed to it.
+-func connectAndCollect(t *testing.T, h *Hub, id proto.PeerID) []string {
++// replayed to it: it reads until want notifies arrive (encoding an oversized
++// row first can take a while under -race on a slow runner), or, when want is
++// 0, until a quiet second passes.
++func connectAndCollect(t *testing.T, h *Hub, id proto.PeerID, want int) []string {
+ 	t.Helper()
+ 	srv := httptest.NewServer(http.HandlerFunc(h.HandleWS))
+ 	defer srv.Close()
+-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+ 	defer cancel()
+ 	c, _, err := websocket.Dial(ctx, "ws"+srv.URL[len("http"):], nil)
+ 	if err != nil {
+@@ -85,18 +87,22 @@ func connectAndCollect(t *testing.T, h *Hub, id proto.PeerID) []string {
+ 		t.Fatal(err)
+ 	}
+ 	var got []string
+-	for {
+-		readCtx, cancelRead := context.WithTimeout(ctx, 400*time.Millisecond)
++	for want == 0 || len(got) < want {
++		readCtx := ctx
++		if want == 0 {
++			var cancelQuiet context.CancelFunc
++			readCtx, cancelQuiet = context.WithTimeout(ctx, time.Second)
++			defer cancelQuiet()
++		}
+ 		var frame map[string]any
+-		err := wsjson.Read(readCtx, c, &frame)
+-		cancelRead()
+-		if err != nil {
++		if err := wsjson.Read(readCtx, c, &frame); err != nil {
+ 			return got
+ 		}
+ 		if frame["type"] == string(proto.FrameNotify) {
+ 			got = append(got, frame["delivery_id"].(string))
+ 		}
+ 	}
++	return got
+ }
+ 
+ // TestReplayParksAFrameNoPeerCouldRead: the rows before and after it are
+@@ -105,7 +111,7 @@ func connectAndCollect(t *testing.T, h *Hub, id proto.PeerID) []string {
+ func TestReplayParksAFrameNoPeerCouldRead(t *testing.T) {
+ 	h, store, id, _ := parkRig(t)
+ 	ctx := context.Background()
+-	if got := connectAndCollect(t, h, id); strings.Join(got, ",") != "d-1,d-3" {
++	if got := connectAndCollect(t, h, id, 2); strings.Join(got, ",") != "d-1,d-3" {
+ 		t.Fatalf("replayed %v, want d-1,d-3", got)
+ 	}
+ 	if kept, err := store.DeliveryQueued(ctx, "d-huge", time.Now()); err != nil || !kept {
+@@ -114,7 +120,7 @@ func TestReplayParksAFrameNoPeerCouldRead(t *testing.T) {
+ 	if n := parkedEvents(h); n != 1 {
+ 		t.Fatalf("delivery_parked events = %d, want 1", n)
+ 	}
+-	if got := connectAndCollect(t, h, id); len(got) != 0 {
++	if got := connectAndCollect(t, h, id, 0); len(got) != 0 {
+ 		t.Fatalf("second reconnect replayed %v", got)
+ 	}
+ 	if n := parkedEvents(h); n != 1 {
+@@ -148,3 +154,36 @@ func TestDrainParksARowTheHookCouldNotRead(t *testing.T) {
+ 		t.Fatalf("kept %v, events %d", kept, parkedEvents(h))
+ 	}
+ }
++
++// TestDrainParksUnreadableRowsAcrossTheBatch: with max_results=1 and two
++// unreadable rows ahead of a readable one, both are parked and the readable
++// one is drained; neither unreadable row is handed out.
++func TestDrainParksUnreadableRowsAcrossTheBatch(t *testing.T) {
++	h, store, id, mux := parkRig(t)
++	if _, err := store.EnqueueDelivery(context.Background(), state.QueuedDelivery{
++		DeliveryID: "d-huge-2", PeerID: string(id), Kind: state.DeliveryNotify, FromPeerName: "alpha", ToPeerName: "app-codex", Text: hugeText,
++	}, 3600, 10, time.Now().UTC().Add(-90*time.Second)); err != nil {
++		t.Fatal(err)
++	}
++	var got []string
++	for range 3 {
++		rec := httptest.NewRecorder()
++		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/deliveries/pending?max_results=1&peer_id="+string(id), nil))
++		var out PendingDeliveriesResponse
++		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &out) != nil || rec.Body.Len() > proto.FrameReadLimit {
++			t.Fatalf("drain: %d (%d bytes)", rec.Code, rec.Body.Len())
++		}
++		for _, d := range out.Deliveries {
++			got = append(got, d.DeliveryID)
++		}
++	}
++	events := 0
++	for _, e := range h.reg.GetEvents() {
++		if e["type"] == "delivery_parked" {
++			events++
++		}
++	}
++	if strings.Join(got, ",") != "d-1,d-3" || events != 2 {
++		t.Fatalf("drained %v, parked events %d", got, events)
++	}
++}
+diff --git a/daemon-go/proto/chat_post.go b/daemon-go/proto/chat_post.go
+new file mode 100644
+index 0000000..a8e1217
+--- /dev/null
++++ b/daemon-go/proto/chat_post.go
+@@ -0,0 +1,155 @@
++package proto
++
++import (
++	"encoding/json"
++	"strings"
++	"unicode/utf8"
++)
++
++// ChatPostLimit bounds one chat post (POST /events/chat or /events/chat_delta)
++// as its sender encodes it (rfcs/text-limits.md rule 2). The transcript file
++// keeps the full turn; the post is what the dashboard and job completion see.
++const ChatPostLimit = 1 << 20
++
++// chatPostSlack covers the marks BoundChatPost adds.
++const chatPostSlack = 128
++
++// chatPostFieldLimit bounds each other string field of a cut post (peer,
++// role, ids): they are short in practice, and must not eat the room.
++const chatPostFieldLimit = 1 << 10
++
++// BoundChatPost returns post, or a copy cut to at most limit bytes of JSON
++// when post is larger. It keeps the head of "text" and as many of
++// "tool_calls" as fit, in order (a delta's single "tool_call" counts as a
++// list of one), and marks what it cut: text_truncated and text_bytes (the
++// original length) for the text, tool_calls_omitted for the calls. Neither
++// part starves the other: each keeps what it needs up to half of the room
++// when both are long. Any other string field is cut to chatPostFieldLimit
++// bytes. Sizes are measured after JSON escaping, so text full of characters
++// Go escapes (<, >, &) is cut by what it encodes to.
++func BoundChatPost(post map[string]any, limit int) map[string]any {
++	if encodedSize(post) <= limit {
++		return post
++	}
++	out := make(map[string]any, len(post)+3)
++	for key, value := range post {
++		out[key] = value
++	}
++	text, _ := post["text"].(string)
++	calls, single := toolCallList(post["tool_calls"]), false
++	if call, ok := post["tool_call"]; ok && call != nil {
++		calls, single = []any{call}, true
++	}
++	delete(out, "text")
++	delete(out, "tool_calls")
++	delete(out, "tool_call")
++	for key, value := range out {
++		if field, ok := value.(string); ok && encodedSize(field) > chatPostFieldLimit {
++			out[key] = headWithin(field, chatPostFieldLimit)
++		}
++	}
++
++	room := limit - encodedSize(out) - chatPostSlack
++	if room < 0 {
++		room = 0
++	}
++	textSize := encodedSize(text)
++	callSizes := make([]int, len(calls))
++	callsSize := 2 // []
++	for i, call := range calls {
++		callSizes[i] = encodedSize(call) + 1 // and its comma
++		callsSize += callSizes[i]
++	}
++	textRoom := max(room-callsSize, room/2)
++	if textSize < textRoom {
++		textRoom = textSize
++	}
++	kept := text
++	if textSize > textRoom {
++		kept = headWithin(text, textRoom)
++		out["text_truncated"] = true
++		out["text_bytes"] = len(text)
++	}
++	out["text"] = kept
++
++	callRoom := room - encodedSize(kept) - 2
++	n := 0
++	for n < len(calls) && callSizes[n] <= callRoom {
++		callRoom -= callSizes[n]
++		n++
++	}
++	switch {
++	case n > 0 && single:
++		out["tool_call"] = calls[0]
++	case n > 0:
++		out["tool_calls"] = calls[:n]
++	}
++	if omitted := len(calls) - n; omitted > 0 {
++		out["tool_calls_omitted"] = omitted
++	}
++	return out
++}
++
++// toolCallList reads tool_calls as the hooks and the codex bridge build them.
++func toolCallList(value any) []any {
++	switch calls := value.(type) {
++	case []any:
++		return calls
++	case []map[string]string:
++		out := make([]any, len(calls))
++		for i, call := range calls {
++			out[i] = call
++		}
++		return out
++	case []map[string]any:
++		out := make([]any, len(calls))
++		for i, call := range calls {
++			out[i] = call
++		}
++		return out
++	}
++	return nil
++}
++
++// headWithin is the longest prefix of text, cut on a rune boundary, whose JSON
++// string encoding is at most size bytes.
++func headWithin(text string, size int) string {
++	lo, hi := 0, len(text) // the answer is in [lo, hi]
++	for lo < hi {
++		mid := runeStart(text, (lo+hi+1)/2)
++		if mid <= lo {
++			// No rune boundary in (lo, mid]: try the next one up.
++			next := lo + 1
++			for next < len(text) && !utf8.RuneStart(text[next]) {
++				next++
++			}
++			if next > hi || encodedSize(text[:next]) > size {
++				break
++			}
++			lo = next
++			continue
++		}
++		if encodedSize(text[:mid]) <= size {
++			lo = mid
++		} else {
++			hi = mid - 1
++		}
++	}
++	return strings.Clone(text[:lo])
++}
++
++// runeStart moves i back to the start of the rune it falls in.
++func runeStart(text string, i int) int {
++	for i > 0 && i < len(text) && !utf8.RuneStart(text[i]) {
++		i--
++	}
++	return i
++}
++
++func encodedSize(value any) int {
++	raw, err := json.Marshal(value)
++	if err != nil {
++		return 0
++	}
++	return len(raw)
++}
+diff --git a/daemon-go/proto/chat_post_test.go b/daemon-go/proto/chat_post_test.go
+new file mode 100644
+index 0000000..1b5f251
+--- /dev/null
++++ b/daemon-go/proto/chat_post_test.go
+@@ -0,0 +1,129 @@
++package proto
++
++import (
++	"encoding/json"
++	"fmt"
++	"strings"
++	"testing"
++	"unicode/utf8"
++)
++
++func postSize(t *testing.T, post map[string]any) int {
++	t.Helper()
++	raw, err := json.Marshal(post)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return len(raw)
++}
++
++func calls(n int) []map[string]string {
++	out := make([]map[string]string, n)
++	for i := range out {
++		out[i] = map[string]string{"name": "Bash", "input": strings.Repeat("c", 70) + fmt.Sprint(i)}
++	}
++	return out
++}
++
++func TestBoundChatPostLeavesASmallPostAlone(t *testing.T) {
++	post := map[string]any{"peer": "a", "role": "assistant", "text": "hi", "tool_calls": calls(3)}
++	if got := BoundChatPost(post, ChatPostLimit); fmt.Sprint(got) != fmt.Sprint(post) || got["text_truncated"] != nil {
++		t.Fatalf("got %v", got)
++	}
++}
++
++func TestBoundChatPostCutsLongTurns(t *testing.T) {
++	for name, text := range map[string]string{
++		"assistant ascii": strings.Repeat("a", 2<<20),
++		"escaped":         strings.Repeat("<", 2<<20), // 6 bytes each once encoded
++		"multibyte":       strings.Repeat("é", 1<<20),
++	} {
++		for _, role := range []string{"user", "assistant"} {
++			post := map[string]any{"peer": "a", "role": role, "turn_id": "t1", "text": text, "tool_calls": calls(10)}
++			got := BoundChatPost(post, ChatPostLimit)
++			if size := postSize(t, got); size > ChatPostLimit {
++				t.Errorf("%s/%s: %d bytes", name, role, size)
++			}
++			kept, _ := got["text"].(string)
++			if got["text_truncated"] != true || got["text_bytes"] != len(text) || !strings.HasPrefix(text, kept) || !utf8.ValidString(kept) {
++				t.Errorf("%s/%s: marks %v %v, kept %d valid=%v", name, role, got["text_truncated"], got["text_bytes"], len(kept), utf8.ValidString(kept))
++			}
++			if got["tool_calls_omitted"] != nil || len(got["tool_calls"].([]any)) != 10 || got["turn_id"] != "t1" || got["role"] != role {
++				t.Errorf("%s/%s: other fields %v", name, role, got)
++			}
++			// The cut is close to the room, not far under it.
++			if size := postSize(t, got); size < ChatPostLimit-1024 {
++				t.Errorf("%s/%s: cut to %d bytes, wasting room", name, role, size)
++			}
++		}
++	}
++}
++
++func TestBoundChatPostKeepsTheToolCallsThatFit(t *testing.T) {
++	post := map[string]any{"peer": "a", "role": "assistant", "text": "done", "tool_calls": calls(20000)}
++	got := BoundChatPost(post, ChatPostLimit)
++	if size := postSize(t, got); size > ChatPostLimit {
++		t.Fatalf("%d bytes", size)
++	}
++	kept := got["tool_calls"].([]any)
++	if got["text"] != "done" || got["text_truncated"] != nil || len(kept) == 0 || got["tool_calls_omitted"] != 20000-len(kept) {
++		t.Fatalf("text %q, kept %d, omitted %v", got["text"], len(kept), got["tool_calls_omitted"])
++	}
++	if first := kept[0].(map[string]string); first["input"] != strings.Repeat("c", 70)+"0" {
++		t.Fatalf("calls must keep their order, first = %v", first)
++	}
++}
++
++func TestBoundChatPostSharesRoomWhenBothAreLong(t *testing.T) {
++	post := map[string]any{"peer": "a", "role": "assistant", "text": strings.Repeat("a", 2<<20), "tool_calls": calls(20000)}
++	got := BoundChatPost(post, ChatPostLimit)
++	if size := postSize(t, got); size > ChatPostLimit {
++		t.Fatalf("%d bytes", size)
++	}
++	if got["text_truncated"] != true || got["tool_calls_omitted"] == nil || len(got["text"].(string)) < ChatPostLimit/3 || len(got["tool_calls"].([]any)) == 0 {
++		t.Fatalf("text %d, calls %d, omitted %v", len(got["text"].(string)), len(got["tool_calls"].([]any)), got["tool_calls_omitted"])
++	}
++}
++
++func TestHeadWithinCutsOnRuneBoundaries(t *testing.T) {
++	text := "aé€😀<b"
++	for size := 0; size <= 40; size++ {
++		head := headWithin(text, size)
++		if !utf8.ValidString(head) || !strings.HasPrefix(text, head) {
++			t.Fatalf("size %d: %q", size, head)
++		}
++		raw, _ := json.Marshal(head)
++		if len(raw) > size && head != "" {
++			t.Fatalf("size %d: %q encodes to %d", size, head, len(raw))
++		}
++		if next := headWithin(text, size+1); len(next) < len(head) {
++			t.Fatalf("size %d: longer room kept less", size)
++		}
++	}
++	if headWithin(text, 100) != text {
++		t.Fatal("a text that fits is kept whole")
++	}
++}
++
++// TestBoundChatPostBoundsTheWholePost: a delta's single tool_call and the
++// envelope fields count too, so no post shape escapes the limit.
++func TestBoundChatPostBoundsTheWholePost(t *testing.T) {
++	huge := strings.Repeat("x", 1<<20)
++	delta := map[string]any{"peer": "a", "role": "assistant", "turn_id": "t1", "kind": "tool_use", "text": huge, "tool_call": map[string]string{"name": huge, "input": "y"}}
++	got := BoundChatPost(delta, ChatPostLimit)
++	if size := postSize(t, got); size > ChatPostLimit {
++		t.Fatalf("delta: %d bytes", size)
++	}
++	if got["tool_call"] != nil || got["tool_calls_omitted"] != 1 || got["tool_calls"] != nil {
++		t.Fatalf("delta tool_call %v omitted %v", got["tool_call"] != nil, got["tool_calls_omitted"])
++	}
++	small := map[string]any{"peer": "a", "role": "assistant", "text": huge, "tool_call": map[string]string{"name": "Bash", "input": "ls"}}
++	if got := BoundChatPost(small, ChatPostLimit); got["tool_call"] == nil || got["tool_calls_omitted"] != nil {
++		t.Fatalf("a short tool_call must stay: %v", got["tool_call"])
++	}
++	envelope := map[string]any{"peer": huge, "role": "assistant", "session_id": huge, "text": "hi"}
++	got = BoundChatPost(envelope, ChatPostLimit)
++	if size := postSize(t, got); size > ChatPostLimit || len(got["peer"].(string)) > chatPostFieldLimit || got["text"] != "hi" {
++		t.Fatalf("envelope: %d bytes, peer %d", size, len(got["peer"].(string)))
++	}
++}
+diff --git a/daemon-go/relay/client.go b/daemon-go/relay/client.go
+index 4ca2563..27328b9 100644
+--- a/daemon-go/relay/client.go
++++ b/daemon-go/relay/client.go
+@@ -104,19 +104,22 @@ type relaySession struct {
+ 	writingSince atomic.Int64 // unix nanos; 0 when no frame is being written
+ 	writingBytes atomic.Int64 // its size
+ 	// drainUntil is when the bytes written so far should have left at
+-	// minFrameRate (unix nanos). Each frame extends it from the later of now
++	// the session pace (unix nanos). Each frame extends it from the later of now
+ 	// and the previous deadline, so a small frame never shortens a large
+ 	// one's allowance. When Write returns, the frame's own bytes (at most
+ 	// maxBuffered) get their time from then, and the whole is capped at
+ 	// maxBuffered from then, so old traffic leaves no debt.
+ 	drainUntil atomic.Int64
++	// pace is how fast frames are assumed to leave at worst; defaultPace,
++	// set per session so tests can shrink it without touching other sessions.
++	pace framePace
+ }
+ 
+ func newRelaySession(conn *websocket.Conn) *relaySession {
+ 	return &relaySession{
+ 		conn: conn, streams: map[string]context.CancelFunc{}, machines: map[string]chan machineResponse{},
+ 		httpWork: make(chan map[string]any, remoteQueue), remoteWork: make(chan map[string]any, remoteQueue),
+-		longPolls: make(chan struct{}, maxLongPolls),
++		longPolls: make(chan struct{}, maxLongPolls), pace: defaultPace,
+ 	}
+ }
+ 
+@@ -134,7 +137,7 @@ func (s *relaySession) writeFrame(ctx context.Context, frame []byte) error {
+ 	s.writeMu.Lock()
+ 	defer s.writeMu.Unlock()
+ 	start := time.Now()
+-	until := max(s.drainUntil.Load(), start.UnixNano()) + int64(atRate(int64(len(frame))))
++	until := max(s.drainUntil.Load(), start.UnixNano()) + int64(s.pace.atRate(int64(len(frame))))
+ 	s.writingBytes.Store(int64(len(frame)))
+ 	s.writingSince.Store(start.UnixNano())
+ 	err := s.conn.Write(ctx, websocket.MessageText, frame)
+@@ -143,7 +146,8 @@ func (s *relaySession) writeFrame(ctx context.Context, frame []byte) error {
+ 	// keep any longer allowance from earlier frames, and never exceed what
+ 	// a socket can hold.
+ 	end := time.Now().UnixNano()
+-	s.drainUntil.Store(max(min(until, end+int64(atRate(maxBuffered))), end+int64(atRate(min(int64(len(frame)), maxBuffered)))))
++	p := s.pace
++	s.drainUntil.Store(max(min(until, end+int64(p.atRate(p.maxBuffered))), end+int64(p.atRate(min(int64(len(frame)), p.maxBuffered)))))
+ 	s.writingSince.Store(0)
+ 	if took := time.Since(start); took >= slowFrameWrite {
+ 		log.Printf("relay: a %d-byte frame took %s to write", len(frame), took.Round(time.Millisecond))
+@@ -162,20 +166,20 @@ func (s *relaySession) writing() (time.Time, int64) {
+ }
+ 
+ // draining reports whether what was written may still be leaving the socket
+-// buffer at minFrameRate.
++// buffer at the session pace.
+ func (s *relaySession) draining() bool {
+ 	return time.Now().UnixNano() < s.drainUntil.Load()
+ }
+ 
+-// atRate is how long size bytes take at minFrameRate.
+-func atRate(size int64) time.Duration {
+-	return time.Duration(float64(size) / minFrameRate * float64(time.Second))
++// atRate is how long size bytes take at the minimum rate.
++func (p framePace) atRate(size int64) time.Duration {
++	return time.Duration(float64(size) / p.minRate * float64(time.Second))
+ }
+ 
+ // writeGrace is how long writing a frame of size bytes may take before the
+-// link counts as stalled: a base plus the frame at minFrameRate.
+-func writeGrace(size int64) time.Duration {
+-	return writeGraceBase + atRate(size)
++// link counts as stalled: a base plus the frame at the minimum rate.
++func (p framePace) writeGrace(size int64) time.Duration {
++	return p.graceBase + p.atRate(size)
+ }
+ 
+ // keepalive pings the relay every interval and closes the link when it is
+@@ -187,7 +191,7 @@ func writeGrace(size int64) time.Duration {
+ //   - while a frame is being written, there is no ping; a write past its
+ //     grace closes the link;
+ //   - while the bytes written may still be draining (at most maxBuffered at
+-//     minFrameRate after the last write), there is no ping;
++//     the minimum rate after the last write), there is no ping;
+ //   - otherwise the ping holds the session's writer, so no frame can get in
+ //     front of it, and an unanswered ping closes the link. That delays new
+ //     frames by one ping round trip, taken only on an idle writer.
+@@ -205,7 +209,7 @@ func keepalive(ctx context.Context, session *relaySession, interval time.Duratio
+ 		case <-t.C:
+ 		}
+ 		if since, size := session.writing(); !since.IsZero() {
+-			if took := time.Since(since); took >= writeGrace(size) {
++			if took := time.Since(since); took >= session.pace.writeGrace(size) {
+ 				log.Printf("relay: a %d-byte frame has been writing for %s; closing the link", size, took.Round(time.Millisecond))
+ 				session.conn.CloseNow() // a dead link cannot complete a close handshake
+ 				return
+@@ -601,18 +605,20 @@ func (c *Client) handleHTTPRequest(ctx context.Context, session *relaySession, m
+ // the relay has answered 504.
+ const deadlineMargin = time.Second
+ 
+-// A frame may take writeGraceBase plus its size at minFrameRate (bytes per
++// A frame may take graceBase plus its size at minRate (bytes per
+ // second, about 0.5 Mbit/s) before the keepalive calls the link stalled: a
+-// full 16 MiB frame gets about 4.5 minutes. Variables so tests can shrink them.
++// full 16 MiB frame gets about 4.5 minutes.
+ //
+ // maxBuffered bounds the bytes that can still be waiting to leave after a
+ // Write returns (socket send buffers top out at a few MiB), so the drain
+ // allowance after the last write is at most about 2 minutes.
+-var (
+-	writeGraceBase = 30 * time.Second
+-	minFrameRate   = float64(64 << 10)
+-	maxBuffered    = int64(8 << 20)
+-)
++type framePace struct {
++	graceBase   time.Duration
++	minRate     float64 // bytes per second
++	maxBuffered int64
++}
++
++var defaultPace = framePace{graceBase: 30 * time.Second, minRate: 64 << 10, maxBuffered: 8 << 20}
+ 
+ // maxLongPolls is how many tunneled requests may hold a worker past the
+ // default deadline at once: half the workers.
+diff --git a/daemon-go/relay/keepalive_test.go b/daemon-go/relay/keepalive_test.go
+index ec4b64f..4365a56 100644
+--- a/daemon-go/relay/keepalive_test.go
++++ b/daemon-go/relay/keepalive_test.go
+@@ -76,18 +76,18 @@ func runKeepaliveWith(t *testing.T, session *relaySession, interval time.Duratio
+ 	return done
+ }
+ 
+-func shrinkWriteGrace(t *testing.T, base time.Duration, rate float64) {
+-	oldBase, oldRate := writeGraceBase, minFrameRate
+-	writeGraceBase, minFrameRate = base, rate
+-	t.Cleanup(func() { writeGraceBase, minFrameRate = oldBase, oldRate })
++// pace sets a session's frame pace before it is used: per session, so no
++// other test's relay goroutines can see it.
++func pace(session *relaySession, base time.Duration, rate float64) {
++	session.pace = framePace{graceBase: base, minRate: rate, maxBuffered: defaultPace.maxBuffered}
+ }
+ 
+ // TestKeepaliveSparesALinkBusyWritingAFrame: a frame that takes many ping
+ // intervals to write (a slow uplink) is delivered, and the link stays up.
+ func TestKeepaliveSparesALinkBusyWritingAFrame(t *testing.T) {
+ 	// 24 MiB at 4 MiB/s: about 6s to drain after Write returns.
+-	shrinkWriteGrace(t, 5*time.Second, 4<<20)
+ 	session, received := keepalivePeer(t, 800*time.Millisecond)
++	pace(session, 5*time.Second, 4<<20)
+ 	done := runKeepalive(t, session, 50*time.Millisecond)
+ 
+ 	if err := session.writeFrame(context.Background(), bigFrame); err != nil {
+@@ -111,8 +111,8 @@ func TestKeepaliveSparesALinkBusyWritingAFrame(t *testing.T) {
+ 
+ // TestKeepaliveClosesAStalledWrite: a write past its grace is a dead link.
+ func TestKeepaliveClosesAStalledWrite(t *testing.T) {
+-	shrinkWriteGrace(t, 300*time.Millisecond, 1e12)
+ 	session, _ := keepalivePeer(t, -1)
++	pace(session, 300*time.Millisecond, 1e12)
+ 	done := runKeepalive(t, session, 50*time.Millisecond)
+ 
+ 	errc := make(chan error, 1)
+@@ -147,8 +147,8 @@ func TestKeepaliveClosesASilentLink(t *testing.T) {
+ // TestKeepaliveClosesALinkSilentAfterAFrameDrained: once the last frame has
+ // had time to drain at the minimum rate, an unanswered ping closes the link.
+ func TestKeepaliveClosesALinkSilentAfterAFrameDrained(t *testing.T) {
+-	shrinkWriteGrace(t, 5*time.Second, 1e12)
+ 	session, _ := keepalivePeer(t, -1)
++	pace(session, 5*time.Second, 1e12)
+ 	if err := session.writeFrame(context.Background(), []byte(`"small"`)); err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -165,8 +165,8 @@ func TestKeepaliveClosesALinkSilentAfterAFrameDrained(t *testing.T) {
+ // the library's 5s write timeout would close the connection itself. So no
+ // ping is sent until the drain allowance passes; then pings resume.
+ func TestKeepaliveSendsNoPingWhileDraining(t *testing.T) {
+-	shrinkWriteGrace(t, 5*time.Second, 1<<20) // 1 MiB/s
+ 	session, received := keepalivePeer(t, 0)
++	pace(session, 5*time.Second, 1<<20)                       // 1 MiB/s
+ 	frame := []byte(`"` + strings.Repeat("x", 512<<10) + `"`) // about 0.5s to drain
+ 	start := time.Now()
+ 	if err := session.writeFrame(context.Background(), frame); err != nil {
+@@ -175,14 +175,14 @@ func TestKeepaliveSendsNoPingWhileDraining(t *testing.T) {
+ 	<-received
+ 	var early, pings atomic.Int32
+ 	ping := func(ctx context.Context) error {
+-		if time.Since(start) < atRate(int64(len(frame))) {
++		if time.Since(start) < session.pace.atRate(int64(len(frame))) {
+ 			early.Add(1)
+ 		}
+ 		pings.Add(1)
+ 		return session.conn.Ping(ctx)
+ 	}
+ 	runKeepaliveWith(t, session, 20*time.Millisecond, ping)
+-	time.Sleep(atRate(int64(len(frame))) + 300*time.Millisecond)
++	time.Sleep(session.pace.atRate(int64(len(frame))) + 300*time.Millisecond)
+ 	if early.Load() != 0 || pings.Load() == 0 {
+ 		t.Fatalf("pings while draining = %d, pings after = %d", early.Load(), pings.Load())
+ 	}
+@@ -191,8 +191,8 @@ func TestKeepaliveSendsNoPingWhileDraining(t *testing.T) {
+ // TestSmallFrameKeepsALargeFramesDrainAllowance: a small frame written behind
+ // a large one extends the allowance; it never replaces it with its own.
+ func TestSmallFrameKeepsALargeFramesDrainAllowance(t *testing.T) {
+-	shrinkWriteGrace(t, 5*time.Second, 1<<20)
+ 	session, received := keepalivePeer(t, 0)
++	pace(session, 5*time.Second, 1<<20)
+ 	if err := session.writeFrame(context.Background(), bigFrame); err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -204,8 +204,8 @@ func TestSmallFrameKeepsALargeFramesDrainAllowance(t *testing.T) {
+ 	if got := session.drainUntil.Load(); got < afterLarge {
+ 		t.Fatalf("a small frame shortened the allowance by %s", time.Duration(afterLarge-got))
+ 	}
+-	if left := time.Until(time.Unix(0, afterLarge)); left < atRate(maxBuffered)-time.Second {
+-		t.Fatalf("allowance after the large frame = %s, want about %s", left, atRate(maxBuffered))
++	if left := time.Until(time.Unix(0, afterLarge)); left < session.pace.atRate(session.pace.maxBuffered)-time.Second {
++		t.Fatalf("allowance after the large frame = %s, want about %s", left, session.pace.atRate(session.pace.maxBuffered))
+ 	}
+ }
+ 
+@@ -213,16 +213,16 @@ func TestSmallFrameKeepsALargeFramesDrainAllowance(t *testing.T) {
+ // debt. After a write returns, at most maxBuffered can still be waiting, so a
+ // long history of traffic cannot hold pings off a dead link for long.
+ func TestDrainAllowanceIsBoundedAfterAWrite(t *testing.T) {
+-	shrinkWriteGrace(t, 5*time.Second, 1<<10) // 1 KiB/s: 24 MiB would be ~7h
+ 	session, received := keepalivePeer(t, 0)
++	pace(session, 5*time.Second, 1<<10) // 1 KiB/s: 24 MiB would be ~7h
+ 	for range 3 {
+ 		if err := session.writeFrame(context.Background(), bigFrame); err != nil {
+ 			t.Fatal(err)
+ 		}
+ 		<-received
+ 	}
+-	if left := time.Until(time.Unix(0, session.drainUntil.Load())); left > atRate(maxBuffered) {
+-		t.Fatalf("drain allowance %s, want at most %s", left, atRate(maxBuffered))
++	if left := time.Until(time.Unix(0, session.drainUntil.Load())); left > session.pace.atRate(session.pace.maxBuffered) {
++		t.Fatalf("drain allowance %s, want at most %s", left, session.pace.atRate(session.pace.maxBuffered))
+ 	}
+ }
+ 
+@@ -231,9 +231,9 @@ func TestDrainAllowanceIsBoundedAfterAWrite(t *testing.T) {
+ // when it returns, so the allowance is reserved from the return, not used up
+ // inside Write, and no ping goes out right after it.
+ func TestSlowWriteStillReservesItsDrainTime(t *testing.T) {
+-	shrinkWriteGrace(t, 5*time.Second, 96<<20) // 24 MiB in 250ms, while the peer waits 800ms
+ 	session, received := keepalivePeer(t, 800*time.Millisecond)
+-	reserve := atRate(min(int64(len(bigFrame)), maxBuffered)) // what may still be buffered
++	pace(session, 5*time.Second, 96<<20)                                                // 24 MiB in 250ms, while the peer waits 800ms
++	reserve := session.pace.atRate(min(int64(len(bigFrame)), session.pace.maxBuffered)) // what may still be buffered
+ 	var writtenAt atomic.Int64
+ 	var early atomic.Int32
+ 	runKeepaliveWith(t, session, 10*time.Millisecond, func(ctx context.Context) error {
+@@ -248,7 +248,7 @@ func TestSlowWriteStillReservesItsDrainTime(t *testing.T) {
+ 	}
+ 	end := time.Now()
+ 	writtenAt.Store(end.UnixNano())
+-	if took := end.Sub(start); took <= atRate(int64(len(bigFrame))) {
++	if took := end.Sub(start); took <= session.pace.atRate(int64(len(bigFrame))) {
+ 		t.Skipf("write took %s, not longer than its rate time; the stall did not happen", took)
+ 	}
+ 	if left := time.Unix(0, session.drainUntil.Load()).Sub(end); left < reserve-time.Millisecond {
+diff --git a/daemon-go/service/delivery.go b/daemon-go/service/delivery.go
+index f0e86b9..ef87dc4 100644
+--- a/daemon-go/service/delivery.go
++++ b/daemon-go/service/delivery.go
+@@ -2,6 +2,7 @@ package service
+ 
+ import (
+ 	"context"
++	"encoding/json"
+ 	"errors"
+ 	"fmt"
+ 	"log"
+@@ -330,6 +331,9 @@ func (d *PeerDelivery) Notify(ctx context.Context, params NotifyParams) (_ Notif
+ 	// it rides the frame beside the body, and its hits count as shown only
+ 	// once a transport accepts the delivery (rfcs/orchestrator-recall.md).
+ 	recall := d.recall.For(params.Text, from, params.FromPeer, target, params.Scheduled)
++	if err := frameFits(params.Text, params.Attachments, recall.Text); err != nil {
++		return NotifyResult{}, err
++	}
+ 	kind := state.MessageNotify
+ 	if params.CorrelationID != "" {
+ 		kind = state.MessageReply
+@@ -622,6 +626,9 @@ func (d *PeerDelivery) DeliverAsk(ctx context.Context, params DeliverAskParams)
+ 
+ 	d.gateOnSeedSettled(ctx, target)
+ 	recall := d.recall.For(params.Text, from, params.FromPeer, target, params.Scheduled)
++	if err := frameFits(params.Text, params.Attachments, recall.Text); err != nil {
++		return AskResult{}, err
++	}
+ 	msg := d.messages.Record(ctx, state.PeerMessage{
+ 		Kind: state.MessageAsk, PeerID: string(target.PeerID), PeerName: string(target.DisplayName),
+ 		FromPeerID: stringValuePeer(from), FromName: string(fromName), CorrelationID: params.CorrelationID,
+@@ -712,6 +719,26 @@ func receiptFailed(receipt map[string]any) bool {
+ 	return status == "failed" || status == "rejected"
+ }
+ 
++// frameEnvelope is room for a frame's other fields (ids, names, an ask's
++// hint) beside its text, attachments and recall.
++const frameEnvelope = 8 << 10
++
++// frameFits refuses, before any record, queue or deferral, a delivery whose
++// frame no peer could read (rfcs/text-limits.md rule 3). Only rows stored
++// before the message text limit can be this large: an old schedule or job.
++// Checking here, not only at the socket, covers an offline recipient (which
++// would queue it) and a busy one (which would defer it).
++func frameFits(text string, attachments []map[string]any, recall string) error {
++	raw, err := json.Marshal(map[string]any{"text": text, "attachments": attachments, "recall": recall})
++	if err != nil {
++		return err
++	}
++	if size := len(raw) + frameEnvelope; size > proto.FrameReadLimit {
++		return &proto.FrameTooLargeError{Size: size}
++	}
++	return nil
++}
++
+ func wsRecipientBusy(peer *proto.Peer) bool {
+ 	if proto.HasCapability(peer.Metadata, proto.CapRuntimeInbox) || proto.HasCapability(peer.Metadata, proto.CapThreadSteering) {
+ 		return false
+diff --git a/daemon-go/service/frame_limit_test.go b/daemon-go/service/frame_limit_test.go
+index c26b628..35fc7c7 100644
+--- a/daemon-go/service/frame_limit_test.go
++++ b/daemon-go/service/frame_limit_test.go
+@@ -8,6 +8,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/repowire/repowire/daemon-go/proto"
++	"github.com/repowire/repowire/daemon-go/state"
+ )
+ 
+ // TestTransportRefusesAFrameNoPeerCouldRead: an oversized frame never reaches
+@@ -55,3 +56,45 @@ func TestAskDeliveryFailureNamesAnUnreadableFrame(t *testing.T) {
+ 		t.Fatalf("got %q", got)
+ 	}
+ }
++
++// TestScheduledFireOfAnUnreadableFrameToAnOfflinePeerIsNotQueued: the size is
++// checked before the offline fallback, so the fire fails visibly.
++func TestScheduledFireOfAnUnreadableFrameToAnOfflinePeerIsNotQueued(t *testing.T) {
++	target := peerWith("repow-default-bbbb", "beta", "default", proto.StatusOffline)
++	from := peerWith("repow-default-aaaa", "alpha", "default", proto.StatusOnline)
++	reg := &fakeRegistry{peers: []*proto.Peer{from, target}}
++	f := &fakeTransport{ackErr: ErrNotConnected}
++	q := &fakeQueue{}
++	d := NewPeerDelivery(reg, newRouterWithFake(f), f, NewAskTracker(0), q)
++	store := newFakeScheduleStore()
++	sched, _ := store.CreateSchedule(context.Background(), state.ScheduleEnd{Name: "alpha"}, state.ScheduleEnd{Name: "beta"}, strings.Repeat("<", 3<<20), time.Now().Add(-time.Second), "notify", nil, nil)
++	NewScheduler(store, d).fire(context.Background(), sched)
++	// Nothing for beta was queued; what was queued is the scheduler's report
++	// of the failure to the sender (offline here too), naming the reason.
++	for _, row := range q.enqueued {
++		if row.PeerID == string(target.PeerID) {
++			t.Fatalf("the unreadable fire was queued for beta (%d bytes)", len(row.Text))
++		}
++	}
++	if len(q.enqueued) != 1 || q.enqueued[0].PeerID != string(from.PeerID) || !strings.Contains(q.enqueued[0].Text, "a peer reads at most") {
++		t.Fatalf("report to the sender = %+v", q.enqueued)
++	}
++}
++
++// TestJobAskOfAnUnreadableFrameToABusyPeerFails: a busy recipient would defer
++// the ask (and the job would record it delivered); the size check comes
++// first, so the dispatch fails with frame_too_large and the ask is closed.
++func TestJobAskOfAnUnreadableFrameToABusyPeerFails(t *testing.T) {
++	target := peerWith("repow-default-bbbb", "beta", "default", proto.StatusBusy)
++	reg := &fakeRegistry{peers: []*proto.Peer{target}}
++	f := &fakeTransport{ackFrame: map[string]any{"status": "accepted"}}
++	asks := NewAskTracker(0)
++	d := NewPeerDelivery(reg, newRouterWithFake(f), f, asks, nil)
++	cid, err := d.OpenScheduledAsk(context.Background(), "jobs", "beta", strings.Repeat("<", 3<<20), nil, "pull")
++	if askDeliveryFailure(err) != "frame_too_large" || cid != "" || f.lastFrame != nil {
++		t.Fatalf("cid %q, err %v, frame sent %v", cid, err, f.lastFrame != nil)
++	}
++	if open := asks.OpenAsks(); len(open) != 0 {
++		t.Fatalf("the ask stayed open: %v", open)
++	}
++}
+diff --git a/daemon-go/service/job_completion_test.go b/daemon-go/service/job_completion_test.go
+index 1d4481f..9b77de7 100644
+--- a/daemon-go/service/job_completion_test.go
++++ b/daemon-go/service/job_completion_test.go
+@@ -2,7 +2,9 @@ package service
+ 
+ import (
+ 	"context"
++	"html"
+ 	"path/filepath"
++	"strings"
+ 	"testing"
+ 	"time"
+ 
+@@ -214,3 +216,46 @@ func TestJobCompletionLeavesAnInterruptedAttemptToItsOwnRun(t *testing.T) {
+ 		t.Fatalf("interrupted work taken by the wrong run: %#v", got)
+ 	}
+ }
++
++// TestAMaximalJobTurnIsNeverCut: a job's turn is its prompt (at most 64,000
++// bytes by rule 1) plus the contract, delivered inside an escaped envelope.
++// Even all '<' (9 bytes each once HTML- and JSON-escaped) it stays under the
++// chat post limit, so job completion always sees its markers.
++func TestAMaximalJobTurnIsNeverCut(t *testing.T) {
++	ctx := context.Background()
++	store, err := state.NewStore(filepath.Join(t.TempDir(), "state.db"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer store.Close()
++	title := "t"
++	body := strings.Repeat("<", MessageTextLimit-len(title))
++	work, err := store.CreateWork(ctx, state.WorkCreate{Title: title, Request: map[string]any{"execution": map[string]any{"prompt": map[string]any{"body": body}}}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	attemptID := "attempt-0123456789ab"
++	if _, err := store.AcquireForDispatch(ctx, work.WorkID, state.AcquireOptions{RunnerOwnerID: "test", AttemptID: attemptID, IgnoreDueAt: true}); err != nil {
++		t.Fatal(err)
++	}
++	status, phase, assigned := "delivered", "delivered", "repow-test-worker"
++	if _, err := store.UpdateAttempt(ctx, work.WorkID, attemptID, state.AttemptUpdate{Status: &status, Phase: &phase, AssignedPeerID: &assigned}); err != nil {
++		t.Fatal(err)
++	}
++	work, _ = store.GetWork(ctx, work.WorkID)
++	turn := `<peer-message from="@jobs" type="ask">` + "\n" + html.EscapeString(buildJobPrompt(work, attemptID)) + "\n</peer-message>"
++	post := proto.BoundChatPost(map[string]any{"peer": "worker", "role": "user", "text": turn, "turn_id": "t1"}, proto.ChatPostLimit)
++	if post["text_truncated"] != nil || post["text"] != turn {
++		t.Fatalf("a maximal job turn was cut (%d bytes of text)", len(turn))
++	}
++	completion := NewJobCompletion(store, nil, nil, nil, nil)
++	completion.OnChatTurn(ctx, proto.PeerID(assigned), "user", post["text"].(string))
++	if armed, _ := store.GetWork(ctx, work.WorkID); armed.State != "running" {
++		t.Fatalf("job not armed: %s", armed.State)
++	}
++	answer := proto.BoundChatPost(map[string]any{"peer": "worker", "role": "assistant", "text": "report: " + strings.Repeat("a", 2<<20)}, proto.ChatPostLimit)
++	completion.OnChatTurn(ctx, proto.PeerID(assigned), "assistant", answer["text"].(string))
++	if completed, _ := store.GetWork(ctx, work.WorkID); completed.State != "completed" {
++		t.Fatalf("job not completed after a cut answer: %s", completed.State)
++	}
++}
+diff --git a/daemon-go/state/park_test.go b/daemon-go/state/park_test.go
+index 8202858..e3a784e 100644
+--- a/daemon-go/state/park_test.go
++++ b/daemon-go/state/park_test.go
+@@ -3,6 +3,7 @@ package state
+ import (
+ 	"context"
+ 	"path/filepath"
++	"strings"
+ 	"testing"
+ 	"time"
+ )
+@@ -36,3 +37,74 @@ func TestParkDeliveryOnceAndHiddenFromListAndDrain(t *testing.T) {
+ 		t.Fatal("a parked row is kept until its TTL")
+ 	}
+ }
++
++// TestLegacyMetadataNeverBlocksTheQueue: an empty or malformed metadata value
++// reads as {}, so list, drain and park still work for that peer.
++func TestLegacyMetadataNeverBlocksTheQueue(t *testing.T) {
++	ctx := context.Background()
++	store, err := NewStore(filepath.Join(t.TempDir(), "state.db"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer store.Close()
++	now := time.Now().UTC()
++	legacy := map[string]string{"d-empty": "", "d-bad": "{not json", "d-null": "null", "d-array": "[]", "d-string": `"legacy"`}
++	for _, id := range []string{"d-empty", "d-bad", "d-null", "d-array", "d-string", "d-ok"} {
++		if _, err := store.EnqueueDelivery(ctx, QueuedDelivery{DeliveryID: id, PeerID: "p", Kind: DeliveryNotify, Text: id}, 3600, 10, now); err != nil {
++			t.Fatal(err)
++		}
++	}
++	for id, value := range legacy {
++		if _, err := store.db.ExecContext(ctx, `UPDATE queued_deliveries SET metadata_json = ? WHERE delivery_id = ?`, value, id); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if listed, err := store.ListDeliveries(ctx, "p", 10, now); err != nil || len(listed) != 6 {
++		t.Fatalf("listed %d, %v", len(listed), err)
++	}
++	// Each legacy shape parks exactly once and then leaves the list.
++	for id := range legacy {
++		if parked, err := store.ParkDelivery(ctx, id, 1); err != nil || !parked {
++			t.Fatalf("park %s: %v %v", id, parked, err)
++		}
++		if parked, err := store.ParkDelivery(ctx, id, 1); err != nil || parked {
++			t.Fatalf("park %s again: %v %v", id, parked, err)
++		}
++	}
++	if listed, err := store.ListDeliveries(ctx, "p", 10, now); err != nil || len(listed) != 1 || listed[0].DeliveryID != "d-ok" {
++		t.Fatalf("listed after parking %v, %v", listed, err)
++	}
++	if drained, err := store.DrainDeliveries(ctx, "p", 10, now); err != nil || len(drained) != 1 {
++		t.Fatalf("drained %d, %v", len(drained), err)
++	}
++}
++
++// TestDrainReadableChecksEveryRowItHandsOut: unreadable rows past the first
++// batch are parked too, never drained; a failure drains nothing.
++func TestDrainReadableChecksEveryRowItHandsOut(t *testing.T) {
++	ctx := context.Background()
++	store, err := NewStore(filepath.Join(t.TempDir(), "state.db"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer store.Close()
++	base := time.Now().UTC().Add(-time.Minute)
++	for i, id := range []string{"huge-1", "huge-2", "ok-1", "ok-2"} {
++		if _, err := store.EnqueueDelivery(ctx, QueuedDelivery{DeliveryID: id, PeerID: "p", Kind: DeliveryNotify, Text: id}, 3600, 10, base.Add(time.Duration(i)*time.Second)); err != nil {
++			t.Fatal(err)
++		}
++	}
++	unreadable := func(d QueuedDelivery) (int, bool) { return 99, strings.HasPrefix(d.DeliveryID, "huge") }
++	drained, parked, err := store.DrainReadable(ctx, "p", 1, time.Time{}, unreadable)
++	if err != nil || len(drained) != 1 || drained[0].DeliveryID != "ok-1" || len(parked) != 2 {
++		t.Fatalf("drained %v, parked %v, %v", drained, parked, err)
++	}
++	if drained, parked, _ := store.DrainReadable(ctx, "p", 1, time.Time{}, unreadable); len(drained) != 1 || drained[0].DeliveryID != "ok-2" || len(parked) != 0 {
++		t.Fatalf("second drain %v, parked again %v", drained, parked)
++	}
++	for _, id := range []string{"huge-1", "huge-2"} {
++		if kept, _ := store.DeliveryQueued(ctx, id, time.Now()); !kept {
++			t.Fatalf("%s was not kept", id)
++		}
++	}
++}
+diff --git a/daemon-go/state/queued_deliveries.go b/daemon-go/state/queued_deliveries.go
+index e9ce2da..5f2e541 100644
+--- a/daemon-go/state/queued_deliveries.go
++++ b/daemon-go/state/queued_deliveries.go
+@@ -185,6 +185,62 @@ func (s *Store) DrainDeliveries(
+ 	return out, nil
+ }
+ 
++// DrainReadable is DrainDeliveries for a reader that cannot take every row:
++// in one transaction it walks the peer's unexpired, unparked rows in order,
++// parks each one unreadable reports (with the size it gives), and drains up
++// to maxResults of the rest. A row is never handed out unchecked, and if
++// parking fails nothing is drained. It returns the drained rows and the rows
++// this call parked.
++func (s *Store) DrainReadable(
++	ctx context.Context,
++	peerID string,
++	maxResults int,
++	now time.Time,
++	unreadable func(QueuedDelivery) (size int, bad bool),
++) (drained, parked []QueuedDelivery, err error) {
++	if now.IsZero() {
++		now = time.Now()
++	}
++	if maxResults <= 0 {
++		return nil, nil, nil
++	}
++	cutoff := formatISO(now.UTC())
++	tx, err := s.db.BeginTx(ctx, nil)
++	if err != nil {
++		return nil, nil, fmt.Errorf("begin drain tx: %w", err)
++	}
++	defer func() { _ = tx.Rollback() }()
++	if err := deleteExpiredTx(ctx, tx, cutoff); err != nil {
++		return nil, nil, err
++	}
++	// Every eligible row, so parked ones never shrink the batch; the
++	// per-peer cap bounds how many there are.
++	rows, err := selectForPeerTx(ctx, tx, peerID, cutoff, -1)
++	if err != nil {
++		return nil, nil, err
++	}
++	for _, d := range rows {
++		if len(drained) == maxResults {
++			break
++		}
++		if size, bad := unreadable(d); bad {
++			if _, err := parkTx(ctx, tx, d.DeliveryID, size); err != nil {
++				return nil, nil, err
++			}
++			parked = append(parked, d)
++			continue
++		}
++		if _, err := removeQueuedTx(ctx, tx, QueueDequeued, "", "delivery_id = ?", d.DeliveryID); err != nil {
++			return nil, nil, fmt.Errorf("drain delivery %s: %w", d.DeliveryID, err)
++		}
++		drained = append(drained, d)
++	}
++	if err := tx.Commit(); err != nil {
++		return nil, nil, fmt.Errorf("commit drain: %w", err)
++	}
++	return drained, parked, nil
++}
++
+ // ListDeliveries returns unexpired deliveries for one peer without deleting
+ // them (it still evicts expired rows as a side effect, matching Python).
+ func (s *Store) ListDeliveries(
+@@ -240,9 +296,15 @@ func (s *Store) DeleteDelivery(ctx context.Context, deliveryID string) (bool, er
+ // until its TTL, but listing and draining no longer return it. It reports whether this call parked it: false when it was
+ // already parked or is gone.
+ func (s *Store) ParkDelivery(ctx context.Context, deliveryID string, size int) (bool, error) {
+-	res, err := s.db.ExecContext(ctx, `UPDATE queued_deliveries
+-		SET metadata_json = json_set(COALESCE(NULLIF(metadata_json, ''), '{}'), '$.parked', json('true'), '$.parked_bytes', ?)
+-		WHERE delivery_id = ? AND COALESCE(json_extract(NULLIF(metadata_json, ''), '$.parked'), 0) = 0`, size, deliveryID)
++	return parkTx(ctx, s.db, deliveryID, size)
++}
++
++func parkTx(ctx context.Context, db interface {
++	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
++}, deliveryID string, size int) (bool, error) {
++	res, err := db.ExecContext(ctx, `UPDATE queued_deliveries
++		SET metadata_json = json_set(`+validMetadata+`, '$.parked', json('true'), '$.parked_bytes', ?)
++		WHERE delivery_id = ? AND `+notParked, size, deliveryID)
+ 	if err != nil {
+ 		return false, fmt.Errorf("park delivery %s: %w", deliveryID, err)
+ 	}
+@@ -250,6 +312,18 @@ func (s *Store) ParkDelivery(ctx context.Context, deliveryID string, size int) (
+ 	return n > 0, err
+ }
+ 
++// validMetadata is a row's metadata as a JSON object. An empty, malformed or
++// non-object legacy value (null, an array, a string) reads as {}, as
++// scanDelivery reads it: one bad row never fails the queries over its peer's
++// queue, and json_set on it always takes (it leaves a non-object unchanged).
++// The nested CASE keeps json_type from seeing malformed JSON.
++const validMetadata = `CASE WHEN json_valid(metadata_json) THEN
++	CASE WHEN json_type(metadata_json) = 'object' THEN metadata_json ELSE '{}' END
++	ELSE '{}' END`
++
++// notParked selects rows ParkDelivery has not parked.
++const notParked = `COALESCE(json_extract(` + validMetadata + `, '$.parked'), 0) = 0`
++
+ func deleteExpiredTx(ctx context.Context, tx *sql.Tx, cutoffISO string) error {
+ 	if _, err := removeQueuedTx(ctx, tx, QueueExpired, "", "expires_at <= ?", cutoffISO); err != nil {
+ 		return fmt.Errorf("delete expired deliveries: %w", err)
+@@ -365,7 +439,7 @@ func selectForPeerTx(ctx context.Context, tx *sql.Tx, peerID, cutoffISO string,
+ 			attachments_json, metadata_json, created_at, expires_at
+ 		FROM queued_deliveries
+ 		WHERE peer_id = ? AND expires_at > ?
+-		  AND COALESCE(json_extract(NULLIF(metadata_json, ''), '$.parked'), 0) = 0
++		  AND `+notParked+`
+ 		ORDER BY created_at ASC, delivery_id ASC
+ 		LIMIT ?
+ 	`, peerID, cutoffISO, limit)
+diff --git a/docs/reference/http-api.md b/docs/reference/http-api.md
+index 6f97fc1..9086f92 100644
+--- a/docs/reference/http-api.md
++++ b/docs/reference/http-api.md
+@@ -109,7 +109,17 @@ HTTP/1.1 413 Request Entity Too Large
+ {"detail": "message text is 90000 bytes; the limit is 64000. Split it, or attach the rest as a file.", "limit": 64000, "size": 90000}
+ ```
+ 
+-A JSON request body over 1 MiB, on any control route and on `/mcp`, is also a 413. Chat events (`/events/chat`) are not messages and are not refused for length. The design is in `rfcs/text-limits.md`.
++A JSON request body over 1 MiB, on any control route and on `/mcp`, is also a 413. Chat events (`/events/chat`, `/events/chat_delta`) are not messages and are not refused for length.
++
++- **The sender bounds each post to 1 MiB of JSON.** The senders are the Stop hook, the streaming poster and the codex bridge. A longer post keeps the head of `text` and as many `tool_calls` as fit, and is marked:
++  - `text_truncated: true` with `text_bytes`, the original length;
++  - `tool_calls_omitted`, the number dropped.
++
++  The `chat_turn` and `chat_turn_delta` events carry the same marks, so a cut turn never looks complete. The transcript file keeps the full turn. A durable job's turn is never long enough to be cut, so job completion always sees its markers.
++- **The daemon reads a chat body as one JSON value of up to 16 MiB.** It answers 413 only above that, and 422 for anything malformed or trailing.
++- **The hooks log any post the daemon does not accept** (`POST /events/chat: daemon answered …`).
++
++The design is in `rfcs/text-limits.md`.
+ 
+ ## Auth
+ 
+diff --git a/rfcs/text-limits.md b/rfcs/text-limits.md
+index 3bf15da..b450ba9 100644
+--- a/rfcs/text-limits.md
++++ b/rfcs/text-limits.md
+@@ -140,10 +140,12 @@ exists on the author's daemon: the largest queued delivery is 1,766 bytes.
+ 
+ **Where the guard sits** (implemented in revision 3's rule 3 PR):
+ 
+-- **Live sends.** The check is in the daemon's WebSocket transport: every
+-  frame is encoded once (`proto.EncodeFrame`) before it reaches a socket. So
+-  one check covers every live notify and ask, a schedule's fire and a job's
+-  dispatch. An oversized frame is a `*proto.FrameTooLargeError`, not a
++- **Live sends.** `Notify` and `DeliverAsk` check the frame's size before
++  recording, queueing for an offline peer, or deferring for a busy one. The
++  daemon's WebSocket transport also encodes every frame once
++  (`proto.EncodeFrame`) before it reaches a socket. Together they cover every
++  live notify and ask, a schedule's fire and a job's dispatch, whatever the
++  recipient's state. An oversized frame is a `*proto.FrameTooLargeError`, not a
+   transport failure. The peer is not marked offline, and a notify is not
+   queued for a retry that cannot succeed:
+   - a schedule's fire is logged and reported to its sender, as any failed send;
+@@ -152,9 +154,14 @@ exists on the author's daemon: the largest queued delivery is 1,766 bytes.
+   one it cannot send. `metadata.parked` is set by a conditional update, so
+   the `delivery_parked` event is journaled once even across restarts. The
+   rows after it are still delivered.
+-- **The Stop hook's drain.** `/deliveries/pending` parks any row too large
+-  for the hook to read before it drains. Otherwise one such row would make
+-  the whole response unreadable, and lose every row drained with it.
++- **The Stop hook's drain.** `/deliveries/pending` checks each row it would
++  hand out, and parks any too large for the hook to read. Otherwise one such
++  row would make the whole response unreadable, and lose every row drained
++  with it. The check, the park and the delete are one transaction
++  (`DrainReadable`) over every eligible row, so no row leaves unchecked, and
++  a failed park drains nothing.
++- **Legacy metadata.** A row with empty or malformed `metadata_json` reads as
++  `{}`, so one bad row never fails a peer's queue.
+ - **Parked rows** are left out of listing and draining, and leave the queue
+   at their TTL.
+ 
