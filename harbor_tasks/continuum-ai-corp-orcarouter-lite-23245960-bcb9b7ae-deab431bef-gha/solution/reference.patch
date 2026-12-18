@@ -1,0 +1,683 @@
+diff --git a/app/routes/chat.py b/app/routes/chat.py
+index be9c100..e0732d2 100644
+--- a/app/routes/chat.py
++++ b/app/routes/chat.py
+@@ -31,7 +31,7 @@ from app.deps import get_db, get_key_context
+ from app.protocols.sse import AdapterError
+ from app.quality_scores import resolve_model_metrics
+ from app.schemas import ChatCompletionRequest
+-from packages.auth.spend import MICROCENTS_PER_CENT, charge_budget, is_exhausted, read_spent
++from packages.auth.spend import MICROCENTS_PER_CENT, budget_precheck, charge_budget
+ from packages.auth.types import KeyContext
+ from packages.db.models.request_log import RequestLog
+ from packages.litellm_adapter.catalog import CATALOG, CATALOG_BY_ID
+@@ -556,13 +556,14 @@ async def execute_chat(
+     # exceed the cap (fail-closed, never over-recorded).
+     if kc.budget_limit_cents is not None:
+         cap = kc.budget_limit_cents * MICROCENTS_PER_CENT
+-        if await is_exhausted(db, str(kc.key_id), cap):
++        spent = await budget_precheck(db, str(kc.key_id), cap)
++        if spent >= cap:
+             raise HTTPException(
+                 status_code=429,
+                 detail=f"API key budget exhausted ({cap} microcents lifetime cap reached).",
+             )
+         kc._budget_cap = cap
+-        kc._budget_spent = await read_spent(db, str(kc.key_id))
++        kc._budget_spent = spent
+ 
+     started_perf = time.perf_counter()
+     completion_kwargs = body.model_dump(exclude_none=True)
+@@ -857,6 +858,11 @@ async def execute_chat(
+                     (fail-closed) so no client-side choice can bypass the cap.
+                     Once a usage frame was delivered the cost is known — even
+                     if the stream then died — and the recorded cost is charged.
++
++                    The raised amount is written back into the row, not just
++                    into the counter: a charge only the counter saw would leave
++                    a key exhausted by an amount nothing in its own request
++                    history accounts for.
+                     """
+                     actual = row_values.get("cost_microcents") or 0
+                     if not usage_seen:
+@@ -865,6 +871,7 @@ async def execute_chat(
+                             (getattr(kc, "_budget_cap", 0) or 0)
+                             - (getattr(kc, "_budget_spent", 0) or 0),
+                         )
++                        row_values["cost_microcents"] = actual
+                     return actual
+ 
+                 async def _commit_row(*, retry: bool) -> None:
+@@ -878,6 +885,10 @@ async def execute_chat(
+                     exactly once per request: never doubled (on a commit-ack-loss
+                     retry) and never dropped.
+                     """
++                    # Resolved before the row is built: a fail-closed charge
++                    # raises `row_values["cost_microcents"]`, and the object
++                    # inserted must carry the amount the counter will move by.
++                    settlement = _settlement_amount()
+                     log = RequestLog(**row_values)
+                     if session_mod._session_factory is None:
+                         # Test-only fallback (the app always installs a
+@@ -887,7 +898,7 @@ async def execute_chat(
+                             return
+                         db.add(log)
+                         try:
+-                            await _settle_budget(db, _settlement_amount(), commit=False)
++                            await _settle_budget(db, settlement, commit=False)
+                             await db.commit()
+                         except Exception:
+                             try:
+@@ -901,7 +912,7 @@ async def execute_chat(
+                         if retry and (await _already_persisted(s)):
+                             return
+                         s.add(log)
+-                        await _settle_budget(s, _settlement_amount(), commit=False)
++                        await _settle_budget(s, settlement, commit=False)
+                         await s.commit()
+                     finally:
+                         try:
+@@ -1158,12 +1169,6 @@ async def execute_chat(
+     response: dict = {}
+     actual_resolved: str | None = None
+     try:
+-        # A budgeted key must receive usage so its spend is measured. Force
+-        # include_usage on for budgeted keys even if the client omitted it.
+-        if getattr(kc, "_budget_cap", None) is not None:
+-            existing_so = completion_kwargs.get("stream_options") or {}
+-            if existing_so.get("include_usage") is not True:
+-                completion_kwargs["stream_options"] = {**existing_so, "include_usage": True}
+         response = await client.acompletion(
+             **completion_kwargs,
+             fallbacks=fallbacks_arg,
+@@ -1173,7 +1178,16 @@ async def execute_chat(
+         # be the resolved primary, or a cascaded fallback if the primary 404'd.
+         if isinstance(response, dict):
+             actual_resolved = response.get("model") or resolved_model
+-    except HTTPException:
++    except HTTPException as exc:
++        # Defensive only: record the outcome so this arm can't leave the
++        # handler-local status_code at its initial 200, which would make the
++        # finally write a success-shaped row (cost ~0, no error_type) for a
++        # failed request. Unreachable today: the adapter blanket-translates
++        # every exception into UpstreamProviderError (packages/litellm_adapter/
++        # client.py, acompletion), so nothing in this try raises HTTPException.
++        # Kept because the sibling arms already record their status and this one
++        # would silently mis-log the first time that stops holding.
++        status_code = exc.status_code
+         raise
+     except UpstreamProviderError as exc:
+         status_code = exc.http_status
+@@ -1214,14 +1228,16 @@ async def execute_chat(
+ 
+         settle_amount = log.cost_microcents
+         # Fail-closed mirror of the streaming path's cost-unknown rule: a
+-        # budgeted key whose successful response carries no usage (provider
+-        # ignored the forced include_usage) has an unknown cost — charge the
+-        # full remaining allowance so a delivered completion can never cost
+-        # nothing. Gated on having actually received a completion dict: a
+-        # request that failed before the upstream answered (response == {},
+-        # e.g. the re-raised HTTPException above, whose status_code never
+-        # left 200) charges its recorded ~0 cost instead — mirroring the
+-        # cache-hit and pre-stream-failure paths.
++        # budgeted key whose successful response carries no usage (a provider
++        # that answered without the field at all) has an unknown cost — charge
++        # the full remaining allowance so a delivered completion can never cost
++        # nothing, and record that amount on the row: a charge only the counter
++        # saw would leave a key exhausted by an amount nothing in its own
++        # request history accounts for. Gated on having actually received a
++        # completion dict: a request that failed before the upstream answered
++        # (response == {}, e.g. the re-raised HTTPException above, whose
++        # status_code never left 200) charges its recorded ~0 cost instead —
++        # mirroring the cache-hit and pre-stream-failure paths.
+         if (
+             getattr(kc, "_budget_cap", None) is not None
+             and status_code < 400
+@@ -1233,6 +1249,7 @@ async def execute_chat(
+                 log.cost_microcents or 0,
+                 kc._budget_cap - (getattr(kc, "_budget_spent", 0) or 0),
+             )
++            log.cost_microcents = settle_amount
+ 
+         # Values are snapshotted once (latency is measured in _build_log_row,
+         # before any commit attempt, so retry backoff never inflates it) and
+diff --git a/packages/auth/spend.py b/packages/auth/spend.py
+index 44a799f..8ff5423 100644
+--- a/packages/auth/spend.py
++++ b/packages/auth/spend.py
+@@ -2,7 +2,8 @@
+ 
+ The cap is a hard lifetime limit on the key's total spend, in microcents
+ (1 cent = 10_000 microcents; 1 USD = 1_000_000 microcents, matching chat.py's
+-cost math).
++cost math). `ApiKey.budget_limit_cents` is stored in cents, so every
++`cap_microcents` argument below is that column scaled by MICROCENTS_PER_CENT.
+ 
+ Actual cost is only known after the upstream call returns, so enforcement is a
+ single atomic ``UPDATE`` that adds the real cost and refuses to let the counter
+@@ -42,10 +43,28 @@ async def read_spent(db: AsyncSession, api_key_id: str) -> int:
+     return int(spent or 0)
+ 
+ 
++async def budget_precheck(db: AsyncSession, api_key_id: str, cap_microcents: int) -> int:
++    """The key's spend as of this pre-check, in microcents.
++
++    One read behind both halves of the caller's decision: whether to reject the
++    request, and what allowance is left for a cost that is not known yet.
++    ``cap_microcents`` is ``ApiKey.budget_limit_cents`` scaled by
++    ``MICROCENTS_PER_CENT``, not the column itself. It is unused here and
++    becomes load-bearing the moment this function has a parked obligation to
++    fold before it answers; keeping it in the signature is what lets the caller
++    hold on to a single pre-check call instead of reading the counter twice.
++    """
++    return await read_spent(db, api_key_id)
++
++
+ async def is_exhausted(db: AsyncSession, api_key_id: str, cap_microcents: int) -> bool:
+-    """Fast pre-check: has the key already reached its lifetime cap?"""
+-    spent = await read_spent(db, api_key_id)
+-    return spent >= cap_microcents
++    """Fast pre-check: has the key already reached its lifetime cap?
++
++    ``cap_microcents`` is ``ApiKey.budget_limit_cents`` scaled by
++    ``MICROCENTS_PER_CENT``, not the column itself — passing the raw cents value
++    asks whether the key has spent a ten-thousandth of its budget.
++    """
++    return await budget_precheck(db, api_key_id, cap_microcents) >= cap_microcents
+ 
+ 
+ async def charge_budget(
+diff --git a/packages/db/migrate.py b/packages/db/migrate.py
+index c5dddce..d934163 100644
+--- a/packages/db/migrate.py
++++ b/packages/db/migrate.py
+@@ -6,14 +6,15 @@ volume) keeps an `api_keys` table without the `spent_microcents` column. After a
+ upgrade the ORM would then `SELECT` every mapped column and hit "no such column"
+ on every authenticated request — a 503 for the whole API.
+ 
+-`ensure_budget_columns` is run once at boot, after `create_all`, and is safe to
+-call on every start: it inspects the live schema, only acts when the change is
+-missing, and tolerates another process racing it to the same change.
++`ensure_budget_columns` runs at boot, after `create_all`, on every start: it
++inspects the live schema, only acts where the change is missing, tolerates
++another process racing it to the same change, and re-attempts a repair that an
++earlier boot applied only halfway.
+ """
+ 
+ from __future__ import annotations
+ 
+-from sqlalchemy import inspect, text
++from sqlalchemy import BigInteger, inspect, text
+ from sqlalchemy.exc import DBAPIError
+ 
+ 
+@@ -43,47 +44,32 @@ async def _apply_ddl(conn, statement: str) -> None:
+ 
+ 
+ async def ensure_budget_columns(engine) -> None:
+-    """Add `spent_microcents` to `api_keys` if absent, seeded from request history.
++    """Make `api_keys.spent_microcents` correct, whatever schema it started from.
+ 
+-    Also widens `budget_limit_cents` to BIGINT on Postgres (the microcent scale
+-    can exceed int4) and creates the `ix_requests_log_api_key_spend` index that
+-    create_all only builds on fresh databases. All steps are no-ops on a fresh
+-    database.
++    Adds the column when an upgraded volume lacks it, and re-seeds lifetime spend
++    from historical request logs on every boot so the `ALTER` is never mistaken
++    for proof that the seed ran. Also widens `budget_limit_cents` to BIGINT on
++    Postgres (the column is scaled into microcents for every comparison against
++    spend, and an int4 ceiling is about 214,748 dollars of lifetime budget) and
++    creates the `ix_requests_log_api_key_spend` index that create_all only builds
++    on fresh databases. Each step costs nothing on a database that needs none of
++    it — there the seed is a single indexed UPDATE that matches no row.
+     """
+     async with engine.begin() as conn:
+         cols = {
+-            c["name"]
++            c["name"]: c["type"]
+             for c in await conn.run_sync(lambda sync: inspect(sync).get_columns("api_keys"))
+         }
+         is_postgres = engine.dialect.name == "postgresql"
+ 
+-        if "spent_microcents" not in cols:
+-            await _apply_ddl(
+-                conn,
+-                "ALTER TABLE api_keys ADD COLUMN spent_microcents BIGINT "
+-                "NOT NULL DEFAULT 0",
+-            )
+-            # Seed lifetime spend from historical request logs so an existing key's
+-            # cap is not silently reset to zero (which would re-grant a leaked key
+-            # a full new budget).
+-            await conn.execute(
+-                text(
+-                    "UPDATE api_keys SET spent_microcents = ("
+-                    "  SELECT COALESCE(SUM(cost_microcents), 0) FROM requests_log "
+-                    "  WHERE requests_log.api_key_id = api_keys.id"
+-                    ") WHERE spent_microcents = 0"
+-                )
+-            )
+-
+-        if is_postgres and "budget_limit_cents" in cols:
+-            await _apply_ddl(
+-                conn, "ALTER TABLE api_keys ALTER COLUMN budget_limit_cents TYPE BIGINT"
+-            )
+-
+         # The model declares ix_requests_log_api_key_spend (api_key_id,
+         # is_deleted); create_all only builds it on fresh databases, so an
+-        # upgraded deployment would drift. is_deleted has existed since the
+-        # first release (SoftDeleteMixin), so the index is always creatable.
++        # upgraded deployment would drift. Built before the seed below, which is
++        # a correlated aggregate over requests_log and otherwise full-scans the
++        # one table that grows without bound here — once per key, inside the
++        # transaction that already holds the api_keys lock. is_deleted has
++        # existed since the first release (SoftDeleteMixin), so the index is
++        # always creatable.
+         idx = {
+             i["name"]
+             for i in await conn.run_sync(
+@@ -96,3 +82,43 @@ async def ensure_budget_columns(engine) -> None:
+                 "CREATE INDEX IF NOT EXISTS ix_requests_log_api_key_spend "
+                 "ON requests_log (api_key_id, is_deleted)",
+             )
++
++        if "spent_microcents" not in cols:
++            await _apply_ddl(
++                conn,
++                "ALTER TABLE api_keys ADD COLUMN spent_microcents BIGINT "
++                "NOT NULL DEFAULT 0",
++            )
++
++        # Seed lifetime spend from historical request logs so an existing key's
++        # cap is not silently reset to zero (which would re-grant a leaked key
++        # a full new budget). Deliberately unfiltered by is_deleted, unlike the
++        # analytics reads over the same table: this restores an accrued total,
++        # so counting a row a retention job has hidden can only ever make the
++        # cap tighter, while honouring the filter would hand a capped key
++        # back the spend it was capped for.
++        #
++        # Every boot, not only beside the ALTER, because the ALTER is no record
++        # of the seed: on SQLite that DDL is durable the instant it executes
++        # while this is DML in the transaction a kill — or the `database is
++        # locked` this very aggregate provokes on an upgrade that overlaps the
++        # old machine's writes — rolls back, and a gate keyed on the column
++        # would then never retry. It is idempotent because a log row and its
++        # charge are one commit, so this SUM *is* the lifetime counter and a key
++        # already holding spend has nothing to restore. Capped keys only: an
++        # uncapped key is never charged, so its counter stays at zero by design
++        # and nothing reads it.
++        await conn.execute(
++            text(
++                "UPDATE api_keys SET spent_microcents = ("
++                "  SELECT COALESCE(SUM(cost_microcents), 0) FROM requests_log "
++                "  WHERE requests_log.api_key_id = api_keys.id"
++                ") WHERE spent_microcents = 0 AND budget_limit_cents IS NOT NULL"
++            )
++        )
++
++        limit_type = cols.get("budget_limit_cents")
++        if is_postgres and limit_type is not None and not isinstance(limit_type, BigInteger):
++            await _apply_ddl(
++                conn, "ALTER TABLE api_keys ALTER COLUMN budget_limit_cents TYPE BIGINT"
++            )
+diff --git a/packages/db/models/api_key.py b/packages/db/models/api_key.py
+index 0dfd8b7..b93668f 100644
+--- a/packages/db/models/api_key.py
++++ b/packages/db/models/api_key.py
+@@ -18,13 +18,16 @@ class ApiKey(Base, UUIDMixin, TimestampMixin, SoftDeleteMixin):
+     key_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+     key_prefix: Mapped[str] = mapped_column(String(20), nullable=False)
+     model_allowlist: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+-    # BIGINT (not Integer): a client-supplied value up to the microcent scale
+-    # can exceed a 32-bit int4 on Postgres, which would otherwise 500 on insert.
++    # BIGINT (not Integer): this is the cap input, scaled by MICROCENTS_PER_CENT
++    # into microcents for every comparison against `spent_microcents` below, and
++    # a 32-bit int4 would ceiling a lifetime budget near 214,748 dollars.
+     budget_limit_cents: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+-    # Running lifetime spend in microcents. Maintained transactionally by
+-    # spend.charge_budget: a single atomic UPDATE adds the actual cost and
+-    # refuses to let the counter exceed budget_limit_cents, so the cap holds
+-    # even under concurrent requests for the same key.
++    # Running lifetime spend in microcents. `spend.charge_budget` is the only
++    # writer: a single atomic UPDATE adds the actual cost and refuses to let the
++    # counter exceed budget_limit_cents, so the cap holds even under concurrent
++    # requests for the same key. This column is the state that protocol needs —
++    # a caller enforces by checking `is_exhausted` before dispatch and charging
++    # after, so the cap is only as live as the paths that route through it.
+     spent_microcents: Mapped[int] = mapped_column(
+         BigInteger, nullable=False, server_default="0", default=0
+     )
+diff --git a/tests/integration/test_budget_enforcement.py b/tests/integration/test_budget_enforcement.py
+index 6f65877..ebd8487 100644
+--- a/tests/integration/test_budget_enforcement.py
++++ b/tests/integration/test_budget_enforcement.py
+@@ -286,9 +286,16 @@ async def test_budgeted_stream_with_usage_frame_charges_actual(budget_env):
+     assert 0 <= spent < 100_000
+ 
+ 
+-async def test_budgeted_blocking_forces_include_usage(budget_env):
+-    # Non-streaming budgeted request also forces include_usage on, even when the
+-    # client omits it.
++async def test_budgeted_blocking_request_sends_no_stream_options(budget_env):
++    """A cap must not put a streaming-only parameter on a blocking request.
++
++    `include_usage` only decides whether the last frame of a *stream* reports
++    usage — a non-streaming completion always carries it. LiteLLM forwards the
++    parameter without looking at `stream`, and OpenAI rejects it on a request
++    where stream is false, so forcing it here turned every request for a
++    budgeted key into an upstream 400: the cap made the endpoint unusable
++    instead of enforced.
++    """
+     make_client, fake, factory, _root = budget_env
+     key, _key_id = await _make_budgeted_key(factory, budget_limit_cents=100)
+ 
+@@ -298,12 +305,37 @@ async def test_budgeted_blocking_forces_include_usage(budget_env):
+             json={
+                 "model": "gpt-4o-mini",
+                 "messages": [{"role": "user", "content": "hi"}],
+-                "stream_options": {"include_usage": False},
+             },
+         )
+ 
+     assert r.status_code == 200, r.text
+-    assert fake.acompletion.call_args.kwargs["stream_options"]["include_usage"] is True
++    assert "stream_options" not in fake.acompletion.call_args.kwargs
++
++
++async def test_fail_closed_charge_is_recorded_on_the_row_it_charges(budget_env):
++    """The counter and the request history are one quantity and may not diverge.
++
++    `spent_microcents` is seeded from, and reconciled against, the sum of
++    `cost_microcents`, so a fail-closed charge that only the counter saw leaves
++    a key exhausted by an amount no query over its requests can reproduce.
++    """
++    spent, _call_args = await _budgeted_stream(
++        budget_env,
++        chunks=[
++            {"choices": [{"delta": {"content": "hi"}, "finish_reason": None}]},
++            {"choices": [{"delta": {}, "finish_reason": "stop"}]},
++        ],
++    )
++    assert spent == 100_000  # the full remaining allowance
++
++    _make_client, _fake, factory, _root = budget_env
++    from sqlalchemy import select
++
++    from packages.db.models.request_log import RequestLog
++
++    async with factory() as s:
++        rows = (await s.execute(select(RequestLog.cost_microcents))).scalars().all()
++    assert rows == [spent]
+ 
+ 
+ async def _get_spent(factory, key_id: str) -> int:
+diff --git a/tests/unit/test_budget_migration.py b/tests/unit/test_budget_migration.py
+index 2200267..dc6c19a 100644
+--- a/tests/unit/test_budget_migration.py
++++ b/tests/unit/test_budget_migration.py
+@@ -4,9 +4,10 @@ create_all never alters existing tables, so an upgraded deployment starts from
+ a legacy schema: api_keys without spent_microcents and requests_log without the
+ spend index. These tests build that legacy state by creating the real schema,
+ seeding rows, then dropping exactly what the pre-budget release lacked — and
+-pin that the startup migration restores it: (a) the column seeded from
+-historical request-log spend, (b) the composite index, (c) idempotency across
+-repeated boots, (d) the ORM (and thus auth) working again.
++pin that the startup migration restores it: (a) each key's counter seeded from
++its own request-log history, (b) the composite index, (c) idempotency across
++repeated boots, (d) the ORM (and thus auth) working again, and (e) a seed that
++survives the boot that was supposed to run it dying halfway.
+ """
+ 
+ from __future__ import annotations
+@@ -23,28 +24,37 @@ from packages.db.models.request_log import RequestLog
+ 
+ 
+ async def _legacy_deploy_engine(tmp_sqlite_url):
+-    """Engine over a DB shaped like the last released schema, with one
+-    budgeted key that already burned 2500 microcents of history."""
++    """Engine over a DB shaped like the last released schema.
++
++    Three keys, each with its own request history, so the seed's own predicates
++    are the only thing that can make the numbers come out right: `w1` is capped
++    and burned 2500 microcents, `w2` is capped and burned 700 (drop the
++    `api_key_id` correlation and both read the table total), and `w3` is uncapped
++    with 400 of history that must stay uncounted — nothing ever charges an
++    uncapped key, so its counter means nothing until it gets a cap.
++    """
+     engine = build_engine(tmp_sqlite_url)
+     async with engine.begin() as conn:
+         await conn.run_sync(Base.metadata.create_all)
+     factory = async_sessionmaker(engine, expire_on_commit=False)
+     async with factory() as s:
+-        row = ApiKey(
+-            workspace_id="w1", name="leaked-then-capped", key_hash="h",
+-            key_prefix="p", budget_limit_cents=100, spent_microcents=2500,
+-        )
+-        s.add(row)
+-        await s.commit()
+-        await s.refresh(row)
+-        s.add(RequestLog(
+-            workspace_id="w1", api_key_id=row.id,
+-            trace_id="t1", model_requested="gpt-4o-mini",
+-            model_resolved="gpt-4o-mini", provider="openai",
+-            routing_strategy="balanced", input_tokens=5, output_tokens=2,
+-            cost_microcents=2500, latency_ms=10, status_code=200,
+-        ))
+-        await s.commit()
++        for ws, cents, burned in (("w1", 100, 2500), ("w2", 50, 700), ("w3", None, 400)):
++            row = ApiKey(
++                workspace_id=ws, name=f"{ws}-key", key_hash=f"h-{ws}",
++                key_prefix=f"p-{ws}", budget_limit_cents=cents,
++                spent_microcents=burned,
++            )
++            s.add(row)
++            await s.commit()
++            await s.refresh(row)
++            s.add(RequestLog(
++                workspace_id=ws, api_key_id=row.id,
++                trace_id=f"t-{ws}", model_requested="gpt-4o-mini",
++                model_resolved="gpt-4o-mini", provider="openai",
++                routing_strategy="balanced", input_tokens=5, output_tokens=2,
++                cost_microcents=burned, latency_ms=10, status_code=200,
++            ))
++            await s.commit()
+     # Downgrade to the pre-budget schema: drop the column and the index that
+     # only the new release's metadata declares.
+     async with engine.begin() as conn:
+@@ -54,19 +64,29 @@ async def _legacy_deploy_engine(tmp_sqlite_url):
+     return build_engine(tmp_sqlite_url)
+ 
+ 
++async def _spent(engine, workspace_id: str) -> int:
++    async with engine.connect() as conn:
++        return await conn.scalar(
++            text("SELECT spent_microcents FROM api_keys WHERE workspace_id = :ws"),
++            {"ws": workspace_id},
++        )
++
++
+ async def test_ensure_budget_columns_upgrades_legacy_schema(tmp_sqlite_url):
+     engine = await _legacy_deploy_engine(tmp_sqlite_url)
+     try:
+         await ensure_budget_columns(engine)
+ 
+-        async with engine.connect() as conn:
+-            # Seeded from history: a key that already burned 2500 microcents
+-            # must not get a fresh full budget on upgrade.
+-            spent = await conn.scalar(
+-                text("SELECT spent_microcents FROM api_keys WHERE workspace_id = 'w1'")
+-            )
+-            assert spent == 2500
++        # Seeded from each key's own history: a key that already burned 2500
++        # microcents must not get a fresh full budget on upgrade, and the key
++        # next to it must not be billed for its neighbour's traffic.
++        assert await _spent(engine, "w1") == 2500
++        assert await _spent(engine, "w2") == 700
++        # The uncapped key is never charged, so restoring a total for it would
++        # aggregate the one unbounded table to compute a number nothing reads.
++        assert await _spent(engine, "w3") == 0
+ 
++        async with engine.connect() as conn:
+             idx_names = {
+                 i["name"]
+                 for i in await conn.run_sync(
+@@ -77,10 +97,38 @@ async def test_ensure_budget_columns_upgrades_legacy_schema(tmp_sqlite_url):
+ 
+         # Idempotent across restarts: a second boot changes nothing.
+         await ensure_budget_columns(engine)
+-        async with engine.connect() as conn:
+-            assert await conn.scalar(
+-                text("SELECT spent_microcents FROM api_keys WHERE workspace_id = 'w1'")
+-            ) == 2500
++        assert await _spent(engine, "w1") == 2500
++        assert await _spent(engine, "w2") == 700
++        assert await _spent(engine, "w3") == 0
++    finally:
++        await engine.dispose()
++
++
++async def test_seed_repairs_a_boot_that_died_before_it(tmp_sqlite_url):
++    """A half-applied upgrade reseeds, on the next boot, by itself.
++
++    The column and the seed are two statements and one is not proof of the
++    other: on SQLite the `ALTER` is durable the instant it executes while the
++    seed is DML in the transaction a kill, a dropped connection, or the 5s
++    `busy_timeout` this aggregate can hit rolls back. Gating the seed on the
++    column's absence — which is what the first version did — makes that boot the
++    only one that ever could have seeded, so every key that predates the release
++    keeps a full fresh allowance forever, silently, with no repair path.
++    """
++    engine = await _legacy_deploy_engine(tmp_sqlite_url)
++    try:
++        # The state that boot left behind: column present, every counter zero,
++        # history intact.
++        async with engine.begin() as conn:
++            await conn.execute(
++                text("ALTER TABLE api_keys ADD COLUMN spent_microcents BIGINT "
++                     "NOT NULL DEFAULT 0")
++            )
++        assert await _spent(engine, "w1") == 0
++
++        await ensure_budget_columns(engine)
++        assert await _spent(engine, "w1") == 2500
++        assert await _spent(engine, "w2") == 700
+     finally:
+         await engine.dispose()
+ 
+@@ -94,13 +142,50 @@ async def test_orm_reads_work_after_upgrade(tmp_sqlite_url):
+         await ensure_budget_columns(engine)
+         factory = async_sessionmaker(engine, expire_on_commit=False)
+         async with factory() as s:
+-            row = (await s.execute(select(ApiKey))).scalar_one()
++            row = (
++                await s.execute(select(ApiKey).where(ApiKey.workspace_id == "w1"))
++            ).scalar_one()
+         assert row.spent_microcents == 2500
+         assert row.budget_limit_cents == 100
+     finally:
+         await engine.dispose()
+ 
+ 
++async def test_seed_runs_after_the_index_it_aggregates_through(tmp_sqlite_url):
++    """The first post-upgrade boot must not full-scan requests_log per key.
++
++    The seed is a correlated SUM over requests_log, and the only thing that
++    makes it cheap is ix_requests_log_api_key_spend. Building that index after
++    the seed means the boot that restores every pre-release counter — and every
++    later boot that finds a half-applied upgrade to repair — does it with a full
++    scan of the one table that grows without bound.
++
++    The exact-list assertion also pins that the seed is emitted once per boot:
++    it runs on every start now, so a second copy is a second aggregate over the
++    same table for no reason.
++    """
++    from sqlalchemy import event
++
++    engine = await _legacy_deploy_engine(tmp_sqlite_url)
++    order: list[str] = []
++    try:
++        def _record(conn, cursor, statement, parameters, context, executemany):
++            if "ix_requests_log_api_key_spend" in statement:
++                order.append("index")
++            elif "UPDATE api_keys SET spent_microcents" in statement:
++                order.append("seed")
++
++        event.listen(engine.sync_engine, "before_cursor_execute", _record)
++        try:
++            await ensure_budget_columns(engine)
++        finally:
++            event.remove(engine.sync_engine, "before_cursor_execute", _record)
++
++        assert order == ["index", "seed"]
++    finally:
++        await engine.dispose()
++
++
+ async def test_ensure_budget_columns_survives_a_racing_boot(tmp_sqlite_url, monkeypatch):
+     """The loser of a concurrent-boot ALTER still boots, and still seeds.
+ 
+diff --git a/tests/unit/test_budget_spend.py b/tests/unit/test_budget_spend.py
+index 19d6cee..fe62e65 100644
+--- a/tests/unit/test_budget_spend.py
++++ b/tests/unit/test_budget_spend.py
+@@ -45,45 +45,46 @@ async def test_is_exhausted_false_below_cap(db_session, key):
+     assert await is_exhausted(db_session, key.id, cap) is True
+ 
+ 
+-async def test_concurrent_charges_never_exceed_cap(db_session, key):
++async def test_concurrent_charges_never_exceed_cap(tmp_sqlite_url):
+     """Two simultaneous charges that together would exceed the cap are bounded.
+ 
+-    Build two independent sessions against the same engine so the atomic
+-    `UPDATE ... WHERE spent + actual <= cap` guard is exercised for real.
+-    Exactly one fits; the other is clamped. The counter ends at `cap`, never
+-    above it.
++    A file-backed URL, because `:memory:` hands back a `StaticPool`: both
++    sessions would then share one DBAPI connection, the statements would
++    serialise inside it, and the atomic `UPDATE ... WHERE spent + actual <= cap`
++    guard would never meet a concurrent writer. Over a file each session gets
++    its own connection, and SQLite's single writer plus the pool's busy timeout
++    still makes the outcome deterministic — one charge fits, the other's guard
++    matches no row and its clamp fills the counter to exactly `cap`.
+     """
+     from sqlalchemy.ext.asyncio import async_sessionmaker
+ 
+     from packages.db.engine import build_engine
++    from packages.db.models.api_key import ApiKey
+     from packages.db.models.base import Base
+ 
+-    engine = build_engine("sqlite+aiosqlite:///:memory:")
++    engine = build_engine(tmp_sqlite_url)
+     async with engine.begin() as conn:
+         await conn.run_sync(Base.metadata.create_all)
+     factory = async_sessionmaker(engine, expire_on_commit=False)
+     async with factory() as s:
+-        from packages.db.models.api_key import ApiKey
+-
+         k = ApiKey(workspace_id="default", name="race", key_hash="h-race", key_prefix="p-race")
+         s.add(k)
+         await s.commit()
+         await s.refresh(k)
+ 
+     cap = 10_000
+-    # Each request costs 6_000; both cannot fit under a 10_000 cap. Use two
+-    # independent sessions so the atomic `UPDATE ... WHERE spent + actual <= cap`
+-    # guard is exercised for real.
+     async with factory() as s1, factory() as s2:
+         r1, r2 = await asyncio.gather(
+             charge_budget(s1, k.id, cap, 6_000),
+             charge_budget(s2, k.id, cap, 6_000),
+         )
+-        final = (await read_spent(s1, k.id)) or (await read_spent(s2, k.id))
++    # Read the winner's outcome from a session that took part in neither charge.
++    async with factory() as reader:
++        final = await read_spent(reader, k.id)
+     await engine.dispose()
+-    # One succeeds, the other is clamped — but the counter never exceeds cap.
+-    assert (r1 is True) ^ (r2 is True) or (r1 is False and r2 is False)
+-    assert final <= cap
++
++    assert (r1 is True) + (r2 is True) == 1
++    assert final == cap
+ 
+ 
+ def test_microcent_conversion_constant():
