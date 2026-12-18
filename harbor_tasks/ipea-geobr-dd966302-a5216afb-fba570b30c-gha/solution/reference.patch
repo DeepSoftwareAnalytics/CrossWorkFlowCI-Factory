@@ -1,0 +1,372 @@
+diff --git a/qgis-plugin/README.md b/qgis-plugin/README.md
+index 5d49611..8757318 100644
+--- a/qgis-plugin/README.md
++++ b/qgis-plugin/README.md
+@@ -19,7 +19,17 @@ qgis_process run geobr:read_state -- YEAR=2020 CODE_STATE=RJ OUTPUT=/tmp/rj.gpkg
+ 
+ ## Install
+ 
+-**1 — the Python package.** The plugin does not vendor geobr; it calls the real one. It requires
++**1 — the plugin.** Install *geobr* from *Plugins → Manage and Install Plugins*, or copy
++`geobr_qgis/` into your QGIS profile plugins directory (table below) and enable it there.
++
++The plugin declares [qpip](https://github.com/opengisch/qpip) as a **plugin dependency**, so the
++Plugin Manager offers to install it too. Accept: qpip reads this plugin's `requirements.txt` and
++installs **duckdb**, the engine geobr runs on, into your QGIS profile
++(`python/dependencies/<python version>`) the first time the plugin loads. This is the same
++mechanism QDuckDB uses, so the two plugins share one duckdb. If you install by copying files, add
++qpip from the Plugin Manager yourself, or put duckdb in the pip command of step 2.
++
++**2 — the Python package.** The plugin does not vendor geobr; it calls the real one. It requires
+ **geobr 2.0.1 or newer**.
+ 
+ ```bash
+@@ -33,12 +43,12 @@ Run this with *QGIS's* Python, not a system Python. On Windows that is
+ `shapely<=2.1.0`, which QGIS 4.2.1 exceeds, so pip satisfied those ceilings by downgrading
+ QGIS's own copies (see *Known rough edges*).
+ 
+-QGIS already ships geopandas, shapely, pyarrow, pandas and requests, so in practice pip only adds
+-`duckdb` (a hard requirement — geobr imports it at module scope, so `import geobr` fails
+-outright without it; geobr 2.0.1 also pulled in `rapidfuzz`, later releases do not).
+-
+-**2 — the plugin.** Copy `geobr_qgis/` into your QGIS profile plugins directory and enable *geobr*
+-in *Plugins → Manage and Install Plugins*.
++QGIS already ships geopandas, shapely, pyarrow, pandas and requests, so in practice pip adds geobr
++itself (plus the small `rapidfuzz` wheel on geobr 2.0.1; later releases drop it). pip cannot see
++the duckdb that qpip installed, since qpip's directory is not a site-packages, so it installs a
++second copy under `--user`. That is harmless: both are the same wheel, and qpip's copy sits first
++on `sys.path` in the desktop app and, through the plugin's own fallback, in `qgis_process` too.
++Without qpip, that pip copy is simply the one that gets used.
+ 
+ **QGIS 4 uses a different profile root than QGIS 3** (`QGIS4` instead of `QGIS3`), and nothing
+ carries over between them — a plugin installed for QGIS 3 is invisible to QGIS 4. Replace
+@@ -182,6 +192,16 @@ feature count in the log, so an unexpected result is visible either way.
+   algorithm cannot be cancelled mid-request, so on a network that black-holes connections that call
+   would hang until QGIS is restarted. It is excluded in `discovery.py` (`_EXCLUDED_READERS`) and
+   returns once geobr fixes it. Every other reader uses the current parquet path.
++- **qpip does not run under `qgis_process`.** It needs the GUI, so headless QGIS never puts
++  `python/dependencies/<python version>` on `sys.path`. The plugin does it itself at load time
++  (`add_qpip_path()` in `__init__.py`), inserting at the front exactly as qpip does, so a
++  qpip-installed duckdb resolves identically in both. If qpip changes its layout, the fallback
++  finds nothing and a run reports duckdb as missing, with the by-hand pip command.
++- **Only self-contained wheels can go through qpip.** qpip installs with `pip --target`, which
++  makes pip ignore every package already installed and reinstall all dependencies into the profile
++  directory — at the front of `sys.path`. Listing geobr there would shadow QGIS's own geopandas,
++  shapely, pandas, numpy and pyarrow with PyPI wheels, the same failure described above for
++  geobr ≤ 2.0.0. So `requirements.txt` carries duckdb alone, and geobr stays a pip install.
+ - **Downloads are cached per session.** geobr 2.0.0 stores downloads and metadata in a fresh temp
+   directory that it deletes when the Python process exits — the same behavior as the R package.
+   Source updates are picked up on the next QGIS start, with no action needed. Within one session
+@@ -209,14 +229,16 @@ python -c "import duckdb; duckdb.connect().execute('INSTALL spatial')"
+ 
+ ```
+ geobr_qgis/
+-├── __init__.py    classFactory, plugin lifecycle, dependency probe
+-├── discovery.py   reader discovery (ast), docstring rendering, layer naming — imports no qgis
+-├── provider.py    the Processing provider
+-├── algorithm.py   the one algorithm class that serves every reader
+-└── metadata.txt
++├── __init__.py       classFactory, plugin lifecycle, dependency probe, qpip path fallback
++├── discovery.py      reader discovery (ast), docstring rendering, layer naming — imports no qgis
++├── provider.py       the Processing provider
++├── algorithm.py      the one algorithm class that serves every reader
++├── requirements.txt  what qpip installs: duckdb only
++└── metadata.txt      declares plugin_dependencies=qpip
+ tests/
+ ├── conftest.py
+-└── test_discovery.py   runs without QGIS, against python-package/geobr
++├── test_discovery.py   runs without QGIS, against python-package/geobr
++└── test_packaging.py   requirements.txt ↔ pyproject duckdb floor, metadata invariants
+ ```
+ 
+ `discovery.py` is deliberately free of any `qgis` import: it is the only part of the plugin coupled
+diff --git a/qgis-plugin/geobr_qgis/__init__.py b/qgis-plugin/geobr_qgis/__init__.py
+index 3fcc71c..2e45067 100644
+--- a/qgis-plugin/geobr_qgis/__init__.py
++++ b/qgis-plugin/geobr_qgis/__init__.py
+@@ -7,16 +7,66 @@ itself and neither would load.
+ """
+ 
+ import importlib.util
++import os
++import sys
+ 
+ from qgis.core import Qgis, QgsApplication, QgsMessageLog
+ 
+-from .algorithm import PIP_COMMAND
++from .algorithm import PIP_COMMAND, PIP_COMMAND_DUCKDB
+ 
+ #: Modules geobr needs that QGIS does not ship. QGIS already provides
+-#: geopandas, shapely, pyarrow, pandas and requests.
++#: geopandas, shapely, pyarrow, pandas and requests. The two come from
++#: different places: ``geobr`` is a pip install into QGIS's Python, ``duckdb``
++#: is listed in ``requirements.txt`` for the qpip plugin to install.
+ DEPENDENCIES = ("geobr", "duckdb")
+ 
+ 
++def qpip_site_packages():
++    """Where qpip installs the packages listed in ``requirements.txt``.
++
++    Mirrors qpip's own layout - ``<profile>/python/dependencies/<major.minor>``,
++    one directory per Python version so a profile shared between QGIS builds
++    does not mix ABIs.
++    """
++    return os.path.join(
++        QgsApplication.qgisSettingsDirPath(),
++        "python",
++        "dependencies",
++        f"{sys.version_info.major}.{sys.version_info.minor}",
++    )
++
++
++def add_qpip_path():
++    """Put qpip's dependency directory on ``sys.path`` unless qpip already has.
++
++    qpip does this itself when it loads, ahead of every other plugin - but only
++    in the desktop app: it needs the GUI, so ``qgis_process`` never loads it,
++    and a duckdb that qpip installed would be invisible to a headless run.
++    Inserted at the front, as qpip does, so both paths agree on which duckdb
++    they import. Returns the directory, or ``None`` if it does not exist yet.
++    """
++    path = qpip_site_packages()
++    if not os.path.isdir(path):
++        return None
++    if path not in sys.path:
++        sys.path.insert(0, path)
++    return path
++
++
++def missing_message(missing):
++    """One instruction per missing piece, since each comes from a different place."""
++    parts = []
++    if "geobr" in missing:
++        parts.append(f"the geobr Python package (install with:  {PIP_COMMAND} )")
++    if "duckdb" in missing:
++        parts.append(
++            "duckdb, which the qpip plugin installs from geobr's requirements.txt "
++            "(install and enable qpip from the Plugin Manager, or run:  "
++            f"{PIP_COMMAND_DUCKDB} )"
++        )
++    return "geobr needs " + " and ".join(parts) + " - then restart QGIS."
++
++
+ def classFactory(iface):
+     """Entry point called by QGIS."""
+     return GeobrPlugin(iface)
+@@ -44,6 +94,7 @@ class GeobrPlugin:
+     def __init__(self, iface):
+         self.iface = iface
+         self.provider = None
++        add_qpip_path()
+ 
+     def initProcessing(self):
+         """Register the provider.
+@@ -64,10 +115,7 @@ class GeobrPlugin:
+ 
+         missing = missing_dependencies()
+         if missing:
+-            message = (
+-                f"geobr needs {', '.join(missing)}, which QGIS cannot find. "
+-                f"Install with:  {PIP_COMMAND}  - then restart QGIS."
+-            )
++            message = missing_message(missing)
+             # Logged as well as shown, so the instruction survives the banner.
+             QgsMessageLog.logMessage(message, "geobr", Qgis.MessageLevel.Warning)
+             if self.iface is not None:
+diff --git a/qgis-plugin/geobr_qgis/algorithm.py b/qgis-plugin/geobr_qgis/algorithm.py
+index f21e036..3b5898d 100644
+--- a/qgis-plugin/geobr_qgis/algorithm.py
++++ b/qgis-plugin/geobr_qgis/algorithm.py
+@@ -37,6 +37,11 @@ from .discovery import (
+ 
+ PIP_COMMAND = 'python -m pip install --user "geobr>=2.0.1"'
+ 
++# duckdb normally arrives through the qpip plugin (see requirements.txt); this
++# is the by-hand alternative. The floor is geobr's own, checked by
++# tests/test_packaging.py against python-package/pyproject.toml.
++PIP_COMMAND_DUCKDB = 'python -m pip install --user "duckdb>=1.5.3"'
++
+ # geobr keeps a module-global DuckDB connection and registers views by name
+ # ("{geo}_{year}"). Two algorithms running at once - batch mode, or a model -
+ # would share that connection and collide, so reader calls are serialised.
+@@ -148,6 +153,25 @@ def years_on_offer():
+     return _YEARS
+ 
+ 
++def import_failure(exc) -> str:
++    """Explain a failed ``import geobr`` in terms of what to install.
++
++    geobr imports duckdb at module scope, so a missing duckdb surfaces as an
++    ImportError from ``import geobr`` - and its fix is a different one.
++    """
++    if "duckdb" in str(exc).lower():
++        return (
++            "geobr is installed, but DuckDB, which it runs on, is not available "
++            "to QGIS.\nThe qpip plugin installs it from geobr's requirements.txt: "
++            "install and enable qpip from the Plugin Manager, then restart QGIS. "
++            f"Or install it by hand:\n    {PIP_COMMAND_DUCKDB}\n\n({exc})"
++        )
++    return (
++        "The 'geobr' Python package is not available to QGIS.\n"
++        f"Install it, then restart QGIS:\n    {PIP_COMMAND}\n\n({exc})"
++    )
++
++
+ def apply_qgis_proxy() -> None:
+     """Expose QGIS's proxy settings to ``requests``.
+ 
+@@ -367,10 +391,7 @@ class GeobrAlgorithm(QgsProcessingAlgorithm):
+         try:
+             import geobr
+         except ImportError as exc:
+-            raise QgsProcessingException(
+-                "The 'geobr' Python package is not available to QGIS.\n"
+-                f"Install it, then restart QGIS:\n    {PIP_COMMAND}\n\n({exc})"
+-            ) from exc
++            raise QgsProcessingException(import_failure(exc)) from exc
+ 
+         kwargs = self._collect(parameters, context)
+         declared = {arg for arg, _ in self._spec.params}
+diff --git a/qgis-plugin/geobr_qgis/metadata.txt b/qgis-plugin/geobr_qgis/metadata.txt
+index d0c8c50..db00368 100644
+--- a/qgis-plugin/geobr_qgis/metadata.txt
++++ b/qgis-plugin/geobr_qgis/metadata.txt
+@@ -3,8 +3,8 @@ name=geobr
+ qgisMinimumVersion=3.40
+ qgisMaximumVersion=4.99
+ description=Download official spatial data sets of Brazil as QGIS layers
+-about=Easy access to official spatial data sets of Brazil. The plugin offers a wide range of official spatial data sets available at various geographic scales and for various years with harmonized attributes, projection and fixed topology. This includes states, municipalities, census tracts, biomes, indigenous lands, health facilities, schools, favelas and more. All original data sets come from IBGE and other official Brazilian sources and are returned in EPSG:4674 (SIRGAS 2000). This QGIS plugin is built on top of the geobr Python library, which integrates seamlessly with DuckDB and geopandas, and can be used from the Processing Toolbox, chained in Model Builder, run in batch, or called from qgis_process. REQUIRES geobr 2.0.1 or newer, installed into the interpreter QGIS itself uses, not a system Python. On Windows, run: "C:\Program Files\QGIS 3.xx\bin\python-qgis.bat" -m pip install --user "geobr>=2.0.1". On Linux and macOS, use the Python that QGIS runs. This also pulls in duckdb, which QGIS does not bundle. Restart QGIS afterwards.
+-version=0.3.1
++about=Easy access to official spatial data sets of Brazil. The plugin offers a wide range of official spatial data sets available at various geographic scales and for various years with harmonized attributes, projection and fixed topology. This includes states, municipalities, census tracts, biomes, indigenous lands, health facilities, schools, favelas and more. All original data sets come from IBGE and other official Brazilian sources and are returned in EPSG:4674 (SIRGAS 2000). This QGIS plugin is built on top of the geobr Python library, which integrates seamlessly with DuckDB and geopandas, and can be used from the Processing Toolbox, chained in Model Builder, run in batch, or called from qgis_process. REQUIRES geobr 2.0.1 or newer, installed into the interpreter QGIS itself uses, not a system Python. On Windows, run: "C:\Program Files\QGIS 3.xx\bin\python-qgis.bat" -m pip install --user "geobr>=2.0.1". On Linux and macOS, use the Python that QGIS runs. Restart QGIS afterwards. DuckDB, the engine geobr runs on, is installed for you by the qpip plugin, which QGIS offers to install alongside this one; if you skip qpip, add "duckdb>=1.5.3" to the same pip command.
++version=0.4.0
+ author=Rafael H. M. Pereira, Ipea
+ email=rafa.pereira.br@gmail.com
+ repository=https://github.com/ipea/geobr
+@@ -15,9 +15,23 @@ icon=icon.png
+ experimental=False
+ deprecated=False
+ hasProcessingProvider=True
++plugin_dependencies=qpip
+ external_deps=geobr>=2.0.1
+ tags=brazil,ibge,ipea,boundaries,census,municipality,opendata,official data,vector
+-changelog=0.3.1 - Layer names
++changelog=0.4.0 - duckdb through qpip
++    The plugin now declares the qpip plugin as a dependency and ships a
++    requirements.txt asking for duckdb 1.5.3 or newer. Installing geobr from
++    the Plugin Manager offers to install qpip as well, and qpip then installs
++    duckdb into your QGIS profile the first time the plugin loads. QDuckDB
++    uses the same mechanism, so the two plugins share one duckdb.
++    The geobr Python package itself is still a pip install into QGIS's
++    Python, since the rest of its stack already ships with QGIS.
++    qpip only runs inside the QGIS desktop app, so the plugin adds qpip's
++    dependency folder to the Python path itself; a qpip-installed duckdb
++    therefore also works from qgis_process.
++    The startup warning and the run-time error now say which of the two
++    pieces is missing and where each one comes from.
++    0.3.1 - Layer names
+     Layers are now named after the data they hold - municipalities_2020,
+     healthfacilities_202504, censustracts_2000_urban,
+     healthregions_2013_macro - instead of every algorithm producing an
+diff --git a/qgis-plugin/geobr_qgis/requirements.txt b/qgis-plugin/geobr_qgis/requirements.txt
+new file mode 100644
+index 0000000..6b6f03b
+--- /dev/null
++++ b/qgis-plugin/geobr_qgis/requirements.txt
+@@ -0,0 +1,13 @@
++# Python packages this plugin needs that QGIS does not ship, installed by the
++# qpip plugin (declared in metadata.txt as plugin_dependencies=qpip) into the
++# QGIS profile's python/dependencies/<python version> directory.
++#
++# Only self-contained wheels belong here. qpip installs with `pip --target`,
++# which ignores the packages QGIS already bundles, so listing geobr itself
++# would drag geopandas, shapely, pandas, numpy and pyarrow in over QGIS's own
++# copies. geobr stays a plain `pip install` into QGIS's Python (see README).
++#
++# The floor is geobr's own (python-package/pyproject.toml) and is checked by
++# tests/test_packaging.py. QDuckDB pins duckdb==1.5.4, which satisfies it, so
++# both plugins share one duckdb in a profile.
++duckdb>=1.5.3
+diff --git a/qgis-plugin/tests/test_discovery.py b/qgis-plugin/tests/test_discovery.py
+index 2628dd3..f6c4ec9 100644
+--- a/qgis-plugin/tests/test_discovery.py
++++ b/qgis-plugin/tests/test_discovery.py
+@@ -17,8 +17,9 @@ import pytest
+ 
+ import discovery
+ 
+-# 31 read_* names in geobr's __all__, minus the one deliberate exclusion.
+-EXPECTED_READER_COUNT = 30
++# 32 read_* names in geobr's __all__ (read_addresses joined in the 2.0.2 dev
++# cycle), minus the one deliberate exclusion.
++EXPECTED_READER_COUNT = 31
+ 
+ TOKEN = re.compile(r"\{[a-z_]+\}")
+ 
+diff --git a/qgis-plugin/tests/test_packaging.py b/qgis-plugin/tests/test_packaging.py
+new file mode 100644
+index 0000000..b1c2c78
+--- /dev/null
++++ b/qgis-plugin/tests/test_packaging.py
+@@ -0,0 +1,62 @@
++"""Packaging invariants: what the plugin declares to QGIS and to qpip.
++
++These read files, never import the plugin, so they run without a QGIS runtime
++like the rest of this suite.
++"""
++
++import configparser
++import re
++import tomllib
++from pathlib import Path
++
++REPO_ROOT = Path(__file__).resolve().parents[2]
++PLUGIN_DIR = REPO_ROOT / "qgis-plugin" / "geobr_qgis"
++PYPROJECT = REPO_ROOT / "python-package" / "pyproject.toml"
++
++
++def _requirements():
++    """Requirement lines of the plugin's requirements.txt, as qpip reads them."""
++    lines = (PLUGIN_DIR / "requirements.txt").read_text(encoding="utf-8").splitlines()
++    return [
++        line.strip()
++        for line in lines
++        if line.strip() and not line.strip().startswith(("#", "-"))
++    ]
++
++
++def _geobr_duckdb_floor():
++    """geobr's own duckdb requirement, e.g. 'duckdb>=1.5.3'."""
++    data = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
++    deps = [d for d in data["project"]["dependencies"] if d.startswith("duckdb")]
++    assert len(deps) == 1, deps
++    return deps[0].replace(" ", "")
++
++
++def _metadata():
++    parser = configparser.ConfigParser(interpolation=None)
++    parser.read(PLUGIN_DIR / "metadata.txt", encoding="utf-8")
++    return parser["general"]
++
++
++def test_requirements_is_duckdb_only():
++    """qpip installs with --target, so only self-contained wheels are safe."""
++    assert _requirements() == [_geobr_duckdb_floor()]
++
++
++def test_pip_fallback_matches_requirements():
++    """The hand-install command in algorithm.py names the same duckdb floor."""
++    source = (PLUGIN_DIR / "algorithm.py").read_text(encoding="utf-8")
++    match = re.search(r'PIP_COMMAND_DUCKDB = .*?"(duckdb[^"]*)"', source)
++    assert match, "PIP_COMMAND_DUCKDB not found in algorithm.py"
++    assert match.group(1) == _geobr_duckdb_floor()
++
++
++def test_metadata_declares_qpip():
++    deps = [d.strip() for d in _metadata()["plugin_dependencies"].split(",")]
++    assert "qpip" in deps
++
++
++def test_metadata_version_heads_changelog():
++    meta = _metadata()
++    first = meta["changelog"].strip().split()[0]
++    assert first == meta["version"]
