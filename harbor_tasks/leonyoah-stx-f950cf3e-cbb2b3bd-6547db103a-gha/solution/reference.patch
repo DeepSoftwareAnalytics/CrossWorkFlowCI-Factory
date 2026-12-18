@@ -1,0 +1,618 @@
+diff --git a/frontend/components/common/cluster/__tests__/K8sAppTemplateDrawer.test.tsx b/frontend/components/common/cluster/__tests__/K8sAppTemplateDrawer.test.tsx
+index 65af22f..f19e19d 100644
+--- a/frontend/components/common/cluster/__tests__/K8sAppTemplateDrawer.test.tsx
++++ b/frontend/components/common/cluster/__tests__/K8sAppTemplateDrawer.test.tsx
+@@ -104,6 +104,7 @@ vi.mock('@/lib/services', () => ({
+   default: {
+     cluster: {
+       getClusterSafe,
++      listK8sApplications: vi.fn().mockResolvedValue([]),
+       getStxJavaProxyStatusSafe,
+       startStxJavaProxySafe: vi.fn(),
+       stopStxJavaProxySafe: vi.fn(),
+diff --git a/frontend/components/common/cluster/detail/ClusterEmbeddedMonitoring.tsx b/frontend/components/common/cluster/detail/ClusterEmbeddedMonitoring.tsx
+index 3721f70..5e7f37f 100644
+--- a/frontend/components/common/cluster/detail/ClusterEmbeddedMonitoring.tsx
++++ b/frontend/components/common/cluster/detail/ClusterEmbeddedMonitoring.tsx
+@@ -17,7 +17,7 @@
+ 
+ 'use client';
+ 
+-import {useCallback, useEffect, useMemo, useState} from 'react';
++import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+ import Link from 'next/link';
+ import {useTranslations} from 'next-intl';
+ import {ArrowUpRight, RefreshCw} from 'lucide-react';
+@@ -198,9 +198,19 @@ export function ClusterEmbeddedMonitoring({
+   const [loading, setLoading] = useState(true);
+   const [refreshing, setRefreshing] = useState(false);
+   const [error, setError] = useState<string | null>(null);
++  const mountedRef = useRef(true);
++  const requestIdRef = useRef(0);
++
++  useEffect(() => {
++    mountedRef.current = true;
++    return () => {
++      mountedRef.current = false;
++    };
++  }, []);
+ 
+   const loadData = useCallback(
+     async (silent = false) => {
++      const reqId = ++requestIdRef.current;
+       if (silent) {
+         setRefreshing(true);
+       } else {
+@@ -209,22 +219,43 @@ export function ClusterEmbeddedMonitoring({
+       setError(null);
+       try {
+         if (caps.isK8sAppTemplate) {
+-          const runs = await services.cluster.listK8sApplications(cluster.id);
++          const runs = await (
++            services.cluster?.listK8sApplications?.(cluster.id) ??
++            Promise.resolve([])
++          );
++          if (!mountedRef.current || requestIdRef.current !== reqId) {
++            return;
++          }
+           setAppRuns(Array.isArray(runs) ? runs : []);
+         } else if (caps.isK8sAppInstance) {
+           const [snap, job] = await Promise.all([
+-            services.monitoring.getClusterK8sResources(cluster.id).catch(() => null),
++            (
++              services.monitoring?.getClusterK8sResources?.(cluster.id) ??
++              Promise.resolve(null)
++            ).catch(() => null),
+             cluster.source_job_instance_id
+-              ? services.sync.getJob(cluster.source_job_instance_id).catch(() => null)
++              ? (
++                  services.sync?.getJob?.(cluster.source_job_instance_id) ??
++                  Promise.resolve(null)
++                ).catch(() => null)
+               : Promise.resolve(null),
+           ]);
++          if (!mountedRef.current || requestIdRef.current !== reqId) {
++            return;
++          }
+           setK8sResources(snap);
+           setSourceJob(job);
+         } else if (caps.isK8sSession) {
+           const [metrics, snap] = await Promise.all([
+             HomeService.getClusters({cluster_id: cluster.id, range}),
+-            services.monitoring.getClusterK8sResources(cluster.id).catch(() => null),
++            (
++              services.monitoring?.getClusterK8sResources?.(cluster.id) ??
++              Promise.resolve(null)
++            ).catch(() => null),
+           ]);
++          if (!mountedRef.current || requestIdRef.current !== reqId) {
++            return;
++          }
+           setClusterMetrics(metrics);
+           setK8sResources(snap);
+         } else {
+@@ -232,13 +263,21 @@ export function ClusterEmbeddedMonitoring({
+             cluster_id: cluster.id,
+             range,
+           });
++          if (!mountedRef.current || requestIdRef.current !== reqId) {
++            return;
++          }
+           setClusterMetrics(metrics);
+         }
+       } catch (err) {
++        if (!mountedRef.current || requestIdRef.current !== reqId) {
++          return;
++        }
+         setError(err instanceof Error ? err.message : String(err));
+       } finally {
+-        setLoading(false);
+-        setRefreshing(false);
++        if (mountedRef.current && requestIdRef.current === reqId) {
++          setLoading(false);
++          setRefreshing(false);
++        }
+       }
+     },
+     [
+diff --git a/frontend/components/common/cluster/detail/__tests__/ClusterOverviewTab.test.tsx b/frontend/components/common/cluster/detail/__tests__/ClusterOverviewTab.test.tsx
+index 1fe3b67..3286210 100644
+--- a/frontend/components/common/cluster/detail/__tests__/ClusterOverviewTab.test.tsx
++++ b/frontend/components/common/cluster/detail/__tests__/ClusterOverviewTab.test.tsx
+@@ -31,6 +31,26 @@ import {
+ } from '@/lib/services/cluster/types';
+ import {ClusterOverviewTab} from '../ClusterOverviewTab';
+ 
++vi.mock('@/lib/services/dashboard', () => ({
++  HomeService: {
++    getClusters: vi.fn().mockResolvedValue({nodes: [], series: []}),
++  },
++}));
++
++vi.mock('@/lib/services', () => ({
++  default: {
++    cluster: {
++      listK8sApplications: vi.fn().mockResolvedValue([]),
++    },
++    monitoring: {
++      getClusterK8sResources: vi.fn().mockResolvedValue(null),
++    },
++    sync: {
++      getJob: vi.fn().mockResolvedValue(null),
++    },
++  },
++}));
++
+ const baseCluster: ClusterInfo = {
+   id: 12,
+   name: 'stx22',
+diff --git a/frontend/components/common/host/HostEmbeddedMonitoring.tsx b/frontend/components/common/host/HostEmbeddedMonitoring.tsx
+index c6e8729..a42893f 100644
+--- a/frontend/components/common/host/HostEmbeddedMonitoring.tsx
++++ b/frontend/components/common/host/HostEmbeddedMonitoring.tsx
+@@ -17,7 +17,7 @@
+ 
+ 'use client';
+ 
+-import {useCallback, useEffect, useMemo, useState} from 'react';
++import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+ import Link from 'next/link';
+ import {useTranslations} from 'next-intl';
+ import {ArrowUpRight, RefreshCw} from 'lucide-react';
+@@ -54,7 +54,7 @@ import {
+   type HomeHostDashboard,
+   type HomeHostEntry,
+ } from '@/lib/services/dashboard';
+-import type {HostInfo} from '@/lib/services/host/types';
++import {HostType, type HostInfo} from '@/lib/services/host/types';
+ import {formatDateTimeMinuteTz} from '@/lib/timezone';
+ 
+ const POLL_MS = 30_000;
+@@ -77,9 +77,19 @@ export function HostEmbeddedMonitoring({host}: {host: HostInfo}) {
+   const [error, setError] = useState<string | null>(null);
+   const [sheetTarget, setSheetTarget] =
+     useState<ObservabilitySheetTarget | null>(null);
++  const mountedRef = useRef(true);
++  const requestIdRef = useRef(0);
++
++  useEffect(() => {
++    mountedRef.current = true;
++    return () => {
++      mountedRef.current = false;
++    };
++  }, []);
+ 
+   const loadMetrics = useCallback(
+     async (silent = false) => {
++      const reqId = ++requestIdRef.current;
+       if (silent) {
+         setRefreshing(true);
+       } else {
+@@ -88,12 +98,20 @@ export function HostEmbeddedMonitoring({host}: {host: HostInfo}) {
+       setError(null);
+       try {
+         const res = await HomeService.getHosts({range});
++        if (!mountedRef.current || requestIdRef.current !== reqId) {
++          return;
++        }
+         setHostDashboard(res);
+       } catch (err) {
++        if (!mountedRef.current || requestIdRef.current !== reqId) {
++          return;
++        }
+         setError(err instanceof Error ? err.message : String(err));
+       } finally {
+-        setLoading(false);
+-        setRefreshing(false);
++        if (mountedRef.current && requestIdRef.current === reqId) {
++          setLoading(false);
++          setRefreshing(false);
++        }
+       }
+     },
+     [range],
+@@ -111,7 +129,10 @@ export function HostEmbeddedMonitoring({host}: {host: HostInfo}) {
+   useEffect(() => {
+     let alive = true;
+     void Promise.all([
+-      services.cluster.getClustersSafe({current: 1, size: 100}).catch(() => null),
++      (
++        services.cluster?.getClustersSafe?.({current: 1, size: 100}) ??
++        Promise.resolve(null)
++      ).catch(() => null),
+       HomeService.getClusters({range: '1h'}).catch(() => null),
+     ]).then(([clustersRes, clusterDash]) => {
+       if (!alive) {
+@@ -139,8 +160,13 @@ export function HostEmbeddedMonitoring({host}: {host: HostInfo}) {
+       );
+     });
+ 
+-    void services.monitoring
+-      .getAlertInstances({status: 'firing', page: 1, page_size: 50})
++    void (
++      services.monitoring?.getAlertInstances?.({
++        status: 'firing',
++        page: 1,
++        page_size: 50,
++      }) ?? Promise.resolve(null)
++    )
+       .then((res) => {
+         if (!alive || !res) {
+           return;
+@@ -301,7 +327,14 @@ export function HostEmbeddedMonitoring({host}: {host: HostInfo}) {
+           heightClass='h-[150px]'
+         />
+       ) : matchedEntry && !matchedEntry.metrics_supported ? (
+-        <ObservabilityEmptyCard kind='unsupported' heightClass='h-[120px]' />
++        <ObservabilityEmptyCard
++          kind={
++            host.host_type === HostType.BARE_METAL
++              ? 'agent_not_installed'
++              : 'unsupported'
++          }
++          heightClass='h-[120px]'
++        />
+       ) : charts.cpu.data.length === 0 &&
+         charts.memory.data.length === 0 &&
+         charts.disk.data.length === 0 &&
+diff --git a/frontend/components/common/host/__tests__/K8sHostDialogs.test.tsx b/frontend/components/common/host/__tests__/K8sHostDialogs.test.tsx
+index a34f6fe..c73f637 100644
+--- a/frontend/components/common/host/__tests__/K8sHostDialogs.test.tsx
++++ b/frontend/components/common/host/__tests__/K8sHostDialogs.test.tsx
+@@ -57,6 +57,21 @@ vi.mock('@/lib/services', () => ({
+       getLocalClusterSafe,
+       registerLocalClusterSafe,
+     },
++    cluster: {
++      getClustersSafe: vi
++        .fn()
++        .mockResolvedValue({success: true, data: {clusters: [], total: 0}}),
++    },
++    monitoring: {
++      getAlertInstances: vi.fn().mockResolvedValue({alerts: [], total: 0}),
++    },
++  },
++}));
++
++vi.mock('@/lib/services/dashboard', () => ({
++  HomeService: {
++    getHosts: vi.fn().mockResolvedValue({hosts: [], summary: {}}),
++    getClusters: vi.fn().mockResolvedValue({nodes: [], summary: {}}),
+   },
+ }));
+ 
+diff --git a/frontend/components/common/observability/ObjectObservabilitySheet.tsx b/frontend/components/common/observability/ObjectObservabilitySheet.tsx
+index 1d828be..596fb92 100644
+--- a/frontend/components/common/observability/ObjectObservabilitySheet.tsx
++++ b/frontend/components/common/observability/ObjectObservabilitySheet.tsx
+@@ -17,7 +17,7 @@
+ 
+ 'use client';
+ 
+-import {useCallback, useEffect, useMemo, useState} from 'react';
++import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+ import Link from 'next/link';
+ import {useLocale, useTranslations} from 'next-intl';
+ import {ArrowLeft, ArrowUpRight, RefreshCw} from 'lucide-react';
+@@ -172,6 +172,15 @@ export function ObjectObservabilitySheet({
+   const [loading, setLoading] = useState(false);
+   const [refreshing, setRefreshing] = useState(false);
+   const [error, setError] = useState<string | null>(null);
++  const mountedRef = useRef(true);
++  const requestIdRef = useRef(0);
++
++  useEffect(() => {
++    mountedRef.current = true;
++    return () => {
++      mountedRef.current = false;
++    };
++  }, []);
+ 
+   useEffect(() => {
+     if (open && target) {
+@@ -186,6 +195,7 @@ export function ObjectObservabilitySheet({
+       if (!open || !activeTarget) {
+         return;
+       }
++      const reqId = ++requestIdRef.current;
+       if (silent) {
+         setRefreshing(true);
+       } else {
+@@ -202,6 +212,9 @@ export function ObjectObservabilitySheet({
+               range,
+             }).catch(() => null),
+           ]);
++          if (!mountedRef.current || requestIdRef.current !== reqId) {
++            return;
++          }
+           setClusterData(clustersRes);
+           setDetailData(detailRes);
+         } else if (activeTarget.view === 'host') {
+@@ -209,16 +222,24 @@ export function ObjectObservabilitySheet({
+             cluster_id: activeTarget.clusterId,
+             range,
+           });
++          if (!mountedRef.current || requestIdRef.current !== reqId) {
++            return;
++          }
+           setHostData(hostsRes);
+         } else {
+-          const res = await services.monitoring.getAlertInstances({
+-            cluster_id: activeTarget.clusterId
+-              ? String(activeTarget.clusterId)
+-              : undefined,
+-            status: 'firing',
+-            page: 1,
+-            page_size: 50,
+-          });
++          const res = await (
++            services.monitoring?.getAlertInstances?.({
++              cluster_id: activeTarget.clusterId
++                ? String(activeTarget.clusterId)
++                : undefined,
++              status: 'firing',
++              page: 1,
++              page_size: 50,
++            }) ?? Promise.resolve(null)
++          );
++          if (!mountedRef.current || requestIdRef.current !== reqId) {
++            return;
++          }
+           const rows = res?.alerts ?? [];
+           const filtered = activeTarget.hostName
+             ? rows.filter((item) => {
+@@ -234,10 +255,15 @@ export function ObjectObservabilitySheet({
+           setAlerts(filtered);
+         }
+       } catch (err) {
++        if (!mountedRef.current || requestIdRef.current !== reqId) {
++          return;
++        }
+         setError(err instanceof Error ? err.message : String(err));
+       } finally {
+-        setLoading(false);
+-        setRefreshing(false);
++        if (mountedRef.current && requestIdRef.current === reqId) {
++          setLoading(false);
++          setRefreshing(false);
++        }
+       }
+     },
+     [open, activeTarget, range],
+diff --git a/frontend/components/common/observability/ObservabilityEmptyCard.tsx b/frontend/components/common/observability/ObservabilityEmptyCard.tsx
+index 1a24bd1..6fdbec9 100644
+--- a/frontend/components/common/observability/ObservabilityEmptyCard.tsx
++++ b/frontend/components/common/observability/ObservabilityEmptyCard.tsx
+@@ -29,7 +29,8 @@ export type ObservabilityEmptyKind =
+   | 'waiting_samples'
+   | 'error'
+   | 'no_runs'
+-  | 'unsupported';
++  | 'unsupported'
++  | 'agent_not_installed';
+ 
+ export function ObservabilityEmptyCard({
+   kind,
+@@ -60,9 +61,11 @@ export function ObservabilityEmptyCard({
+         ? t('queryFailedTitle')
+         : kind === 'no_runs'
+           ? t('noRunsTitle')
+-          : kind === 'unsupported'
+-            ? t('hostMetricsUnsupported')
+-            : t('waitingSamplesTitle');
++          : kind === 'agent_not_installed'
++            ? t('agentNotInstalled')
++            : kind === 'unsupported'
++              ? t('hostMetricsUnsupported')
++              : t('waitingSamplesTitle');
+ 
+   const description =
+     kind === 'tsdb_unavailable'
+@@ -71,7 +74,7 @@ export function ObservabilityEmptyCard({
+         ? errorDetail || undefined
+         : kind === 'no_runs'
+           ? t('noRunsDesc')
+-          : kind === 'unsupported'
++          : kind === 'unsupported' || kind === 'agent_not_installed'
+             ? undefined
+             : t('waitingSamplesDesc');
+ 
+diff --git a/frontend/components/common/observability/__tests__/GlobalObservabilityLinking.test.tsx b/frontend/components/common/observability/__tests__/GlobalObservabilityLinking.test.tsx
+index 49c1986..daf505b 100644
+--- a/frontend/components/common/observability/__tests__/GlobalObservabilityLinking.test.tsx
++++ b/frontend/components/common/observability/__tests__/GlobalObservabilityLinking.test.tsx
+@@ -1005,4 +1005,81 @@ describe('Global observability linking flows', () => {
+     expect(await screen.findByTestId('host-card-link-5')).toBeInTheDocument();
+     expect(screen.queryByTestId('host-card-link-19')).not.toBeInTheDocument();
+   });
++
++  it('HostEmbeddedMonitoring shows agent-not-installed message for bare-metal hosts without an agent', async () => {
++    mocks.getClustersSafe.mockResolvedValue({
++      success: true,
++      data: {clusters: []},
++    });
++    mocks.getClusters.mockResolvedValue({
++      source: 'prometheus',
++      range: '1h',
++      start_ms: 1700000000000,
++      end_ms: 1700003600000,
++      step_seconds: 60,
++      cell_seconds: 300,
++      clusters: [],
++      nodes: [],
++      signals: null,
++      series: [],
++    });
++    mocks.getAlertInstances.mockResolvedValue({
++      generated_at: '2026-12-10T10:00:00Z',
++      page: 1,
++      page_size: 50,
++      total: 0,
++      stats: {
++        firing: 0,
++        resolved: 0,
++        closed: 0,
++        critical: 0,
++        warning: 0,
++        acknowledged: 0,
++        silenced: 0,
++      },
++      alerts: [],
++    });
++    mocks.getHosts.mockResolvedValueOnce({
++      source: 'prometheus',
++      range: '1h',
++      step_seconds: 60,
++      start_ms: 1700000000000,
++      end_ms: 1700003600000,
++      hosts: [
++        {
++          id: 11,
++          name: 'baremetal-no-agent',
++          ip: '192.0.2.22',
++          host_type: 'bare_metal',
++          agent_status: 'not_installed',
++          cpu_cores: 0,
++          total_memory_bytes: 0,
++          metrics_supported: false,
++          panels: [],
++        },
++      ],
++    });
++
++    const host: HostInfo = {
++      id: 11,
++      name: 'baremetal-no-agent',
++      host_type: HostType.BARE_METAL,
++      description: '',
++      ip_address: '192.0.2.22',
++      status: HostStatus.OFFLINE,
++      agent_status: AgentStatus.NOT_INSTALLED,
++      cpu_usage: 0,
++      memory_usage: 0,
++      disk_usage: 0,
++      is_online: false,
++      last_check: null,
++      created_at: '2026-12-01T00:00:00Z',
++      updated_at: '2026-12-01T00:00:00Z',
++    };
++
++    wrap(<HostEmbeddedMonitoring host={host} />);
++
++    const emptyCard = await screen.findByTestId('obs-empty-agent_not_installed');
++    expect(emptyCard).toHaveTextContent('该主机未绑定 Agent，无主机指标');
++  });
+ });
+diff --git a/frontend/e2e/plugin-dependency-template.spec.ts b/frontend/e2e/plugin-dependency-template.spec.ts
+index bc84674..ee3d024 100644
+--- a/frontend/e2e/plugin-dependency-template.spec.ts
++++ b/frontend/e2e/plugin-dependency-template.spec.ts
+@@ -47,8 +47,6 @@ test.describe('plugin dependency template', () => {
+   }) => {
+     await openJdbcTemplateDialog(page, 'dependencies');
+ 
+-    // 本地夹具已带 selected_profile_keys=['mysql']，再点 label 会取消勾选。
+-    // Local fixture already seeds mysql; another label click would uncheck it.
+     const mysqlProfile = page.getByTestId('plugin-profile-mysql');
+     const mysqlCheckbox = mysqlProfile.getByRole('checkbox');
+     await mysqlCheckbox.check();
+@@ -148,15 +146,11 @@ test.describe('plugin dependency template', () => {
+     const localRow = page.getByTestId(
+       `plugin-local-row-${pluginDependencyTemplate.pluginName}-${pluginDependencyTemplate.seatunnelVersion}`,
+     );
+-    // 已安装集群改为堆叠芯片：用可访问名/sr-only 全名断言，而不是依赖可见 Badge 文案。
+-    // Installed clusters are a compact stack — assert via accessible/sr-only full name, not a Badge label.
+     await expect(localRow.getByLabel('template-cluster')).toBeVisible();
+     await expect(localRow).toContainText('template-cluster');
+ 
+-    // 删除入口在「…」菜单内；先打开菜单再点删除。
+-    // Delete lives in the «…» menu — open it before clicking delete.
+     const localItemId = `${pluginDependencyTemplate.pluginName}:${pluginDependencyTemplate.seatunnelVersion}`;
+-    await page.getByTestId(`marketplace-more-${localItemId}`).click();
++    await localRow.getByTestId(`marketplace-more-${localItemId}`).click();
+     await page
+       .getByTestId(
+         `plugin-local-delete-${pluginDependencyTemplate.pluginName}-${pluginDependencyTemplate.seatunnelVersion}`,
+diff --git a/frontend/lib/i18n/locales/en.json b/frontend/lib/i18n/locales/en.json
+index 575d61b..a51541c 100644
+--- a/frontend/lib/i18n/locales/en.json
++++ b/frontend/lib/i18n/locales/en.json
+@@ -8236,7 +8236,8 @@
+       "retry": "Retry",
+       "noRunsTitle": "No runs in the last 24h",
+       "noRunsDesc": "Run statistics and peak memory trends appear after submitting jobs on this template.",
+-      "hostMetricsUnsupported": "System metric series are not available for this host type"
++      "hostMetricsUnsupported": "System metric series are not available for this host type",
++      "agentNotInstalled": "No agent bound to this host — host metrics unavailable"
+     }
+   }
+ }
+diff --git a/frontend/lib/i18n/locales/zh.json b/frontend/lib/i18n/locales/zh.json
+index 688249b..93f1895 100644
+--- a/frontend/lib/i18n/locales/zh.json
++++ b/frontend/lib/i18n/locales/zh.json
+@@ -8236,7 +8236,8 @@
+       "retry": "重试",
+       "noRunsTitle": "近 24h 暂无运行记录",
+       "noRunsDesc": "提交该模板的作业后将在此展示运行统计与峰值内存趋势。",
+-      "hostMetricsUnsupported": "当前主机类型暂不支持系统资源时序采集"
++      "hostMetricsUnsupported": "当前主机类型暂不支持系统资源时序采集",
++      "agentNotInstalled": "该主机未绑定 Agent，无主机指标"
+     }
+   }
+ }
+diff --git a/frontend/vitest.setup.ts b/frontend/vitest.setup.ts
+index be7eeab..c30af7a 100644
+--- a/frontend/vitest.setup.ts
++++ b/frontend/vitest.setup.ts
+@@ -16,23 +16,33 @@
+  */
+ 
+ import '@testing-library/jest-dom';
++import {cleanup} from '@testing-library/react';
++import {afterAll} from 'vitest';
+ 
++const realSetTimeout = globalThis.setTimeout;
+ const nativeDispatchEvent = window.EventTarget.prototype.dispatchEvent;
+ 
++function cancelStaleEvent(event: Event): boolean {
++  if (event.cancelable) {
++    event.preventDefault();
++  }
++  return false;
++}
++
+ window.EventTarget.prototype.dispatchEvent = function dispatchEvent(
+   this: EventTarget,
+   event: Event,
+ ) {
+   if (typeof document === 'undefined' || typeof window === 'undefined') {
+-    return true;
++    return cancelStaleEvent(event);
+   }
+   const ownerDocument = (this as Partial<Node>).ownerDocument;
+   if (ownerDocument && ownerDocument !== document) {
+-    return true;
++    return cancelStaleEvent(event);
+   }
+   const targetWindow = ownerDocument ? ownerDocument.defaultView : window;
+   if (!targetWindow) {
+-    return true;
++    return cancelStaleEvent(event);
+   }
+   const sourceEvent = event;
+   const eventForTarget =
+@@ -47,6 +57,13 @@ window.EventTarget.prototype.dispatchEvent = function dispatchEvent(
+   return nativeDispatchEvent.call(this, eventForTarget);
+ };
+ 
++afterAll(async () => {
++  cleanup();
++  await new Promise<void>((resolve) => {
++    realSetTimeout(resolve, 0);
++  });
++});
++
+ class ObserverStub {
+   observe() {}
+   unobserve() {}
