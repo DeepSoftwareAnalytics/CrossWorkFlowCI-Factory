@@ -1,0 +1,207 @@
+diff --git a/flo_ai/flo_ai/guardrails/model_loader.py b/flo_ai/flo_ai/guardrails/model_loader.py
+index 345b6a0..cfe57d5 100644
+--- a/flo_ai/flo_ai/guardrails/model_loader.py
++++ b/flo_ai/flo_ai/guardrails/model_loader.py
+@@ -397,3 +397,71 @@ def ensure_spacy_model(
+                     lock_file_path.unlink(missing_ok=True)
+                 except OSError:
+                     pass
++
++
++def is_spacy_model_available(
++    model_url: Optional[str] = None,
++    cache_dir: Optional[Union[str, Path]] = None,
++    model_name: Optional[str] = None,
++) -> bool:
++    """Check whether a spaCy model can be resolved (via URL, cache, or pre-installed package).
++
++    Returns True if:
++    - model_url is non-empty, OR
++    - model_name is a valid local directory or installed package, OR
++    - A valid model directory exists in cache_dir, OR
++    - A pre-installed spaCy package (e.g. en_core_web_lg, en_core_web_sm) is installed.
++    """
++    effective_url = (
++        model_url or os.getenv('GUARDRAILS_SPACY_MODEL_URL') or ''
++    ).strip() or None
++    if effective_url:
++        return True
++
++    try:
++        import spacy.util
++    except ImportError:
++        return False
++
++    if model_name:
++        try:
++            if spacy.util.is_package(model_name):
++                return True
++        except Exception:
++            pass
++        candidate_name_path = Path(model_name)
++        if (
++            candidate_name_path.is_dir()
++            and (resolve_spacy_model_dir(candidate_name_path) / 'config.cfg').is_file()
++        ):
++            return True
++
++    cache_root = _resolve_cache_root(cache_dir)
++    if cache_root.is_dir():
++        if model_name:
++            named_cache = cache_root / model_name
++            if (
++                named_cache.is_dir()
++                and (named_cache / '.sync_complete').is_file()
++                and (resolve_spacy_model_dir(named_cache) / 'config.cfg').is_file()
++            ):
++                return True
++        try:
++            for child in sorted(cache_root.iterdir()):
++                if (
++                    child.is_dir()
++                    and (child / '.sync_complete').is_file()
++                    and (resolve_spacy_model_dir(child) / 'config.cfg').is_file()
++                ):
++                    return True
++        except OSError:
++            pass
++
++    for candidate in ('en_core_web_lg', 'en_core_web_sm', 'en_core_web_md'):
++        try:
++            if spacy.util.is_package(candidate):
++                return True
++        except Exception:
++            pass
++
++    return False
+diff --git a/flo_ai/tests/unit-tests/test_model_loader.py b/flo_ai/tests/unit-tests/test_model_loader.py
+index 066ad3f..bdeb5f0 100644
+--- a/flo_ai/tests/unit-tests/test_model_loader.py
++++ b/flo_ai/tests/unit-tests/test_model_loader.py
+@@ -9,9 +9,12 @@ import pytest
+ from flo_ai.guardrails.model_loader import (
+     ensure_spacy_model,
+     get_model_cache_dir_name,
++    is_spacy_model_available,
+     resolve_spacy_model_dir,
+ )
+ 
++pytest.importorskip('spacy', reason='install the guardrails extra')
++
+ 
+ def _create_mock_model_tar(
+     tar_path: Path, model_name: str, nested: bool = True
+@@ -169,3 +172,34 @@ def test_whl_download_and_extract():
+             resolved_path = Path(resolved)
+             assert resolved_path.is_dir()
+             assert (resolved_path / 'config.cfg').is_file()
++
++
++def test_is_spacy_model_available():
++    # 1. With URL provided
++    assert is_spacy_model_available('https://models.example.com/model.tar.gz') is True
++
++    # 2. Without URL, but pre-installed package exists
++    with patch(
++        'spacy.util.is_package', side_effect=lambda name: name == 'en_core_web_lg'
++    ):
++        with patch.dict('os.environ', {}, clear=True):
++            assert is_spacy_model_available() is True
++
++    # 3. Without URL or package, but cached model exists
++    with tempfile.TemporaryDirectory() as tmp:
++        cache_dir = Path(tmp)
++        model_sub = cache_dir / 'my_cached_model'
++        model_sub.mkdir()
++        (model_sub / '.sync_complete').write_text('done\n', encoding='utf-8')
++        (model_sub / 'config.cfg').write_text('[nlp]\n', encoding='utf-8')
++
++        with patch('spacy.util.is_package', return_value=False):
++            with patch.dict('os.environ', {}, clear=True):
++                assert is_spacy_model_available(cache_dir=cache_dir) is True
++
++    # 4. Without URL, package, or cached model -> False
++    with tempfile.TemporaryDirectory() as tmp:
++        empty_cache = Path(tmp)
++        with patch('spacy.util.is_package', return_value=False):
++            with patch.dict('os.environ', {}, clear=True):
++                assert is_spacy_model_available(cache_dir=empty_cache) is False
+diff --git a/wavefront/server/modules/guardrails_module/guardrails_module/services/engine_factory.py b/wavefront/server/modules/guardrails_module/guardrails_module/services/engine_factory.py
+index 95d3f7b..d8cfc37 100644
+--- a/wavefront/server/modules/guardrails_module/guardrails_module/services/engine_factory.py
++++ b/wavefront/server/modules/guardrails_module/guardrails_module/services/engine_factory.py
+@@ -76,7 +76,18 @@ def build_guardrails_engine(
+             model_cache_dir or os.getenv('GUARDRAILS_MODEL_CACHE_DIR') or ''
+         ).strip() or None
+ 
+-        if effective_url:
++        has_spacy_model = False
++        try:
++            from flo_ai.guardrails.model_loader import is_spacy_model_available
++
++            has_spacy_model = is_spacy_model_available(
++                model_url=effective_url,
++                cache_dir=effective_cache_dir,
++            )
++        except Exception:
++            has_spacy_model = bool(effective_url)
++
++        if has_spacy_model:
+             try:
+                 import presidio_analyzer  # noqa: F401
+                 import presidio_anonymizer  # noqa: F401
+@@ -90,7 +101,8 @@ def build_guardrails_engine(
+                     )
+                 )
+                 logger.info(
+-                    f'Guardrails: Presidio PII adapter registered (url={effective_url})'
++                    'Guardrails: Presidio PII adapter registered '
++                    f'(url={effective_url or "pre-installed/cached"})'
+                 )
+             except Exception as exc:
+                 logger.warning(
+diff --git a/wavefront/server/modules/guardrails_module/tests/test_engine_factory.py b/wavefront/server/modules/guardrails_module/tests/test_engine_factory.py
+index bc4a677..5e50d4c 100644
+--- a/wavefront/server/modules/guardrails_module/tests/test_engine_factory.py
++++ b/wavefront/server/modules/guardrails_module/tests/test_engine_factory.py
+@@ -38,7 +38,9 @@ def test_build_guardrails_engine_enabled_with_presidio():
+ 
+ def test_build_guardrails_engine_enabled_without_spacy_url():
+     mock_resolver = MagicMock()
+-    with patch.dict('os.environ', {}, clear=True):
++    with patch(
++        'flo_ai.guardrails.model_loader.is_spacy_model_available', return_value=False
++    ), patch.dict('os.environ', {}, clear=True):
+         engine = build_guardrails_engine(
+             mock_resolver,
+             guardrails_enabled=True,
+@@ -49,6 +51,29 @@ def test_build_guardrails_engine_enabled_without_spacy_url():
+         assert 'presidio_pii' not in engine.registered
+ 
+ 
++def test_build_guardrails_engine_enabled_with_preinstalled_spacy_package():
++    mock_resolver = MagicMock()
++    with patch(
++        'flo_ai.guardrails.model_loader.is_spacy_model_available', return_value=True
++    ), patch('flo_ai.guardrails.adapters.PresidioAdapter') as mock_adapter_cls:
++        mock_instance = MagicMock()
++        mock_instance.name = 'presidio_pii'
++        mock_adapter_cls.return_value = mock_instance
++
++        engine = build_guardrails_engine(
++            mock_resolver,
++            guardrails_enabled=True,
++            spacy_model_url=None,
++        )
++        assert engine is not None
++        assert engine.enabled is True
++        assert 'presidio_pii' in engine.registered
++        mock_adapter_cls.assert_called_once_with(
++            model_url=None,
++            cache_dir=None,
++        )
++
++
+ @pytest.mark.asyncio
+ async def test_list_supported_adapters_disabled():
+     mock_request = MagicMock()
