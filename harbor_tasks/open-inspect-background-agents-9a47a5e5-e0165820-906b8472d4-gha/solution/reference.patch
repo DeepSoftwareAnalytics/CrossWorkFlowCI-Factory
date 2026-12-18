@@ -1,0 +1,3133 @@
+diff --git a/.env.example b/.env.example
+index 0f47407..dfd2c46 100644
+--- a/.env.example
++++ b/.env.example
+@@ -137,7 +137,7 @@ ALLOWED_GITHUB_ORGS=
+ # New Slack/Linear actors still require attested email, even in unsafe mode.
+ # Cloudflare: var.unsafe_allow_all_users. Prefer false plus a recovery baseline.
+ UNSAFE_ALLOW_ALL_USERS=
+-# Migration 0092 seeds SQL policy writes frozen. No env flag enables editing:
++# Migration 0093 seeds SQL policy writes frozen. No env flag enables editing:
+ # after all old auth runtimes drain, use admission-policy-maintenance.ts unfreeze
+ # with --expected-revision and --execute (see docs/AUTH.md). Managed limits:
+ # 50 total rules, 10 organizations, 64-KiB requests; deployment rules stay separate.
+diff --git a/docs/AUTH.md b/docs/AUTH.md
+index 87432d3..982dfcd 100644
+--- a/docs/AUTH.md
++++ b/docs/AUTH.md
+@@ -86,7 +86,7 @@ editor is read-only and the server rejects mutations. To enable secure editing,
+ baseline and disable unsafe mode together, verify that account's login/role, then unfreeze if
+ needed.
+ 
+-Migration `0092_workspace_admission_policy.sql` seeds empty managed rules at revision zero with
++Migration `0093_workspace_admission_policy.sql` seeds empty managed rules at revision zero with
+ **`writes_frozen=1`**. Freezing prevents managed writes, not sign-in: current rules remain enforced.
+ The operator must explicitly unfreeze only after all old environment-only auth runtimes drain. The
+ frontend may deploy independently first; missing backend routes show unavailable, and migrated
+@@ -653,11 +653,9 @@ or enable allow-all as recovery. After restoring current code and draining old r
+ as above, then verify status and reload the editor. Baseline copies added for rollback remain until
+ deliberately removed by a later reviewed deployment.
+ 
+-See the [implementation and operator runbook](plans/workspace-sign-in-allowlist.md) for detailed
+-limits and verification acceptance criteria, and
+-[container operations](CONTROL_PLANE_CONTAINER.md#sign-in-allowlist-operations) for access to the
+-actual SQLite volume. These procedures are not claims that rollout or live-provider verification has
+-already been completed.
++See [container operations](CONTROL_PLANE_CONTAINER.md#sign-in-allowlist-operations) for access to
++the actual SQLite volume. These procedures are not claims that rollout or live-provider verification
++has already been completed.
+ 
+ ## Related Guides
+ 
+diff --git a/docs/CONTROL_PLANE_CONTAINER.md b/docs/CONTROL_PLANE_CONTAINER.md
+index 6f4ae5d..f41a170 100644
+--- a/docs/CONTROL_PLANE_CONTAINER.md
++++ b/docs/CONTROL_PLANE_CONTAINER.md
+@@ -115,7 +115,7 @@ docker compose up -d --build
+ curl -s http://localhost:8787/healthz
+ ```
+ 
+-Node startup applies the shared SQL migrations. Migration `0092` seeds the admission singleton with
++Node startup applies the shared SQL migrations. Migration `0093` seeds the admission singleton with
+ empty managed rules, revision zero, and **`writes_frozen=1`**. The independently deployed frontend
+ may arrive before the backend: missing routes show unavailable, and migrated frozen state shows
+ read-only maintenance. This initial freeze makes staging safe; no new CI gate or automatic unfreeze
+@@ -123,10 +123,11 @@ is provided. Leave it frozen until the new backend is complete and all old envir
+ runtimes have drained.
+ 
+ Sign in once as the intended Owner. Then run the bootstrap script with their canonical 32-character
+-lowercase hexadecimal user ID. Both operator scripts need a Node.js 24+ checkout and exactly one of
+-`--sqlite <existing-path>` or `--database <D1-name>`. SQLite opens an existing file only; do not
+-point at a backup or a new empty file. The runtime app image does not ship these source scripts or
+-`node_modules`, so do not assume `docker compose exec app node scripts/...` works.
++lowercase hexadecimal user ID. Both operator scripts need Node.js 24+, a checkout with dependencies
++installed (`npm ci --ignore-scripts`), and exactly one of `--sqlite <existing-path>` or
++`--database <D1-name>`. SQLite opens an existing file only; do not point at a backup or a new empty
++file. The runtime app image does not ship these source scripts or `node_modules`, so do not assume
++`docker compose exec app node scripts/...` works.
+ 
+ For local Compose, this helper runs the checkout's scripts in a Node container on the **actual app
+ volume**. Run it from the repository root with the app running, and confirm the selected container
+@@ -135,6 +136,11 @@ same `node` user as the app so SQLite sidecar files retain the correct ownership
+ be readable by that user.
+ 
+ ```bash
++# Install checkout dependencies first. The maintenance CLI uses the shared Zod schema.
++# This also works on a Docker-only host; no host Node.js installation is required.
++docker run --rm --user "$(id -u):$(id -g)" -e npm_config_cache=/tmp/npm-cache \
++  -v "$PWD:/workspace" -w /workspace node:24 npm ci --ignore-scripts
++
+ APP_CONTAINER_ID="$(docker compose ps -q app)"
+ operator_sql() {
+   docker run --rm --user node --volumes-from "$APP_CONTAINER_ID" \
+@@ -185,12 +191,13 @@ operator_sql scripts/admission-policy-maintenance.ts freeze --sqlite /data/globa
+ operator_sql scripts/admission-policy-maintenance.ts status --sqlite /data/global.db
+ ```
+ 
+-The freeze and returned managed snapshot are transactional. Record the **returned revision** and
+-verify `writesFrozen: true`. The export contains managed rules only; **the CLI does not fetch the
+-actual deployment baseline**. Separately read the serving container's admission configuration,
+-normalize and union each baseline list with the exported managed list, and put that union in `.env`
+-(or the AWS SSM source). Set unsafe mode false. While still on current code, apply the reviewed
+-configuration; local Compose recreates the app with:
++The CLI first validates the stored rules with the runtime schema. Its write checks both the revision
++and the exact validated JSON. The freeze and returned managed snapshot are transactional. Record the
++**returned revision** and verify `writesFrozen: true`. The export contains managed rules only; **the
++CLI does not fetch the actual deployment baseline**. Separately read the serving container's
++admission configuration, normalize and union each baseline list with the exported managed list, and
++put that union in `.env` (or the AWS SSM source). Set unsafe mode false. While still on current
++code, apply the reviewed configuration; local Compose recreates the app with:
+ 
+ ```bash
+ docker compose up -d --build app
+@@ -224,9 +231,7 @@ Organization checks use at most four concurrent requests and one total 10-second
+ resource/non-callback transport remains 15 seconds. Hosting and ingress caps still apply. Provider
+ token exchange has no explicit auth-library timeout; the app proxy bounds its own wait, not assured
+ upstream cancellation. Validate live providers and deployment limits separately; these documented
+-budgets are not real-provider test results. See the
+-[implementation runbook](plans/workspace-sign-in-allowlist.md) for acceptance criteria and rollback
+-invariants.
++budgets are not real-provider test results.
+ 
+ ## Reaching the container from a sandbox
+ 
+diff --git a/docs/plans/workspace-sign-in-allowlist.md b/docs/plans/workspace-sign-in-allowlist.md
+deleted file mode 100644
+index 2ecf3f4..0000000
+--- a/docs/plans/workspace-sign-in-allowlist.md
++++ /dev/null
+@@ -1,398 +0,0 @@
+-# Workspace Sign-In Allowlist
+-
+-## Implementation Status
+-
+-Implemented in the current working tree: shared validation, SQL persistence and migration, dynamic
+-admission evaluation, administrator GET/PUT routes, the Workspace access editor, and operator
+-bootstrap/maintenance commands. This document records that implementation, not a proposal for future
+-work. The verification criteria below are acceptance requirements, not test results or claims of
+-real-provider validation. This documentation update does not run tests or deploy anything.
+-
+-**Settings > Workspace access > Sign-in allowlist** lets active built-in Owners and Administrators
+-manage verified emails, exact email domains, GitHub usernames, and GitHub organizations without
+-redeploying. Rules stored in SQL are additive to the deployment baseline, never overrides. The
+-migration starts with editing frozen; an operator explicitly enables it after the backend rollout is
+-complete and all old authentication runtimes have drained.
+-
+-## Boundaries and Source Ownership
+-
+-The sign-in allowlist governs browser sign-in and admission of new accounts through bots using
+-attested email evidence. It is not a universal workspace access policy or a general bot invocation
+-restriction. Roles, suspension, resource authorization, and integration trigger restrictions remain
+-separate. Adding a rule itself does not create a member, send an invitation, grant an administrative
+-role, or undo suspension. New canonical users receive Member; already linked users retain their
+-role.
+-
+-For each rule type:
+-
+-```text
+-effective[type] = unique(normalize(deployment[type]) + normalize(managed[type]))
+-```
+-
+-| Rule                        | Environment baseline    | Terraform input         | Browser providers |
+-| --------------------------- | ----------------------- | ----------------------- | ----------------- |
+-| Exact verified email        | `ALLOWED_EMAILS`        | `allowed_emails`        | GitHub, Google    |
+-| Exact verified email domain | `ALLOWED_EMAIL_DOMAINS` | `allowed_email_domains` | GitHub, Google    |
+-| GitHub username             | `ALLOWED_USERS`         | `allowed_users`         | GitHub            |
+-| GitHub organization         | `ALLOWED_GITHUB_ORGS`   | `allowed_github_orgs`   | GitHub            |
+-
+-- Any applicable, evidence-backed rule admits the identity (OR), not an intersection of rule types.
+-- Trim, lowercase, and deduplicate within each source. The API sorts display arrays; runtime
+-  organization scheduling retains deployment order before appended managed organizations.
+-- Browser email evidence must be verified, including secondary GitHub emails. GitHub sign-in
+-  requires verified email evidence even when a username or organization matches. The member
+-  directory's displayed email is not necessarily the one that admitted the member.
+-- Domains are exact: `example.com` does not include `sub.example.com`. Organizations require active
+-  membership; GitHub-only rules cannot admit Google identities.
+-- A rule can belong to both sources. Removing its settings copy leaves its deployment grant intact.
+-  Removing a narrow email rule cannot negate an overlapping domain or organization grant.
+-- Deployment entries are visible and read-only. Terraform/environment changes do not reset SQL
+-  rules; the UI cannot narrow the baseline, edit infrastructure, or remove persisted grants by
+-  changing Terraform. Operators must change each owning source deliberately.
+-
+-The existing strict baseline requirement remains. Each enabled provider must be supported by
+-deployment rules before the runtime is constructed; managed rules cannot rescue an invalid baseline
+-or satisfy Terraform's plan-time gates. Google requires email/domain admission; GitHub also supports
+-usernames/organizations. Keep a known valid recovery administrator's verified email in the
+-deployment baseline with unsafe mode disabled. A completely UI-managed baseline is not supported.
+-The recovery account must also remain active with a usable administrative role.
+-
+-`UNSAFE_ALLOW_ALL_USERS=true` admits any otherwise valid provider identity **only when all four
+-effective lists are empty**. It does not override nonempty deployment or managed rules. The editor
+-and PUT route are read-only whenever the flag is true, even when it is dormant behind rules. To
+-leave unsafe mode, deploy a compatible recovery baseline and disable the flag together, then verify
+-the recovery account before enabling editing. Settings cannot toggle this flag or providers.
+-
+-Removing rules affects subsequent sign-in, new-account bot enrollment, and other operations that
+-recheck eligibility, including the existing internal GitHub account-info path. Ordinary
+-browser-session authentication, known bot actors, and attested-email linking to existing accounts do
+-not repeat admission; rule removal does not revoke sessions or existing bot accounts. Use
+-**Members > Suspend** for account revocation; existing WebSocket authorization timing remains
+-unchanged. There is no exhaustive member-impact or guaranteed last-administrator-reachability check
+-based on the local member list.
+-
+-### Bot Enrollment
+-
+-Fresh Slack/Linear account creation evaluates the current deployment-plus-managed exact email/domain
+-union against the provider-attested email. Deployment-only rules are not a fallback if managed
+-policy cannot be read. Known actors and actors linking by attested email to existing accounts bypass
+-this new-account admission check, preserving the existing account's role and suspension. This bypass
+-does not bypass authorization, service operation limits, or integration trigger restrictions.
+-
+-Slack and Linear require an attested email even when unsafe allow-all is effective; unreadable
+-emails, including those of some Slack Connect users, prevent new actor enrollment. Effective unsafe
+-mode requires all four lists across both sources to be empty, not just the email/domain lists.
+-GitHub bot profile emails are not verified evidence and cannot link unknown actors by email. Bots
+-cannot prove GitHub username or organization rules. GitHub bot actors must already be known unless
+-unsafe allow-all is effective. People admitted by GitHub username/org rules can first sign in on the
+-web, then use that account's matching email in Slack or Linear.
+-
+-Denied new enrollment creates no account or role; admitted new users receive Member. Admission does
+-not prove that different emails belong to the same person: if both pass admission, separate accounts
+-can still result. Use member merge to consolidate them and suspend each account when revoking
+-access.
+-
+-## Implemented UI
+-
+-The section sits before the member directory at `/settings?tab=workspace`. Only eligible
+-administrators mount/fetch it; custom roles with member permissions retain their existing member
+-view without admission-policy access. Existing settings navigation and permission enums are reused.
+-
+-Four rule groups show Deployment, Settings, or Both provenance, variable names, and provider
+-applicability. An add form validates one value at a time. Draft changes remain previews until
+-**Review and save** and **Confirm and save**. The review shows additions/removals, broad domain/org
+-grant warnings, exact deployment duplicates, and remaining exact-domain coverage of removed emails.
+-These warnings are not a complete analysis of affected identities.
+-
+-Conflicts and unknown save outcomes preserve the draft but disable saving until an explicit reload.
+-Reload updates the reviewed server snapshot while retaining the draft for comparison; it never
+-automatically retries a replacement. A successful response becomes the displayed saved state.
+-401/403 withdraw access, failed initial reads show Retry rather than an editable empty document, and
+-unsafe/frozen policies explain why editing is disabled. Cancel confirms draft discard.
+-`beforeunload` warns about unsaved edits; there is no general in-app navigation blocker.
+-
+-## Validation and Limits
+-
+-`packages/shared/src/admission-settings.ts` defines the strict managed document and snapshot schema.
+-The PUT body is only `allowedGitHubUsers`, `allowedEmails`, `allowedEmailDomains`, and
+-`allowedGitHubOrganizations` arrays. Unknown fields such as actor IDs, deployment entries, roles,
+-provider credentials, or `unsafeAllowAllUsers` are rejected.
+-
+-| Input                    | Implemented limit                                                                                                                                      |
+-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+-| Managed rules total      | `MAX_MANAGED_ADMISSION_RULES = 50` distinct entries across all four arrays                                                                             |
+-| Managed organizations    | `MAX_MANAGED_ADMISSION_ORGANIZATIONS = 10`                                                                                                             |
+-| Request body             | `ADMISSION_POLICY_MAX_BODY_BYTES = 65_536` (64 KiB), capped before JSON parsing at web and control-plane boundaries                                    |
+-| Email                    | Single ASCII address, at most 254 characters; no display name or dot/plus alias rewriting                                                              |
+-| Domain                   | ASCII DNS hostname, at most 253 characters and 63 per label, at least two labels; no IP literal, scheme, path, port, wildcard, or leading/trailing dot |
+-| Internationalized domain | Explicit ASCII punycode; no automatic Unicode transliteration                                                                                          |
+-| GitHub login             | Bare alphanumeric/hyphen slug, at most 39 characters; no leading/trailing or consecutive hyphens, `@`, or URL                                          |
+-
+-Managed values are trimmed, lowercased, sorted, and deduplicated. Empty, non-string,
+-control-character, and embedded-list inputs are rejected. Validation is syntax-only: saving does not
+-probe DNS, enumerate people, or verify future organization membership/token permissions.
+-
+-Deployment rules retain legacy normalization and syntax; managed limits do not reject a large
+-existing baseline. On replacement, distinct effective organization count must be at most
+-`max(10, deploymentOrganizationCount)` **or** no greater than its pre-write count. This allows
+-unrelated edits and reductions when deployment growth or lost overlap has made the union exceed the
+-bound, but prohibits further over-limit growth. This check uses the revision being replaced; it is
+-not a persisted-read rejection rule.
+-
+-## Management API and Persistence
+-
+-Control plane: `/settings/admission-policy`. Browser proxy: `/api/settings/admission-policy`.
+-
+-| Method | Behavior                                                                                                                                     |
+-| ------ | -------------------------------------------------------------------------------------------------------------------------------------------- |
+-| `GET`  | Deployment, managed, effective arrays; configured providers; unsafe flag/effective state; editability reason; revision/update metadata; ETag |
+-| `PUT`  | Atomic whole-document replacement of managed rules with required `If-Match`; returns complete updated snapshot                               |
+-
+-Both routes require a human principal, `workspace.members.manage`, and an active canonical built-in
+-Owner/Administrator role. Custom roles (even with that permission), Members, Viewers, team leads
+-without an administrator role, bots, and service/sandbox principals cannot use them. A signed web
+-request alone is not human authorization. Responses are private/no-store.
+-
+-The new Next.js PUT handler requires the exact Fetch Metadata value `Sec-Fetch-Site: same-origin`
+-before forwarding. Missing metadata, `same-site`, `cross-site`, and `none` are denied with 403. It
+-does not derive a trusted origin from `Host` or forwarded headers, and requires no new environment
+-variable or trusted-host configuration. This guard is specific to the new mutation route, not a
+-claim that all settings routes gained an origin check.
+-
+-The ETag combines revision with a SHA-256 hash of normalized deployment rules, configured provider
+-IDs, unsafe flag, and the current frozen state. It excludes OAuth secrets and the full auth-runtime
+-fingerprint. `If-Match` and `ETag` survive the proxy. Deployment hash is checked against the
+-handling process; revision is checked transactionally. This fences stale edits but does not
+-serialize a deployment rollout across processes with different environment bindings.
+-
+-| Status        | Meaning                                                                                                     |
+-| ------------- | ----------------------------------------------------------------------------------------------------------- |
+-| `200`         | Read, applied replacement, or normalized no-op                                                              |
+-| `400`         | Invalid JSON, rules, unknown fields, or precondition format                                                 |
+-| `401` / `403` | Unauthenticated/unauthorized; browser PUT also rejects missing or non-same-origin metadata                  |
+-| `409`         | Unsafe flag, maintenance freeze, incompatible baseline/provider configuration, or organization growth bound |
+-| `412`         | Stale revision or deployment fingerprint                                                                    |
+-| `413`         | Body exceeds 64 KiB                                                                                         |
+-| `428`         | Missing `If-Match`                                                                                          |
+-| `503`         | Policy/audit unavailable; no partial mutation                                                               |
+-
+-Migration `terraform/d1/migrations/0092_workspace_admission_policy.sql` creates the singleton
+-`workspace_admission_policy` with `id=1`, `schema_version=1`, `revision=0`, empty `rules_json`,
+-nullable update timestamp/actor snapshot, and **`writes_frozen=1`**. Missing or malformed state is
+-an integrity failure, not an empty-policy fallback. The store uses the shared `SqlDatabase` contract
+-on D1 and Node SQLite.
+-
+-`AdmissionPolicyStore.replace` validates the document and atomically rechecks the actor's active
+-canonical role, frozen state, expected revision, and validated stored document. The same SQL batch
+-records an operation decision and conditions the update on it. Required audit failure rolls back the
+-write. Applied replacements increment revision once; normalized no-ops do not. A stale request still
+-conflicts even if its proposed document equals current state. Freeze/unfreeze also change revision
+-when state changes, invalidating outstanding editor snapshots.
+-
+-### Audit
+-
+-Policy operations use `workspace.admission_policy_updated`, resource type `admission_policy`, and
+-resource ID `workspace`. Metadata contains `requested: { expectedRevision }`, `currentRevision`,
+-`resultRevision`, `deploymentHash`, and managed `before`/`after` documents. There is **no duplicate
+-full requested document** or separately stored full added/removed copy. Rejected/no-op operations
+-retain the actual unchanged policy in `after`. Actor, request ID, timestamp, outcome, and reason are
+-recorded with the operation. Early route/validation failures do not claim a completed mutation.
+-
+-The 50-rule limit bounds normal managed before/after audit metadata below 30 KiB; 100 such events
+-are approximately 3 MB before response framing/other fields. These are managed-policy payload
+-bounds, not limits on legacy deployment data or a guarantee for arbitrary out-of-band database
+-corruption.
+-
+-Audit readers with `workspace.audit.read` can see rule values, including emails, even if their
+-custom role cannot read/edit the live policy. Maintenance uses
+-`workspace.admission_policy_maintenance`, service attribution `operator-cli`, and
+-before/requested/after revision/frozen-state metadata. Application logs cover policy read/save
+-failures and save outcomes without copying rule documents. No dedicated latency metrics, alerting
+-automation, or new custom audit presentation is promised here.
+-
+-## Authentication Runtime and Deadlines
+-
+-Better Auth construction remains cached by database identity and normalized environment fingerprint.
+-The injected admission evaluator reads managed rules once for each admission evaluation, unions them
+-with the runtime's deployment snapshot, and evaluates verified provider evidence before identity
+-claiming. Fresh bot-account enrollment likewise reads the managed policy before creating a user, but
+-matches only attested email/domain evidence (or effective unsafe mode), not GitHub username/org
+-proof. Known actors and attested-email links to existing accounts retain their admission bypass.
+-There is no managed-rule TTL cache or process-local invalidation requirement. Ordinary
+-authentication of existing users does not acquire a new admission-policy read.
+-
+-The policy read is the evaluation's linearization point. A read after a committed save uses the new
+-revision; an already-running evaluation can finish with its earlier snapshot. The feature does not
+-cancel in-flight callbacks. Missing table/singleton, malformed JSON/schema, or database failure
+-produces unavailable admission, including for deployment-matching users and unsafe deployments.
+-There is no environment-only fallback. D1 reads must remain authoritative; introducing replicas
+-requires preserving that consistency explicitly.
+-
+-GitHub username/email/domain matches avoid organization network calls. Otherwise organization checks
+-run with **at most four concurrent requests and one total 10-second deadline**, covering queued
+-checks and response bodies. Any active membership wins without waiting for earlier slow
+-organizations. A slow earlier request does not serially block all later checks, though four stalled
+-requests can consume the pool until the shared deadline. Pending/404 do not admit; without a winning
+-match, provider failures or deadline expiry return unavailable rather than silently allowing access.
+-
+-The browser OAuth callback transport has a **240-second** timeout. Verified-email pagination can
+-take up to roughly **200 seconds** (10 pages, up to two 10-second network attempts per page), before
+-organization evaluation, with remaining budget for token exchange and persistence. The Next.js auth
+-route declares **`maxDuration = 300` seconds**. Ordinary resource/non-callback transport keeps its
+-**15-second** default. Both service-binding and direct-fetch dispatch use the selected bound.
+-
+-These are application budgets, not a guaranteed hosting duration: platform, ingress, and function
+-caps still apply and can terminate requests earlier. Provider token exchange currently has no
+-explicit timeout inside the auth library; the application proxy bounds its wait, not guaranteed
+-cancellation/completion of upstream provider work. Live GitHub/Google behavior and hosting limits
+-require deployment verification; this document does not assert they were tested against providers.
+-Organization rules add no OAuth scopes; the GitHub App flow disables default OAuth scopes and uses
+-App permissions and the signing-in user's token. Configure/approve Organization Members read-only
+-permission as needed; entering a rule does not request `read:org` or change App permissions.
+-
+-## Operator Runbook
+-
+-Run from a checkout with Node.js 24+. Both scripts accept exactly one of `--database <D1-name>`
+-(remote D1) or `--sqlite <existing-path>`. SQLite must already exist; the runner does not create an
+-empty database. D1 uses Wrangler credentials (`CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`, or
+-`wrangler login`). The shared `scripts/operator-sql.ts` runner uses result-bearing
+-`wrangler d1 execute --remote --command ... --json`, not file-import execution; SQLite writes use
+-`BEGIN IMMEDIATE`. Do not replace these guarded commands with ad hoc SQL updates.
+-
+-### Start and Enable
+-
+-1. Configure OAuth and a provider-compatible deployment baseline, preferably an exact recovery
+-   email, with unsafe mode disabled. Apply migration `0092` before new readers serve traffic. Node
+-   startup applies the shared migrations; see
+-   [container startup](../CONTROL_PLANE_CONTAINER.md#quick-start).
+-2. Deploy the backend/shared changes and drain every old environment-only auth runtime. Independent
+-   frontend deployment may happen first: it safely shows unavailable against missing routes or
+-   read-only maintenance against the seeded frozen policy. Initial frozen state explicitly permits
+-   staging this rollout without exposing writes early. There is no new automatic CI release gate or
+-   automatic unfreeze; operators verify completion.
+-3. On a new installation, sign in once with the intended Owner and obtain their canonical user ID.
+-   Bootstrap the role with the commands below. No automatic first-user ownership is introduced.
+-4. Inspect policy status, review an unfreeze dry run, then execute using that observed revision only
+-   after the backend rollout is complete. Inspect status again and reload the editor.
+-
+-```bash
+-# D1 Owner bootstrap: preview, execute, verify (the final preview should report no-op).
+-node scripts/bootstrap-workspace-owner.ts --database <D1-name> --user <canonical-user-id>
+-node scripts/bootstrap-workspace-owner.ts --database <D1-name> --user <canonical-user-id> --execute
+-node scripts/bootstrap-workspace-owner.ts --database <D1-name> --user <canonical-user-id>
+-
+-# Inspect and enable managed writes. Replace <revision> with the observed current value.
+-node scripts/admission-policy-maintenance.ts status --database <D1-name>
+-node scripts/admission-policy-maintenance.ts unfreeze --database <D1-name> --expected-revision <revision>
+-node scripts/admission-policy-maintenance.ts unfreeze --database <D1-name> --expected-revision <revision> --execute
+-node scripts/admission-policy-maintenance.ts status --database <D1-name>
+-```
+-
+-For SQLite use the identical actions with `--sqlite /path/to/existing/global.db` instead of
+-`--database <D1-name>`. [AUTH.md](../AUTH.md#initial-owner-setup) and the
+-[container runbook](../CONTROL_PLANE_CONTAINER.md#sign-in-allowlist-operations) include SQLite
+-examples. Bootstrap requires an existing unsuspended canonical user and refuses when another active
+-Owner exists; it is not a general role/suspension bypass.
+-
+-Maintenance `status` is read-only and accepts neither `--execute` nor `--expected-revision`.
+-`freeze`/`unfreeze` require `--expected-revision`; without `--execute` they only preview. Changed
+-state increments revision; an already matching state is an audited no-op on execution. Conflicts
+-require inspection, not blind retries. Freezing blocks policy writes, **not sign-in or
+-enforcement**.
+-
+-### Freeze, Export, and Old-Code Rollback
+-
+-1. Stop concurrent deployments, baseline configuration changes, and operator policy changes. Disable
+-   or otherwise control automated rollbacks so they cannot bypass this procedure. The CLI cannot
+-   lock environment configuration or serialize deployment tools.
+-2. Inspect revision, preview a freeze, then execute and capture its JSON snapshot. The freeze and
+-   returned managed-rule snapshot share one transaction. Record its returned revision, not merely
+-   the pre-freeze revision. Protect the export because it contains email addresses.
+-
+-```bash
+-node scripts/admission-policy-maintenance.ts status --database <D1-name>
+-node scripts/admission-policy-maintenance.ts freeze --database <D1-name> --expected-revision <revision>
+-umask 077
+-node scripts/admission-policy-maintenance.ts freeze --database <D1-name> --expected-revision <revision> --execute > admission-policy-frozen.json
+-node scripts/admission-policy-maintenance.ts status --database <D1-name>
+-```
+-
+-3. Check `writesFrozen: true` and the recorded revision. Exported `managed` rules are **not** the
+-   effective union: the script does not fetch the deployed baseline. Separately obtain the actual
+-   serving environment's four allowlists, not just stale local Terraform inputs. Normalize and union
+-   each with the frozen managed arrays; put that complete union into deployment configuration. Set
+-   unsafe mode false. Apply this baseline using the still-new code while maintaining the freeze.
+-4. Verify the **deployed** baseline union, provider compatibility, and recovery/representative login
+-   eligibility. Immediately before old-code rollback, run `status` again and confirm the recorded
+-   revision and frozen state still hold, and independently confirm the deployed baseline is still
+-   the reviewed union. If either changed, stop and repeat the review/export process.
+-5. Only then roll back to environment-only code with the union baseline intact. Keep the singleton,
+-   frozen state, and audit history. Do not drop rows or unfreeze while old auth runtimes remain.
+-
+-With unsafe mode enabled, old code could reopen access by ignoring nonempty managed rules; disabling
+-unsafe mode and installing the union first prevents that rollback hazard. A frontend-only rollback
+-does not stop new backends enforcing managed rules. Restore a compatible UI/client to edit them;
+-Terraform cannot subtract a SQL grant.
+-
+-### Recovery and Re-Enable
+-
+-For a valid but mistaken policy, add a known valid recovery email to the deployment baseline with
+-unsafe mode false, deploy the correction, and verify that account's active role and login. Restore a
+-suspended account through an authorized Owner/Administrator, not the bootstrap tool. For corrupt or
+-unavailable policy persistence, repair/restore the database before sign-in; a baseline email is not
+-an outage bypass. Maintenance commands inspect/freeze state, not rewrite or repair rule JSON.
+-
+-After restoring current code and draining all old runtimes, inspect status and unfreeze with its
+-current revision using the Start and Enable commands. For SQLite, the recovery sequence is:
+-
+-```bash
+-node scripts/admission-policy-maintenance.ts status --sqlite /path/to/existing/global.db
+-node scripts/admission-policy-maintenance.ts unfreeze --sqlite /path/to/existing/global.db --expected-revision <revision>
+-node scripts/admission-policy-maintenance.ts unfreeze --sqlite /path/to/existing/global.db --expected-revision <revision> --execute
+-node scripts/admission-policy-maintenance.ts status --sqlite /path/to/existing/global.db
+-```
+-
+-After a timeout or ambiguous command result, inspect status/audit before retrying. Keep any baseline
+-copies introduced for rollback until deliberately removing them in a separate reviewed deployment;
+-the tool does not reconcile either source.
+-
+-## Verification Acceptance Criteria
+-
+-These checks define acceptance, not results of this documentation change. Existing focused coverage
+-lives alongside the shared schema, store, runtime, routes, web proxy/hook/components, and operator
+-scripts, with D1 coverage in `packages/control-plane/test/integration/admission-policy-*.test.ts`.
+-
+-- Verify all four OR-based rule types, both sources and duplicates, verified secondary emails,
+-  exact-domain behavior, provider compatibility, and unchanged role/suspension/authorization
+-  boundaries.
+-- Verify fresh Slack/Linear accounts use the current managed-plus-deployment email/domain union;
+-  known actors and attested-email links to existing users bypass new-account admission while
+-  preserving role and suspension. Missing attested email must deny new Slack/Linear actors even in
+-  effective unsafe mode. Denied enrollment creates no account/role, and policy-read failure cannot
+-  fall back to the baseline. GitHub bot profile emails and username/org rules must not enroll or
+-  email-link an unknown GitHub actor; only effective unsafe mode allows that new enrollment.
+-- Verify fresh SQL reads in warmed/independent auth runtimes, old in-flight evaluation semantics,
+-  fail-closed missing/malformed state, and no new admission check on ordinary session requests.
+-- Verify four-way organization concurrency, the single 10-second deadline including bodies/queue,
+-  later active membership winning without waiting for earlier slow checks, and no-match failures.
+-- Verify the 240-second callback transport, 300-second route declaration, unchanged 15-second
+-  ordinary resource timeout, and both fetch/service-binding paths. Separately exercise real GitHub
+-  and Google callbacks, organization permissions, pagination, and hosting caps; mocks do not prove
+-  live-provider behavior or timeout/cancellation guarantees.
+-- Verify 50 total/10 managed-org limits, 64-KiB body caps at both boundaries, strict managed syntax,
+-  legacy baseline preservation, and permitted reductions/unrelated edits to over-limit org unions.
+-- Verify human/canonical-role authorization, transactional demotion/suspension and freeze races,
+-  stale revision/baseline conflicts, no-op behavior, audit rollback, bounded before/after metadata,
+-  and `requested.expectedRevision` without another full rule copy.
+-- Verify exact same-origin Fetch Metadata, including denial of missing and `same-site` values,
+-  signed transport, private/no-store responses, and preconditions across proxy hops.
+-- Verify unavailable/frozen/unsafe UI states, preserved drafts and explicit conflict reload, unknown
+-  outcomes, review warnings, keyboard access, focus return, and narrow-screen wrapping. Full member
+-  impact analysis and arbitrary in-app navigation blocking are not implemented acceptance promises.
+-- Rehearse remote D1 and existing-file SQLite bootstrap/maintenance, dry-run immutability, expected
+-  revisions, atomic audit/postconditions, and refusal on missing or invalid state. Confirm migration
+-  seeds revision zero frozen, preserves existing data, and does not silently reset policy.
+-- Rehearse independently deployed frontend-first/backend-first staging, explicit enable after old
+-  runtime drain, frontend-only rollback, freeze/export plus actual-baseline union, protection from
+-  concurrent deployments/automated rollback, recovery, and verified re-enable. Existing Terraform
+-  safety gates remain unchanged; no new deployment automation is claimed.
+diff --git a/packages/control-plane/src/auth/user/runtime.test.ts b/packages/control-plane/src/auth/user/runtime.test.ts
+index 3d70bf3..e66eeda 100644
+--- a/packages/control-plane/src/auth/user/runtime.test.ts
++++ b/packages/control-plane/src/auth/user/runtime.test.ts
+@@ -209,6 +209,7 @@ describe("runtime-managed admission", () => {
+     rules = emptyAdmissionRules();
+     vi.spyOn(AdmissionPolicyStore.prototype, "get").mockImplementation(async () => ({
+       rules,
++      rulesJson: JSON.stringify(rules),
+       revision: 1,
+       updatedAt: null,
+       updatedByUserId: null,
+diff --git a/packages/control-plane/src/db/admission-policy-store.test.ts b/packages/control-plane/src/db/admission-policy-store.test.ts
+index 5ab14ad..a8ced19 100644
+--- a/packages/control-plane/src/db/admission-policy-store.test.ts
++++ b/packages/control-plane/src/db/admission-policy-store.test.ts
+@@ -52,22 +52,25 @@ describe("AdmissionPolicyStore (Node SQLite)", () => {
+   it("seeds a frozen empty singleton and does not reseed on migration rerun", async () => {
+     expect(await store.get()).toEqual({
+       rules: emptyAdmissionRules(),
++      rulesJson: JSON.stringify(emptyAdmissionRules()),
+       revision: 0,
+       updatedAt: null,
+       updatedByUserId: null,
+       writesFrozen: true,
+     });
+-    expect((await store.replace(input)).status).toBe("maintenance");
++    expect((await store.replace({ ...input, before: await store.get() })).status).toBe(
++      "maintenance"
++    );
+     expect(audit().operation_result).toBe("rejected");
+     unfreeze();
+-    await store.replace(input);
++    await store.replace({ ...input, before: await store.get() });
+     expect(applyMigrations(sqlite, migrations)).toEqual([]);
+     expect((await store.get()).revision).toBe(1);
+   });
+ 
+   it("atomically applies CAS, canonical no-ops, and stale rejections with audit metadata", async () => {
+     unfreeze();
+-    expect(await store.replace(input)).toMatchObject({
++    expect(await store.replace({ ...input, before: await store.get() })).toMatchObject({
+       status: "applied",
+       policy: { revision: 1, updatedAt: 100, updatedByUserId: "actor" },
+     });
+@@ -83,6 +86,7 @@ describe("AdmissionPolicyStore (Node SQLite)", () => {
+       (
+         await store.replace({
+           ...input,
++          before: await store.get(),
+           expectedRevision: 1,
+           now: 200,
+           rules: { ...input.rules, allowedEmails: [" A@EXAMPLE.COM ", "a@example.com"] },
+@@ -91,7 +95,7 @@ describe("AdmissionPolicyStore (Node SQLite)", () => {
+     ).toBe("no_op");
+     expect((await store.get()).updatedAt).toBe(100);
+     expect(audit().operation_result).toBe("no_op");
+-    expect((await store.replace(input)).status).toBe("conflict");
++    expect((await store.replace({ ...input, before: await store.get() })).status).toBe("conflict");
+     expect(audit().operation_result).toBe("rejected");
+     expect((await store.get()).revision).toBe(1);
+   });
+@@ -103,7 +107,7 @@ describe("AdmissionPolicyStore (Node SQLite)", () => {
+       sqlite
+         .prepare("UPDATE user_role_assignments SET role_id = ? WHERE user_id = 'actor'")
+         .run(roleId);
+-      expect((await store.replace(input)).status).toBe("applied");
++      expect((await store.replace({ ...input, before: await store.get() })).status).toBe("applied");
+     }
+   );
+ 
+@@ -117,8 +121,13 @@ describe("AdmissionPolicyStore (Node SQLite)", () => {
+         (_, index) => `${`${prefix}${index}`.padEnd(64, "a")}@${domain}`
+       ).sort(),
+     });
+-    await store.replace({ ...input, rules: rules("old") });
+-    await store.replace({ ...input, expectedRevision: 1, rules: rules("new") });
++    await store.replace({ ...input, before: await store.get(), rules: rules("old") });
++    await store.replace({
++      ...input,
++      before: await store.get(),
++      expectedRevision: 1,
++      rules: rules("new"),
++    });
+     expect(JSON.parse(audit().metadata_json)).toMatchObject({
+       requested: { expectedRevision: 1 },
+       before: rules("old"),
+@@ -132,7 +141,9 @@ describe("AdmissionPolicyStore (Node SQLite)", () => {
+     sqlite.exec(`PRAGMA ignore_check_constraints = ON;
+       UPDATE roles SET is_system = 0 WHERE id = 'role_builtin_owner';
+       PRAGMA ignore_check_constraints = OFF;`);
+-    expect((await store.replace(input)).status).toBe("actor_authorization_changed");
++    expect((await store.replace({ ...input, before: await store.get() })).status).toBe(
++      "actor_authorization_changed"
++    );
+     expect((await store.get()).revision).toBe(0);
+     expect(audit().operation_result).toBe("denied");
+   });
+@@ -157,28 +168,33 @@ describe("AdmissionPolicyStore (Node SQLite)", () => {
+           return db.batch<T>(statements);
+         },
+       });
+-      expect((await racingStore.replace(input)).status).toBe("actor_authorization_changed");
++      expect((await racingStore.replace({ ...input, before: await store.get() })).status).toBe(
++        "actor_authorization_changed"
++      );
+       expect((await store.get()).revision).toBe(0);
+       expect(audit().operation_result).toBe("denied");
+     }
+   );
+ 
+-  it.each(["revision", "freeze"])(
++  it.each(["revision", "freeze", "raw-json", "metadata"])(
+     "rejects a concurrent %s change inside the batch",
+     async (change) => {
+       unfreeze();
+       const racingStore = new AdmissionPolicyStore({
+         prepare: db.prepare.bind(db),
+         batch<T>(statements: SqlStatement[]) {
+-          sqlite.exec(
+-            change === "freeze"
+-              ? "UPDATE workspace_admission_policy SET writes_frozen = 1"
+-              : "UPDATE workspace_admission_policy SET revision = 1"
+-          );
++          if (change === "freeze")
++            sqlite.exec("UPDATE workspace_admission_policy SET writes_frozen = 1");
++          if (change === "revision")
++            sqlite.exec("UPDATE workspace_admission_policy SET revision = 1");
++          if (change === "raw-json")
++            sqlite.exec("UPDATE workspace_admission_policy SET rules_json = ' ' || rules_json");
++          if (change === "metadata")
++            sqlite.exec("UPDATE workspace_admission_policy SET updated_at = 99");
+           return db.batch<T>(statements);
+         },
+       });
+-      expect((await racingStore.replace(input)).status).toBe(
++      expect((await racingStore.replace({ ...input, before: await store.get() })).status).toBe(
+         change === "freeze" ? "maintenance" : "conflict"
+       );
+       expect((await store.get()).rules).toEqual(emptyAdmissionRules());
+@@ -190,17 +206,32 @@ describe("AdmissionPolicyStore (Node SQLite)", () => {
+     sqlite.exec(
+       "CREATE TRIGGER fail_policy_audit BEFORE INSERT ON authorization_audit_events BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END"
+     );
+-    await expect(store.replace(input)).rejects.toThrow("audit unavailable");
++    await expect(store.replace({ ...input, before: await store.get() })).rejects.toThrow(
++      "audit unavailable"
++    );
+     expect((await store.get()).revision).toBe(0);
+     expect(audit()).toBeUndefined();
+   });
+ 
++  it("never reconciles a future expected revision with a newer row after the caller's read", async () => {
++    unfreeze();
++    const before = await store.get();
++    sqlite.exec("UPDATE workspace_admission_policy SET revision = 1");
++    expect((await store.replace({ ...input, before, expectedRevision: 1 })).status).toBe(
++      "conflict"
++    );
++    expect((await store.get()).rules).toEqual(emptyAdmissionRules());
++    expect(audit().operation_result).toBe("rejected");
++  });
++
+   it("rolls back the audit if the policy update fails", async () => {
+     unfreeze();
+     sqlite.exec(
+       "CREATE TRIGGER fail_policy_write BEFORE UPDATE ON workspace_admission_policy BEGIN SELECT RAISE(ABORT, 'write unavailable'); END"
+     );
+-    await expect(store.replace(input)).rejects.toThrow("write unavailable");
++    await expect(store.replace({ ...input, before: await store.get() })).rejects.toThrow(
++      "write unavailable"
++    );
+     expect((await store.get()).revision).toBe(0);
+     expect(audit()).toBeUndefined();
+   });
+@@ -218,7 +249,6 @@ describe("AdmissionPolicyStore (Node SQLite)", () => {
+           "PRAGMA ignore_check_constraints = ON; UPDATE workspace_admission_policy SET schema_version = 2"
+         );
+       await expect(store.get()).rejects.toThrow();
+-      await expect(store.replace(input)).rejects.toThrow();
+     }
+   );
+ });
+diff --git a/packages/control-plane/src/db/admission-policy-store.ts b/packages/control-plane/src/db/admission-policy-store.ts
+index df0c8e5..955ea30 100644
+--- a/packages/control-plane/src/db/admission-policy-store.ts
++++ b/packages/control-plane/src/db/admission-policy-store.ts
+@@ -1,36 +1,13 @@
+-import { admissionRulesSchema, type AdmissionRules } from "@open-inspect/shared/admission-settings";
++import {
++  admissionRulesSchema,
++  parseStoredAdmissionPolicy,
++  type AdmissionRules,
++  type StoredAdmissionPolicy,
++} from "@open-inspect/shared/admission-settings";
+ import { BUILT_IN_ROLE_REGISTRY } from "@open-inspect/shared/rbac";
+ import { z } from "zod";
+ import type { SqlDatabase } from "./sql-database";
+ 
+-const rowSchema = z.object({
+-  schema_version: z.literal(1),
+-  revision: z.number().int().nonnegative().safe(),
+-  rules_json: z.string(),
+-  updated_at: z.number().int().nonnegative().safe().nullable(),
+-  updated_by_user_id_snapshot: z.string().min(1).nullable(),
+-  writes_frozen: z.union([z.literal(0), z.literal(1)]),
+-});
+-
+-export interface StoredAdmissionPolicy {
+-  rules: AdmissionRules;
+-  revision: number;
+-  updatedAt: number | null;
+-  updatedByUserId: string | null;
+-  writesFrozen: boolean;
+-}
+-
+-function parseRow(value: unknown): StoredAdmissionPolicy {
+-  const row = rowSchema.parse(value);
+-  return {
+-    rules: admissionRulesSchema.parse(JSON.parse(row.rules_json)),
+-    revision: row.revision,
+-    updatedAt: row.updated_at,
+-    updatedByUserId: row.updated_by_user_id_snapshot,
+-    writesFrozen: row.writes_frozen === 1,
+-  };
+-}
+-
+ const mutationStatusSchema = z.enum([
+   "applied",
+   "no_op",
+@@ -45,12 +22,13 @@ export class AdmissionPolicyStore {
+   constructor(private readonly db: SqlDatabase) {}
+ 
+   async get(): Promise<StoredAdmissionPolicy> {
+-    return parseRow(
++    return parseStoredAdmissionPolicy(
+       await this.db.prepare("SELECT * FROM workspace_admission_policy WHERE id = 1").first()
+     );
+   }
+ 
+   async replace(input: {
++    before: StoredAdmissionPolicy;
+     expectedRevision: number;
+     rules: AdmissionRules;
+     actorUserId: string;
+@@ -59,10 +37,7 @@ export class AdmissionPolicyStore {
+     deploymentHash: string;
+   }): Promise<{ status: z.infer<typeof mutationStatusSchema>; policy: StoredAdmissionPolicy }> {
+     const rules = admissionRulesSchema.parse(input.rules);
+-    const raw = rowSchema.parse(
+-      await this.db.prepare("SELECT * FROM workspace_admission_policy WHERE id = 1").first()
+-    );
+-    const before = parseRow(raw);
++    const before = input.before;
+     const unchanged = JSON.stringify(before.rules) === JSON.stringify(rules);
+     const auditId = crypto.randomUUID();
+     // The decision and historical snapshot are captured before the update in the same transaction.
+@@ -85,7 +60,8 @@ export class AdmissionPolicyStore {
+           WHEN (SELECT writes_frozen FROM workspace_admission_policy WHERE id = 1) <> 0
+             THEN 'maintenance'
+           WHEN NOT EXISTS (SELECT 1 FROM workspace_admission_policy
+-            WHERE id = 1 AND revision = ? AND revision = ? AND rules_json = ?)
++            WHERE id = 1 AND revision = ? AND revision = ? AND rules_json = ?
++              AND writes_frozen = ? AND updated_at IS ? AND updated_by_user_id_snapshot IS ?)
+             THEN 'conflict'
+           WHEN ? THEN 'no_op'
+           ELSE 'applied' END)
+@@ -115,7 +91,10 @@ export class AdmissionPolicyStore {
+           BUILT_IN_ROLE_REGISTRY.administrator.id,
+           input.expectedRevision,
+           before.revision,
+-          raw.rules_json,
++          before.rulesJson,
++          before.writesFrozen ? 1 : 0,
++          before.updatedAt,
++          before.updatedByUserId,
+           unchanged ? 1 : 0,
+           auditId,
+           input.now,
+@@ -139,6 +118,6 @@ export class AdmissionPolicyStore {
+     const status = mutationStatusSchema.parse(
+       (results[0].results[0] as { status?: unknown })?.status
+     );
+-    return { status, policy: parseRow(results[2].results[0]) };
++    return { status, policy: parseStoredAdmissionPolicy(results[2].results[0]) };
+   }
+ }
+diff --git a/packages/control-plane/src/router.policy.test.ts b/packages/control-plane/src/router.policy.test.ts
+index aeab75b..eb35b62 100644
+--- a/packages/control-plane/src/router.policy.test.ts
++++ b/packages/control-plane/src/router.policy.test.ts
+@@ -39,11 +39,11 @@ describe("route policy table", () => {
+   });
+ 
+   it("publishes the complete canonical route catalog", () => {
+-    expect(routes).toHaveLength(237);
++    expect(routes).toHaveLength(239);
+ 
+     const paths = routes.map((route) => route.path);
+-    expect(new Set(paths).size).toBe(181);
+-    expect(new Set(routes.map((route) => `${route.method}:${route.path}`)).size).toBe(237);
++    expect(new Set(paths).size).toBe(182);
++    expect(new Set(routes.map((route) => `${route.method}:${route.path}`)).size).toBe(239);
+     expect(routeFor("POST", "/sessions/session-1/sandbox-memory/search")).toMatchObject({
+       authentication: { kind: "sandbox" },
+       supportedScmProviders: "all",
+diff --git a/packages/control-plane/src/routes/settings-admission-policy.test.ts b/packages/control-plane/src/routes/settings-admission-policy.test.ts
+index b1162e1..a703bbc 100644
+--- a/packages/control-plane/src/routes/settings-admission-policy.test.ts
++++ b/packages/control-plane/src/routes/settings-admission-policy.test.ts
+@@ -4,9 +4,9 @@ import {
+   admissionPolicySnapshotSchema,
+   emptyAdmissionRules,
+   type AdmissionPolicySnapshot,
++  type StoredAdmissionPolicy,
+ } from "@open-inspect/shared/admission-settings";
+ import type * as AuthenticateModule from "../auth/authenticate";
+-import type { StoredAdmissionPolicy } from "../db/admission-policy-store";
+ import {
+   authorizationDatabase,
+   contractFor,
+@@ -67,6 +67,7 @@ beforeEach(() => {
+   } as Env;
+   policy = {
+     rules: emptyAdmissionRules(),
++    rulesJson: JSON.stringify(emptyAdmissionRules()),
+     revision: 0,
+     updatedAt: null,
+     updatedByUserId: null,
+@@ -204,7 +205,9 @@ describe("admission policy settings routes", () => {
+     policy.revision = 1;
+     mocks.replace.mockResolvedValue({ status: "conflict", policy });
+     expect((await call("PUT", JSON.stringify(emptyAdmissionRules()), etag)).status).toBe(412);
+-    expect(mocks.replace).toHaveBeenCalledWith(expect.objectContaining({ expectedRevision: 0 }));
++    expect(mocks.replace).toHaveBeenCalledWith(
++      expect.objectContaining({ expectedRevision: 0, before: policy })
++    );
+   });
+ 
+   it("normalizes a replacement and returns the transaction's exact committed snapshot", async () => {
+@@ -218,6 +221,7 @@ describe("admission policy settings routes", () => {
+     expect(mocks.replace).toHaveBeenCalledWith(
+       expect.objectContaining({
+         actorUserId: "user-1",
++        before: policy,
+         expectedRevision: 0,
+         rules: { ...emptyAdmissionRules(), allowedGitHubUsers: ["alice", "zed"] },
+       })
+diff --git a/packages/control-plane/src/routes/settings-admission-policy.ts b/packages/control-plane/src/routes/settings-admission-policy.ts
+index f45d4f5..a34ea21 100644
+--- a/packages/control-plane/src/routes/settings-admission-policy.ts
++++ b/packages/control-plane/src/routes/settings-admission-policy.ts
+@@ -5,6 +5,7 @@ import {
+   mergeAdmissionRules,
+   type AdmissionPolicySnapshot,
+   type AdmissionRules,
++  type StoredAdmissionPolicy,
+ } from "@open-inspect/shared/admission-settings";
+ import { readBodyCapped } from "@open-inspect/shared/http-body";
+ import { BUILT_IN_ROLE_REGISTRY, isWorkspaceAdmin } from "@open-inspect/shared/rbac";
+@@ -14,7 +15,7 @@ import {
+   parseAdmissionAllowlist,
+   parseAdmissionBoolean,
+ } from "../auth/user/admission-policy";
+-import { AdmissionPolicyStore, type StoredAdmissionPolicy } from "../db/admission-policy-store";
++import { AdmissionPolicyStore } from "../db/admission-policy-store";
+ import { createLogger } from "../logger";
+ import { admit, dispatch } from "../routing/admit";
+ import type { ControlPlaneHonoEnv } from "../routing/hono-env";
+@@ -164,7 +165,7 @@ async function putPolicy(request: Request, env: Env, _params: object, ctx: UserR
+     const newCount = mergeAdmissionRules(config.deployment, parsed.data).allowedGitHubOrganizations
+       .length;
+     const baselineCount = config.deployment.allowedGitHubOrganizations.length;
+-    // Only validate fan-out against the revision being replaced; stale writes are audited by CAS.
++    // Mismatched revisions go through audited CAS, which also fences this exact preimage.
+     if (
+       Number(match[1]) === current.revision &&
+       newCount > Math.max(MAX_MANAGED_ADMISSION_ORGANIZATIONS, baselineCount) &&
+@@ -173,6 +174,7 @@ async function putPolicy(request: Request, env: Env, _params: object, ctx: UserR
+       return failure("admission_policy_organization_limit", 409);
+     }
+     const result = await store.replace({
++      before: current,
+       expectedRevision: Number(match[1]),
+       rules: parsed.data,
+       actorUserId: ctx.principal.userId,
+diff --git a/packages/control-plane/test/integration/admission-policy-routes.test.ts b/packages/control-plane/test/integration/admission-policy-routes.test.ts
+index e021495..bbf8ed8 100644
+--- a/packages/control-plane/test/integration/admission-policy-routes.test.ts
++++ b/packages/control-plane/test/integration/admission-policy-routes.test.ts
+@@ -1,10 +1,11 @@
+ import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
+-import { afterEach, beforeEach, describe, expect, it } from "vitest";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import {
+   admissionPolicySnapshotSchema,
+   emptyAdmissionRules,
+ } from "@open-inspect/shared/admission-settings";
+ import type { WorkerBindings } from "../../src/cloudflare/platform";
++import { AdmissionPolicyStore } from "../../src/db/admission-policy-store";
+ import { cleanD1Tables } from "./cleanup";
+ import { routeRequest, serviceRequestHeaders, type ServiceRequestInit } from "./helpers";
+ 
+@@ -42,12 +43,51 @@ beforeEach(async () => {
+   await resetPolicy(0);
+ });
+ afterEach(async () => {
++  vi.restoreAllMocks();
+   await env.DB.exec("DROP TRIGGER IF EXISTS fail_admission_route_audit");
+   await resetPolicy(1);
+   await cleanD1Tables();
+ });
+ 
+ describe("authenticated admission policy routes (D1)", () => {
++  it("rejects and audits a future revision even when another writer commits it after the route read", async () => {
++    const overrides = {
++      ALLOWED_GITHUB_ORGS: Array.from({ length: 10 }, (_, i) => `org-${i}`).join(","),
++    };
++    const snapshot = admissionPolicySnapshotSchema.parse(
++      await (await request(undefined, overrides)).json()
++    );
++    const get = AdmissionPolicyStore.prototype.get;
++    const read = vi
++      .spyOn(AdmissionPolicyStore.prototype, "get")
++      .mockImplementationOnce(async function (this: AdmissionPolicyStore) {
++        const before = await get.call(this);
++        await env.DB.exec("UPDATE workspace_admission_policy SET revision = 1");
++        return before;
++      });
++    const response = await request(
++      {
++        method: "PUT",
++        headers: { "If-Match": snapshot.etag.replace("admission-0-", "admission-1-") },
++        body: JSON.stringify({
++          ...emptyAdmissionRules(),
++          allowedGitHubOrganizations: ["forbidden-extra"],
++        }),
++      },
++      overrides
++    );
++    expect(response.status).toBe(412);
++    expect(read).toHaveBeenCalledTimes(1);
++    expect(
++      await env.DB.prepare("SELECT revision, rules_json FROM workspace_admission_policy").first()
++    ).toEqual({ revision: 1, rules_json: JSON.stringify(emptyAdmissionRules()) });
++    expect(
++      await env.DB.prepare(
++        "SELECT operation_result, reason_code FROM authorization_audit_events WHERE action = 'workspace.admission_policy_updated'"
++      ).first()
++    ).toEqual({ operation_result: "rejected", reason_code: "conflict" });
++  });
++
+   it.each(["owner", "administrator"] as const)(
+     "persists and audits real %s GET/PUT requests, no-ops, and stale CAS",
+     async (initialUserRole) => {
+diff --git a/packages/control-plane/test/integration/admission-policy-store.test.ts b/packages/control-plane/test/integration/admission-policy-store.test.ts
+index d002205..be148ff 100644
+--- a/packages/control-plane/test/integration/admission-policy-store.test.ts
++++ b/packages/control-plane/test/integration/admission-policy-store.test.ts
+@@ -41,11 +41,15 @@ describe("AdmissionPolicyStore (D1)", () => {
+ 
+   it("enforces freeze, CAS and canonical no-ops with durable operation audit", async () => {
+     const store = new AdmissionPolicyStore(sqlDatabase(env.DB));
+-    expect((await store.replace(input)).status).toBe("maintenance");
++    expect((await store.replace({ ...input, before: await store.get() })).status).toBe(
++      "maintenance"
++    );
+     await env.DB.exec("UPDATE workspace_admission_policy SET writes_frozen = 0");
+-    expect((await store.replace(input)).status).toBe("applied");
+-    expect((await store.replace({ ...input, expectedRevision: 1 })).status).toBe("no_op");
+-    expect((await store.replace(input)).status).toBe("conflict");
++    expect((await store.replace({ ...input, before: await store.get() })).status).toBe("applied");
++    expect(
++      (await store.replace({ ...input, before: await store.get(), expectedRevision: 1 })).status
++    ).toBe("no_op");
++    expect((await store.replace({ ...input, before: await store.get() })).status).toBe("conflict");
+     expect((await store.get()).revision).toBe(1);
+     const audits = await env.DB.prepare(
+       "SELECT operation_result, metadata_json FROM authorization_audit_events WHERE action = 'workspace.admission_policy_updated' ORDER BY rowid"
+@@ -76,7 +80,9 @@ describe("AdmissionPolicyStore (D1)", () => {
+         return db.batch<T>(statements);
+       },
+     });
+-    expect((await store.replace(input)).status).toBe("actor_authorization_changed");
++    expect((await store.replace({ ...input, before: await store.get() })).status).toBe(
++      "actor_authorization_changed"
++    );
+     expect((await store.get()).revision).toBe(0);
+   });
+ 
+@@ -86,10 +92,48 @@ describe("AdmissionPolicyStore (D1)", () => {
+       "CREATE TRIGGER fail_admission_audit BEFORE INSERT ON authorization_audit_events BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END"
+     );
+     const store = new AdmissionPolicyStore(sqlDatabase(env.DB));
+-    await expect(store.replace(input)).rejects.toThrow();
++    await expect(store.replace({ ...input, before: await store.get() })).rejects.toThrow();
+     expect((await store.get()).revision).toBe(0);
+   });
+ 
++  it.each(["future-revision", "raw-json", "metadata"])(
++    "fences the caller's preimage against a concurrent %s change in D1",
++    async (change) => {
++      await env.DB.exec("UPDATE workspace_admission_policy SET writes_frozen = 0");
++      const db = sqlDatabase(env.DB);
++      const store = new AdmissionPolicyStore({
++        prepare: db.prepare.bind(db),
++        async batch<T>(statements: SqlStatement[]) {
++          if (change === "future-revision")
++            await env.DB.exec("UPDATE workspace_admission_policy SET revision = 1");
++          if (change === "raw-json")
++            await env.DB.exec(
++              "UPDATE workspace_admission_policy SET rules_json = ' ' || rules_json"
++            );
++          if (change === "metadata")
++            await env.DB.exec("UPDATE workspace_admission_policy SET updated_at = 99");
++          return db.batch<T>(statements);
++        },
++      });
++      const before = await store.get();
++      expect(
++        (
++          await store.replace({
++            ...input,
++            before,
++            expectedRevision: change === "future-revision" ? 1 : 0,
++          })
++        ).status
++      ).toBe("conflict");
++      expect((await store.get()).rules).toEqual(emptyAdmissionRules());
++      expect(
++        await env.DB.prepare(
++          "SELECT operation_result FROM authorization_audit_events WHERE action = 'workspace.admission_policy_updated'"
++        ).first()
++      ).toEqual({ operation_result: "rejected" });
++    }
++  );
++
+   it("fails closed rather than recreating a missing singleton", async () => {
+     await env.DB.exec("DELETE FROM workspace_admission_policy");
+     await expect(new AdmissionPolicyStore(sqlDatabase(env.DB)).get()).rejects.toThrow();
+diff --git a/packages/shared/src/admission-settings.test.ts b/packages/shared/src/admission-settings.test.ts
+index 63124a8..6eac05c 100644
+--- a/packages/shared/src/admission-settings.test.ts
++++ b/packages/shared/src/admission-settings.test.ts
+@@ -5,9 +5,55 @@ import {
+   emptyAdmissionRules,
+   MAX_MANAGED_ADMISSION_RULES,
+   mergeAdmissionRules,
++  parseStoredAdmissionPolicy,
+ } from "./admission-settings";
+ 
+ describe("admission settings contracts", () => {
++  const stored = {
++    schema_version: 1,
++    revision: 7,
++    rules_json: JSON.stringify(emptyAdmissionRules()),
++    updated_at: 10,
++    updated_by_user_id_snapshot: "editor",
++    writes_frozen: 1,
++  };
++
++  it("parses the complete persisted envelope while preserving raw JSON for CAS", () => {
++    const rulesJson = JSON.stringify(
++      { ...emptyAdmissionRules(), allowedGitHubUsers: [" Alice ", "alice"] },
++      null,
++      2
++    );
++    expect(parseStoredAdmissionPolicy({ ...stored, rules_json: rulesJson })).toEqual({
++      rules: { ...emptyAdmissionRules(), allowedGitHubUsers: ["alice"] },
++      rulesJson,
++      revision: 7,
++      updatedAt: 10,
++      updatedByUserId: "editor",
++      writesFrozen: true,
++    });
++  });
++
++  it.each([
++    { schema_version: 2 },
++    { revision: -1 },
++    { revision: Number.MAX_SAFE_INTEGER + 1 },
++    { rules_json: "broken" },
++    { rules_json: "{}" },
++    { rules_json: JSON.stringify({ ...emptyAdmissionRules(), allowedEmails: ["bad"] }) },
++    { writes_frozen: 2 },
++    { updated_at: -1 },
++    { updated_at: 1.5 },
++    { updated_at: "10" },
++    { updated_at: undefined },
++    { updated_at: Number.MAX_SAFE_INTEGER + 1 },
++    { updated_by_user_id_snapshot: "" },
++    { updated_by_user_id_snapshot: 10 },
++    { updated_by_user_id_snapshot: undefined },
++  ])("rejects invalid persisted fields %j", (invalid) => {
++    expect(() => parseStoredAdmissionPolicy({ ...stored, ...invalid })).toThrow();
++  });
++
+   it("normalizes, deduplicates, and sorts each managed list independently", () => {
+     expect(
+       admissionRulesSchema.parse({
+diff --git a/packages/shared/src/admission-settings.ts b/packages/shared/src/admission-settings.ts
+index f7bd058..0968969 100644
+--- a/packages/shared/src/admission-settings.ts
++++ b/packages/shared/src/admission-settings.ts
+@@ -107,6 +107,37 @@ export const admissionRulesSchema = z
+     `At most ${MAX_MANAGED_ADMISSION_RULES} managed rules are allowed`
+   );
+ 
++const storedAdmissionPolicySchema = z.object({
++  schema_version: z.literal(1),
++  revision: z.number().int().nonnegative().safe(),
++  rules_json: z.string(),
++  updated_at: z.number().int().nonnegative().safe().nullable(),
++  updated_by_user_id_snapshot: z.string().min(1).nullable(),
++  writes_frozen: z.union([z.literal(0), z.literal(1)]),
++});
++
++export interface StoredAdmissionPolicy {
++  rules: AdmissionRules;
++  rulesJson: string;
++  revision: number;
++  updatedAt: number | null;
++  updatedByUserId: string | null;
++  writesFrozen: boolean;
++}
++
++/** Keep the original JSON for exact preimage fences, alongside normalized validated rules. */
++export function parseStoredAdmissionPolicy(value: unknown): StoredAdmissionPolicy {
++  const row = storedAdmissionPolicySchema.parse(value);
++  return {
++    rules: admissionRulesSchema.parse(JSON.parse(row.rules_json)),
++    rulesJson: row.rules_json,
++    revision: row.revision,
++    updatedAt: row.updated_at,
++    updatedByUserId: row.updated_by_user_id_snapshot,
++    writesFrozen: row.writes_frozen === 1,
++  };
++}
++
+ export const admissionPolicySnapshotSchema = z.strictObject({
+   deployment: looseRulesSchema,
+   managed: admissionRulesSchema,
+diff --git a/packages/web/src/app/(app)/settings/page.test.tsx b/packages/web/src/app/(app)/settings/page.test.tsx
+index aaac94f..2011962 100644
+--- a/packages/web/src/app/(app)/settings/page.test.tsx
++++ b/packages/web/src/app/(app)/settings/page.test.tsx
+@@ -1,13 +1,14 @@
+ // @vitest-environment jsdom
+ /// <reference types="@testing-library/jest-dom" />
+ 
+-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
++import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+ import * as matchers from "@testing-library/jest-dom/matchers";
+ import userEvent from "@testing-library/user-event";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import SettingsPage from "./page";
+ import { SettingsViewportProvider } from "@/components/settings/settings-viewport-context";
+ import { PERMISSION_IDS } from "@open-inspect/shared/rbac";
++import { SettingsNavigationGuardProvider } from "@/components/settings/settings-navigation-guard";
+ 
+ expect.extend(matchers);
+ 
+@@ -93,6 +94,23 @@ vi.mock("@/components/settings/skills-settings", () => ({
+ vi.mock("@/components/settings/mcp-servers-settings", () => ({
+   McpServersSettings: () => <div>MCP servers panel</div>,
+ }));
++vi.mock("@/components/settings/workspace-settings", async () => {
++  const { useState } = await import("react");
++  const { useSettingsUnsavedChanges } =
++    await import("@/components/settings/settings-navigation-guard");
++  function WorkspaceSettings() {
++    const [value, setValue] = useState("");
++    useSettingsUnsavedChanges(value.length > 0);
++    return (
++      <input
++        aria-label="Draft rule"
++        value={value}
++        onChange={(event) => setValue(event.target.value)}
++      />
++    );
++  }
++  return { WorkspaceSettings };
++});
+ 
+ beforeEach(() => {
+   mocks.tab = null;
+@@ -106,10 +124,12 @@ beforeEach(() => {
+   });
+ });
+ 
+-function renderSettingsPage() {
++function renderSettingsPage(isMobile = true) {
+   return render(
+-    <SettingsViewportProvider value={true}>
+-      <SettingsPage />
++    <SettingsViewportProvider value={isMobile}>
++      <SettingsNavigationGuardProvider>
++        <SettingsPage />
++      </SettingsNavigationGuardProvider>
+     </SettingsViewportProvider>
+   );
+ }
+@@ -120,7 +140,150 @@ afterEach(() => {
+   vi.unstubAllGlobals();
+ });
+ 
++describe("SettingsPage history navigation", () => {
++  it.each([
++    { navigationType: "push", hashChange: false, cancelable: true },
++    { navigationType: "replace", hashChange: false, cancelable: true },
++    { navigationType: "traverse", hashChange: true, cancelable: true },
++    { navigationType: "traverse", hashChange: false, cancelable: false },
++  ])("leaves non-traversal or non-cancellable navigation alone: %j", async (properties) => {
++    const navigation = new EventTarget();
++    vi.stubGlobal("navigation", navigation);
++    mocks.tab = "workspace";
++    window.history.replaceState(null, "", "/settings?tab=workspace");
++    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
++    const view = renderSettingsPage();
++    fireEvent.change(await screen.findByRole("textbox", { name: "Draft rule" }), {
++      target: { value: "unfinished@example.com" },
++    });
++    const event = new Event("navigate", { cancelable: properties.cancelable });
++    Object.assign(event, {
++      navigationType: properties.navigationType,
++      hashChange: properties.hashChange,
++    });
++    expect(navigation.dispatchEvent(event)).toBe(true);
++    expect(confirm).not.toHaveBeenCalled();
++
++    view.unmount();
++    const traversal = new Event("navigate", { cancelable: true });
++    Object.assign(traversal, { navigationType: "traverse", hashChange: false });
++    expect(navigation.dispatchEvent(traversal)).toBe(true);
++    expect(confirm).not.toHaveBeenCalled();
++  });
++
++  it.each([
++    { isMobile: true, destination: "/settings" },
++    { isMobile: true, destination: "/settings?tab=appearance" },
++    { isMobile: true, destination: "/" },
++    { isMobile: false, destination: "/settings?tab=appearance" },
++    { isMobile: false, destination: "/" },
++  ])(
++    "cancels native traversal before Next's popstate handler (mobile=$isMobile, destination=$destination)",
++    async ({ isMobile, destination }) => {
++      const navigation = new EventTarget();
++      vi.stubGlobal("navigation", navigation);
++      mocks.tab = "workspace";
++      const currentUrl = "/settings?tab=workspace#workspace-members";
++      const currentState = { __NA: true, tree: "workspace", openInspectSettingsDetail: true };
++      window.history.replaceState(currentState, "", currentUrl);
++      const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
++      // Native traversal emits a cancellable navigate event before committing history/popstate.
++      // Next's popstate listener may run before all page listeners regardless of capture.
++      const nextPopState = vi.fn((event: PopStateEvent) => {
++        const destinationUrl = window.location.href;
++        queueMicrotask(() => {
++          window.history.replaceState(event.state, "", destinationUrl);
++          view.rerender(<div>Destination page</div>);
++        });
++      });
++      window.addEventListener("popstate", nextPopState);
++      const view = renderSettingsPage(isMobile);
++      try {
++        fireEvent.change(await screen.findByRole("textbox", { name: "Draft rule" }), {
++          target: { value: "unfinished@example.com" },
++        });
++        const navigate = async () => {
++          await act(async () => {
++            const event = new Event("navigate", { cancelable: true });
++            Object.assign(event, { navigationType: "traverse", hashChange: false });
++            if (!navigation.dispatchEvent(event)) return;
++            const destinationState = { __NA: true, tree: "destination" };
++            window.history.replaceState(destinationState, "", destination);
++            window.dispatchEvent(new PopStateEvent("popstate", { state: destinationState }));
++          });
++        };
++
++        await navigate();
++        expect(confirm).toHaveBeenCalledOnce();
++        expect(nextPopState).not.toHaveBeenCalled();
++        expect(window.location.href).toBe(new URL(currentUrl, window.location.origin).href);
++        expect(window.history.state).toEqual(currentState);
++        expect(screen.getByRole("textbox", { name: "Draft rule" })).toHaveValue(
++          "unfinished@example.com"
++        );
++
++        confirm.mockReturnValue(true);
++        await navigate();
++        expect(nextPopState).toHaveBeenCalledOnce();
++        expect(screen.queryByRole("textbox", { name: "Draft rule" })).not.toBeInTheDocument();
++        expect(screen.getByText("Destination page")).toBeInTheDocument();
++      } finally {
++        window.removeEventListener("popstate", nextPopState);
++      }
++    }
++  );
++});
++
+ describe("SettingsPage mobile navigation", () => {
++  it("confirms Back from a direct link before replacing history and unmounting the draft", async () => {
++    mocks.tab = "workspace";
++    window.history.replaceState(null, "", "/settings?tab=workspace");
++    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
++    renderSettingsPage();
++    fireEvent.change(await screen.findByRole("textbox", { name: "Draft rule" }), {
++      target: { value: "unfinished@example.com" },
++    });
++
++    fireEvent.click(screen.getByRole("button", { name: "Back to settings" }));
++    expect(confirm).toHaveBeenCalledWith("Discard unsaved changes?");
++    expect(window.location.search).toBe("?tab=workspace");
++    expect(screen.getByRole("textbox", { name: "Draft rule" })).toHaveValue(
++      "unfinished@example.com"
++    );
++
++    confirm.mockReturnValue(true);
++    fireEvent.click(screen.getByRole("button", { name: "Back to settings" }));
++    expect(window.location.search).toBe("");
++    expect(screen.queryByRole("textbox", { name: "Draft rule" })).not.toBeInTheDocument();
++    expect(screen.getByRole("heading", { name: "Settings" })).toBeInTheDocument();
++
++    confirm.mockClear();
++    fireEvent.click(screen.getByRole("button", { name: /Appearance/ }));
++    expect(await screen.findByText("Appearance panel")).toBeInTheDocument();
++    expect(confirm).not.toHaveBeenCalled();
++  });
++
++  it("guards in-app Back when the Navigation API is unavailable", async () => {
++    const user = userEvent.setup();
++    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
++    const back = vi.spyOn(window.history, "back").mockImplementation(() => {});
++    renderSettingsPage();
++    await user.click(screen.getByRole("button", { name: /Workspace access/ }));
++    fireEvent.change(await screen.findByRole("textbox", { name: "Draft rule" }), {
++      target: { value: "unfinished@example.com" },
++    });
++    await user.click(screen.getByRole("button", { name: "Back to settings" }));
++    await waitFor(() => expect(confirm).toHaveBeenCalledOnce());
++    expect(back).not.toHaveBeenCalled();
++    expect(window.location.search).toBe("?tab=workspace");
++    expect(screen.getByRole("textbox", { name: "Draft rule" })).toHaveValue(
++      "unfinished@example.com"
++    );
++    confirm.mockReturnValue(true);
++    await user.click(screen.getByRole("button", { name: "Back to settings" }));
++    expect(back).toHaveBeenCalledOnce();
++  });
++
+   it("pushes category selections and follows browser Back and Forward state", async () => {
+     const user = userEvent.setup();
+     renderSettingsPage();
+diff --git a/packages/web/src/app/(app)/settings/page.tsx b/packages/web/src/app/(app)/settings/page.tsx
+index dddd396..a75b188 100644
+--- a/packages/web/src/app/(app)/settings/page.tsx
++++ b/packages/web/src/app/(app)/settings/page.tsx
+@@ -15,8 +15,10 @@ import { supportsRepoImages } from "@/lib/sandbox-provider";
+ import { useCurrentUserAuthorization } from "@/hooks/use-current-user-authorization";
+ import { useMeTeams } from "@/hooks/use-teams";
+ import { getSettingsPanel, resolveSettingsCategory } from "@/components/settings/settings-registry";
++import { useConfirmSettingsNavigation } from "@/components/settings/settings-navigation-guard";
+ 
+ function SettingsPageContent() {
++  const confirmNavigation = useConfirmSettingsNavigation();
+   const searchParams = useSearchParams();
+   const tabParam = searchParams.get("tab");
+   const repoImagesEnabled = supportsRepoImages();
+@@ -33,6 +35,7 @@ function SettingsPageContent() {
+   const [activeCategory, setActiveCategoryRaw] = useState<SettingsCategory>(initialCategory);
+ 
+   function selectCategory(category: SettingsCategory, trigger: HTMLButtonElement) {
++    if (category !== activeCategory && !confirmNavigation()) return;
+     setActiveCategoryRaw(category);
+     const url = `/settings?tab=${category}`;
+     if (isMobile) {
+@@ -67,9 +70,11 @@ function SettingsPageContent() {
+ 
+   function showMobileList() {
+     if (window.history.state?.openInspectSettingsDetail) {
++      if (!("navigation" in window) && !confirmNavigation()) return;
+       window.history.back();
+       return;
+     }
++    if (!confirmNavigation()) return;
+     window.history.replaceState(window.history.state, "", "/settings");
+     setActiveCategoryRaw(DEFAULT_SETTINGS_CATEGORY);
+     showMobileView("list");
+@@ -98,10 +103,9 @@ function SettingsPageContent() {
+         }
+       });
+     };
+-
+     window.addEventListener("popstate", syncFromHistory);
+     return () => window.removeEventListener("popstate", syncFromHistory);
+-  }, [hasPermission, canEditTeam, isMobile, repoImagesEnabled]);
++  }, [canEditTeam, hasPermission, isMobile, repoImagesEnabled]);
+ 
+   // Sync state when searchParams change via client-side navigation
+   useEffect(() => {
+diff --git a/packages/web/src/components/settings/admission-rule-groups.tsx b/packages/web/src/components/settings/admission-rule-groups.tsx
+index 5470b56..c065564 100644
+--- a/packages/web/src/components/settings/admission-rule-groups.tsx
++++ b/packages/web/src/components/settings/admission-rule-groups.tsx
+@@ -6,7 +6,7 @@ export const ADMISSION_RULE_GROUPS = [
+     key: "allowedEmails",
+     label: "Email address",
+     title: "Email addresses",
+-    help: "Exact verified emails, including verified secondary GitHub emails. GitHub and Google.",
++    help: "Use a verified email address.",
+     placeholder: "person@example.com",
+     environment: "ALLOWED_EMAILS",
+     terraform: "allowed_emails",
+@@ -15,7 +15,7 @@ export const ADMISSION_RULE_GROUPS = [
+     key: "allowedEmailDomains",
+     label: "Email domain",
+     title: "Email domains",
+-    help: "Any verified email at this exact domain. Subdomains are not included. GitHub and Google.",
++    help: "Use an exact domain. Subdomains are not included.",
+     placeholder: "example.com",
+     environment: "ALLOWED_EMAIL_DOMAINS",
+     terraform: "allowed_email_domains",
+@@ -24,7 +24,7 @@ export const ADMISSION_RULE_GROUPS = [
+     key: "allowedGitHubUsers",
+     label: "GitHub username",
+     title: "GitHub usernames",
+-    help: "Bare GitHub usernames, without @ or a URL. GitHub sign-in only.",
++    help: "Enter a GitHub username without @.",
+     placeholder: "octocat",
+     environment: "ALLOWED_USERS",
+     terraform: "allowed_users",
+@@ -33,7 +33,7 @@ export const ADMISSION_RULE_GROUPS = [
+     key: "allowedGitHubOrganizations",
+     label: "GitHub organization",
+     title: "GitHub organizations",
+-    help: "Active organization members. GitHub sign-in only. Saving does not verify membership.",
++    help: "Active members with a verified email can sign in.",
+     placeholder: "my-organization",
+     environment: "ALLOWED_GITHUB_ORGS",
+     terraform: "allowed_github_orgs",
+@@ -66,11 +66,6 @@ export function AdmissionRuleGroups({
+         return (
+           <section key={group.key} aria-label={group.title} className="min-w-0">
+             <h4 className="text-sm font-medium text-foreground">{group.title}</h4>
+-            <p className="mt-1 text-xs text-muted-foreground">{group.help}</p>
+-            <p className="mt-1 break-words text-xs text-muted-foreground">
+-              Deployment: <code>{group.environment}</code> / <code>{group.terraform}</code>{" "}
+-              (read-only)
+-            </p>
+             <ul className="mt-2 divide-y divide-border rounded-md border border-border">
+               {values.map((entry) => {
+                 const fromDeployment = deployment[group.key].includes(entry);
+@@ -80,7 +75,12 @@ export function AdmissionRuleGroups({
+                     <span className="min-w-0 basis-full break-all font-mono text-sm text-foreground sm:basis-0 sm:flex-1">
+                       {entry}
+                     </span>
+-                    <span className="rounded-full bg-muted px-2 py-1 text-xs text-muted-foreground">
++                    <span
++                      className="rounded-full bg-muted px-2 py-1 text-xs text-muted-foreground"
++                      title={
++                        fromDeployment ? `${group.environment} / ${group.terraform}` : undefined
++                      }
++                    >
+                       {fromDeployment && fromSettings
+                         ? "Both"
+                         : fromDeployment
+@@ -103,18 +103,10 @@ export function AdmissionRuleGroups({
+                         {fromDeployment ? "Remove settings copy" : "Remove"}
+                       </Button>
+                     )}
+-                    {fromDeployment && fromSettings && (
+-                      <p className="basis-full text-xs text-muted-foreground">
+-                        Both sources allow this entry. Removing its settings copy leaves deployment
+-                        access unchanged.
+-                      </p>
+-                    )}
+                   </li>
+                 );
+               })}
+-              {!values.length && (
+-                <li className="p-3 text-sm text-muted-foreground">No rules of this type.</li>
+-              )}
++              {!values.length && <li className="p-3 text-sm text-muted-foreground">None</li>}
+             </ul>
+           </section>
+         );
+diff --git a/packages/web/src/components/settings/settings-mobile-header.tsx b/packages/web/src/components/settings/settings-mobile-header.tsx
+index da86c24..14565f2 100644
+--- a/packages/web/src/components/settings/settings-mobile-header.tsx
++++ b/packages/web/src/components/settings/settings-mobile-header.tsx
+@@ -4,6 +4,7 @@ import type { RefObject } from "react";
+ import Link from "next/link";
+ import { BackIcon, XIcon } from "@/components/ui/icons";
+ import { Button } from "@/components/ui/button";
++import { useConfirmSettingsNavigation } from "./settings-navigation-guard";
+ 
+ type SettingsMobileHeaderProps = {
+   title: string;
+@@ -20,6 +21,7 @@ export function SettingsMobileHeader({
+   backLabel = "Back to integrations",
+   onBack,
+ }: SettingsMobileHeaderProps) {
++  const confirmNavigation = useConfirmSettingsNavigation();
+   const actionClassName = "h-11 w-11 rounded-md";
+ 
+   return (
+@@ -56,7 +58,13 @@ export function SettingsMobileHeader({
+         {title}
+       </h1>
+       <Button asChild variant="ghost" size="icon" className={actionClassName}>
+-        <Link href="/" aria-label="Close settings">
++        <Link
++          href="/"
++          aria-label="Close settings"
++          onNavigate={(event) => {
++            if (!confirmNavigation()) event.preventDefault();
++          }}
++        >
+           <span aria-hidden="true">
+             <XIcon className="h-4 w-4" />
+           </span>
+diff --git a/packages/web/src/components/settings/settings-nav.test.tsx b/packages/web/src/components/settings/settings-nav.test.tsx
+index 4d2e24a..3a49436 100644
+--- a/packages/web/src/components/settings/settings-nav.test.tsx
++++ b/packages/web/src/components/settings/settings-nav.test.tsx
+@@ -1,7 +1,7 @@
+ // @vitest-environment jsdom
+ /// <reference types="@testing-library/jest-dom" />
+ 
+-import { cleanup, render, screen } from "@testing-library/react";
++import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+ import * as matchers from "@testing-library/jest-dom/matchers";
+ import userEvent from "@testing-library/user-event";
+ import type { ComponentProps } from "react";
+@@ -9,6 +9,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
+ import { SettingsNav } from "./settings-nav";
+ import { SettingsViewportProvider } from "./settings-viewport-context";
+ import { resolveSettingsCategory } from "./settings-registry";
++import { RouterContext } from "next/dist/shared/lib/router-context.shared-runtime";
++import { SettingsMobileHeader } from "./settings-mobile-header";
++import {
++  SettingsNavigationGuardProvider,
++  useSettingsUnsavedChanges,
++} from "./settings-navigation-guard";
+ 
+ expect.extend(matchers);
+ 
+@@ -38,12 +44,91 @@ vi.mock("@/hooks/use-teams", () => ({
+ 
+ afterEach(() => {
+   cleanup();
++  vi.restoreAllMocks();
+   mocks.isMobile = false;
+   mocks.repoImagesEnabled = true;
+   mocks.allowedPermissions = null;
+   mocks.canEditTeam = false;
+ });
+ 
++describe("Settings exit links", () => {
++  it.each(["Back to app", "Close settings"])(
++    "guards %s without blocking modifier or new-tab clicks",
++    (label) => {
++      const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
++      const router = {
++        route: "/settings",
++        pathname: "/settings",
++        query: {},
++        asPath: "/settings?tab=workspace",
++        basePath: "",
++        isLocaleDomain: false,
++        isReady: true,
++        isPreview: false,
++        isFallback: false,
++        push: vi.fn().mockResolvedValue(true),
++        replace: vi.fn().mockResolvedValue(true),
++        prefetch: vi.fn().mockResolvedValue(undefined),
++        reload: vi.fn(),
++        back: vi.fn(),
++        forward: vi.fn(),
++        beforePopState: vi.fn(),
++        events: { on: vi.fn(), off: vi.fn(), emit: vi.fn() },
++      };
++      function Editor() {
++        useSettingsUnsavedChanges(true);
++        return <input aria-label="Draft rule" defaultValue="unfinished@example.com" />;
++      }
++      render(
++        <RouterContext.Provider value={router}>
++          <SettingsNavigationGuardProvider>
++            <Editor />
++            <SettingsViewportProvider value={false}>
++              {label === "Back to app" ? (
++                <SettingsNav activeCategory="workspace" onSelect={vi.fn()} />
++              ) : (
++                <SettingsMobileHeader title="Workspace access" />
++              )}
++            </SettingsViewportProvider>
++          </SettingsNavigationGuardProvider>
++        </RouterContext.Provider>
++      );
++      const link = screen.getByRole("link", { name: label });
++      const prevented: boolean[] = [];
++      const observeBrowserClick = (event: MouseEvent) => {
++        prevented.push(event.defaultPrevented);
++        // Record default handling after React, then suppress jsdom's unsupported navigation.
++        event.preventDefault();
++      };
++      window.addEventListener("click", observeBrowserClick);
++      try {
++        for (const modifier of ["ctrlKey", "metaKey", "shiftKey", "altKey"]) {
++          fireEvent.click(link, { [modifier]: true });
++        }
++        link.setAttribute("target", "_blank");
++        fireEvent.click(link);
++        link.removeAttribute("target");
++      } finally {
++        window.removeEventListener("click", observeBrowserClick);
++      }
++      expect(prevented).toEqual([false, false, false, false, false]);
++      expect(confirm).not.toHaveBeenCalled();
++      expect(router.push).not.toHaveBeenCalled();
++
++      fireEvent.click(link);
++      expect(confirm).toHaveBeenCalledWith("Discard unsaved changes?");
++      expect(router.push).not.toHaveBeenCalled();
++      expect(screen.getByRole("textbox", { name: "Draft rule" })).toHaveValue(
++        "unfinished@example.com"
++      );
++
++      confirm.mockReturnValue(true);
++      fireEvent.click(link);
++      expect(router.push).toHaveBeenCalledOnce();
++    }
++  );
++});
++
+ function renderSettingsNav(
+   props: Omit<ComponentProps<typeof SettingsNav>, "onSelect"> & {
+     onSelect?: ComponentProps<typeof SettingsNav>["onSelect"];
+diff --git a/packages/web/src/components/settings/settings-nav.tsx b/packages/web/src/components/settings/settings-nav.tsx
+index 7bbe8e3..42bc451 100644
+--- a/packages/web/src/components/settings/settings-nav.tsx
++++ b/packages/web/src/components/settings/settings-nav.tsx
+@@ -9,6 +9,7 @@ import { useCurrentUserAuthorization } from "@/hooks/use-current-user-authorizat
+ import { useMeTeams } from "@/hooks/use-teams";
+ import { useSettingsIsMobile } from "./settings-viewport-context";
+ import { getSettingsGroups, type SettingsCategory } from "./settings-registry";
++import { useConfirmSettingsNavigation } from "./settings-navigation-guard";
+ 
+ export {
+   DEFAULT_SETTINGS_CATEGORY,
+@@ -44,6 +45,7 @@ function SettingsSearch({ value, onChange }: { value: string; onChange: (value:
+  * Renders searchable settings navigation containing only categories the current user may access.
+  */
+ export function SettingsNav({ activeCategory, onSelect }: SettingsNavProps) {
++  const confirmNavigation = useConfirmSettingsNavigation();
+   const isMobile = useSettingsIsMobile();
+   const [query, setQuery] = useState("");
+   const { hasPermission } = useCurrentUserAuthorization();
+@@ -150,7 +152,12 @@ export function SettingsNav({ activeCategory, onSelect }: SettingsNavProps) {
+     >
+       <div className="border-b border-border-muted px-4 py-4">
+         <Button asChild variant="ghost" size="sm" className="mb-5 -ml-3 gap-2">
+-          <Link href="/">
++          <Link
++            href="/"
++            onNavigate={(event) => {
++              if (!confirmNavigation()) event.preventDefault();
++            }}
++          >
+             <span aria-hidden="true">
+               <BackIcon className="h-4 w-4" />
+             </span>
+diff --git a/packages/web/src/components/settings/settings-navigation-guard.tsx b/packages/web/src/components/settings/settings-navigation-guard.tsx
+new file mode 100644
+index 0000000..9d95c5c
+--- /dev/null
++++ b/packages/web/src/components/settings/settings-navigation-guard.tsx
+@@ -0,0 +1,60 @@
++"use client";
++
++import { createContext, useContext, useEffect, useRef } from "react";
++
++const SettingsNavigationGuardContext = createContext<{ current: boolean } | null>(null);
++
++function confirmDiscard(dirty: boolean) {
++  return !dirty || window.confirm("Discard unsaved changes?");
++}
++
++export function SettingsNavigationGuardProvider({ children }: { children: React.ReactNode }) {
++  const dirty = useRef(false);
++  useEffect(() => {
++    // Native popstate can reach Next before page listeners, even with capture enabled.
++    // Navigation API traversal events can be cancelled before the history entry changes.
++    const navigation = (window as Window & { navigation?: EventTarget }).navigation;
++    const onNavigate = (event: Event) => {
++      const { navigationType, hashChange } = event as Event & {
++        navigationType: string;
++        hashChange: boolean;
++      };
++      if (
++        navigationType === "traverse" &&
++        !hashChange &&
++        event.cancelable &&
++        !confirmDiscard(dirty.current)
++      ) {
++        event.preventDefault();
++      }
++    };
++    navigation?.addEventListener("navigate", onNavigate);
++    return () => navigation?.removeEventListener("navigate", onNavigate);
++  }, []);
++  return (
++    <SettingsNavigationGuardContext.Provider value={dirty}>
++      {children}
++    </SettingsNavigationGuardContext.Provider>
++  );
++}
++
++export function useConfirmSettingsNavigation() {
++  const dirty = useContext(SettingsNavigationGuardContext);
++  return () => confirmDiscard(!!dirty?.current);
++}
++
++export function useSettingsUnsavedChanges(dirty: boolean) {
++  const guard = useContext(SettingsNavigationGuardContext);
++  useEffect(() => {
++    if (guard) guard.current = dirty;
++    const warn = (event: BeforeUnloadEvent) => {
++      event.preventDefault();
++      event.returnValue = "";
++    };
++    if (dirty) window.addEventListener("beforeunload", warn);
++    return () => {
++      if (guard) guard.current = false;
++      window.removeEventListener("beforeunload", warn);
++    };
++  }, [dirty, guard]);
++}
+diff --git a/packages/web/src/components/settings/settings-shell.test.tsx b/packages/web/src/components/settings/settings-shell.test.tsx
+index 76a8c37..ff1ab5f 100644
+--- a/packages/web/src/components/settings/settings-shell.test.tsx
++++ b/packages/web/src/components/settings/settings-shell.test.tsx
+@@ -1,7 +1,7 @@
+ // @vitest-environment jsdom
+ /// <reference types="@testing-library/jest-dom" />
+ 
+-import { act, cleanup, render, screen } from "@testing-library/react";
++import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+ import { Profiler } from "react";
+ import { renderToString } from "react-dom/server";
+ import { hydrateRoot } from "react-dom/client";
+@@ -11,6 +11,7 @@ import { DEFAULT_SETTINGS_CATEGORY } from "./settings-nav";
+ import { SettingsShell } from "./settings-shell";
+ import { useSettingsIsMobile } from "./settings-viewport-context";
+ import { PERMISSION_IDS } from "@open-inspect/shared/rbac";
++import { useSettingsUnsavedChanges } from "./settings-navigation-guard";
+ 
+ expect.extend(matchers);
+ 
+@@ -20,6 +21,7 @@ const mocks = vi.hoisted(() => ({
+   tab: "",
+   permissions: [] as string[],
+   replace: vi.fn(),
++  push: vi.fn(),
+   canEditTeam: false,
+   teamsError: false,
+   teamsLoading: false,
+@@ -32,7 +34,7 @@ const SHELL_FIXTURE_DEFAULTS = {
+ 
+ vi.mock("next/navigation", () => ({
+   usePathname: () => mocks.pathname,
+-  useRouter: () => ({ push: vi.fn(), replace: mocks.replace }),
++  useRouter: () => ({ push: mocks.push, replace: mocks.replace }),
+   useSearchParams: () => new URLSearchParams(`tab=${mocks.tab}`),
+ }));
+ 
+@@ -59,6 +61,7 @@ beforeEach(() => {
+   mocks.teamsError = false;
+   mocks.teamsLoading = false;
+   mocks.replace.mockClear();
++  mocks.push.mockClear();
+   vi.stubGlobal("matchMedia", () => ({
+     matches: mocks.isMobile,
+     addEventListener: vi.fn(),
+@@ -68,10 +71,61 @@ beforeEach(() => {
+ 
+ afterEach(() => {
+   cleanup();
++  vi.restoreAllMocks();
+   vi.unstubAllGlobals();
+ });
+ 
+ describe("SettingsShell", () => {
++  it("does not let a dirty editor block a permission-driven redirect", () => {
++    mocks.tab = "workspace";
++    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
++    function Editor() {
++      useSettingsUnsavedChanges(true);
++      return <div>Unsaved editor</div>;
++    }
++    const { rerender } = render(
++      <SettingsShell>
++        <Editor />
++      </SettingsShell>
++    );
++    mocks.permissions = [];
++    rerender(
++      <SettingsShell>
++        <Editor />
++      </SettingsShell>
++    );
++    expect(mocks.replace).toHaveBeenCalledWith("/settings?tab=appearance");
++    expect(screen.queryByText("Unsaved editor")).not.toBeInTheDocument();
++    expect(confirm).not.toHaveBeenCalled();
++  });
++
++  it("confirms desktop category navigation and clears the guard when the editor unmounts", () => {
++    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
++    function Editor() {
++      useSettingsUnsavedChanges(true);
++      return <div>Unsaved editor</div>;
++    }
++    const { rerender } = render(
++      <SettingsShell>
++        <Editor />
++      </SettingsShell>
++    );
++
++    fireEvent.click(screen.getByRole("button", { name: "Models" }));
++    expect(confirm).toHaveBeenCalledWith("Discard unsaved changes?");
++    expect(mocks.push).not.toHaveBeenCalled();
++    expect(screen.getByText("Unsaved editor")).toBeInTheDocument();
++
++    confirm.mockReturnValue(true);
++    fireEvent.click(screen.getByRole("button", { name: "Models" }));
++    expect(mocks.push).toHaveBeenCalledWith("/settings?tab=models");
++
++    rerender(<SettingsShell>Other settings</SettingsShell>);
++    confirm.mockClear();
++    fireEvent.click(screen.getByRole("button", { name: "Models" }));
++    expect(confirm).not.toHaveBeenCalled();
++  });
++
+   it("renders only the mobile child tree on a fresh client mount", () => {
+     mocks.isMobile = true;
+     const viewports: boolean[] = [];
+diff --git a/packages/web/src/components/settings/settings-shell.tsx b/packages/web/src/components/settings/settings-shell.tsx
+index 8847f91..342d854 100644
+--- a/packages/web/src/components/settings/settings-shell.tsx
++++ b/packages/web/src/components/settings/settings-shell.tsx
+@@ -10,11 +10,24 @@ import { resolveSettingsCategory } from "@/components/settings/settings-registry
+ import { useCurrentUserAuthorization } from "@/hooks/use-current-user-authorization";
+ import { useMeTeams } from "@/hooks/use-teams";
+ import { ErrorBanner } from "@/components/ui/error-banner";
++import {
++  SettingsNavigationGuardProvider,
++  useConfirmSettingsNavigation,
++} from "./settings-navigation-guard";
+ 
+ /**
+  * Hosts responsive settings content and redirects routes whose category is unavailable to the current user.
+  */
+ export function SettingsShell({ children }: { children: React.ReactNode }) {
++  return (
++    <SettingsNavigationGuardProvider>
++      <SettingsShellContent>{children}</SettingsShellContent>
++    </SettingsNavigationGuardProvider>
++  );
++}
++
++function SettingsShellContent({ children }: { children: React.ReactNode }) {
++  const confirmNavigation = useConfirmSettingsNavigation();
+   const router = useRouter();
+   const pathname = usePathname();
+   const searchParams = useSearchParams();
+@@ -91,7 +104,10 @@ export function SettingsShell({ children }: { children: React.ReactNode }) {
+       <div className="flex h-dvh overflow-hidden bg-background">
+         <SettingsNav
+           activeCategory={activeCategory}
+-          onSelect={(category) => router.push(`/settings?tab=${category}`)}
++          onSelect={(category) => {
++            if (category !== activeCategory && !confirmNavigation()) return;
++            router.push(`/settings?tab=${category}`);
++          }}
+         />
+         <main className="min-w-0 flex-1 overflow-y-auto px-8 py-10 lg:px-12">
+           <div className="mx-auto max-w-3xl">{children}</div>
+diff --git a/packages/web/src/components/settings/sign-in-allowlist-review.tsx b/packages/web/src/components/settings/sign-in-allowlist-review.tsx
+index 3b8e9a5..7bec389 100644
+--- a/packages/web/src/components/settings/sign-in-allowlist-review.tsx
++++ b/packages/web/src/components/settings/sign-in-allowlist-review.tsx
+@@ -32,9 +32,11 @@ export function SignInAllowlistReview({
+ }) {
+   const changes = admissionRuleChanges(snapshot.managed, draft);
+   const hasRemovals = changes.some(({ action }) => action === "Remove");
+-  const broadAddition = changes.some(
+-    ({ action, type }) =>
+-      action === "Add" && (type === "allowedEmailDomains" || type === "allowedGitHubOrganizations")
++  const addsDomain = changes.some(
++    ({ action, type }) => action === "Add" && type === "allowedEmailDomains"
++  );
++  const addsOrganization = changes.some(
++    ({ action, type }) => action === "Add" && type === "allowedGitHubOrganizations"
+   );
+ 
+   return (
+@@ -47,26 +49,18 @@ export function SignInAllowlistReview({
+         }}
+       >
+         <AlertDialogHeader>
+-          <AlertDialogTitle>Review sign-in allowlist changes</AlertDialogTitle>
+-          <AlertDialogDescription>
+-            Any matching rule allows sign-in (OR). Rules are alternatives, not cumulative
+-            requirements. Deployment rules cannot be changed here.
+-          </AlertDialogDescription>
++          <AlertDialogTitle>Save rule changes?</AlertDialogTitle>
++          <AlertDialogDescription>Deployment rules will not change.</AlertDialogDescription>
+         </AlertDialogHeader>
+         <ul className="space-y-3 text-sm">
+           {changes.map(({ type, value, action }) => (
+             <li key={`${type}:${value}`} className="min-w-0 rounded-md border border-border p-3">
+               <p className="text-xs font-medium text-muted-foreground">
+-                {action} settings rule:{" "}
+-                {ADMISSION_RULE_GROUPS.find((group) => group.key === type)?.label}
++                {action}: {ADMISSION_RULE_GROUPS.find((group) => group.key === type)?.label}
+               </p>
+               <p className="mt-1 break-all font-mono text-foreground">{value}</p>
+               {snapshot.deployment[type].includes(value) && (
+-                <p className="mt-1 text-muted-foreground">
+-                  {action === "Remove"
+-                    ? "This entry will still allow sign-in through deployment configuration."
+-                    : "Deployment already allows this entry; the settings copy grants no additional access."}
+-                </p>
++                <p className="mt-1 text-muted-foreground">Deployment still allows this entry.</p>
+               )}
+               {action === "Remove" &&
+                 type === "allowedEmails" &&
+@@ -74,34 +68,31 @@ export function SignInAllowlistReview({
+                   value.split("@").at(-1) ?? ""
+                 ) && (
+                   <p className="mt-1 text-muted-foreground">
+-                    An allowed email domain still covers this address.
++                    A domain rule still allows this email.
+                   </p>
+                 )}
+             </li>
+           ))}
+         </ul>
+-        {broadAddition && (
++        {addsDomain && (
++          <p className="text-sm text-muted-foreground">
++            Domain rules allow all verified emails at that domain.
++          </p>
++        )}
++        {addsOrganization && (
+           <p className="text-sm text-muted-foreground">
+-            Adding a domain admits all matching verified email identities; adding an organization
+-            admits all active members with verified GitHub email evidence, not just existing
+-            workspace members.
++            Organization rules allow all active members with a verified email.
+           </p>
+         )}
+         {hasRemovals && (
+           <p className="text-sm text-muted-foreground">
+-            Removals may affect future sign-in and other operations that recheck sign-in
+-            eligibility. They do not suspend members or revoke existing sessions. Other rules may
+-            still allow access; this is not a complete impact analysis. Use Members &gt; Suspend to
+-            revoke a member&apos;s access. An operator can restore eligibility by adding a known
+-            valid email in deployment configuration.
++            Existing sessions stay active. Other rules can still allow access. To block a member,
++            use Members &gt; Suspend.
+           </p>
+         )}
+-        <p className="text-sm text-muted-foreground">
+-          No invitation is sent. No member is created and no role is assigned by this change.
+-        </p>
+         <AlertDialogFooter>
+-          <AlertDialogCancel>Back to editing</AlertDialogCancel>
+-          <AlertDialogAction onClick={onSave}>Confirm and save</AlertDialogAction>
++          <AlertDialogCancel>Back</AlertDialogCancel>
++          <AlertDialogAction onClick={onSave}>Save changes</AlertDialogAction>
+         </AlertDialogFooter>
+       </AlertDialogContent>
+     </AlertDialog>
+diff --git a/packages/web/src/components/settings/sign-in-allowlist-section.test.tsx b/packages/web/src/components/settings/sign-in-allowlist-section.test.tsx
+index ad56bcc..c49bdf5 100644
+--- a/packages/web/src/components/settings/sign-in-allowlist-section.test.tsx
++++ b/packages/web/src/components/settings/sign-in-allowlist-section.test.tsx
+@@ -11,6 +11,10 @@ import {
+ } from "@open-inspect/shared/admission-settings";
+ import { browserApiFetch } from "@/lib/browser-api-fetch";
+ import { SignInAllowlistSection } from "./sign-in-allowlist-section";
++import {
++  SettingsNavigationGuardProvider,
++  useConfirmSettingsNavigation,
++} from "./settings-navigation-guard";
+ 
+ expect.extend(matchers);
+ const { mutate } = vi.hoisted(() => ({ mutate: vi.fn() }));
+@@ -54,7 +58,23 @@ function json(body: unknown, status = 200): Response {
+ async function renderPolicy(snapshot = initial) {
+   vi.mocked(browserApiFetch).mockResolvedValueOnce(json(snapshot));
+   render(<SignInAllowlistSection />);
+-  await screen.findByText("Configured sign-in providers:");
++  await screen.findByText("Sign-in:");
++}
++function NavigationProbe({ onLeave }: { onLeave: () => void }) {
++  const confirmNavigation = useConfirmSettingsNavigation();
++  return <button onClick={() => confirmNavigation() && onLeave()}>Leave settings</button>;
++}
++async function renderGuardedPolicy() {
++  const onLeave = vi.fn();
++  vi.mocked(browserApiFetch).mockResolvedValueOnce(json(initial));
++  render(
++    <SettingsNavigationGuardProvider>
++      <NavigationProbe onLeave={onLeave} />
++      <SignInAllowlistSection />
++    </SettingsNavigationGuardProvider>
++  );
++  await screen.findByText("Sign-in:");
++  return onLeave;
+ }
+ function addEmail(value: string) {
+   fireEvent.change(screen.getByRole("textbox", { name: "Email address" }), { target: { value } });
+@@ -71,14 +91,54 @@ afterEach(() => {
+ });
+ 
+ describe("SignInAllowlistSection", () => {
+-  it("explains OR semantics, verified evidence, providers, and deployment ownership", async () => {
++  it("protects typed values before Add and stops warning when they are cleared", async () => {
++    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
++    const onLeave = await renderGuardedPolicy();
++    const input = screen.getByRole("textbox", { name: "Email address" });
++    fireEvent.change(input, { target: { value: "unfinished" } });
++    fireEvent.click(screen.getByRole("button", { name: "Leave settings" }));
++    expect(confirm).toHaveBeenCalledWith("Discard unsaved changes?");
++    expect(onLeave).not.toHaveBeenCalled();
++    expect(input).toHaveValue("unfinished");
++    const unload = new Event("beforeunload", { cancelable: true });
++    window.dispatchEvent(unload);
++    expect(unload.defaultPrevented).toBe(true);
++
++    fireEvent.change(input, { target: { value: "" } });
++    confirm.mockClear();
++    fireEvent.click(screen.getByRole("button", { name: "Leave settings" }));
++    expect(confirm).not.toHaveBeenCalled();
++    expect(onLeave).toHaveBeenCalledOnce();
++  });
++
++  it.each([412, 503])(
++    "keeps the draft and reload requirement after a %s save when navigation is cancelled",
++    async (status) => {
++      vi.spyOn(window, "confirm").mockReturnValue(false);
++      const onLeave = await renderGuardedPolicy();
++      addEmail("new@example.com");
++      fireEvent.click(screen.getByRole("button", { name: "Review and save" }));
++      vi.mocked(browserApiFetch).mockResolvedValueOnce(json({}, status));
++      fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
++      await screen.findByRole("button", { name: "Reload rules" });
++      fireEvent.click(screen.getByRole("button", { name: "Leave settings" }));
++      expect(onLeave).not.toHaveBeenCalled();
++      expect(screen.getByText("new@example.com")).toBeInTheDocument();
++      expect(screen.getByRole("button", { name: "Review and save" })).toBeDisabled();
++      expect(browserApiFetch).toHaveBeenCalledTimes(2);
++      expect(vi.mocked(browserApiFetch).mock.calls[1][1]?.headers).toMatchObject({
++        "If-Match": initial.etag,
++      });
++    }
++  );
++
++  it("keeps default copy short while stating matching and source rules", async () => {
+     await renderPolicy();
+-    expect(screen.getByText(/any rule matches \(OR\)/)).toBeInTheDocument();
+-    expect(screen.getByText(/Email rules require verified provider evidence/)).toBeInTheDocument();
+-    expect(screen.getByText(/GitHub sign-in is not configured/)).toBeInTheDocument();
+-    expect(
+-      screen.getByText(/No rules added in settings; deployment rules still apply/)
+-    ).toBeInTheDocument();
++    expect(screen.getByText(/Any matching rule allows access/)).toBeInTheDocument();
++    expect(screen.getByText(/Deployment rules are read-only/)).toBeInTheDocument();
++    expect(screen.getByText(/Use a verified email address/)).toBeInTheDocument();
++    expect(screen.getByText(/GitHub sign-in is not enabled/)).toBeInTheDocument();
++    expect(document.body.textContent!.split(/\s+/).length).toBeLessThan(120);
+     expect(screen.getByText("Deployment", { exact: true })).toBeInTheDocument();
+     expect(
+       screen.queryByRole("button", { name: /Remove settings email address recovery/ })
+@@ -117,12 +177,8 @@ describe("SignInAllowlistSection", () => {
+     expect(screen.getByText("Deployment", { exact: true })).toBeInTheDocument();
+     fireEvent.click(screen.getByRole("button", { name: "Review and save" }));
+     const dialog = screen.getByRole("alertdialog");
+-    expect(
+-      within(dialog).getByText(/still allow sign-in through deployment configuration/)
+-    ).toBeInTheDocument();
+-    expect(
+-      within(dialog).getByText(/do not suspend members or revoke existing sessions/)
+-    ).toBeInTheDocument();
++    expect(within(dialog).getByText(/Deployment still allows this entry/)).toBeInTheDocument();
++    expect(within(dialog).getByText(/Existing sessions stay active/)).toBeInTheDocument();
+     expect(browserApiFetch).toHaveBeenCalledTimes(1);
+   });
+ 
+@@ -144,11 +200,9 @@ describe("SignInAllowlistSection", () => {
+       expect(screen.getByText(normalized, { exact: true })).toBeInTheDocument();
+       fireEvent.click(screen.getByRole("button", { name: "Review and save" }));
+       const dialog = screen.getByRole("alertdialog");
+-      expect(
+-        within(dialog).queryAllByText(
+-          /Adding a domain admits all matching verified email identities/
+-        )
+-      ).toHaveLength(broad ? 1 : 0);
++      expect(within(dialog).queryAllByText(/(?:Domain|Organization) rules allow all/)).toHaveLength(
++        broad ? 1 : 0
++      );
+       expect(browserApiFetch).toHaveBeenCalledTimes(1);
+     }
+   );
+@@ -167,17 +221,17 @@ describe("SignInAllowlistSection", () => {
+     );
+     fireEvent.click(screen.getByRole("button", { name: "Review and save" }));
+     expect(
+-      within(screen.getByRole("alertdialog")).getByText(/allowed email domain still covers/)
++      within(screen.getByRole("alertdialog")).getByText(/A domain rule still allows this email/)
+     ).toBeInTheDocument();
+   });
+ 
+-  it("requires confirmation before saving and announces no invitation or member creation", async () => {
++  it("requires confirmation before saving and announces success", async () => {
+     await renderPolicy();
+     addEmail("new@example.com");
+     fireEvent.click(screen.getByRole("button", { name: "Review and save" }));
+     expect(browserApiFetch).toHaveBeenCalledTimes(1);
+     expect(
+-      within(screen.getByRole("alertdialog")).getByText(/No invitation is sent/)
++      within(screen.getByRole("alertdialog")).getByText(/Deployment rules will not change/)
+     ).toBeInTheDocument();
+     vi.mocked(browserApiFetch).mockResolvedValueOnce(
+       json({
+@@ -187,12 +241,9 @@ describe("SignInAllowlistSection", () => {
+         etag: '"policy-1"',
+       })
+     );
+-    fireEvent.click(screen.getByRole("button", { name: "Confirm and save" }));
+-    await screen.findByText(/Sign-in allowlist saved/);
++    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
++    await screen.findByText("Rules saved.");
+     expect(screen.getByRole("button", { name: "Review and save" })).toBeDisabled();
+-    expect(
+-      screen.getByText(/No invitation was sent and no member was created/)
+-    ).toBeInTheDocument();
+   });
+ 
+   it("confirms cancel before discarding unsaved changes", async () => {
+@@ -200,7 +251,7 @@ describe("SignInAllowlistSection", () => {
+     await renderPolicy();
+     addEmail("new@example.com");
+     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+-    expect(confirm).toHaveBeenCalledWith("Discard unsaved sign-in allowlist changes?");
++    expect(confirm).toHaveBeenCalledWith("Discard unsaved changes?");
+     expect(screen.getByText("new@example.com")).toBeInTheDocument();
+     confirm.mockReturnValue(true);
+     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+@@ -220,7 +271,7 @@ describe("SignInAllowlistSection", () => {
+       expect(screen.getByRole("button", { name: "Review and save" })).toBeDisabled();
+       expect(
+         screen.getByText(
+-          reason === "maintenance" ? /operator-managed maintenance/ : /Disable unsafe allow-all/
++          reason === "maintenance" ? /Editing is locked/ : /disable unsafe allow-all/
+         )
+       ).toBeInTheDocument();
+     }
+@@ -232,7 +283,7 @@ describe("SignInAllowlistSection", () => {
+     await screen.findByRole("button", { name: "Retry" });
+     expect(screen.getByRole("alert")).toHaveTextContent("unavailable");
+     expect(screen.queryByRole("button", { name: "Add rule" })).not.toBeInTheDocument();
+-    expect(screen.queryByText(/No rules added in settings/)).not.toBeInTheDocument();
++    expect(screen.queryByText("None")).not.toBeInTheDocument();
+     vi.mocked(browserApiFetch).mockResolvedValueOnce(json(initial));
+     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+     await waitFor(() =>
+@@ -245,8 +296,8 @@ describe("SignInAllowlistSection", () => {
+     addEmail("new@example.com");
+     fireEvent.click(screen.getByRole("button", { name: "Review and save" }));
+     vi.mocked(browserApiFetch).mockResolvedValueOnce(json({}, 412));
+-    fireEvent.click(screen.getByRole("button", { name: "Confirm and save" }));
+-    await screen.findByRole("button", { name: "Reload current rules for review" });
++    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
++    await screen.findByRole("button", { name: "Reload rules" });
+     expect(screen.getByText("new@example.com")).toBeInTheDocument();
+     expect(screen.getByRole("button", { name: "Review and save" })).toBeDisabled();
+     expect(browserApiFetch).toHaveBeenCalledTimes(2);
+diff --git a/packages/web/src/components/settings/sign-in-allowlist-section.tsx b/packages/web/src/components/settings/sign-in-allowlist-section.tsx
+index 9402e03..bb5542f 100644
+--- a/packages/web/src/components/settings/sign-in-allowlist-section.tsx
++++ b/packages/web/src/components/settings/sign-in-allowlist-section.tsx
+@@ -1,6 +1,6 @@
+ "use client";
+ 
+-import { useEffect, useId, useRef, useState } from "react";
++import { useId, useRef, useState } from "react";
+ import {
+   admissionRulesSchema,
+   MAX_MANAGED_ADMISSION_RULES,
+@@ -21,6 +21,7 @@ import { useCurrentUserAuthorization } from "@/hooks/use-current-user-authorizat
+ import { ADMISSION_RULE_GROUPS, AdmissionRuleGroups } from "./admission-rule-groups";
+ import { SettingsCardSection } from "./settings-card-section";
+ import { SignInAllowlistReview } from "./sign-in-allowlist-review";
++import { useSettingsUnsavedChanges } from "./settings-navigation-guard";
+ 
+ export function SignInAllowlistSection() {
+   const policy = useAdmissionPolicy();
+@@ -36,15 +37,7 @@ export function SignInAllowlistSection() {
+   const { snapshot, draft, changes } = policy;
+   const dirty = changes.length > 0 || value.length > 0;
+ 
+-  useEffect(() => {
+-    if (!dirty) return;
+-    const warn = (event: BeforeUnloadEvent) => {
+-      event.preventDefault();
+-      event.returnValue = "";
+-    };
+-    window.addEventListener("beforeunload", warn);
+-    return () => window.removeEventListener("beforeunload", warn);
+-  }, [dirty]);
++  useSettingsUnsavedChanges(dirty);
+ 
+   function addRule() {
+     if (!draft || !policy.canEdit) return;
+@@ -61,7 +54,7 @@ export function SignInAllowlistSection() {
+   return (
+     <SettingsCardSection
+       title="Sign-in allowlist"
+-      description="Allow sign-in when any rule matches (OR). Deployment and settings rules are combined. These rules do not assign roles or suspend existing members."
++      description="Any matching rule allows access. Deployment rules are read-only."
+     >
+       <div ref={panel} tabIndex={-1} className="space-y-5">
+         {policy.error && <ErrorBanner role="alert">{policy.error}</ErrorBanner>}
+@@ -72,23 +65,23 @@ export function SignInAllowlistSection() {
+         )}
+         {policy.loading && (
+           <p role="status" className="text-sm text-muted-foreground">
+-            Loading sign-in allowlist...
++            Loading rules...
+           </p>
+         )}
+         {policy.denied && (
+           <p role="status" className="text-sm text-muted-foreground">
+-            An active Owner or Administrator role is required to manage sign-in rules.
++            Only Owners and Administrators can edit these rules.
+           </p>
+         )}
+         {!policy.denied && !policy.loading && (!snapshot || policy.needsReload) && (
+           <Button variant="outline" onClick={() => void policy.reload()}>
+-            {snapshot ? "Reload current rules for review" : "Retry"}
++            {snapshot ? "Reload rules" : "Retry"}
+           </Button>
+         )}
+         {snapshot && draft && (
+           <>
+             <div className="flex flex-wrap items-center gap-2 text-xs">
+-              <span className="text-muted-foreground">Configured sign-in providers:</span>
++              <span className="text-muted-foreground">Sign-in:</span>
+               {snapshot.enabledProviders.map((provider) => (
+                 <span
+                   key={provider}
+@@ -99,18 +92,8 @@ export function SignInAllowlistSection() {
+               ))}
+               {!snapshot.enabledProviders.length && <span>None configured</span>}
+             </div>
+-            <p className="text-sm text-muted-foreground">
+-              Email rules require verified provider evidence. GitHub sign-in requires a verified
+-              email even when a username or organization matches. New users receive the default
+-              Member role; linked users retain their role. These rules do not undo suspension. Email
+-              rules also admit new Slack/Linear accounts; existing bot access and integration
+-              trigger restrictions are unchanged.
+-            </p>
+             {!snapshot.enabledProviders.includes("github") && (
+-              <p className="text-sm text-muted-foreground">
+-                GitHub sign-in is not configured. GitHub username and organization rules do not
+-                admit Google identities.
+-              </p>
++              <p className="text-sm text-muted-foreground">GitHub sign-in is not enabled.</p>
+             )}
+             {snapshot.unsafeAllowAllUsers && (
+               <div
+@@ -118,15 +101,12 @@ export function SignInAllowlistSection() {
+                 className="rounded-md border border-border p-3 text-sm text-muted-foreground"
+               >
+                 <p>
+-                  Unsafe allow-all is{" "}
+                   {snapshot.unsafeAllowAllEffective
+-                    ? "effective: any otherwise valid provider identity can sign in"
+-                    : "configured but dormant behind nonempty rules"}
+-                  .
++                    ? "All authenticated users can sign in."
++                    : "Unsafe allow-all is set. Current rules still apply."}
+                 </p>
+                 <p className="mt-2">
+-                  Disable unsafe allow-all and configure a recovery sign-in rule in your deployment
+-                  before editing the allowlist here.
++                  Ask your operator to disable unsafe allow-all before you edit rules.
+                 </p>
+               </div>
+             )}
+@@ -135,18 +115,7 @@ export function SignInAllowlistSection() {
+                 role="status"
+                 className="rounded-md border border-border p-3 text-sm text-muted-foreground"
+               >
+-                Editing is disabled for operator-managed maintenance. An operator must enable
+-                editing after deployment is complete; reloading cannot enable it.
+-              </p>
+-            )}
+-            {Object.values(draft).every((values) => values.length === 0) && (
+-              <p className="text-sm text-muted-foreground">
+-                No rules added in settings; deployment rules still apply.
+-              </p>
+-            )}
+-            {changes.length > 0 && (
+-              <p className="text-sm font-medium text-foreground">
+-                Previewing deployment and draft settings rules. Changes do not apply until saved.
++                Editing is locked. Ask your operator to unlock it.
+               </p>
+             )}
+             <AdmissionRuleGroups
+@@ -163,7 +132,6 @@ export function SignInAllowlistSection() {
+                 }}
+                 className="space-y-3 rounded-md border border-border p-4"
+               >
+-                <h4 className="text-sm font-medium text-foreground">Add a settings rule</h4>
+                 <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,2fr)_auto] sm:items-end">
+                   <div className="min-w-0 space-y-1.5">
+                     <label htmlFor={`${inputId}-type`} className="text-xs text-muted-foreground">
+@@ -218,8 +186,7 @@ export function SignInAllowlistSection() {
+                   </Button>
+                 </div>
+                 <p id={`${inputId}-help`} className="text-xs text-muted-foreground">
+-                  {group.help} Use ASCII values (punycode for international domains), without
+-                  wildcards. Up to {MAX_MANAGED_ADMISSION_RULES} settings rules total.
++                  {group.help} Limit: {MAX_MANAGED_ADMISSION_RULES} settings rules.
+                 </p>
+                 {validationError && (
+                   <p role="alert" className="text-sm text-destructive">
+@@ -240,7 +207,7 @@ export function SignInAllowlistSection() {
+                 variant="outline"
+                 disabled={!dirty || policy.saving || policy.loading}
+                 onClick={() => {
+-                  if (!window.confirm("Discard unsaved sign-in allowlist changes?")) return;
++                  if (!window.confirm("Discard unsaved changes?")) return;
+                   policy.discard();
+                   setValue("");
+                   setValidationError(null);
+@@ -250,28 +217,24 @@ export function SignInAllowlistSection() {
+               </Button>
+               <span role="status" className="text-xs text-muted-foreground">
+                 {dirty
+-                  ? `Unsaved changes: ${changes.filter(({ action }) => action === "Add").length} added, ${changes.filter(({ action }) => action === "Remove").length} removed${value ? "; add or clear the entered value before saving" : ""}.`
+-                  : "No unsaved changes"}
++                  ? `Unsaved: ${changes.filter(({ action }) => action === "Add").length} added, ${changes.filter(({ action }) => action === "Remove").length} removed.${value ? " Add or clear the value before you save." : ""}`
++                  : ""}
+               </span>
+             </div>
+             <p className="text-xs text-muted-foreground">
+-              Applies to future sign-in and other operations that recheck sign-in eligibility.
+-              Removing a rule does not revoke existing sessions. Use{" "}
++              To block a member, use{" "}
+               <a href="#workspace-members" className="underline">
+                 Members &gt; Suspend
+-              </a>{" "}
+-              to revoke a member&apos;s access.
++              </a>
++              .
+               {hasPermission("workspace.audit.read") && (
+                 <>
+                   {" "}
+-                  Changes are recorded in the{" "}
+                   <a href="/settings?tab=audit-log" className="underline">
+                     Audit log
+                   </a>
+-                  .
+                 </>
+-              )}{" "}
+-              After a deployment rollout, reload this page to verify the settled deployment rules.
++              )}
+             </p>
+             <SignInAllowlistReview
+               open={reviewOpen && policy.canEdit}
+diff --git a/packages/web/src/components/settings/workspace-settings.tsx b/packages/web/src/components/settings/workspace-settings.tsx
+index e18b4bf..2c9d61a 100644
+--- a/packages/web/src/components/settings/workspace-settings.tsx
++++ b/packages/web/src/components/settings/workspace-settings.tsx
+@@ -61,9 +61,7 @@ export function WorkspaceSettings() {
+     <div className="space-y-10">
+       <div>
+         <h2 className="text-xl font-semibold text-foreground">Workspace access</h2>
+-        <p className="mt-1 text-sm text-muted-foreground">
+-          Assign one role to each canonical user. Backend authorization remains authoritative.
+-        </p>
++        <p className="mt-1 text-sm text-muted-foreground">Manage members and access.</p>
+       </div>
+ 
+       {mutationError && <ErrorBanner>{mutationError}</ErrorBanner>}
+diff --git a/packages/web/src/hooks/use-admission-policy.test.tsx b/packages/web/src/hooks/use-admission-policy.test.tsx
+index 7eb937b..dd314fd 100644
+--- a/packages/web/src/hooks/use-admission-policy.test.tsx
++++ b/packages/web/src/hooks/use-admission-policy.test.tsx
+@@ -192,7 +192,7 @@ describe("useAdmissionPolicy", () => {
+       value: "another-admin@example.com",
+       action: "Remove",
+     });
+-    expect(result.current.notice).toContain("review");
++    expect(result.current.notice).toContain("Review");
+     expect(browserApiFetch).toHaveBeenCalledTimes(3);
+     vi.mocked(browserApiFetch).mockResolvedValueOnce(json({ ...fresh, managed: edited }));
+     await act(() => result.current.save());
+@@ -209,7 +209,7 @@ describe("useAdmissionPolicy", () => {
+     act(() => result.current.setDraft(edited));
+     vi.mocked(browserApiFetch).mockRejectedValueOnce(new TypeError("Network lost"));
+     await act(() => result.current.save());
+-    expect(result.current.error).toContain("outcome unknown");
++    expect(result.current.error).toContain("Cannot confirm the save");
+     expect(result.current.draft).toEqual(edited);
+     expect(result.current.canEdit).toBe(false);
+     await act(() => result.current.save());
+@@ -286,6 +286,51 @@ describe("useAdmissionPolicy", () => {
+     expect(browserApiFetch).toHaveBeenCalledTimes(2);
+   });
+ 
++  it("preserves the new user's snapshot and edits when an old user's save completes", async () => {
++    const { result, rerender } = await loaded();
++    act(() => result.current.setDraft(edited));
++    let finishOldSave!: (response: Response) => void;
++    vi.mocked(browserApiFetch).mockImplementationOnce(
++      () =>
++        new Promise((resolve) => {
++          finishOldSave = resolve;
++        })
++    );
++    let saving!: Promise<void>;
++    act(() => {
++      saving = result.current.save();
++    });
++    expect(result.current.saving).toBe(true);
++
++    const nextUserId = "22222222222222222222222222222222";
++    const nextSnapshot = {
++      ...initial,
++      managed: { ...emptyAdmissionRules(), allowedEmails: ["next-admin@example.com"] },
++      revision: 2,
++      etag: '"policy-2"',
++    };
++    vi.mocked(browserApiFetch).mockResolvedValueOnce(json(nextSnapshot));
++    authorize({ ...actor, userId: nextUserId });
++    vi.mocked(useAuthSession).mockReturnValue({
++      data: { user: { id: nextUserId, name: "Next admin" } },
++      status: "authenticated",
++    });
++    rerender();
++    await waitFor(() => expect(result.current.snapshot).toEqual(nextSnapshot));
++    const nextDraft = { ...nextSnapshot.managed, allowedEmailDomains: ["example.org"] };
++    act(() => result.current.setDraft(nextDraft));
++
++    await act(async () => {
++      finishOldSave(json({ ...initial, managed: edited, revision: 1, etag: '"policy-1"' }));
++      await saving;
++    });
++    expect(result.current.snapshot).toEqual(nextSnapshot);
++    expect(result.current.draft).toEqual(nextDraft);
++    expect(result.current.saving).toBe(false);
++    expect(result.current.notice).toBeNull();
++    expect(browserApiFetch).toHaveBeenCalledTimes(3);
++  });
++
+   it("keeps validation failures editable without losing unrelated draft changes", async () => {
+     const { result } = await loaded();
+     act(() => result.current.setDraft(edited));
+@@ -315,8 +360,63 @@ describe("useAdmissionPolicy", () => {
+       )
+     );
+     await act(() => result.current.save());
+-    expect(result.current.error).toContain("deployment rules also count");
++    expect(result.current.error).toContain("Deployment rules also count");
+     expect(result.current.needsReload).toBe(false);
+     expect(result.current.canEdit).toBe(true);
+   });
++
++  it("clears a rejected save error when discarding the draft", async () => {
++    const { result } = await loaded();
++    act(() => result.current.setDraft(edited));
++    vi.mocked(browserApiFetch).mockResolvedValueOnce(json({ error: "Invalid rules" }, 400));
++    await act(() => result.current.save());
++    expect(result.current.error).toBe("Invalid rules");
++    act(() => result.current.discard());
++    expect(result.current.draft).toEqual(initial.managed);
++    expect(result.current.changes).toEqual([]);
++    expect(result.current.error).toBeNull();
++    expect(result.current.notice).toBeNull();
++  });
++
++  it("keeps the reload requirement after discarding an uncertain save", async () => {
++    const { result } = await loaded();
++    act(() => result.current.setDraft(edited));
++    vi.mocked(browserApiFetch).mockRejectedValueOnce(new Error("Connection lost"));
++    await act(() => result.current.save());
++    act(() => result.current.discard());
++    expect(result.current.error).toBeNull();
++    expect(result.current.needsReload).toBe(true);
++    expect(result.current.canEdit).toBe(false);
++  });
++
++  it.each(["lost-response", "conflict"])(
++    "adopts server rules on reload after discarding a %s draft",
++    async (failure) => {
++      const { result } = await loaded();
++      act(() => result.current.setDraft(edited));
++      if (failure === "lost-response") {
++        vi.mocked(browserApiFetch).mockRejectedValueOnce(new Error("Connection lost"));
++      } else {
++        vi.mocked(browserApiFetch).mockResolvedValueOnce(json({}, 412));
++      }
++      await act(() => result.current.save());
++      act(() => result.current.discard());
++      expect(result.current.changes).toEqual([]);
++      expect(result.current.needsReload).toBe(true);
++      const serverRules = {
++        ...emptyAdmissionRules(),
++        allowedEmails: [
++          failure === "lost-response" ? "new@example.com" : "another-admin@example.com",
++        ],
++      };
++      vi.mocked(browserApiFetch).mockResolvedValueOnce(
++        json({ ...initial, managed: serverRules, revision: 1, etag: '"policy-1"' })
++      );
++      await act(() => result.current.reload());
++      expect(result.current.draft).toEqual(serverRules);
++      expect(result.current.changes).toEqual([]);
++      expect(result.current.notice).toBeNull();
++      expect(result.current.needsReload).toBe(false);
++    }
++  );
+ });
+diff --git a/packages/web/src/hooks/use-admission-policy.ts b/packages/web/src/hooks/use-admission-policy.ts
+index 5c99d41..a22a78e 100644
+--- a/packages/web/src/hooks/use-admission-policy.ts
++++ b/packages/web/src/hooks/use-admission-policy.ts
+@@ -38,13 +38,11 @@ async function requestPolicy(init?: RequestInit): Promise<AdmissionPolicySnapsho
+         : undefined;
+     const policyMessages: Record<string, string> = {
+       admission_policy_unsafe_allow_all:
+-        "Editing is disabled while unsafe allow-all is configured. An operator must disable it in deployment configuration.",
+-      admission_policy_maintenance:
+-        "Editing is disabled for operator-managed maintenance. An operator must enable editing after deployment is complete.",
+-      admission_policy_configuration:
+-        "Deployment needs a compatible recovery sign-in rule and configured provider. Contact your operator.",
++        "Ask your operator to disable unsafe allow-all before you edit rules.",
++      admission_policy_maintenance: "Editing is locked. Ask your operator to unlock it.",
++      admission_policy_configuration: "Sign-in setup is incomplete. Contact your operator.",
+       admission_policy_organization_limit:
+-        "Too many effective GitHub organizations. Remove a settings organization before adding another; deployment rules also count.",
++        "Organization limit reached. Remove a settings rule before you add another. Deployment rules also count.",
+     };
+     const message =
+       (code && policyMessages[code]) ||
+@@ -159,9 +157,7 @@ export function useAdmissionPolicy() {
+           ...current,
+           loading: false,
+           denied,
+-          error: denied
+-            ? "You no longer have access to the sign-in allowlist."
+-            : "Sign-in allowlist unavailable. Retry to load current rules.",
++          error: denied ? "You cannot edit these rules." : "Rules are unavailable. Try again.",
+         }));
+         if (denied) {
+           void mutate(currentUserAuthorizationKey(scope), undefined, { revalidate: false }).catch(
+@@ -197,15 +193,21 @@ export function useAdmissionPolicy() {
+     try {
+       const next = await requestPolicy();
+       if (generation.current !== token) return;
+-      setState((current) => ({
+-        ...current,
+-        snapshot: next,
+-        draft: current.draft ?? next.managed,
+-        needsReload: false,
+-        notice: current.draft
+-          ? "Current rules loaded. Your draft is preserved; review its changes against these rules before saving."
+-          : null,
+-      }));
++      setState((current) => {
++        const hasEdits =
++          current.snapshot &&
++          current.draft &&
++          admissionRuleChanges(current.snapshot.managed, current.draft).length > 0;
++        return {
++          ...current,
++          snapshot: next,
++          draft: hasEdits ? current.draft : next.managed,
++          needsReload: false,
++          notice: hasEdits
++            ? "Rules reloaded. Your edits remain. Review them before you save."
++            : null,
++        };
++      });
+     } catch (cause) {
+       if (generation.current !== token) return;
+       const denied = cause instanceof PolicyRequestError && [401, 403].includes(cause.status);
+@@ -213,9 +215,7 @@ export function useAdmissionPolicy() {
+         ...current,
+         denied,
+         needsReload: true,
+-        error: denied
+-          ? "You no longer have access to the sign-in allowlist."
+-          : "Could not reload current rules. Your draft has been preserved.",
++        error: denied ? "You cannot edit these rules." : "Cannot reload rules. Your edits remain.",
+       }));
+       if (denied) void withdrawAccess(cause.status, scope);
+     } finally {
+@@ -250,7 +250,7 @@ export function useAdmissionPolicy() {
+         ...current,
+         snapshot: next,
+         draft: next.managed,
+-        notice: "Sign-in allowlist saved. No invitation was sent and no member was created.",
++        notice: "Rules saved.",
+       }));
+     } catch (cause) {
+       if (generation.current !== token) return;
+@@ -265,14 +265,14 @@ export function useAdmissionPolicy() {
+           cause.code !== "admission_policy_organization_limit") ||
+         httpStatus === 428;
+       const error = denied
+-        ? "You no longer have access to the sign-in allowlist."
++        ? "You cannot edit these rules."
+         : uncertain
+-          ? "Save outcome unknown. Reload current rules to verify before trying again. Your draft is preserved."
++          ? "Cannot confirm the save. Reload rules to check. Your edits remain."
+           : httpStatus === 412
+-            ? "Rules changed since you loaded them. Your draft is preserved. Reload current rules and review before saving again."
++            ? "Rules changed. Reload them before you save. Your edits remain."
+             : cause instanceof Error
+               ? cause.message
+-              : "Could not save sign-in allowlist.";
++              : "Cannot save rules.";
+       setState((current) => ({ ...current, denied, needsReload, error }));
+       if (denied) void withdrawAccess(httpStatus, scope);
+     } finally {
+@@ -302,7 +302,7 @@ export function useAdmissionPolicy() {
+     },
+     discard() {
+       if (snapshot && !busy.current)
+-        setState((current) => ({ ...current, draft: snapshot.managed, notice: null }));
++        setState((current) => ({ ...current, draft: snapshot.managed, notice: null, error: null }));
+     },
+   };
+ }
+diff --git a/scripts/admission-policy-maintenance.test.ts b/scripts/admission-policy-maintenance.test.ts
+index 37aa3d1..acfe3f0 100644
+--- a/scripts/admission-policy-maintenance.test.ts
++++ b/scripts/admission-policy-maintenance.test.ts
+@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
+ import { describe, it, type TestContext } from "node:test";
+ import { buildMaintenanceSql, parseArgs, run } from "./admission-policy-maintenance.ts";
+ import { runSql } from "./operator-sql.ts";
++import { parseStoredAdmissionPolicy } from "../packages/shared/src/admission-settings.ts";
+ 
+ const RULES = {
+   allowedGitHubUsers: ["alice"],
+@@ -31,7 +32,7 @@ function fixture(t: TestContext) {
+   );`);
+   database.exec(
+     readFileSync(
+-      new URL("../terraform/d1/migrations/0092_workspace_admission_policy.sql", import.meta.url),
++      new URL("../terraform/d1/migrations/0093_workspace_admission_policy.sql", import.meta.url),
+       "utf8"
+     )
+   );
+@@ -192,6 +193,46 @@ describe("admission policy maintenance on SQLite", () => {
+     assert.equal(audits(database)[0].operation_result, "no_op");
+   });
+ 
++  it("uses canonical distinct-rule limits without rewriting raw stored JSON", async (t) => {
++    const { path, database } = fixture(t);
++    const rules = {
++      ...RULES,
++      allowedGitHubUsers: Array(60).fill(" Alice "),
++      allowedGitHubOrganizations: Array(12).fill(" Example-Team "),
++    };
++    const rulesJson = JSON.stringify(rules, null, 2);
++    database.prepare("UPDATE workspace_admission_policy SET rules_json = ?").run(rulesJson);
++    const report = await run({
++      sqlite: path,
++      action: "unfreeze",
++      expectedRevision: 7,
++      execute: true,
++    });
++    assert.equal(report.status, "executed");
++    assert.deepEqual(report.managed, rules);
++    assert.equal(policy(database).rules_json, rulesJson);
++  });
++
++  for (const assignment of [
++    "updated_at = -1",
++    "updated_at = 1.5",
++    "updated_at = 'broken'",
++    "updated_by_user_id_snapshot = ''",
++  ]) {
++    it(`refuses invalid persisted metadata before unfreezing: ${assignment}`, async (t) => {
++      const { path, database } = fixture(t);
++      database.exec(`UPDATE workspace_admission_policy SET ${assignment}`);
++      const before = policy(database);
++      await assert.rejects(run({ sqlite: path, action: "status", execute: false }), /refused/);
++      await assert.rejects(
++        run({ sqlite: path, action: "unfreeze", expectedRevision: 7, execute: true }),
++        /refused/
++      );
++      assert.deepEqual(policy(database), before);
++      assert.equal(audits(database).length, 0);
++    });
++  }
++
+   for (const action of ["freeze", "unfreeze"] as const) {
+     for (const execute of [false, true]) {
+       it(`rejects stale ${action} even for an already-matching state (execute=${execute})`, async (t) => {
+@@ -254,6 +295,11 @@ describe("admission policy maintenance on SQLite", () => {
+     "[]",
+     JSON.stringify({ ...RULES, unknown: [] }),
+     JSON.stringify({ ...RULES, allowedEmails: [42] }),
++    JSON.stringify({ ...RULES, allowedEmails: ["not-an-email"] }),
++    JSON.stringify({ ...RULES, allowedEmails: ["valid@example.com\n"] }),
++    JSON.stringify({ ...RULES, allowedEmailDomains: ["*.example.com"] }),
++    JSON.stringify({ ...RULES, allowedGitHubUsers: ["@alice"] }),
++    JSON.stringify({ ...RULES, allowedGitHubOrganizations: ["https://github.com/example"] }),
+     JSON.stringify({
+       ...RULES,
+       allowedGitHubUsers: Array.from({ length: 51 }, (_, i) => `user${i}`),
+@@ -267,6 +313,10 @@ describe("admission policy maintenance on SQLite", () => {
+       const { path, database } = fixture(t);
+       database.prepare("UPDATE workspace_admission_policy SET rules_json = ?").run(rules);
+       const before = policy(database);
++      await assert.rejects(run({ sqlite: path, action: "status", execute: false }));
++      await assert.rejects(
++        run({ sqlite: path, action: "unfreeze", expectedRevision: 7, execute: false })
++      );
+       await assert.rejects(
+         run({ sqlite: path, action: "unfreeze", expectedRevision: 7, execute: true })
+       );
+@@ -328,7 +378,7 @@ describe("admission policy maintenance on SQLite", () => {
+ });
+ 
+ describe("admission policy remote transaction protocol", () => {
+-  it("freezes and exports in one result-bearing transaction, never a later read", async (t) => {
++  it("validates before freezing and exports the mutation snapshot, never a later read", async (t) => {
+     const { path, database } = fixture(t);
+     database.exec("UPDATE workspace_admission_policy SET writes_frozen = 0");
+     const sql = buildMaintenanceSql({
+@@ -336,6 +386,7 @@ describe("admission policy remote transaction protocol", () => {
+       expectedRevision: 7,
+       auditId: "remote-audit",
+       now: 100,
++      before: parseStoredAdmissionPolicy(policy(database)),
+     });
+     let calls = 0;
+     const report = await run(
+@@ -346,6 +397,7 @@ describe("admission policy remote transaction protocol", () => {
+         runWrangler: (name, operation) => {
+           calls++;
+           assert.equal(name, "production");
++          if (calls === 1) return runSql({ sqlite: path }, [sql.preflight], false);
+           assert.deepEqual(operation, ["--command", sql.execution.join("\n")]);
+           const output = runSql({ sqlite: path }, sql.execution, true);
+           // Another operator acts after commit. The export must still be the freeze transaction's snapshot.
+@@ -356,7 +408,7 @@ describe("admission policy remote transaction protocol", () => {
+         },
+       }
+     );
+-    assert.equal(calls, 1);
++    assert.equal(calls, 2);
+     assert.equal(report.revision, 8);
+     assert.equal(report.writesFrozen, true);
+     assert.deepEqual(report.managed, RULES);
+@@ -371,6 +423,7 @@ describe("admission policy remote transaction protocol", () => {
+       expectedRevision: 7,
+       auditId: "fail",
+       now: 100,
++      before: parseStoredAdmissionPolicy(policy(database)),
+     });
+     assert.throws(
+       () =>
+@@ -392,6 +445,7 @@ describe("admission policy remote transaction protocol", () => {
+       expectedRevision: 7,
+       auditId: "lost",
+       now: 100,
++      before: parseStoredAdmissionPolicy(policy(database)),
+     });
+     let calls = 0;
+     await assert.rejects(
+@@ -402,6 +456,7 @@ describe("admission policy remote transaction protocol", () => {
+           now: () => 100,
+           runWrangler: () => {
+             calls++;
++            if (calls === 1) return runSql({ sqlite: path }, [sql.preflight], false);
+             runSql({ sqlite: path }, sql.execution, true);
+             throw new Error("response lost");
+           },
+@@ -409,11 +464,88 @@ describe("admission policy remote transaction protocol", () => {
+       ),
+       /response lost/
+     );
+-    assert.equal(calls, 1);
++    assert.equal(calls, 2);
+     assert.equal(policy(database).revision, 8);
+     assert.equal(audits(database).length, 1);
+   });
+ 
++  it("refuses an invalid restore between validation and the write, even at the same revision", async (t) => {
++    const { path, database } = fixture(t);
++    const input = { action: "unfreeze" as const, expectedRevision: 7, auditId: "race", now: 100 };
++    const sql = buildMaintenanceSql({
++      ...input,
++      before: parseStoredAdmissionPolicy(policy(database)),
++    });
++    const invalidRules = JSON.stringify({ ...RULES, allowedEmails: ["not-an-email"] });
++    let calls = 0;
++    await assert.rejects(
++      run(
++        { database: "production", action: "unfreeze", expectedRevision: 7, execute: true },
++        {
++          randomUUID: () => input.auditId,
++          now: () => input.now,
++          runWrangler: (_name, operation) => {
++            calls++;
++            if (calls === 1) {
++              const before = runSql({ sqlite: path }, [sql.preflight], false);
++              database
++                .prepare("UPDATE workspace_admission_policy SET rules_json = ?")
++                .run(invalidRules);
++              return before;
++            }
++            assert.deepEqual(operation, ["--command", sql.execution.join("\n")]);
++            return runSql({ sqlite: path }, sql.execution, true);
++          },
++        }
++      ),
++      /refused/
++    );
++    assert.equal(calls, 2);
++    assert.equal(policy(database).writes_frozen, 1);
++    assert.equal(policy(database).revision, 7);
++    assert.equal(audits(database).length, 0);
++  });
++
++  for (const assignment of [
++    "updated_at = -1",
++    "updated_by_user_id_snapshot = ''",
++    "rules_json = ' ' || rules_json",
++  ]) {
++    it(`fences a concurrent restore of ${assignment}`, async (t) => {
++      const { path, database } = fixture(t);
++      const sql = buildMaintenanceSql({
++        action: "unfreeze",
++        expectedRevision: 7,
++        auditId: "restore",
++        now: 100,
++        before: parseStoredAdmissionPolicy(policy(database)),
++      });
++      let calls = 0;
++      await assert.rejects(
++        run(
++          { database: "production", action: "unfreeze", expectedRevision: 7, execute: true },
++          {
++            randomUUID: () => "restore",
++            now: () => 100,
++            runWrangler: (_name, operation) => {
++              calls++;
++              const statements = calls === 1 ? [sql.preflight] : sql.execution;
++              assert.deepEqual(operation, ["--command", statements.join("\n")]);
++              const output = runSql({ sqlite: path }, statements, calls > 1);
++              if (calls === 1) database.exec(`UPDATE workspace_admission_policy SET ${assignment}`);
++              return output;
++            },
++          }
++        ),
++        /refused/
++      );
++      assert.equal(calls, 2);
++      assert.equal(policy(database).writes_frozen, 1);
++      assert.equal(policy(database).revision, 7);
++      assert.equal(audits(database).length, 0);
++    });
++  }
++
+   for (const output of [
+     "{}",
+     "[]",
+diff --git a/scripts/admission-policy-maintenance.ts b/scripts/admission-policy-maintenance.ts
+index 7da60d7..116bd8d 100644
+--- a/scripts/admission-policy-maintenance.ts
++++ b/scripts/admission-policy-maintenance.ts
+@@ -9,8 +9,8 @@
+ import { resolve } from "node:path";
+ import { pathToFileURL } from "node:url";
+ import {
+-  MAX_MANAGED_ADMISSION_RULES as MAX_MANAGED_RULES,
+-  MAX_MANAGED_ADMISSION_ORGANIZATIONS as MAX_MANAGED_ORGANIZATIONS,
++  parseStoredAdmissionPolicy,
++  type StoredAdmissionPolicy,
+ } from "../packages/shared/src/admission-settings.ts";
+ import {
+   databaseTarget,
+@@ -27,13 +27,6 @@ export type MaintenanceOptions = DatabaseTarget & {
+   execute: boolean;
+ };
+ 
+-const RULE_KEYS = [
+-  "allowedGitHubUsers",
+-  "allowedEmails",
+-  "allowedEmailDomains",
+-  "allowedGitHubOrganizations",
+-] as const;
+-
+ export function parseArgs(argv: string[]): MaintenanceOptions {
+   const [action, ...args] = argv;
+   if (action !== "status" && action !== "freeze" && action !== "unfreeze") {
+@@ -74,37 +67,18 @@ export function parseArgs(argv: string[]): MaintenanceOptions {
+   return { ...target, action, expectedRevision, execute };
+ }
+ 
+-/** Validate the stored envelope without normalizing or rewriting any managed rules. */
+-function validPolicySql(): string {
+-  return `id = 1 AND schema_version = 1
+-    AND typeof(revision) = 'integer' AND revision BETWEEN 0 AND ${Number.MAX_SAFE_INTEGER}
+-    AND writes_frozen IN (0, 1)
+-    AND CASE WHEN json_valid(rules_json) THEN
+-      json_type(rules_json) = 'object'
+-      AND (SELECT COUNT(*) FROM json_each(rules_json)) = ${RULE_KEYS.length}
+-      AND ${RULE_KEYS.map((key) => `COALESCE(json_type(rules_json, '$.${key}') = 'array', 0)`).join("\n      AND ")}
+-      AND NOT EXISTS (
+-        SELECT 1 FROM json_each(rules_json) rule_group, json_each(rule_group.value) entry
+-        WHERE entry.type <> 'text'
+-      )
+-      AND (${RULE_KEYS.map((key) => `json_array_length(rules_json, '$.${key}')`).join(" + ")}) <= ${MAX_MANAGED_RULES}
+-      AND json_array_length(rules_json, '$.allowedGitHubOrganizations') <= ${MAX_MANAGED_ORGANIZATIONS}
+-    ELSE 0 END`;
+-}
+-
+ export function buildMaintenanceSql(input: {
+   action: Action;
+   expectedRevision?: number;
+   auditId: string;
+   now: number;
++  before?: StoredAdmissionPolicy;
+ }): { preflight: string; execution: readonly string[] } {
+-  const valid = validPolicySql();
+   const columns =
+     "schema_version, revision, rules_json, writes_frozen, updated_at, updated_by_user_id_snapshot";
+   if (input.action === "status") {
+     return {
+-      preflight: `SELECT 'preflight' AS report,
+-        CASE WHEN ${valid} THEN 'status' ELSE 'refused' END AS status,
++      preflight: `SELECT 'preflight' AS report, 'status' AS status,
+         ${columns} FROM workspace_admission_policy WHERE id = 1;`,
+       execution: [],
+     };
+@@ -121,7 +95,20 @@ export function buildMaintenanceSql(input: {
+   const auditId = sqlLiteral(input.auditId);
+   const requestId = sqlLiteral(`operator-cli:${input.auditId}`);
+   const now = sqlLiteral(input.now);
+-  const ready = `${valid} AND revision = ${revision}
++  const preflight = `SELECT 'preflight' AS report, CASE
++      WHEN revision <> ${revision} THEN 'conflict'
++      WHEN writes_frozen = ${frozen} THEN 'no-op'
++      WHEN revision = ${Number.MAX_SAFE_INTEGER} THEN 'refused'
++      ELSE 'ready' END AS status, ${columns}
++      FROM workspace_admission_policy WHERE id = 1;`;
++  // The first read is validated by the shared parser before mutation SQL can be constructed.
++  if (!input.before) return { preflight, execution: [] };
++  const before = input.before;
++  const documentMatch = `id = 1 AND schema_version = 1 AND rules_json = ${sqlLiteral(before.rulesJson)}`;
++  const metadataMatch = `updated_at IS ${before.updatedAt === null ? "NULL" : sqlLiteral(before.updatedAt)}
++    AND updated_by_user_id_snapshot IS ${before.updatedByUserId === null ? "NULL" : sqlLiteral(before.updatedByUserId)}`;
++  const ready = `${documentMatch} AND revision = ${revision} AND revision = ${sqlLiteral(before.revision)}
++    AND writes_frozen = ${before.writesFrozen ? 1 : 0} AND ${metadataMatch}
+     AND (writes_frozen = ${frozen} OR revision < ${Number.MAX_SAFE_INTEGER})`;
+   const exactAudit = `EXISTS (
+     SELECT 1 FROM authorization_audit_events
+@@ -142,16 +129,10 @@ export function buildMaintenanceSql(input: {
+         AND workspace_admission_policy.updated_by_user_id_snapshot IS NULL)
+         OR (operation_result = 'no_op'
+           AND json_extract(metadata_json, '$.before.writesFrozen') = ${frozen}
+-          AND workspace_admission_policy.revision = ${revision}))
++          AND workspace_admission_policy.revision = ${revision} AND ${metadataMatch}))
+   )`;
+   return {
+-    preflight: `SELECT 'preflight' AS report, CASE
+-      WHEN NOT (${valid}) THEN 'refused'
+-      WHEN revision <> ${revision} THEN 'conflict'
+-      WHEN writes_frozen = ${frozen} THEN 'no-op'
+-      WHEN revision = ${Number.MAX_SAFE_INTEGER} THEN 'refused'
+-      ELSE 'ready' END AS status, ${columns}
+-      FROM workspace_admission_policy WHERE id = 1;`,
++    preflight,
+     execution: [
+       `INSERT INTO authorization_audit_events
+         (id, occurred_at, request_id, principal_kind, actor_service_snapshot,
+@@ -175,12 +156,12 @@ export function buildMaintenanceSql(input: {
+       // A broken postcondition after an audit must abort SQL, not fail after commit.
+       // SQLite/D1 both raise on malformed JSON; CASE keeps this error branch lazy.
+       `SELECT 'postcondition' AS report, CASE
+-        WHEN NOT (${valid}) THEN 'refused'
++        WHEN NOT (${documentMatch}) THEN 'refused'
+         WHEN ${exactAudit} THEN CASE WHEN revision = ${revision} THEN 'no-op' ELSE 'executed' END
+         WHEN revision <> ${revision} THEN 'conflict'
+         ELSE 'refused' END AS status,
+         CASE WHEN EXISTS (SELECT 1 FROM authorization_audit_events WHERE id = ${auditId})
+-          THEN CASE WHEN (${valid}) AND (${exactAudit}) THEN 1
++          THEN CASE WHEN (${documentMatch}) AND (${exactAudit}) THEN 1
+             ELSE json('admission policy postcondition failed') END
+           ELSE 0 END AS audit_written, ${columns}
+        FROM workspace_admission_policy WHERE id = 1;`,
+@@ -212,7 +193,13 @@ function readReport(output: string, count: number, report: string): Record<strin
+   ) {
+     throw new Error("Missing admission policy singleton or transaction report");
+   }
+-  return rows[0];
++  const row = rows[0];
++  try {
++    parseStoredAdmissionPolicy(row);
++  } catch {
++    throw new Error("Invalid admission policy snapshot; operation refused");
++  }
++  return row;
+ }
+ 
+ export async function run(
+@@ -223,19 +210,32 @@ export async function run(
+   if (options.action === "status" && (options.execute || options.expectedRevision !== undefined)) {
+     throw new Error("status does not accept --execute or --expected-revision");
+   }
+-  const sql = buildMaintenanceSql({
++  const input = {
+     ...options,
+     auditId: dependencies.randomUUID?.() ?? crypto.randomUUID(),
+     now: dependencies.now?.() ?? Date.now(),
+-  });
++  };
++  const sql = buildMaintenanceSql(input);
+   const write = options.execute && options.action !== "status";
+-  const statements = write ? sql.execution : [sql.preflight];
+-  // In particular, freeze and its exported snapshot must come from the same transaction.
+-  const row = readReport(
+-    runSql(target, statements, write, dependencies.runWrangler),
+-    statements.length,
+-    write ? "postcondition" : "preflight"
++  let row = readReport(
++    runSql(target, [sql.preflight], false, dependencies.runWrangler),
++    1,
++    "preflight"
+   );
++  if (write && (row.status === "ready" || row.status === "no-op")) {
++    // Bind the exact validated document as well as its revision. A concurrent restore must not
++    // let invalid rules through, even if it failed to advance the revision.
++    const statements = buildMaintenanceSql({
++      ...input,
++      before: parseStoredAdmissionPolicy(row),
++    }).execution;
++    // Freeze and its exported snapshot still come from the same mutation transaction.
++    row = readReport(
++      runSql(target, statements, true, dependencies.runWrangler),
++      statements.length,
++      "postcondition"
++    );
++  }
+   if (row.status === "conflict") {
+     throw new Error(
+       `Expected revision is stale (current revision: ${row.revision}); inspect status before retrying`
+@@ -251,25 +251,7 @@ export async function run(
+       "Admission policy maintenance refused or did not prove its exact audit and state"
+     );
+   }
+-  const managed: unknown = typeof row.rules_json === "string" ? JSON.parse(row.rules_json) : null;
+-  if (
+-    row.schema_version !== 1 ||
+-    !Number.isSafeInteger(row.revision) ||
+-    Number(row.revision) < 0 ||
+-    (row.writes_frozen !== 0 && row.writes_frozen !== 1) ||
+-    !isRecord(managed) ||
+-    Object.keys(managed).length !== RULE_KEYS.length ||
+-    !RULE_KEYS.every(
+-      (key) =>
+-        Array.isArray(managed[key]) &&
+-        managed[key].every((value: unknown) => typeof value === "string")
+-    ) ||
+-    RULE_KEYS.reduce((total, key) => total + (managed[key] as string[]).length, 0) >
+-      MAX_MANAGED_RULES ||
+-    (managed.allowedGitHubOrganizations as string[]).length > MAX_MANAGED_ORGANIZATIONS
+-  ) {
+-    throw new Error("Invalid admission policy snapshot; do not automatically retry changes");
+-  }
++  const managed: unknown = JSON.parse(row.rules_json as string);
+   const snapshot = {
+     action: options.action,
+     status: row.status,
+diff --git a/terraform/d1/migrations/0092_workspace_admission_policy.sql b/terraform/d1/migrations/0093_workspace_admission_policy.sql
+similarity index 100%
+rename from terraform/d1/migrations/0092_workspace_admission_policy.sql
+rename to terraform/d1/migrations/0093_workspace_admission_policy.sql
+diff --git a/terraform/environments/production/terraform.tfvars.example b/terraform/environments/production/terraform.tfvars.example
+index 9fa948f..0eb0e65 100644
+--- a/terraform/environments/production/terraform.tfvars.example
++++ b/terraform/environments/production/terraform.tfvars.example
+@@ -425,7 +425,7 @@ enable_service_bindings = false
+ # deployment baseline for every enabled provider; managed rules do not satisfy
+ # Terraform safety checks. Prefer a known valid recovery admin email below.
+ # Google needs email/domain rules; GitHub also supports username/org rules.
+-# Migration 0092 seeds editing frozen. After ALL old auth runtimes drain, explicitly
++# Migration 0093 seeds editing frozen. After ALL old auth runtimes drain, explicitly
+ # enable using scripts/admission-policy-maintenance.ts unfreeze with a reviewed
+ # --expected-revision and --execute. See docs/AUTH.md for exact CLI procedures.
+ # Managed limits: 50 total rules, 10 orgs, 64-KiB requests (not baseline limits).
