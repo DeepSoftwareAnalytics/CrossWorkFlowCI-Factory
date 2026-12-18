@@ -1,0 +1,1050 @@
+diff --git a/src/ai/credentials/credentials.test.ts b/src/ai/credentials/credentials.test.ts
+index 655e729..a7ea7fb 100644
+--- a/src/ai/credentials/credentials.test.ts
++++ b/src/ai/credentials/credentials.test.ts
+@@ -1,7 +1,8 @@
+ import { describe, expect, it } from 'vitest';
+ import { buildDefaultAiSettings } from '../settings/aiSettings';
+ import { validateAiSettings } from '../settings/validateAiSettings';
+-import { getCredential, looksLikeRawApiKey, migrateLegacyKeysToSecretStorage, setCredentialSecretId } from './credentials';
++import { getCredential, migrateLegacyKeysToSecretStorage, setCredentialSecretId } from './credentials';
++import { looksLikeRawApiKey } from './rawKeyShape';
+ 
+ type MockPlugin = {
+     app: {
+@@ -116,8 +117,16 @@ describe('AI credentials', () => {
+         expect(looksLikeRawApiKey(fakeGoogle)).toBe(true);
+         expect(looksLikeRawApiKey(fakeHf)).toBe(true);
+         expect(looksLikeRawApiKey(fakeBearer)).toBe(true);
++        // Real keys whose random part is broken up by - and _ (most Google keys).
++        expect(looksLikeRawApiKey(['AIzaSyD', '9tSrke72PouQMnMX', 'a7eZSW0jkFMBWY'].join('-'))).toBe(true);
++        expect(looksLikeRawApiKey(['sk', 'ant', 'api03', 'Ab_cD3fGh', 'IjK_lMn0pQr', 'StUv_WxYz12', 'AbCd_EfGh34', 'IjKl_MnOp56', 'QrSt_UvWx78', 'YzAb_CdEf90', 'GhIj', 'KlMnAA'].join('-'))).toBe(true);
+         expect(looksLikeRawApiKey('rt.openai.api-key')).toBe(false);
+         expect(looksLikeRawApiKey('openai-main')).toBe(false);
++        // An author's own names that start like a key prefix stay names.
++        expect(looksLikeRawApiKey('sk-anthropic-personal')).toBe(false);
++        expect(looksLikeRawApiKey('sk-openai-work-account-2024')).toBe(false);
++        expect(looksLikeRawApiKey('hf_token_for_reading')).toBe(false);
++        expect(looksLikeRawApiKey('pk-main')).toBe(false);
+ 
+         const ai = buildDefaultAiSettings();
+         setCredentialSecretId(ai, 'openai', fakeOpenAiProj);
+@@ -128,5 +137,10 @@ describe('AI credentials', () => {
+         const validated = validateAiSettings(dirty);
+         expect(validated.value.credentials?.openaiSecretId).toBe('rt.openai.api-key');
+         expect(validated.warnings.some(w => w.includes('Ignored raw API key'))).toBe(true);
++
++        // Loading settings keeps an author's own name, even one that starts like a key.
++        const named = buildDefaultAiSettings();
++        named.credentials = { ...named.credentials, anthropicSecretId: 'sk-anthropic-personal' };
++        expect(validateAiSettings(named).value.credentials?.anthropicSecretId).toBe('sk-anthropic-personal');
+     });
+ });
+diff --git a/src/ai/credentials/credentials.ts b/src/ai/credentials/credentials.ts
+index 1deaefc..90e7368 100644
+--- a/src/ai/credentials/credentials.ts
++++ b/src/ai/credentials/credentials.ts
+@@ -3,6 +3,7 @@ import { buildDefaultAiSettings, type CredentialSecretField, type CredentialSecr
+ import { hasLegacyAiKeys } from '../settings/migrateAiSettings';
+ import { validateAiSettings } from '../settings/validateAiSettings';
+ import type { AIProviderId, AiSettingsV1 } from '../types';
++import { looksLikeRawApiKey } from './rawKeyShape';
+ import { getSecret, isSecretStorageAvailable, setSecret } from './secretStorage';
+ 
+ export type CredentialProvider = AIProviderId;
+@@ -52,25 +53,6 @@ export function getCredentialSecretId(
+     return typeof value === 'string' ? value.trim() : '';
+ }
+ 
+-const RAW_API_KEY_PATTERNS: readonly RegExp[] = [
+-    /^sk[-_][A-Za-z0-9_-]{16,}$/,
+-    /^AIza[0-9A-Za-z_-]{20,}$/,
+-    /^(?:gsk|xai|rk|pk|hf|pplx)[-_][A-Za-z0-9_-]{16,}$/,
+-    /^Bearer\s+[A-Za-z0-9._~+/=-]{16,}$/i,
+-];
+-
+-/**
+- * True when a string looks like a raw provider API key rather than a secret-storage
+- * identifier (e.g. `rt.anthropic.api-key` or `openai-main`). Secret names live in
+- * `data.json`, so an author pasting their real key into the name box must be stopped
+- * before it is written to disk.
+- */
+-export function looksLikeRawApiKey(candidate: string): boolean {
+-    const trimmed = candidate.trim();
+-    if (!trimmed) return false;
+-    return RAW_API_KEY_PATTERNS.some(pattern => pattern.test(trimmed));
+-}
+-
+ export function setCredentialSecretId(
+     aiSettings: AiSettingsV1,
+     provider: CredentialProvider,
+diff --git a/src/ai/credentials/rawKeyShape.ts b/src/ai/credentials/rawKeyShape.ts
+new file mode 100644
+index 0000000..ddefc60
+--- /dev/null
++++ b/src/ai/credentials/rawKeyShape.ts
+@@ -0,0 +1,34 @@
++/**
++ * Tells a raw provider API key apart from an Obsidian secret name.
++ *
++ * Secret names live in `data.json`, so a key pasted into the name box must be
++ * stopped before it is written to disk. Names are short words joined by
++ * hyphens (`rt.anthropic.api-key`, `sk-anthropic-personal`). Keys are long and
++ * random after a known prefix, and their random part may itself contain `-`
++ * or `_` (Google keys often do), so a key is recognised by any one of:
++ * Google's exact shape, a long random run, or sheer length.
++ *
++ * Kept apart from `credentials.ts` so settings validation can use it without
++ * depending on the credential store.
++ */
++
++/** Google: `AIza` and 35 URL-safe characters, separators included. */
++const GOOGLE_KEY = /^AIza[0-9A-Za-z_-]{35}$/;
++const BEARER_TOKEN = /^Bearer\s+\S{16,}$/i;
++const KEY_PREFIX = /^(?:sk|gsk|xai|hf|pplx)[-_]|^AIza/i;
++/** A random part: 20+ letters and digits in a row, at least one digit. */
++const RANDOM_RUN = /[A-Za-z0-9]{20,}/g;
++/** No secret name runs this long after a key prefix; every such key does. */
++const KEY_BODY_MIN_LENGTH = 40;
++
++export function looksLikeRawApiKey(candidate: string): boolean {
++    const trimmed = candidate.trim();
++    if (!trimmed) return false;
++    if (GOOGLE_KEY.test(trimmed) || BEARER_TOKEN.test(trimmed)) return true;
++    const prefix = KEY_PREFIX.exec(trimmed);
++    if (!prefix) return false;
++    const body = trimmed.slice(prefix[0].length);
++    if (body.length >= KEY_BODY_MIN_LENGTH) return true;
++    const runs = body.match(RANDOM_RUN) ?? [];
++    return runs.some(run => /\d/.test(run));
++}
+diff --git a/src/ai/forecast/estimateTokensFromVault.ts b/src/ai/forecast/estimateTokensFromVault.ts
+index 8f6f7df..da5b039 100644
+--- a/src/ai/forecast/estimateTokensFromVault.ts
++++ b/src/ai/forecast/estimateTokensFromVault.ts
+@@ -92,6 +92,13 @@ export interface GossamerTokenEstimate {
+         method: TokenEstimateMethod;
+         promptEnvelopeCharsAdded: number;
+     };
++    /**
++     * True when providerExecutionEstimate counts the real Gossamer request
++     * (prompt, beats, schema), as the run does. False for the stand-in used
++     * before the book has beats and scene text: the book's text plus a fixed
++     * allowance, too rough to show as the total.
++     */
++    providerExecutionIsCanonical: boolean;
+ }
+ 
+ const SYNOPSIS_CAPABLE_CLASSES = new Set(['scene', 'outline']);
+@@ -659,6 +666,7 @@ export async function estimateGossamerTokens(params: {
+         method: 'heuristic_chars' as const,
+         promptEnvelopeCharsAdded: (params.promptOverheadTokens ?? FORECAST_PROMPT_OVERHEAD_TOKENS) * FORECAST_CHARS_PER_TOKEN
+     };
++    let providerExecutionIsCanonical = false;
+     if (params.provider && params.modelId && params.beatSystem && (params.beats?.length ?? 0) > 0 && evidenceChars > 0) {
+         try {
+             providerExecutionEstimate = await buildCanonicalGossamerExecutionEstimate({
+@@ -667,6 +675,7 @@ export async function estimateGossamerTokens(params: {
+                 modelId: params.modelId,
+                 promptText: buildUnifiedBeatAnalysisPrompt(evidence.text, params.beats ?? [], params.beatSystem)
+             });
++            providerExecutionIsCanonical = true;
+         } catch {
+             providerExecutionEstimate = {
+                 estimatedTokens: 0,
+@@ -705,6 +714,7 @@ export async function estimateGossamerTokens(params: {
+     return {
+         corpus: corpusEstimate,
+         includedSceneCount: evidence.includedScenes,
+-        providerExecutionEstimate
++        providerExecutionEstimate,
++        providerExecutionIsCanonical
+     };
+ }
+diff --git a/src/ai/forecast/vaultForecast.test.ts b/src/ai/forecast/vaultForecast.test.ts
+new file mode 100644
+index 0000000..3abc9c2
+--- /dev/null
++++ b/src/ai/forecast/vaultForecast.test.ts
+@@ -0,0 +1,29 @@
++import { describe, expect, it } from 'vitest';
++import { resolveGossamerProviderCount } from './vaultForecast';
++
++describe('Gossamer card total', () => {
++    it('uses the real request count, the one the run checks, even though it is counted locally', () => {
++        // The Odyssey: ~152.7k of scenes plus ~10k for the prompt, beats and schema.
++        const count = resolveGossamerProviderCount(true, {
++            providerExecutionEstimate: { estimatedTokens: 163_900, method: 'heuristic_chars', promptEnvelopeCharsAdded: 0 },
++            providerExecutionIsCanonical: true
++        });
++        expect(count).toEqual({ source: 'local_estimate', tokens: 163_900 });
++    });
++
++    it('leaves the stand-in out, so the card sums its own lines before the book has beats', () => {
++        const count = resolveGossamerProviderCount(true, {
++            providerExecutionEstimate: { estimatedTokens: 155_000, method: 'heuristic_chars', promptEnvelopeCharsAdded: 8_000 },
++            providerExecutionIsCanonical: false
++        });
++        expect(count).toEqual({ source: 'unavailable' });
++    });
++
++    it('has no total without an engine', () => {
++        const count = resolveGossamerProviderCount(false, {
++            providerExecutionEstimate: { estimatedTokens: 163_900, method: 'heuristic_chars', promptEnvelopeCharsAdded: 0 },
++            providerExecutionIsCanonical: true
++        });
++        expect(count).toEqual({ source: 'unavailable' });
++    });
++});
+diff --git a/src/ai/forecast/vaultForecast.ts b/src/ai/forecast/vaultForecast.ts
+index dec2fb6..53a0410 100644
+--- a/src/ai/forecast/vaultForecast.ts
++++ b/src/ai/forecast/vaultForecast.ts
+@@ -23,7 +23,7 @@ import { resolveSelectedBeatModelFromSettings } from '../../utils/beatSystemStat
+ import { extractBeatOrder } from '../../utils/gossamer';
+ import { getSortedSceneFiles } from '../../utils/manuscript';
+ import { getActiveFrontmatterMappings } from '../../utils/frontmatter';
+-import { estimateGossamerTokens } from './estimateTokensFromVault';
++import { estimateGossamerTokens, type GossamerTokenEstimate } from './estimateTokensFromVault';
+ import { estimateCorpusFromManifestEntries } from './manifestCorpusEstimate';
+ import { buildExactCorpusEstimateFromManifestEntries } from '../../inquiry/services/buildExactCorpusEstimate';
+ import { buildNeutralRoleTemplate } from '../roleTemplate';
+@@ -76,6 +76,22 @@ export function splitLeadSentence(text: string): { lead: string; remainder: stri
+     };
+ }
+ 
++/**
++ * The Gossamer card's total: the count of the real request, the one the run
++ * itself checks. The stand-in used before the book has beats and scene text is
++ * not a total, so the card falls back to the sum of its lines.
++ */
++export function resolveGossamerProviderCount(
++    hasEngine: boolean,
++    estimate: Pick<GossamerTokenEstimate, 'providerExecutionEstimate' | 'providerExecutionIsCanonical'>
++): TokenEstimate {
++    if (!hasEngine || !estimate.providerExecutionIsCanonical) return { source: 'unavailable' };
++    return tokenEstimateFromMethod(
++        estimate.providerExecutionEstimate.method,
++        estimate.providerExecutionEstimate.estimatedTokens
++    );
++}
++
+ export async function forecastVaultFeatures(params: {
+     plugin: RadialTimelinePlugin;
+     app: App;
+@@ -158,13 +174,7 @@ export async function forecastVaultFeatures(params: {
+     const inquiryProviderCount: TokenEstimate = engine && inquiryExecutionEstimate
+         ? tokenEstimateFromMethod(inquiryExecutionEstimate.method, inquiryExecutionEstimate.estimatedTokens)
+         : { source: 'unavailable' };
+-    const gossamerProviderCount: TokenEstimate = engine
+-        && gossamerEstimate.providerExecutionEstimate.method !== 'heuristic_chars'
+-        ? tokenEstimateFromMethod(
+-              gossamerEstimate.providerExecutionEstimate.method,
+-              gossamerEstimate.providerExecutionEstimate.estimatedTokens
+-          )
+-        : { source: 'unavailable' };
++    const gossamerProviderCount = resolveGossamerProviderCount(Boolean(engine), gossamerEstimate);
+ 
+     return {
+         inquiry: {
+diff --git a/src/ai/settings/validateAiSettings.ts b/src/ai/settings/validateAiSettings.ts
+index 5001c95..ee0b1d5 100644
+--- a/src/ai/settings/validateAiSettings.ts
++++ b/src/ai/settings/validateAiSettings.ts
+@@ -8,7 +8,7 @@ import {
+     GEMINI_CACHE_TTL_DEFAULT_SECONDS,
+     normalizeGeminiCacheTtlSeconds
+ } from './cacheWindows';
+-import { looksLikeRawApiKey } from '../credentials/credentials';
++import { looksLikeRawApiKey } from '../credentials/rawKeyShape';
+ 
+ export interface AiSettingsValidationResult {
+     value: AiSettingsV1;
+diff --git a/src/i18n/locales/de.ts b/src/i18n/locales/de.ts
+index 33eaa46..23d545c 100644
+--- a/src/i18n/locales/de.ts
++++ b/src/i18n/locales/de.ts
+@@ -3693,8 +3693,6 @@ export const de: DeepPartial<TranslationKeys> = {
+             wikiAriaLabel: 'Mehr in der Dokumentation lesen',
+             connectHeading: 'Radial Timeline verbinden',
+             connectionCodeName: 'Verbindungscode',
+-            connectionCodeDesc: 'Verknüpft diesen Vault mit Ihrem gespeicherten Community-Profil, damit das Veröffentlichen bereit ist, wenn Sie es sind.',
+-            connectionCodePlaceholder: 'Verbindungscode von radialtimeline.com',
+             connectButton: 'Verbinden',
+             connectingButton: 'Wird verbunden...',
+             connectedProfileNotice: 'Community Share ist mit Ihrem Profil verbunden. Ihr erstes synchronisiertes Buch wird automatisch verknüpft.',
+diff --git a/src/i18n/locales/en.ts b/src/i18n/locales/en.ts
+index 4ec17d5..d752318 100644
+--- a/src/i18n/locales/en.ts
++++ b/src/i18n/locales/en.ts
+@@ -2622,7 +2622,7 @@ export const en = {
+             saveKeyFailedNotice: 'Unable to save {{provider}} key privately.',
+             refreshStatusFailedNotice: 'Unable to refresh {{provider}} credential status.',
+             requiresSecretStorage: '{{provider}} requires Obsidian secret storage. Older plaintext key fields are no longer supported.',
+-            secretNameLooksLikeApiKeyNotice: 'That looks like your {{provider}} API key. Paste it into {{provider}} API key above, not Obsidian secret name.',
++            secretNameLooksLikeApiKeyNotice: 'That looks like your {{provider}} API key. Paste it into the API key field above, not the Obsidian secret name.',
+         },
+         aiLocalLlmValidation: {
+             completeNotice: 'Local LLM validation complete.',
+@@ -3820,8 +3820,8 @@ export const en = {
+             connectedHeading: 'Connection',
+             connectDesc: 'Paste the one-time code from the website to connect this vault. Your books then appear on My Books, where only you see them.',
+             connectionCodeName: 'Connection code',
+-            connectionCodeDesc: 'Links this vault to your saved community profile so publishing is ready when you are.',
+-            connectionCodePlaceholder: 'Connection code from radialtimeline.com',
++            getCodeButton: 'Get Code',
++            connectionCodePlaceholder: 'Paste code',
+             connectButton: 'Connect',
+             connectingButton: 'Connecting...',
+             connectedProfileNotice: 'Community Share connected to your profile. Your first synced book will link automatically.',
+diff --git a/src/i18n/locales/es.ts b/src/i18n/locales/es.ts
+index 6f9e10a..000ee4c 100644
+--- a/src/i18n/locales/es.ts
++++ b/src/i18n/locales/es.ts
+@@ -3700,8 +3700,6 @@ export const es: DeepPartial<TranslationKeys> = {
+             "wikiAriaLabel": "Leer más en la documentación",
+             "connectHeading": "Conectar Radial Timeline",
+             "connectionCodeName": "Código de conexión",
+-            "connectionCodeDesc": "Enlaza esta bóveda a tu perfil de comunidad guardado para que la publicación esté lista cuando estés.",
+-            "connectionCodePlaceholder": "Código de conexión de radialtimeline.com",
+             "connectButton": "Conectar",
+             "connectingButton": "Conectando...",
+             "connectedProfileNotice": "Compartir comunitario conectado a su perfil. Su primer libro sincronizado se vinculará automáticamente.",
+diff --git a/src/i18n/locales/fr.ts b/src/i18n/locales/fr.ts
+index d300cef..1549ce0 100644
+--- a/src/i18n/locales/fr.ts
++++ b/src/i18n/locales/fr.ts
+@@ -3700,8 +3700,6 @@ export const fr: DeepPartial<TranslationKeys> = {
+             "wikiAriaLabel": "En savoir plus dans la documentation",
+             "connectHeading": "Connectez-vous Radial Timeline",
+             "connectionCodeName": "code de connexion",
+-            "connectionCodeDesc": "Lien ce coffre vers votre profil de communauté enregistré afin que la publication soit prête lorsque vous l'êtes.",
+-            "connectionCodePlaceholder": "Code de connexion de radialtimeline.com",
+             "connectButton": "Relier",
+             "connectingButton": "Connexion...",
+             "connectedProfileNotice": "Partage de communauté connecté à votre profil. Votre premier livre synchronisé sera automatiquement lié.",
+diff --git a/src/i18n/locales/ja.ts b/src/i18n/locales/ja.ts
+index 63543f4..27d930f 100644
+--- a/src/i18n/locales/ja.ts
++++ b/src/i18n/locales/ja.ts
+@@ -3694,8 +3694,6 @@ export const ja: DeepPartial<TranslationKeys> = {
+             wikiAriaLabel: 'ドキュメントで詳細を読む',
+             connectHeading: 'Radial Timeline を接続',
+             connectionCodeName: '接続コード',
+-            connectionCodeDesc: 'この保管庫を保存済みのコミュニティプロフィールにリンクし、いつでも公開できるようにします。',
+-            connectionCodePlaceholder: 'radialtimeline.com の接続コード',
+             connectButton: '接続',
+             connectingButton: '接続中...',
+             connectedProfileNotice: 'コミュニティ共有をプロフィールに接続しました。最初に同期した本が自動的にリンクされます。',
+diff --git a/src/i18n/locales/ko.ts b/src/i18n/locales/ko.ts
+index f92fcd5..fe06085 100644
+--- a/src/i18n/locales/ko.ts
++++ b/src/i18n/locales/ko.ts
+@@ -3693,8 +3693,6 @@ export const ko: DeepPartial<TranslationKeys> = {
+             wikiAriaLabel: '문서에서 자세히 읽기',
+             connectHeading: 'Radial Timeline 연결',
+             connectionCodeName: '연결 코드',
+-            connectionCodeDesc: '이 보관함을 저장된 커뮤니티 프로필에 연결하여 원할 때 바로 게시할 수 있게 합니다.',
+-            connectionCodePlaceholder: 'radialtimeline.com에서 받은 연결 코드',
+             connectButton: '연결',
+             connectingButton: '연결 중...',
+             connectedProfileNotice: 'Community Share가 프로필에 연결되었습니다. 처음 동기화하는 책이 자동으로 연결됩니다.',
+diff --git a/src/i18n/locales/th.ts b/src/i18n/locales/th.ts
+index 8b5ede6..b952890 100644
+--- a/src/i18n/locales/th.ts
++++ b/src/i18n/locales/th.ts
+@@ -3700,8 +3700,6 @@ export const th: DeepPartial<TranslationKeys> = {
+             "wikiAriaLabel": "อ่านเพิ่มเติมในเอกสาร",
+             "connectHeading": "เชื่อมต่อ Radial Timeline",
+             "connectionCodeName": "รหัสการเชื่อมต่อ",
+-            "connectionCodeDesc": "เชื่อมโยงห้องนิรภัยนี้กับโปรไฟล์ชุมชนที่คุณบันทึกไว้ เพื่อให้การเผยแพร่พร้อมเมื่อคุณพร้อม",
+-            "connectionCodePlaceholder": "รหัสการเชื่อมต่อจาก radialtimeline.com",
+             "connectButton": "ต่อ",
+             "connectingButton": "การเชื่อมต่อ...",
+             "connectedProfileNotice": "ชุมชนแชร์ที่เชื่อมต่อกับโปรไฟล์ของคุณ หนังสือที่ซิงค์เล่มแรกของคุณจะเชื่อมโยงโดยอัตโนมัติ",
+diff --git a/src/i18n/locales/vi.ts b/src/i18n/locales/vi.ts
+index f545dd0..8a3c93d 100644
+--- a/src/i18n/locales/vi.ts
++++ b/src/i18n/locales/vi.ts
+@@ -3700,8 +3700,6 @@ export const vi: DeepPartial<TranslationKeys> = {
+             "wikiAriaLabel": "Đọc thêm trong tài liệu",
+             "connectHeading": "Kết nối Radial Timeline",
+             "connectionCodeName": "Mã kết nối",
+-            "connectionCodeDesc": "Liên kết kho này với hồ sơ cộng đồng đã lưu của bạn để việc xuất bản đã sẵn sàng khi bạn sẵn sàng.",
+-            "connectionCodePlaceholder": "Mã kết nối từ radialtimeline.com",
+             "connectButton": "Liên kết",
+             "connectingButton": "Kết nối ...",
+             "connectedProfileNotice": "Chia sẻ cộng đồng được kết nối với hồ sơ của bạn. Cuốn sách được đồng bộ hóa đầu tiên của bạn sẽ tự động liên kết.",
+diff --git a/src/i18n/locales/zh.ts b/src/i18n/locales/zh.ts
+index 83050d7..4d65a27 100644
+--- a/src/i18n/locales/zh.ts
++++ b/src/i18n/locales/zh.ts
+@@ -3695,8 +3695,6 @@ export const zh: DeepPartial<TranslationKeys> = {
+             wikiAriaLabel: '在文档中阅读更多',
+             connectHeading: '连接 Radial Timeline',
+             connectionCodeName: '连接码',
+-            connectionCodeDesc: '将此仓库关联到您已保存的社区个人资料，以便您随时准备发布。',
+-            connectionCodePlaceholder: '来自 radialtimeline.com 的连接码',
+             connectButton: '连接',
+             connectingButton: '正在连接...',
+             connectedProfileNotice: '社区分享已连接到您的个人资料。您同步的第一本书将自动关联。',
+diff --git a/src/inquiry/InquiryService.ts b/src/inquiry/InquiryService.ts
+index 3c8493f..3453564 100644
+--- a/src/inquiry/InquiryService.ts
++++ b/src/inquiry/InquiryService.ts
+@@ -65,6 +65,15 @@ export class InquiryService {
+         await leaf.loadIfDeferred?.();
+     }
+ 
++    /**
++     * Opens Inquiry (or brings it forward) and resolves once the view has
++     * finished opening. Rejects if it could not open.
++     */
++    async openView(): Promise<InquiryView> {
++        await this.activateView();
++        return this.loadOpenView();
++    }
++
+     /**
+      * The open Inquiry view, once it has finished opening. A tab Obsidian has
+      * not loaded yet (after a restart) is loaded first.
+diff --git a/src/settings/sections/AiCredentialPanel.test.ts b/src/settings/sections/AiCredentialPanel.test.ts
+index eae4e5d..e2de897 100644
+--- a/src/settings/sections/AiCredentialPanel.test.ts
++++ b/src/settings/sections/AiCredentialPanel.test.ts
+@@ -173,7 +173,7 @@ describe('AI credential panel', () => {
+         await pending; expect(q.changed).toHaveBeenCalledTimes(before);
+     });
+ 
+-    it('orders status and masked API key above secret name, hides secret name when a name is already set, and refuses raw API keys pasted into secret name', async () => {
++    it('orders status and masked API key above secret name, shows the name only while nothing is stored under it, and refuses raw API keys pasted into secret name', async () => {
+         const section = new ElementStub();
+         const ai = buildDefaultAiSettings();
+         setCredentialSecretId(ai, 'openai', 'rt.openai.api-key');
+@@ -207,7 +207,8 @@ describe('AI credential panel', () => {
+         expect(section.children.slice(0, 3)).toEqual([status.settingEl, key.settingEl, name.settingEl]);
+         expect(key.descEl.allText()).toContain('ui.aiCredentialPanel.getKeyLink');
+         expect(key.settingEl.attributes.has('hidden')).toBe(false);
+-        expect(name.settingEl.attributes.has('hidden')).toBe(true);
++        // Nothing is stored under the name, so the name may be the problem: it shows.
++        expect(name.settingEl.attributes.has('hidden')).toBe(false);
+ 
+         name.text!.setValue(['sk', 'proj', 'fixture1234567890abcdef'].join('-'));
+         name.text!.inputEl.blur();
+@@ -223,6 +224,7 @@ describe('AI credential panel', () => {
+         vi.spyOn(Date, 'now').mockReturnValue(nextTick);
+         await panel.refresh();
+         expect(key.settingEl.attributes.has('hidden')).toBe(true);
++        expect(name.settingEl.attributes.has('hidden')).toBe(true);
+         vi.stubGlobal('navigator', { clipboard: { writeText: vi.fn(async () => {}) } });
+         status.controlEl.find('Copy key name')!.dispatchEvent(new Event('click'));
+         expect(name.settingEl.attributes.has('hidden')).toBe(false);
+diff --git a/src/settings/sections/AiCredentialPanel.ts b/src/settings/sections/AiCredentialPanel.ts
+index ea0bd55..fb34b68 100644
+--- a/src/settings/sections/AiCredentialPanel.ts
++++ b/src/settings/sections/AiCredentialPanel.ts
+@@ -3,7 +3,8 @@ import type { App } from 'obsidian';
+ import type RadialTimelinePlugin from '../../main';
+ import type { AiSettingsV1 } from '../../ai/types';
+ import { validateProviderKeyQuick, type CloudProviderId } from '../../ai/credentials/keyValidation';
+-import { getCredentialSecretId, looksLikeRawApiKey, setCredentialSecretId } from '../../ai/credentials/credentials';
++import { getCredentialSecretId, setCredentialSecretId } from '../../ai/credentials/credentials';
++import { looksLikeRawApiKey } from '../../ai/credentials/rawKeyShape';
+ import { getSecret, setSecret } from '../../ai/credentials/secretStorage';
+ import { t } from '../../i18n';
+ 
+@@ -137,8 +138,6 @@ export function renderAiCredentialPanel(options: CredentialPanelOptions): { refr
+                     text: t('settings.ai.credential.replaceKeyButton'),
+                     attr: { type: 'button' }
+                 });
+-                replaceBtn.className = 'ert-ai-provider-key-action';
+-                replaceBtn.type = 'button';
+                 statusScope.registerDomEvent(replaceBtn, 'click', () => {
+                     replaceRequested = true;
+                     setProviderState(providerState);
+@@ -152,8 +151,6 @@ export function renderAiCredentialPanel(options: CredentialPanelOptions): { refr
+                     text: t('settings.ai.credential.copyKeyNameButton'),
+                     attr: { type: 'button' }
+                 });
+-                copyBtn.className = 'ert-ai-provider-key-action';
+-                copyBtn.type = 'button';
+                 statusScope.registerDomEvent(copyBtn, 'click', () => {
+                     revealSecretName = true;
+                     setProviderState(providerState);
+@@ -165,8 +162,10 @@ export function renderAiCredentialPanel(options: CredentialPanelOptions): { refr
+             }
+         }
+ 
++        // The name shows when it may be the problem: nothing is stored under it.
+         const showSecretIdRow = !secretStorageAvailable
+             || !secretId
++            || next === 'not_configured'
+             || revealSecretName;
+         setSettingRowVisible(secretIdSetting, showSecretIdRow);
+ 
+diff --git a/src/settings/sections/AiLocalModelRecommendations.ts b/src/settings/sections/AiLocalModelRecommendations.ts
+index d5fbc5e..c7d1a22 100644
+--- a/src/settings/sections/AiLocalModelRecommendations.ts
++++ b/src/settings/sections/AiLocalModelRecommendations.ts
+@@ -82,13 +82,13 @@ export function createLocalModelRecommendations(options: LocalModelRecommendatio
+         cls: [ERT_CLASSES.CARD, ERT_CLASSES.PANEL, ERT_CLASSES.STACK, 'ert-ai-local-models']
+     });
+     const header = section.createDiv({ cls: 'ert-ai-local-llm-status-header' });
++    header.createDiv({ cls: 'ert-section-title', text: t('settings.ai.localModels.title') });
++    // Folded, the header says what the list is set to: memory and countries.
++    const headerSummary = header.createDiv({ cls: 'ert-ai-local-llm-status-header-summary' });
+     const chevron = withAccessibleLabel(header.createEl('button', {
+         cls: 'clickable-icon ert-ai-local-llm-status-chevron',
+         attr: { type: 'button', 'aria-expanded': 'true' }
+     }), t('settings.ai.localModels.expandTooltip'));
+-    header.createDiv({ cls: 'ert-section-title', text: t('settings.ai.localModels.title') });
+-    // Folded, the header says what the list is set to: memory and countries.
+-    const headerSummary = header.createDiv({ cls: 'ert-ai-local-llm-status-header-summary' });
+     const body = section.createDiv({ cls: ERT_CLASSES.STACK });
+     const renderScope = options.scope.addChild(new Component());
+     let expanded: boolean | null = null; // null: decided by whether a model is installed
+diff --git a/src/settings/sections/AiSection.privacyDisclosure.test.ts b/src/settings/sections/AiSection.privacyDisclosure.test.ts
+index 543ead9..21c0f4b 100644
+--- a/src/settings/sections/AiSection.privacyDisclosure.test.ts
++++ b/src/settings/sections/AiSection.privacyDisclosure.test.ts
+@@ -1,5 +1,5 @@
+ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+-import { resetFakeDom, type FakeElement } from '../../../tests/mocks/fakeDom';
++import { notices, resetFakeDom, type FakeElement } from '../../../tests/mocks/fakeDom';
+ import { buildDefaultAiSettings } from '../../ai/settings/aiSettings';
+ import { TFile, type App } from 'obsidian';
+ import type RadialTimelinePlugin from '../../main';
+@@ -382,6 +382,7 @@ async function mountAiSection(provider: 'anthropic' | 'openai' | 'google' | 'oll
+             notifyAiSettingsChanged: vi.fn(),
+             getCurrentCorpusSnapshotForSettings: () => null,
+             getCurrentCorpusContext: () => null,
++            openView: vi.fn(async () => { throw new Error('The Inquiry view could not be opened.'); }),
+         }),
+         getOutputProfileStore: () => ({
+             listProfiles: () => [],
+@@ -531,6 +532,19 @@ describe('AI settings Instrument Panel', () => {
+         view.lifecycle.dispose();
+     });
+ 
++    it('says Inquiry could not open, and lets the author try again, when Open Inquiry fails', async () => {
++        const view = await mountAiSection('ollama', { enabled: true });
++        await view.settle();
++
++        const button = view.container.buttonNamed('Open Inquiry');
++        await button.click();
++        await view.settle();
++
++        expect(notices).toContain('The Inquiry view could not open.');
++        expect(button.disabled).toBe(false);
++        view.lifecycle.dispose();
++    });
++
+     it('hides What gets sent to the AI while the cloud provider has no key', async () => {
+         const view = await mountAiSection('anthropic', { enabled: true });
+         await view.settle();
+@@ -548,8 +562,9 @@ describe('AI settings Instrument Panel', () => {
+             viewReady = true;
+             return true;
+         });
+-        const activateView = vi.fn(async () => {
++        const openView = vi.fn(async () => {
+             corpusOpen = true;
++            await whenOpened();
+         });
+         const sceneFile = new TFile('Book 1/01 Scene.md');
+         const { DomElement } = await harnessPromise;
+@@ -578,8 +593,7 @@ describe('AI settings Instrument Panel', () => {
+             registerDomEvent: vi.fn(),
+             refreshCredentialPresence: vi.fn(async () => {}),
+             getInquiryService: () => ({
+-                activateView,
+-                getInquiryViews: () => (corpusOpen ? [{ whenOpened }] : []),
++                openView,
+                 notifyAiSettingsChanged: vi.fn(),
+                 getCurrentCorpusContext: () => (corpusOpen && viewReady ? {
+                     scope: 'book',
+@@ -625,7 +639,7 @@ describe('AI settings Instrument Panel', () => {
+         await container.buttonNamed('Open Inquiry').click();
+         for (let i = 0; i < 6; i += 1) await new Promise(resolve => setTimeout(resolve, 0));
+ 
+-        expect(activateView).toHaveBeenCalledOnce();
++        expect(openView).toHaveBeenCalledOnce();
+         expect(whenOpened).toHaveBeenCalledOnce();
+         expect(notice.classList.contains('ert-settings-hidden')).toBe(true);
+         expect(zone.querySelector('.ert-ai-capacity-grid')!.classList.contains('ert-settings-hidden')).toBe(false);
+diff --git a/src/settings/sections/AiSection.ts b/src/settings/sections/AiSection.ts
+index 4968dff..f3af98d 100644
+--- a/src/settings/sections/AiSection.ts
++++ b/src/settings/sections/AiSection.ts
+@@ -260,9 +260,10 @@ export function renderAiSection(params: {
+     const costEstimateSection = aiSettingsGroup.createEl('details', { cls: 'ert-ai-disclosure ert-ai-cost-fold' });
+     costEstimateSection.open = aiPanelFolds.cost;
+     const costEstimateSummaryEl = costEstimateSection.createEl('summary', { cls: 'ert-ai-disclosure__summary' });
+-    const costEstimateChevron = costEstimateSummaryEl.createSpan({ cls: 'ert-ai-disclosure__chevron', attr: { 'aria-hidden': 'true' } });
++    // Title on the left; the price summary and the chevron on the right.
+     costEstimateSummaryEl.createSpan({ cls: 'ert-ai-disclosure__title', text: t('settings.ai.costEstimate.title') });
+     const costEstimateSummaryMeta = costEstimateSummaryEl.createSpan({ cls: 'ert-ai-disclosure__meta' });
++    const costEstimateChevron = costEstimateSummaryEl.createSpan({ cls: 'ert-ai-disclosure__chevron', attr: { 'aria-hidden': 'true' } });
+     const syncCostFold = (): void => {
+         setIcon(costEstimateChevron, costEstimateSection.open ? 'chevron-down' : 'chevron-right');
+         costEstimateSummaryMeta.toggleClass('ert-settings-hidden', costEstimateSection.open);
+@@ -463,16 +464,11 @@ export function renderAiSection(params: {
+     openInquiryButton.onClick(async () => {
+         openInquiryButton.setDisabled(true);
+         try {
+-            const inquiryService = plugin.getInquiryService();
+-            if (typeof inquiryService.activateView === 'function') {
+-                await inquiryService.activateView();
+-                const view = inquiryService.getInquiryViews?.()[0];
+-                if (view && typeof view.whenOpened === 'function') {
+-                    await view.whenOpened();
+-                }
+-            } else {
+-                executeCommandById(app, 'radial-timeline:open-inquiry-view');
+-            }
++            // Inquiry measures the book once its view has opened.
++            await plugin.getInquiryService().openView();
++        } catch {
++            new Notice(t('inquiry.notice.inquiryViewFailed'));
++            return;
+         } finally {
+             if (!aiSectionDisposed) openInquiryButton.setDisabled(false);
+         }
+@@ -1969,7 +1965,8 @@ export function renderAiSection(params: {
+     const refreshPayloadForecastCards = async (options: {
+         provider: AIProviderId;
+         modelId: string;
+-        safeBudgetTokens: number;
++        /** Undefined when the model's context size is unknown: no pass count is shown. */
++        safeBudgetTokens: number | undefined;
+         superseded: () => boolean;
+         skipProviderCount?: boolean;
+     }): Promise<void> => {
+@@ -2032,10 +2029,26 @@ export function renderAiSection(params: {
+         renderPanelViewModelSections(capacityGossamerSections, gossamerViewModel);
+     };
+ 
++    /** Both cards say the estimate failed, and why, in place of their figures. */
++    const showPayloadForecastFailed = (message: string): void => {
++        capacityInquiryToken.setText(t('ui.aiSection.forecastFailedShort'));
++        capacityInquiryToken.removeAttribute('aria-label'); // no figure, so no figure's tooltip
++        capacityInquiry.chipEl.addClass('ert-settings-hidden');
++        renderCapacityNotes(capacityInquirySections, [t('ui.aiSection.inquiryForecastFailed', { message })]);
++        capacityGossamerToken.setText(t('ui.aiSection.forecastFailedShort'));
++        capacityGossamerToken.removeAttribute('aria-label'); // no figure, so no figure's tooltip
++        capacityGossamer.chipEl.addClass('ert-settings-hidden');
++        renderCapacityNotes(capacityGossamerSections, [t('ui.aiSection.gossamerForecastFailed', { message })]);
++    };
++
+     const refreshOfflineLocalPayloadForecastCards = async (superseded: () => boolean): Promise<void> => {
+         if (!getCurrentCorpusContext()) return;
+         const localInfo = resolveLocalLlmModelInfoFor(getLocalLlmSettings(ensureCanonicalAiSettings()));
+-        const safeBudgetTokens = Math.max(0, (localInfo.contextWindow ?? 32_000) - (localInfo.maxOutput ?? 4_000));
++        // Offline, the server cannot say how much the model holds; without that
++        // the cards give no pass count rather than one from a guessed size.
++        const safeBudgetTokens = localInfo.contextWindow
++            ? Math.max(0, localInfo.contextWindow - (localInfo.maxOutput ?? 4_000))
++            : undefined;
+         try {
+             await refreshPayloadForecastCards({
+                 provider: 'ollama',
+@@ -2044,8 +2057,10 @@ export function renderAiSection(params: {
+                 superseded,
+                 skipProviderCount: true
+             });
+-        } catch {
+-            // Keep the pending cards if the book snapshot is unavailable while offline.
++        } catch (error) {
++            // Say so, rather than leave the cards on Estimating….
++            if (superseded()) return;
++            showPayloadForecastFailed(error instanceof Error ? error.message : String(error));
+         }
+     };
+ 
+@@ -2345,14 +2360,7 @@ export function renderAiSection(params: {
+                 isPreview: false
+             });
+             setActiveCostComparisonRow(null, null);
+-            capacityInquiryToken.setText(t('ui.aiSection.forecastFailedShort'));
+-            capacityInquiryToken.removeAttribute('aria-label'); // no figure, so no figure's tooltip
+-            capacityInquiry.chipEl.addClass('ert-settings-hidden');
+-            renderCapacityNotes(capacityInquirySections, [t('ui.aiSection.inquiryForecastFailed', { message })]);
+-            capacityGossamerToken.setText(t('ui.aiSection.forecastFailedShort'));
+-            capacityGossamerToken.removeAttribute('aria-label'); // no figure, so no figure's tooltip
+-            capacityGossamer.chipEl.addClass('ert-settings-hidden');
+-            renderCapacityNotes(capacityGossamerSections, [t('ui.aiSection.gossamerForecastFailed', { message })]);
++            showPayloadForecastFailed(message);
+         }
+ 
+     };
+@@ -2568,12 +2576,12 @@ export function renderAiSection(params: {
+     // the card folds down to this one line (the preview card above already
+     // carries the full story) and expands on click or on any problem.
+     const localLlmStatusHeader = localLlmStatusSection.createDiv({ cls: 'ert-ai-local-llm-status-header' });
++    localLlmStatusHeader.createDiv({ cls: 'ert-section-title', text: t('settings.ai.localLlm.statusTitle') });
++    const localLlmStatusHeaderSummary = localLlmStatusHeader.createDiv({ cls: 'ert-ai-local-llm-status-header-summary' });
+     const localLlmStatusChevron = withAccessibleLabel(localLlmStatusHeader.createEl('button', {
+         cls: 'clickable-icon ert-ai-local-llm-status-chevron',
+         attr: { type: 'button', 'aria-expanded': 'true' }
+     }), t('ui.aiSection.toggleStatusDetails'));
+-    localLlmStatusHeader.createDiv({ cls: 'ert-section-title', text: t('settings.ai.localLlm.statusTitle') });
+-    const localLlmStatusHeaderSummary = localLlmStatusHeader.createDiv({ cls: 'ert-ai-local-llm-status-header-summary' });
+     let localLlmStatusManuallyExpanded = false;
+     localLlmScope.registerDomEvent(localLlmStatusHeader, 'click', () => {
+         if (!localLlmStatusSection.hasClass('is-collapsible')) return;
+@@ -2634,12 +2642,12 @@ export function renderAiSection(params: {
+     });
+     localLlmAdvancedSectionEl = localLlmAdvancedSection;
+     const localLlmAdvancedHeader = localLlmAdvancedSection.createDiv({ cls: 'ert-ai-local-llm-status-header' });
++    localLlmAdvancedHeader.createDiv({ cls: 'ert-section-title', text: t('settings.ai.localLlmConfig.advancedTitle') });
++    const localLlmAdvancedSummary = localLlmAdvancedHeader.createDiv({ cls: 'ert-ai-local-llm-status-header-summary' });
+     const localLlmAdvancedChevron = withAccessibleLabel(localLlmAdvancedHeader.createEl('button', {
+         cls: 'clickable-icon ert-ai-local-llm-status-chevron',
+         attr: { type: 'button', 'aria-expanded': 'false' }
+     }), t('settings.ai.localLlmConfig.advancedTooltip'));
+-    localLlmAdvancedHeader.createDiv({ cls: 'ert-section-title', text: t('settings.ai.localLlmConfig.advancedTitle') });
+-    const localLlmAdvancedSummary = localLlmAdvancedHeader.createDiv({ cls: 'ert-ai-local-llm-status-header-summary' });
+     const localLlmAdvancedBody = localLlmAdvancedSection.createDiv({ cls: ERT_CLASSES.STACK });
+     localLlmAdvancedBody.createDiv({ cls: 'ert-section-desc', text: t('settings.ai.localLlmConfig.advancedDesc') });
+     let localLlmAdvancedFold: LocalLlmAdvancedFold = { expanded: null, checksFailed: false, failedCheckAt: null };
+diff --git a/src/settings/sections/CommunityShareSection.ts b/src/settings/sections/CommunityShareSection.ts
+index 5ade10d..4cfd2a6 100644
+--- a/src/settings/sections/CommunityShareSection.ts
++++ b/src/settings/sections/CommunityShareSection.ts
+@@ -593,62 +593,70 @@ export function renderCommunityShareSection({ app, plugin, containerEl, openCore
+     const renderConnectionCodeSetting = (targetEl: HTMLElement): Setting => {
+         let tokenValue = '';
+         let connectButton: ButtonComponent | null = null;
++        let connecting = false;
++        const refreshButton = () => {
++            const label = connecting
++                ? t('ui.communityShareSection.connectingButton')
++                : tokenValue
++                    ? t('ui.communityShareSection.connectButton')
++                    : t('ui.communityShareSection.getCodeButton');
++            connectButton?.setButtonText(label).setDisabled(connecting || (tokenValue.length > 0 && tokenValue.length < 16));
++        };
+         return new Setting(targetEl)
+             .setName(t('ui.communityShareSection.connectionCodeName'))
+-            .setDesc(t('ui.communityShareSection.connectionCodeDesc'))
+             .addText(text => {
+                 text.setPlaceholder(t('ui.communityShareSection.connectionCodePlaceholder'));
+                 text.onChange(value => {
+                     tokenValue = value.trim();
+-                    connectButton?.setDisabled(tokenValue.length < 16);
++                    refreshButton();
+                 });
+             })
+             .addButton(button => {
+                 connectButton = button;
+-                button
+-                    .setButtonText(t('ui.communityShareSection.connectButton'))
+-                    .setDisabled(true)
+-                    .onClick(async () => {
+-                        button.setDisabled(true);
+-                        button.setButtonText(t('ui.communityShareSection.connectingButton'));
+-                        try {
+-                            // Pick your vault: join the vault these settings
+-                            // name, or ask which one this is.
+-                            const result = await connectWithCode(plugin, tokenValue, look => pickVaultWithModal(plugin.app, look));
+-                            if (!result) {
+-                                button.setButtonText(t('ui.communityShareSection.connectButton'));
+-                                button.setDisabled(tokenValue.length < 16);
+-                                return;
+-                            }
+-                            new Notice(result.added_computer === true
+-                                ? t('ui.communityShareSection.joinedVaultNotice')
+-                                : result.project_id === null
+-                                    ? t('ui.communityShareSection.connectedProfileNotice')
+-                                    : t('ui.communityShareSection.connectedProjectNotice', { project: result.project_title || t('ui.communityShareSection.yourWebsiteProject') })); // SAFE: UX label for a bound project whose title the server left blank
+-                            // Sync the vault's books right away so a connection
+-                            // activated without a book binds now, not on the next
+-                            // plugin load. Fire-and-forget: failures only log.
+-                            // The section is drawn again once the books have
+-                            // synced, so a "Same book?" question shows at once.
+-                            void syncCommunityProjectsIfConnected(plugin).finally(() => {
+-                                redraw();
+-                            });
++                refreshButton();
++                button.onClick(async () => {
++                    if (connecting) return;
++                    if (!tokenValue) {
++                        window.open(COMMUNITY_PLUGIN_CONNECTION_URL, '_blank', 'noopener');
++                        return;
++                    }
++                    connecting = true;
++                    refreshButton();
++                    try {
++                        // Pick your vault: join the vault these settings
++                        // name, or ask which one this is.
++                        const result = await connectWithCode(plugin, tokenValue, look => pickVaultWithModal(plugin.app, look));
++                        if (!result) return;
++                        new Notice(result.added_computer === true
++                            ? t('ui.communityShareSection.joinedVaultNotice')
++                            : result.project_id === null
++                                ? t('ui.communityShareSection.connectedProfileNotice')
++                                : t('ui.communityShareSection.connectedProjectNotice', { project: result.project_title || t('ui.communityShareSection.yourWebsiteProject') })); // SAFE: UX label for a bound project whose title the server left blank
++                        // Sync the vault's books right away so a connection
++                        // activated without a book binds now, not on the next
++                        // plugin load. Fire-and-forget: failures only log.
++                        // The section is drawn again once the books have
++                        // synced, so a "Same book?" question shows at once.
++                        void syncCommunityProjectsIfConnected(plugin).finally(() => {
+                             redraw();
+-                        } catch (error) {
+-                            const message = error instanceof CommunityShareError
+-                                ? error.message
+-                                : t('ui.communityShareSection.connectFailed');
+-                            const current = normalizeCommunityShareSettings(plugin.settings.communityShare);
+-                            plugin.settings.communityShare = normalizeCommunityShareSettings({
+-                                ...current,
+-                                lastError: message
+-                            });
+-                            void plugin.saveSettings();
+-                            new Notice(message);
+-                            button.setButtonText(t('ui.communityShareSection.connectButton'));
+-                            button.setDisabled(tokenValue.length < 16);
+-                        }
+-                    });
++                        });
++                        redraw();
++                    } catch (error) {
++                        const message = error instanceof CommunityShareError
++                            ? error.message
++                            : t('ui.communityShareSection.connectFailed');
++                        const current = normalizeCommunityShareSettings(plugin.settings.communityShare);
++                        plugin.settings.communityShare = normalizeCommunityShareSettings({
++                            ...current,
++                            lastError: message
++                        });
++                        void plugin.saveSettings();
++                        new Notice(message);
++                    } finally {
++                        connecting = false;
++                        refreshButton();
++                    }
++                });
+             });
+     };
+ 
+@@ -667,7 +675,10 @@ export function renderCommunityShareSection({ app, plugin, containerEl, openCore
+         statusRow.addButton(button => {
+             let connectionHealthy = false;
+             let checked = false;
++            let reconnectLink: HTMLAnchorElement | undefined;
+             const renderState = (replacing: boolean) => {
++                // Get Code opens the same page while the code row is visible.
++                reconnectLink?.classList.toggle('ert-hidden', replacing);
+                 button.buttonEl.empty();
+                 if (replacing) {
+                     const iconEl = button.buttonEl.createSpan();
+@@ -729,7 +740,7 @@ export function renderCommunityShareSection({ app, plugin, containerEl, openCore
+                         text: t(refused ? 'ui.communityShareSection.keyRefusedHelp' : 'ui.communityShareSection.reconnectHelp')
+                     });
+                     help.appendText(' ');
+-                    help.createEl('a', { text: t('ui.communityShareSection.reconnectWebsite'), href: COMMUNITY_PLUGIN_CONNECTION_URL, attr: { target: '_blank', rel: 'noopener' } });
++                    reconnectLink = help.createEl('a', { text: t('ui.communityShareSection.reconnectWebsite'), href: COMMUNITY_PLUGIN_CONNECTION_URL, attr: { target: '_blank', rel: 'noopener' } });
+                 }
+             });
+             button.onClick(() => {
+diff --git a/src/settings/sections/CommunityWorkbench.test.ts b/src/settings/sections/CommunityWorkbench.test.ts
+index a3bca3a..55e3193 100644
+--- a/src/settings/sections/CommunityWorkbench.test.ts
++++ b/src/settings/sections/CommunityWorkbench.test.ts
+@@ -347,6 +347,7 @@ class DomText {
+     getValue(): string { return this.value; }
+     setPlaceholder(text: string): this { this.placeholder = text; return this; }
+     onChange(fn: (val: string) => unknown): this { this.handler = fn; return this; }
++    input(value: string): void { this.setValue(value); this.handler(value); }
+ }
+ 
+ class DomSetting {
+@@ -357,6 +358,7 @@ class DomSetting {
+     nameEl: DomElement;
+     descEl: DomElement;
+     controlEl: DomElement;
++    textField: DomText | null = null;
+     dropdown: DomDropdown | null = null;
+     toggle: DomToggle | null = null;
+ 
+@@ -385,7 +387,11 @@ class DomSetting {
+         cb(this.toggle);
+         return this;
+     }
+-    addText(cb: (txt: DomText) => unknown): this { cb(new DomText(this.controlEl)); return this; }
++    addText(cb: (txt: DomText) => unknown): this {
++        this.textField = new DomText(this.controlEl);
++        cb(this.textField);
++        return this;
++    }
+ }
+ 
+ class DomModal {
+@@ -438,6 +444,7 @@ vi.mock('../../../tests/mocks/obsidian', async (original) => ({
+ }));
+ 
+ import * as obsidian from 'obsidian';
++import * as pickVault from '../../communityShare/pickVault';
+ import { TFile, TFolder } from 'obsidian';
+ import { buildCommunityShareModeUpdate, buildDefaultCommunityShareSettings } from '../../communityShare/communityShareSettings';
+ import { SCENE_AUTHOR_AGREEMENT_VERSION } from '../../communityShare/sceneAgreement';
+@@ -759,6 +766,7 @@ function createWorkbenchHarness(options: {
+ describe('Settings → Community Instrument Panel workbench', () => {
+     beforeEach(() => {
+         vi.stubGlobal('window', {
++            open: vi.fn(),
+             setTimeout: vi.fn(() => 0),
+             clearTimeout: vi.fn(),
+             requestAnimationFrame: (cb: FrameRequestCallback) => { cb(0); return 0; },
+@@ -806,6 +814,75 @@ describe('Settings → Community Instrument Panel workbench', () => {
+         expect(connected.container.find('ert-field-note').map(el => el.content)).toContain(VERBATIM_PRICING_ANCHOR);
+     });
+ 
++    it('opens Plugin connection from the empty field, including after a saved Sync warning', async () => {
++        const h = createWorkbenchHarness({ connected: false });
++        const connect = vi.spyOn(pickVault, 'connectWithCode').mockResolvedValue(null);
++        for (const lastError of [undefined, 'Let Obsidian Sync finish, then paste the code again.']) {
++            Object.assign(h.plugin.settings.communityShare, { lastError });
++            h.mount();
++            const row = h.container.find('setting-item').find(el => el.setting?.name === 'Connection code')!;
++            expect(row.all().filter(el => el.tag === 'a')).toHaveLength(0);
++            expect(row.buttons).toHaveLength(1);
++            expect(row.buttons[0].text).toBe('Get Code');
++            await row.buttons[0].click();
++            expect(window.open).toHaveBeenCalledWith('https://community.radialtimeline.com/me#plugin-connection', '_blank', 'noopener');
++            if (lastError) expect(row.content).toContain(lastError);
++        }
++        expect(window.open).toHaveBeenCalledTimes(2);
++        expect(connect).not.toHaveBeenCalled();
++    });
++
++    it('uses one button to submit a complete code and restores Get Code on clearing the field', async () => {
++        const h = createWorkbenchHarness({ connected: false });
++        const connect = vi.spyOn(pickVault, 'connectWithCode').mockResolvedValue(null);
++        h.mount();
++        const row = h.container.find('setting-item').find(el => el.setting?.name === 'Connection code')!;
++        const field = row.setting!.textField!;
++        const button = row.buttons[0];
++        field.input('abc');
++        expect(button.text).toBe('Connect');
++        expect(button.disabled).toBe(true);
++        field.input('  1234567890abcdef  ');
++        expect(button.text).toBe('Connect');
++        expect(button.disabled).toBe(false);
++        const pending = button.click();
++        expect(button.disabled).toBe(true);
++        expect(button.text).toBe('Connecting...');
++        await pending;
++        expect(connect).toHaveBeenCalledWith(h.plugin, '1234567890abcdef', expect.any(Function));
++        expect(button.text).toBe('Connect');
++        expect(button.disabled).toBe(false);
++        field.input('   ');
++        expect(button.text).toBe('Get Code');
++        expect(button.disabled).toBe(false);
++        expect(window.open).not.toHaveBeenCalled();
++    });
++
++    it('shows Get Code when replacing a connection', async () => {
++        const h = createWorkbenchHarness();
++        h.mount();
++        await vi.waitFor(() => expect(h.container.find('ert-modal-tag--ok')[0]?.content).toBe('Connected'));
++        h.container.all().find(el => el.getAttribute('data-rt-tip') === 'Manage connection')!.click();
++        expect(h.container.content).not.toContain('Get Code');
++        await h.container.buttons.find(button => button.buttonEl.content === 'Replace connection')!.click();
++        expect(h.container.content).toContain('Get Code');
++    });
++
++    it('shows one way to get a code when reconnecting a computer without a key', async () => {
++        const h = createWorkbenchHarness();
++        h.app.secretStorage.getSecret = () => null;
++        h.mount();
++        await vi.waitFor(() => expect(h.container.content).toContain('Open Plugin connection'));
++        const helpLink = h.container.all().find(el => el.text === 'Open Plugin connection')!;
++        const reconnect = h.container.buttons.find(button => button.buttonEl.content === 'Reconnect')!;
++        await reconnect.click();
++        expect(helpLink.classList.contains('ert-hidden')).toBe(true);
++        expect(h.container.content).toContain('Get Code');
++        await reconnect.click();
++        expect(helpLink.classList.contains('ert-hidden')).toBe(false);
++        expect(h.container.content).not.toContain('Get Code');
++    });
++
+     it('keeps both underline workspaces (.ert-mini-tabs) visible with waiting badges and forces send on scene-release deep link', async () => {
+         const h = createWorkbenchHarness({ connected: true, pendingRequests: true });
+         const redraw = h.mount();
+diff --git a/src/styles/features/ai-settings.css b/src/styles/features/ai-settings.css
+index 052ea72..1255ba2 100644
+--- a/src/styles/features/ai-settings.css
++++ b/src/styles/features/ai-settings.css
+@@ -72,8 +72,22 @@
+   color: var(--text-normal);
+ }
+ 
+-/* Controls stay neutral when healthy; status lives in option text, the
+-   title-bar tag, the Engine readout, and the Status row. */
++/* The Provider menu reads green while its key works, amber when it can't run. */
++.ert-ui.ert-scope--settings .ert-settings-panel select.dropdown.is-ready {
++  color: var(--text-success);
++}
++
++.ert-ui.ert-scope--settings .ert-settings-panel select.dropdown.is-warning {
++  color: var(--text-warning);
++}
++
++/* Only the closed menu is coloured; the open list keeps the normal colour. */
++.ert-ui.ert-scope--settings .ert-settings-panel select.dropdown.is-ready option,
++.ert-ui.ert-scope--settings .ert-settings-panel select.dropdown.is-warning option {
++  color: var(--text-normal);
++}
++
++/* The key fields share the panel's control height. */
+ .ert-ui.ert-scope--settings .ert-settings-panel .ert-setting-full-width-input .setting-item-control input[type="text"],
+ .ert-ui.ert-scope--settings .ert-settings-panel .ert-setting-full-width-input .setting-item-control input[type="password"] {
+   height: var(--ert-control-height);
+@@ -112,8 +126,8 @@
+   box-shadow: none;
+ }
+ 
+-/* A Local section's header is a fold's head: leading chevron, title, and
+-   monospace summary pushed right (matching Inquiry disclosures). */
++/* A Local section's header is a fold's head: title, its summary pushed
++   right, the chevron last. */
+ .ert-ui.ert-scope--settings .ert-settings-panel .ert-ai-preview-section .ert-ai-local-llm-status-header {
+   display: flex;
+   align-items: center;
+@@ -129,14 +143,14 @@
+ 
+ .ert-ui.ert-scope--settings .ert-settings-panel .ert-ai-preview-section .ert-ai-local-llm-status-header-summary {
+   margin-inline-start: auto;
+-  font-family: var(--font-monospace);
+   font-size: var(--font-ui-smaller);
+   font-variant-numeric: tabular-nums;
+   color: var(--text-muted);
+   text-align: end;
+ }
+ 
+-.ert-ui.ert-scope--settings .ert-settings-panel .ert-ai-preview-section button.clickable-icon.ert-ai-local-llm-status-chevron {
++.ert-ui.ert-scope--settings .ert-settings-panel .ert-ai-preview-section button.clickable-icon.ert-ai-local-llm-status-chevron:not(.ert-settings-hidden) {
++  order: 3;
+   display: inline-flex;
+   align-items: center;
+   justify-content: center;
+@@ -209,13 +223,17 @@
+ 
+ .ert-ui.ert-scope--settings .ert-settings-panel .ert-ai-disclosure__meta {
+   margin-inline-start: auto;
+-  font-family: var(--font-monospace);
+   font-size: var(--font-ui-smaller);
+   font-variant-numeric: tabular-nums;
+   color: var(--text-muted);
+   text-align: end;
+ }
+ 
++/* Open, the summary hides; the chevron still sits on the right. */
++.ert-ui.ert-scope--settings .ert-settings-panel .ert-ai-disclosure__meta.ert-settings-hidden + .ert-ai-disclosure__chevron {
++  margin-inline-start: auto;
++}
++
+ .ert-ui.ert-scope--settings .ert-settings-panel .ert-ai-disclosure__body {
+   padding-bottom: var(--size-4-3);
+ }
