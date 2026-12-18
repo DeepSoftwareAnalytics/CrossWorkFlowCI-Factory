@@ -1,0 +1,312 @@
+diff --git a/packages/form-react/test/NestedFieldErrors.test.tsx b/packages/form-react/test/NestedFieldErrors.test.tsx
+index c248f42..4731a0b 100644
+--- a/packages/form-react/test/NestedFieldErrors.test.tsx
++++ b/packages/form-react/test/NestedFieldErrors.test.tsx
+@@ -1,7 +1,8 @@
+ import { RegistryContext, useAtomSet, useAtomValue } from "@effect/atom-react"
+ import { Field, FormBuilder, FormReact } from "@lucas-barake/effect-form-react"
+-import { render, screen } from "@testing-library/react"
++import { render, screen, waitFor } from "@testing-library/react"
+ import { userEvent } from "@testing-library/user-event"
++import * as Effect from "effect/Effect"
+ import * as Option from "effect/Option"
+ import * as AtomRegistry from "effect/reactivity/AtomRegistry"
+ import * as Schema from "effect/Schema"
+@@ -129,4 +130,53 @@ describe("errors below a field key", () => {
+       ["items[1].address", "City is required"]
+     ])
+   })
++
++  it("clears a struct field's own check error once the user fixes it in a form with an async refinement", async () => {
++    const user = userEvent.setup()
++    const Range: FormReact.FieldComponent<{ readonly min: number; readonly max: number }> = ({ field }) => (
++      <div>
++        <input
++          aria-label="min"
++          value={String(field.value.min)}
++          onChange={(e) => field.onChange({ ...field.value, min: Number(e.target.value) })}
++        />
++        <span data-testid="range-error">{Option.getOrElse(field.error, () => "-")}</span>
++      </div>
++    )
++    const form = FormReact.make(
++      FormBuilder.empty
++        .addField(
++          "range",
++          Schema.Struct({ min: Schema.Number, max: Schema.Number }).check(
++            Schema.makeFilter((range) => range.min <= range.max || "min must not exceed max")
++          )
++        )
++        .refineEffect(() => Effect.succeed(true)),
++      { fields: { range: Range }, onSubmit: () => {} }
++    )
++    const View = () => {
++      const submit = useAtomSet(form.submit)
++      return (
++        <>
++          <form.range />
++          <button onClick={() => submit()} data-testid="submit">submit</button>
++        </>
++      )
++    }
++    render(
++      <RegistryContext.Provider value={AtomRegistry.make()}>
++        <form.Initialize defaultValues={{ range: { min: 3, max: 2 } }}>
++          <View />
++        </form.Initialize>
++      </RegistryContext.Provider>
++    )
++
++    await user.click(screen.getByTestId("submit"))
++    expect(await screen.findByText("min must not exceed max")).toBeInTheDocument()
++
++    await user.clear(screen.getByLabelText("min"))
++    await user.type(screen.getByLabelText("min"), "1")
++
++    await waitFor(() => expect(screen.getByTestId("range-error")).toHaveTextContent("-"))
++  })
+ })
+diff --git a/packages/form/src/FormAtoms.ts b/packages/form/src/FormAtoms.ts
+index 5a1ac26..5cfcef0 100644
+--- a/packages/form/src/FormAtoms.ts
++++ b/packages/form/src/FormAtoms.ts
+@@ -250,9 +250,53 @@ export const make = <TFields extends Field.FieldsRecord, R, A, E = never, Submit
+ 
+   const submitErrorsAtom = Atom.make<ReadonlyMap<string, SubmitErrorEntry>>(new Map()).pipe(Atom.setIdleTTL(0))
+ 
++  const itemFieldDefsByArrayKey = new Map<string, ReadonlyArray<Field.FieldDef<string, Schema.Top>>>()
++  for (const [key, def] of Object.entries(fields)) {
++    if (!Field.isArrayFieldDef(def)) continue
++    const itemFieldDefs = Field.extractStructFieldDefs(def.itemSchema)
++    if (!itemFieldDefs) continue
++    itemFieldDefsByArrayKey.set(key, itemFieldDefs)
++  }
++
++  // Errors are stored under the full schema path, but only the root, field keys and
++  // struct properties of array items display one. Each error belongs to the
++  // closest of those above its path, e.g. "coordinates.lat" to "coordinates".
++  const FIELD_PATH_PREFIX = /^([^.[]*)(?:\[(0|[1-9]\d*)\](?:\.([^.[]*))?)?/
++  const ownerOf = (path: string): string => {
++    const [, key, index, itemKey] = FIELD_PATH_PREFIX.exec(path) as unknown as [string, string, string?, string?]
++    if (!Object.hasOwn(fields, key)) return ""
++    if (
++      index !== undefined && itemKey !== undefined &&
++      itemFieldDefsByArrayKey.get(key)?.some((itemDef) => itemDef.key === itemKey) === true
++    ) {
++      return `${key}[${index}].${itemKey}`
++    }
++    return key
++  }
++
++  const appendPath = (base: string, segments: ReadonlyArray<PropertyKey>): string =>
++    segments.reduce<string>(
++      (path, segment) =>
++        typeof segment === "number"
++          ? `${path}[${segment}]`
++          : path === ""
++          ? String(segment)
++          : `${path}.${String(segment)}`,
++      base
++    )
++
++  const ownedErrorsAtom = Atom.readable((get) => {
++    const owned = new Map<string, Validation.ErrorEntry>()
++    for (const [path, entry] of get(errorsAtom)) {
++      const owner = ownerOf(path)
++      if (!owned.has(owner)) owned.set(owner, entry)
++    }
++    return owned
++  }).pipe(Atom.setIdleTTL(0))
++
+   const rootErrorAtom = Atom.readable((get) => {
+     // Read both unconditionally, or an unread submit store gets swept.
+-    const schemaEntry = get(errorsAtom).get("")
++    const schemaEntry = get(ownedErrorsAtom).get("")
+     const submitEntry = get(submitErrorsAtom).get("")
+     const entry = schemaEntry ?? submitEntry
+     return entry ? Option.some(entry.message) : Option.none<string>()
+@@ -403,11 +447,9 @@ export const make = <TFields extends Field.FieldsRecord, R, A, E = never, Submit
+       }
+     ).pipe(Atom.setIdleTTL(0))
+ 
+-    const errorAtom = Atom.readable((get) => {
+-      const errors = get(errorsAtom)
+-      const entry = errors.get(fieldPath)
+-      return entry ? Option.some(entry) : Option.none<Validation.ErrorEntry>()
+-    }).pipe(Atom.setIdleTTL(0))
++    const errorAtom = Atom.readable((get) => Option.fromUndefinedOr(get(ownedErrorsAtom).get(fieldPath))).pipe(
++      Atom.setIdleTTL(0)
++    )
+ 
+     const isDirtyAtom = isDirtyAtomFamily(fieldPath)
+ 
+@@ -428,12 +470,17 @@ export const make = <TFields extends Field.FieldsRecord, R, A, E = never, Submit
+       const isTouched = get(touchedAtom)
+       const submitCount = get(submitCountAtom)
+ 
+-      const livePerFieldError = Option.flatMap(AsyncResult.error(validationResult), Validation.extractFirstError)
++      const livePerFieldError = Option.flatMap(
++        AsyncResult.error(validationResult),
++        (error) => Validation.extractFirstError(error, (path) => ownerOf(appendPath(fieldPath, path)) === fieldPath)
++      )
++      const isLiveValueValid = AsyncResult.isSuccess(validationResult) ||
++        (AsyncResult.isFailure(validationResult) && Option.isNone(livePerFieldError))
+ 
+       // Read before branching, or an unread submit store gets swept.
+       const submitError = get(submitErrorsAtom).get(fieldPath)
+       const isStoredErrorShown = Option.isSome(storedError) && !(storedError.value.source === "field" &&
+-        (AsyncResult.isSuccess(validationResult) || AsyncResult.isWaiting(validationResult)))
++        (isLiveValueValid || AsyncResult.isWaiting(validationResult)))
+ 
+       let validationError: Option.Option<string> = Option.none()
+       if (Option.isSome(livePerFieldError)) {
+@@ -525,14 +572,6 @@ export const make = <TFields extends Field.FieldsRecord, R, A, E = never, Submit
+     }
+   }
+ 
+-  const itemFieldDefsByArrayKey = new Map<string, ReadonlyArray<Field.FieldDef<string, Schema.Top>>>()
+-  for (const [key, def] of Object.entries(fields)) {
+-    if (!Field.isArrayFieldDef(def)) continue
+-    const itemFieldDefs = Field.extractStructFieldDefs(def.itemSchema)
+-    if (!itemFieldDefs) continue
+-    itemFieldDefsByArrayKey.set(key, itemFieldDefs)
+-  }
+-
+   const ITEM_FIELD_PATH = /^(.*)\[(0|[1-9]\d*)\]\.([^.[\]]*)$/
+ 
+   const isSubmittedFieldPath = (path: string, values: Field.EncodedFromFields<TFields>): boolean => {
+diff --git a/packages/form/src/Validation.ts b/packages/form/src/Validation.ts
+index a087221..7f1c24b 100644
+--- a/packages/form/src/Validation.ts
++++ b/packages/form/src/Validation.ts
+@@ -18,6 +18,14 @@ interface IssueSourceEntry {
+ 
+ const standardFormatter = SchemaIssue.makeFormatterStandardSchemaV1()
+ 
++// A failed transformation wraps every failure in its chain, including the source
++// schema's own decode failure. Only the transformation's own issue is a refinement:
++// field errors under a form-level async refinement keep their field source.
++const isSourceSchemaFailure = (issue: SchemaIssue.Encoding): boolean => {
++  const inner = issue.issue
++  return "ast" in inner && (issue.ast.encoding ?? []).some((link) => link.to === inner.ast)
++}
++
+ const collectIssueSources = (error: Schema.SchemaError): ReadonlyArray<IssueSourceEntry> => {
+   const entries: Array<IssueSourceEntry> = []
+ 
+@@ -31,7 +39,7 @@ const collectIssueSources = (error: Schema.SchemaError): ReadonlyArray<IssueSour
+         }
+         break
+       case "Encoding":
+-        if (path.length === 0) {
++        if (path.length === 0 && !isSourceSchemaFailure(issue)) {
+           walk(issue.issue, path, "refinement")
+         } else {
+           walk(issue.issue, path, source)
+@@ -70,15 +78,6 @@ const getIssueMessage = (issue: SchemaIssue.Issue): string | undefined => {
+   return formatted.issues[0]?.message
+ }
+ 
+-export const extractFirstError = (error: Schema.SchemaError): Option.Option<string> => {
+-  const formatted = standardFormatter(error.issue)
+-  if (formatted.issues.length === 0) {
+-    return Option.none()
+-  }
+-  const issue = formatted.issues[0]
+-  return issue === undefined ? Option.none() : Option.some(issue.message)
+-}
+-
+ const normalizePath = (
+   path: ReadonlyArray<PropertyKey | { readonly key: PropertyKey }> | undefined
+ ): ReadonlyArray<PropertyKey> => {
+@@ -88,6 +87,14 @@ const normalizePath = (
+   )
+ }
+ 
++export const extractFirstError = (
++  error: Schema.SchemaError,
++  isIncluded: (path: ReadonlyArray<PropertyKey>) => boolean = () => true
++): Option.Option<string> => {
++  const issue = standardFormatter(error.issue).issues.find((issue) => isIncluded(normalizePath(issue.path)))
++  return issue === undefined ? Option.none() : Option.some(issue.message)
++}
++
+ export const routeErrors = (error: Schema.SchemaError): Map<string, string> => {
+   const result = new Map<string, string>()
+   const formatted = standardFormatter(error.issue)
+diff --git a/packages/form/test/NestedFieldErrors.test.ts b/packages/form/test/NestedFieldErrors.test.ts
+index 85c37a5..5e2a7e2 100644
+--- a/packages/form/test/NestedFieldErrors.test.ts
++++ b/packages/form/test/NestedFieldErrors.test.ts
+@@ -1,4 +1,5 @@
+ import * as Layer from "effect/Layer"
++import * as Option from "effect/Option"
+ import * as AsyncResult from "effect/reactivity/AsyncResult"
+ import * as Atom from "effect/reactivity/Atom"
+ import * as AtomRegistry from "effect/reactivity/AtomRegistry"
+@@ -130,3 +131,35 @@ describe("errors below a field key", () => {
+     expect(form.fieldErrors()).toEqual({ coordinates: "Latitude must be below 90" })
+   })
+ })
++
++describe("which field owns an error", () => {
++  const submitInvalid = async (formBuilder: FormBuilder.FormBuilder<Fields, never>, defaults = invalid) => {
++    const form = makeForm(formBuilder, defaults)
++    form.registry.mount(form.atoms.rootErrorAtom)
++    form.registry.set(form.atoms.submitAtom, undefined)
++    await settle(form.registry, form.atoms.submitAtom)
++    return form
++  }
++
++  it("shows a struct field's nested error through getFieldAtoms", async () => {
++    const form = await submitInvalid(builder)
++    const error = form.atoms.getFieldAtoms(form.atoms.fieldRefs.coordinates).error
++    form.registry.mount(error)
++    expect(form.registry.get(error)).toEqual(Option.some("Expected a value greater than 0"))
++  })
++
++  it("never shows an item field's error on the array field", async () => {
++    const form = await submitInvalid(builder, { ...valid, items: [{ name: "", address: { city: "Lima" } }] })
++    const error = form.atoms.getFieldAtoms(form.atoms.fieldRefs.items).error
++    form.registry.mount(error)
++    expect(form.registry.get(error)).toEqual(Option.none())
++    expect(form.fieldErrors()).toEqual({ "items[0].name": "Name is required" })
++  })
++
++  it("shows a refinement aimed at an unknown key as the form-level error", async () => {
++    const refined = builder.refine(() => ({ path: ["nope"], issue: "Something is wrong" }))
++    const form = await submitInvalid(refined, valid)
++    expect(form.registry.get(form.atoms.rootErrorAtom)).toEqual(Option.some("Something is wrong"))
++    expect(form.fieldErrors()).toEqual({})
++  })
++})
+diff --git a/packages/form/test/Validation.test.ts b/packages/form/test/Validation.test.ts
+index 0013a65..9ec9f3a 100644
+--- a/packages/form/test/Validation.test.ts
++++ b/packages/form/test/Validation.test.ts
+@@ -316,6 +316,25 @@ describe("Validation", () => {
+       expect(entry?.message).toBe("Username is reserved")
+     })
+ 
++    it("keeps field errors under an effectful refinement tagged as 'field'", async () => {
++      const refineReserved = <S extends Schema.Top,>(schema: S) =>
++        schema.pipe(
++          Schema.decode({
++            decode: SchemaGetter.checkEffect(() => Effect.succeed(true)),
++            encode: SchemaGetter.passthrough()
++          })
++        )
++      const schema = refineReserved(refineReserved(Schema.Struct({
++        username: Schema.String.pipe(Schema.check(Schema.makeFilter((s) => s.length >= 3 || "Too short")))
++      })))
++
++      const result = await Effect.runPromise(
++        Schema.decodeUnknownEffect(schema)({ username: "ab" }).pipe(Effect.exit)
++      )
++
++      expect(routeErrorsWithSource(getSchemaError(result)).get("username")?.source).toBe("field")
++    })
++
+     it("routes root-level refinement errors to empty string key", async () => {
+       const schema = Schema.Struct({
+         a: Schema.String,
