@@ -1,0 +1,318 @@
+diff --git a/packages/language-tools/astro-check/package.json b/packages/language-tools/astro-check/package.json
+index 28c8a25f..fb41e91f 100644
+--- a/packages/language-tools/astro-check/package.json
++++ b/packages/language-tools/astro-check/package.json
+@@ -32,7 +32,7 @@
+   },
+   "dependencies": {
+     "@astrojs/language-server": "^2.17.3",
+-    "chokidar": "^5.0.0",
++    "chokidar": "^6.0.0",
+     "kleur": "^4.1.5",
+     "yargs": "^18.2.0"
+   },
+diff --git a/packages/language-tools/language-server/src/buildMappings.ts b/packages/language-tools/language-server/src/buildMappings.ts
+index 71931010..beb94204 100644
+--- a/packages/language-tools/language-server/src/buildMappings.ts
++++ b/packages/language-tools/language-server/src/buildMappings.ts
+@@ -1,7 +1,10 @@
+ import type { Mapping } from '@volar/language-core';
+-import type { Segment } from 'muggle-string';
++import type { Piece } from 'muggle-string';
+ 
+-export function buildMappings<T>(chunks: Segment<T>[]) {
++type MappedPiece<T> = Exclude<Piece<{ data: T }>, string> & { text: string };
++export type CodeSegment<T> = string | MappedPiece<T>;
++
++export function buildMappings<T>(chunks: CodeSegment<T>[]) {
+ 	let length = 0;
+ 	const mappings: Mapping<T>[] = [];
+ 	for (const segment of chunks) {
+@@ -9,13 +12,17 @@ export function buildMappings<T>(chunks: Segment<T>[]) {
+ 			length += segment.length;
+ 		} else {
+ 			mappings.push({
+-				sourceOffsets: [segment[2]],
++				sourceOffsets: [segment.start],
+ 				generatedOffsets: [length],
+-				lengths: [segment[0].length],
+-				data: segment[3]!,
++				lengths: [segment.text.length],
++				data: segment.data,
+ 			});
+-			length += segment[0].length;
++			length += segment.text.length;
+ 		}
+ 	}
+ 	return mappings;
+ }
++
++export function getText<T>(chunks: CodeSegment<T>[]) {
++	return chunks.map((chunk) => (typeof chunk === 'string' ? chunk : chunk.text)).join('');
++}
+diff --git a/packages/language-tools/language-server/src/core/parseCSS.ts b/packages/language-tools/language-server/src/core/parseCSS.ts
+index c7ed2446..0c3a0870 100644
+--- a/packages/language-tools/language-server/src/core/parseCSS.ts
++++ b/packages/language-tools/language-server/src/core/parseCSS.ts
+@@ -1,8 +1,6 @@
+ import { ExtractedStyleType, type ExtractedStyle } from '@astrojs/astro2tsx';
+ import type { CodeInformation, VirtualCode } from '@volar/language-core';
+-import type { Segment } from 'muggle-string';
+-import { toString } from 'muggle-string';
+-import { buildMappings } from '../buildMappings.js';
++import { buildMappings, getText, type CodeSegment } from '../buildMappings.js';
+ 
+ const SUPPORTED_LANGUAGES = ['css', 'scss', 'less'] as const;
+ type SupportedLanguages = (typeof SUPPORTED_LANGUAGES)[number];
+@@ -16,7 +14,7 @@ export function extractStylesheets(styles: ExtractedStyle[]): VirtualCode[] {
+ }
+ 
+ function mergeCSSContextsByLanguage(inlineStyles: ExtractedStyle[]): VirtualCode[] {
+-	const codes: Record<SupportedLanguages, Segment<CodeInformation>[]> = {
++	const codes: Record<SupportedLanguages, CodeSegment<CodeInformation>[]> = {
+ 		css: [],
+ 		scss: [],
+ 		less: [],
+@@ -27,11 +25,11 @@ function mergeCSSContextsByLanguage(inlineStyles: ExtractedStyle[]): VirtualCode
+ 
+ 		const isStyleAttribute = cssContext.type === ExtractedStyleType.StyleAttribute;
+ 		if (isStyleAttribute) currentCode.push('__ { ');
+-		currentCode.push([
+-			cssContext.content,
+-			undefined,
+-			cssContext.position.start,
+-			{
++		currentCode.push({
++			text: cssContext.content,
++			start: cssContext.position.start,
++			end: cssContext.position.start + cssContext.content.length,
++			data: {
+ 				verification: false,
+ 				completion: true,
+ 				semantic: true,
+@@ -39,7 +37,7 @@ function mergeCSSContextsByLanguage(inlineStyles: ExtractedStyle[]): VirtualCode
+ 				structure: true,
+ 				format: false,
+ 			},
+-		]);
++		});
+ 		if (isStyleAttribute) currentCode.push(' }\n');
+ 	}
+ 
+@@ -53,9 +51,12 @@ function mergeCSSContextsByLanguage(inlineStyles: ExtractedStyle[]): VirtualCode
+ 	return virtualCodes;
+ }
+ 
+-function createVirtualCodeForLanguage(code: Segment<CodeInformation>[], lang: string): VirtualCode {
++function createVirtualCodeForLanguage(
++	code: CodeSegment<CodeInformation>[],
++	lang: string,
++): VirtualCode {
+ 	const mappings = buildMappings(code);
+-	const text = toString(code);
++	const text = getText(code);
+ 
+ 	return {
+ 		id: `style.${lang}`,
+diff --git a/packages/language-tools/language-server/src/core/parseJS.ts b/packages/language-tools/language-server/src/core/parseJS.ts
+index fdf37c8c..6901cf16 100644
+--- a/packages/language-tools/language-server/src/core/parseJS.ts
++++ b/packages/language-tools/language-server/src/core/parseJS.ts
+@@ -1,8 +1,6 @@
+ import { ExtractedScriptType, type ExtractedScript } from '@astrojs/astro2tsx';
+ import type { CodeInformation, VirtualCode } from '@volar/language-core';
+-import type { Segment } from 'muggle-string';
+-import { toString } from 'muggle-string';
+-import { buildMappings } from '../buildMappings';
++import { buildMappings, getText, type CodeSegment } from '../buildMappings';
+ 
+ export function extractScriptTags(scripts: ExtractedScript[]): VirtualCode[] {
+ 	const embeddedJSCodes: VirtualCode[] = [];
+@@ -113,17 +111,18 @@ function mergeJSContexts(inlineScripts: ExtractedScript[]): VirtualCode | undefi
+ 		return undefined;
+ 	}
+ 
+-	const codes: Segment<CodeInformation>[] = [];
++	const codes: CodeSegment<CodeInformation>[] = [];
+ 
+ 	for (const javascriptContext of inlineScripts) {
+-		codes.push([
+-			// Add a semicolon to the end of the event attribute to attempt to prevent errors from spreading to the rest of the document
+-			// This is not perfect, but it's better than nothing
+-			// See: https://github.com/microsoft/vscode/blob/e8e04769ec817a3374c3eaa26a08d3ae491820d5/extensions/html-language-features/server/src/modes/embeddedSupport.ts#L192
+-			javascriptContext.content + ';',
+-			undefined,
+-			javascriptContext.position.start,
+-			{
++		// Add a semicolon to the end of the event attribute to attempt to prevent errors from spreading to the rest of the document
++		// This is not perfect, but it's better than nothing
++		// See: https://github.com/microsoft/vscode/blob/e8e04769ec817a3374c3eaa26a08d3ae491820d5/extensions/html-language-features/server/src/modes/embeddedSupport.ts#L192
++		const text = javascriptContext.content + ';';
++		codes.push({
++			text,
++			start: javascriptContext.position.start,
++			end: javascriptContext.position.start + text.length,
++			data: {
+ 				verification: true,
+ 				completion: true,
+ 				semantic: true,
+@@ -131,11 +130,11 @@ function mergeJSContexts(inlineScripts: ExtractedScript[]): VirtualCode | undefi
+ 				structure: true,
+ 				format: false,
+ 			},
+-		]);
++		});
+ 	}
+ 
+ 	const mappings = buildMappings(codes);
+-	const text = toString(codes);
++	const text = getText(codes);
+ 
+ 	return {
+ 		id: 'inline.mjs',
+diff --git a/packages/language-tools/language-server/test/units/parseCSS.test.ts b/packages/language-tools/language-server/test/units/parseCSS.test.ts
+index 4901b418..7978348f 100644
+--- a/packages/language-tools/language-server/test/units/parseCSS.test.ts
++++ b/packages/language-tools/language-server/test/units/parseCSS.test.ts
+@@ -1,4 +1,4 @@
+-import assert from 'node:assert';
++import assert from 'node:assert/strict';
+ import { describe, it } from 'node:test';
+ import { astro2tsx } from '../../dist/core/astro2tsx.js';
+ import { extractStylesheets } from '../../dist/core/parseCSS.js';
+@@ -10,6 +10,41 @@ describe('parseCSS - Can find all the styles in an Astro file', () => {
+ 
+ 		const styleTags = extractStylesheets(ranges.styles);
+ 
+-		assert.notStrictEqual(styleTags, undefined);
++		assert.strictEqual(styleTags.length, 1);
++		assert.strictEqual(
++			styleTags[0].snapshot.getText(0, styleTags[0].snapshot.getLength()),
++			'h1{color: blue;}h2{color: red;}',
++		);
++		assert.deepStrictEqual(
++			styleTags[0].mappings.map(({ generatedOffsets, lengths }) => ({ generatedOffsets, lengths })),
++			[
++				{ generatedOffsets: [0], lengths: [16] },
++				{ generatedOffsets: [16], lengths: [15] },
++			],
++		);
++	});
++
++	it('includes style attribute wrappers in generated offsets', () => {
++		const input = '<div style="color: red"></div>';
++		const { ranges } = astro2tsx(input, 'file.astro');
++		const [style] = extractStylesheets(ranges.styles);
++
++		assert.strictEqual(
++			style.snapshot.getText(0, style.snapshot.getLength()),
++			'__ { color: red }\n',
++		);
++		assert.deepStrictEqual(style.mappings[0], {
++			sourceOffsets: [input.indexOf('color: red')],
++			generatedOffsets: [5],
++			lengths: [10],
++			data: {
++				verification: false,
++				completion: true,
++				semantic: true,
++				navigation: true,
++				structure: true,
++				format: false,
++			},
++		});
+ 	});
+ });
+diff --git a/packages/language-tools/language-server/test/units/parseJS.test.ts b/packages/language-tools/language-server/test/units/parseJS.test.ts
+index 9d296bf4..4133ba14 100644
+--- a/packages/language-tools/language-server/test/units/parseJS.test.ts
++++ b/packages/language-tools/language-server/test/units/parseJS.test.ts
+@@ -1,4 +1,4 @@
+-import assert from 'node:assert';
++import assert from 'node:assert/strict';
+ import { describe, it } from 'node:test';
+ import { astro2tsx } from '../../dist/core/astro2tsx.js';
+ import { extractScriptTags } from '../../dist/core/parseJS.js';
+@@ -36,4 +36,23 @@ describe('parseJS - Can find all the scripts in an Astro file', () => {
+ 			});
+ 		});
+ 	});
++
++	it('merges inline scripts and preserves their source mappings', () => {
++		const input = '<button onclick="foo()"></button><button onclick="bar()"></button>';
++		const { ranges } = astro2tsx(input, 'file.astro');
++		const [script] = extractScriptTags(ranges.scripts);
++
++		assert.strictEqual(script.snapshot.getText(0, script.snapshot.getLength()), 'foo();bar();');
++		assert.deepStrictEqual(
++			script.mappings.map(({ sourceOffsets, generatedOffsets, lengths }) => ({
++				sourceOffsets,
++				generatedOffsets,
++				lengths,
++			})),
++			[
++				{ sourceOffsets: [input.indexOf('foo()')], generatedOffsets: [0], lengths: [6] },
++				{ sourceOffsets: [input.indexOf('bar()')], generatedOffsets: [6], lengths: [6] },
++			],
++		);
++	});
+ });
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index c0b9c3c9..e82006f1 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -6880,8 +6880,8 @@ importers:
+         specifier: ^2.17.3
+         version: link:../language-server
+       chokidar:
+-        specifier: ^5.0.0
+-        version: 5.0.0
++        specifier: ^6.0.0
++        version: 6.0.0
+       kleur:
+         specifier: ^4.1.5
+         version: 4.1.5
+@@ -11923,6 +11923,10 @@ packages:
+     resolution: {integrity: sha512-TQMmc3w+5AxjpL8iIiwebF73dRDF4fBIieAqGn9RGCWaEVwQ6Fb2cGe31Yns0RRIzii5goJ1Y7xbMwo1TxMplw==}
+     engines: {node: '>= 20.19.0'}
+ 
++  chokidar@6.0.0:
++    resolution: {integrity: sha512-Ec2Z7wpcKBiMpR7DxteoqS/sq5G5d2A4fpxzPv6+fD7xNNdrTghn7L11YwV5EN1B3i72Erc3XVT5FkWIDx90+A==}
++    engines: {node: '>= 22.22'}
++
+   chownr@3.0.0:
+     resolution: {integrity: sha512-+IxzY9BZOQd/XuYPRmrvEVjF/nqj5kgT4kEq7VofrDoM1MxoRjEWkrCC3EtLi59TVawxTAn+orJwFQcrqEN1+g==}
+     engines: {node: '>=18'}
+@@ -15100,8 +15104,8 @@ packages:
+     resolution: {integrity: sha512-GDhwkLfywWL2s6vEjyhri+eXmfH6j1L7JE27WhqLeYzoh/A3DBaYGEj2H/HFZCn/kMfim73FXxEJTw06WtxQwg==}
+     engines: {node: '>= 14.18.0'}
+ 
+-  readdirp@5.0.0:
+-    resolution: {integrity: sha512-9u/XQ1pvrQtYyMpZe7DXKv2p5CNvyVwzUB6uhLAnQwHMSgKMBR62lc7AHljaeteeHXn11XTAaLLUVZYVZyuRBQ==}
++  readdirp@5.1.1:
++    resolution: {integrity: sha512-Kko+Y5XQ6fM+Ce3dq3m9YGxnacYZYl9cA1wZjaF3Vbry2L3i1qVg8+CAgNPsXRArPMUMCaOR7oa9Nqntc43JKA==}
+     engines: {node: '>= 20.19.0'}
+ 
+   reading-time@1.5.0:
+@@ -21519,7 +21523,11 @@ snapshots:
+ 
+   chokidar@5.0.0:
+     dependencies:
+-      readdirp: 5.0.0
++      readdirp: 5.1.1
++
++  chokidar@6.0.0:
++    dependencies:
++      readdirp: 5.1.1
+ 
+   chownr@3.0.0: {}
+ 
+@@ -25236,7 +25244,7 @@ snapshots:
+ 
+   readdirp@4.1.2: {}
+ 
+-  readdirp@5.0.0: {}
++  readdirp@5.1.1: {}
+ 
+   reading-time@1.5.0: {}
+ 
