@@ -1,0 +1,833 @@
+diff --git a/src/actions/sdk/publish.ts b/src/actions/sdk/publish.ts
+index 767e219..434954b 100644
+--- a/src/actions/sdk/publish.ts
++++ b/src/actions/sdk/publish.ts
+@@ -14,6 +14,7 @@ import { PackageSettingsContext } from '../../types/package-settings-context.js'
+ import { ProjectContext } from '../../types/project-context.js';
+ import { ActionResult } from '../action-result.js';
+ import { GenerateAction } from './generate.js';
++import { RecordPublishedSdkAction } from './record-published-sdk.js';
+ import { FileName } from '../../types/file/fileName.js';
+ import { FilePath } from '../../types/file/filePath.js';
+ import { GitContext } from '../../types/git-context.js';
+@@ -45,6 +46,10 @@ export class SdkPublishAction {
+     publishingSummary: string,
+     onPublishSdkError: (errorMessage: string) => void
+   ): Promise<ActionResult> => {
++    if (!publishType.includes(PublishType.PackagePublishing)) {
++      this.prompts.sourceCodeOnlyPublishingNotice();
++    }
++
+     const publishResult = await withDirPath(async (tempDirectory): Promise<ActionResult<PublishingInfo>> => {
+       const packageConfigurationData = publishingProfile.getPackageConfigurationDataForLanguage(language);
+       let packageSettingsDirectory: DirectoryPath | undefined;
+@@ -115,7 +120,9 @@ export class SdkPublishAction {
+     }
+ 
+     // Since publishing was not initiated, skip the next steps for polling.
++    // A dry run publishes nothing, so recording it would claim an SDK that does not exist anywhere.
+     if (dryRun) {
++      this.prompts.dryRunPluginConfigNotice();
+       return ActionResult.success();
+     }
+ 
+@@ -133,6 +140,7 @@ export class SdkPublishAction {
+ 
+     switch (publishingOutcome) {
+       case 'succeeded':
++        await new RecordPublishedSdkAction().execute(project, language, publishingProfile, publishType, semVersion);
+         return ActionResult.success();
+       case 'cancelled':
+         return ActionResult.cancelled();
+diff --git a/src/actions/sdk/publish/interactive.ts b/src/actions/sdk/publish/interactive.ts
+index 0784118..108d8a6 100644
+--- a/src/actions/sdk/publish/interactive.ts
++++ b/src/actions/sdk/publish/interactive.ts
+@@ -2,13 +2,12 @@ import { PublishingApiService } from '../../../infrastructure/services/publishin
+ import { SdkPublishInteractivePrompts } from '../../../prompts/sdk/publish/interactive.js';
+ import { CommandMetadata } from '../../../types/common/command-metadata.js';
+ import { DirectoryPath } from '../../../types/file/directoryPath.js';
+-import { PublishType } from '../../../types/publish-api/publishing-profile-item.js';
+ import { PublishingProfile } from '../../../types/publish/publishing-profile.js';
+ import { PublishingProfiles } from '../../../types/publish/publishing-profiles.js';
+ import { AVAILABLE_LANGUAGES, LANGUAGES_WITH_TESTS, stabilityLevelsFor } from '../../../types/sdk/generate.js';
++import { StabilityChoice } from '../../../types/sdk/stability-choice.js';
+ import { formatPublishingDetails } from '../../../prompts/sdk/publish.js';
+ import { ActionResult } from '../../action-result.js';
+-import { RecordPublishedSdkAction } from '../record-published-sdk.js';
+ import { SdkPublishAction } from '../publish.js';
+ import { ProjectContext } from '../../../types/project-context.js';
+ import { ProfileId } from '../../../types/publish/profile-id.js';
+@@ -78,24 +77,22 @@ export class SdkPublishInteractiveAction {
+       return ActionResult.cancelled();
+     }
+ 
+-    const sdkDirectory = await this.prompts.inputSdkDirectory(project.sdkDirectory(language), (value) => {
+-      if (!value) return;
+-      const directory = DirectoryPath.fromUserInput(value);
+-      if (project.isSourceWithin(directory)) {
+-        return this.prompts.destinationContainsSource(project.sourceDirectory(), directory);
+-      }
+-    });
++    const sdkDirectory = await this.prompts.inputSdkDirectory(
++      project.sdkDirectory(language),
++      SdkPublishInteractiveAction.sdkDirectoryValidator(project, this.prompts)
++    );
+     if (!sdkDirectory) {
+       await this.prompts.noSdkDirectoryProvided();
+       return ActionResult.cancelled();
+     }
+ 
+     const levels = stabilityLevelsFor(language);
+-    const stability = levels.length === 1 ? levels[0] : await this.prompts.selectStability(levels);
+-    if (!stability) {
++    const level = levels.length === 1 ? levels[0] : await this.prompts.selectStability(levels);
++    if (!level) {
+       this.prompts.noStabilitySelected();
+       return ActionResult.cancelled();
+     }
++    const stability = StabilityChoice.fromAnswer(language, level);
+ 
+     const includeTests = LANGUAGES_WITH_TESTS.includes(language) ? await this.prompts.includeTests() : false;
+     if (includeTests === undefined) {
+@@ -116,7 +113,7 @@ export class SdkPublishInteractiveAction {
+       language,
+       version,
+       publishType: publishTypes,
+-      stability: levels.length === 1 ? undefined : stability,
++      stability: stability.chosenLevel(),
+       includeTests
+     });
+ 
+@@ -128,16 +125,12 @@ export class SdkPublishInteractiveAction {
+       return ActionResult.cancelled();
+     }
+ 
+-    if (!publishTypes.includes(PublishType.PackagePublishing)) {
+-      this.prompts.sourceCodeOnlyPublishingNotice();
+-    }
+-
+     const publishingProfileId = ProfileId.createFromPublishingProfileItem(publishingProfileItem);
+-    const publishResult = await new SdkPublishAction(this.configDir, this.commandMetadata).execute(
++    return await new SdkPublishAction(this.configDir, this.commandMetadata).execute(
+       project,
+       sdkDirectory,
+       language,
+-      stability,
++      stability.stabilityLevel(),
+       includeTests,
+       publishTypes,
+       false,
+@@ -150,13 +143,6 @@ export class SdkPublishInteractiveAction {
+       publishingSummary,
+       onPublishSdkError
+     );
+-    if (!publishResult.isSuccess()) {
+-      return publishResult.discardValue();
+-    }
+-
+-    await new RecordPublishedSdkAction().execute(project, language, publishingProfile, publishTypes, version);
+-
+-    return ActionResult.success();
+   };
+ 
+   public static workingDirectoryValidator(
+@@ -168,4 +154,18 @@ export class SdkPublishInteractiveAction {
+         return "The 'src' directory does not exist at the provided location. Please check the path and try again.";
+     };
+   }
++
++  // The SDK directory is emptied before the SDK is written, so one holding the source would delete it.
++  private static sdkDirectoryValidator(
++    project: ProjectContext,
++    prompts: SdkPublishInteractivePrompts
++  ): (value: string | undefined) => string | undefined {
++    return (value) => {
++      if (!value) return;
++      const directory = DirectoryPath.fromUserInput(value);
++      if (project.isSourceWithin(directory)) {
++        return prompts.destinationContainsSource(project.sourceDirectory(), directory);
++      }
++    };
++  }
+ }
+diff --git a/src/actions/sdk/publish/non-interactive.ts b/src/actions/sdk/publish/non-interactive.ts
+index daa1f94..0cf44fc 100644
+--- a/src/actions/sdk/publish/non-interactive.ts
++++ b/src/actions/sdk/publish/non-interactive.ts
+@@ -11,7 +11,6 @@ import { ActionResult } from '../../action-result.js';
+ import { SemVersion } from '../../../types/publish/version.js';
+ import { ProfileId } from '../../../types/publish/profile-id.js';
+ import { ProjectContext } from '../../../types/project-context.js';
+-import { RecordPublishedSdkAction } from '../record-published-sdk.js';
+ import { SdkPublishAction } from '../publish.js';
+ 
+ export class SdkPublishNonInteractiveAction {
+@@ -95,10 +94,6 @@ export class SdkPublishNonInteractiveAction {
+       return ActionResult.failed();
+     }
+ 
+-    if (!publishTypes.includes(PublishType.PackagePublishing)) {
+-      this.prompts.sourceCodeOnlyPublishingNotice();
+-    }
+-
+     const semVersion = semVersionResult.value;
+     const publishingSummary = formatPublishingDetails({
+       profile: publishingProfile,
+@@ -110,7 +105,7 @@ export class SdkPublishNonInteractiveAction {
+       includeTests
+     });
+     // A run with flags is the CI flow: it never waits on a question, whether a terminal is attached or not, and always keeps the SDK's edits.
+-    const publishResult = await new SdkPublishAction(this.configDir, this.commandMetadata).execute(
++    return await new SdkPublishAction(this.configDir, this.commandMetadata).execute(
+       project,
+       sdkDirectory,
+       language,
+@@ -127,17 +122,5 @@ export class SdkPublishNonInteractiveAction {
+       publishingSummary,
+       onPublishSdkError
+     );
+-    if (!publishResult.isSuccess()) {
+-      return publishResult.discardValue();
+-    }
+-
+-    // A dry run publishes nothing, so recording it would claim an SDK that does not exist anywhere.
+-    if (dryRun) {
+-      this.prompts.dryRunPluginConfigNotice();
+-    } else {
+-      await new RecordPublishedSdkAction().execute(project, language, publishingProfile, publishTypes, semVersion);
+-    }
+-
+-    return ActionResult.success();
+   };
+ }
+diff --git a/src/infrastructure/services/sdk-generation-service.ts b/src/infrastructure/services/sdk-generation-service.ts
+index 4ff7167..bca6892 100644
+--- a/src/infrastructure/services/sdk-generation-service.ts
++++ b/src/infrastructure/services/sdk-generation-service.ts
+@@ -1,7 +1,7 @@
+ import axios from 'axios';
++import FormData from 'form-data';
+ import {
+-  ContentType,
+-  FileWrapper,
++  SdkGenerationAsyncResponse,
+   SdkLanguages,
+   Status,
+   StabilityLevelTag,
+@@ -15,13 +15,12 @@ import { apiClientFactory } from './api-client-factory.js';
+ import { CommandMetadata } from '../../types/common/command-metadata.js';
+ import { err, ok, Result } from 'neverthrow';
+ import { Language, Stability } from '../../types/sdk/generate.js';
+-import { handleServiceError, ServiceError } from '../service-error.js';
++import { handleServiceError, mapRequestError, ServiceError } from '../service-error.js';
+ import { GenerationTimings, pollUntilCompleted, TIMING_DEFAULTS } from '../generation-status-poller.js';
+ import { envInfo } from '../env-info.js';
+ import { GenerationStatusResponse } from '../../types/api/generation-status.js';
+ 
+ export class SdkGenerationService {
+-  private readonly CONTENT_TYPE = ContentType.EnumMultipartformdata;
+   private readonly apiBaseUrl = 'https://api.apimatic.io' as const;
+   private readonly fileService = new FileService();
+   private readonly timings: typeof TIMING_DEFAULTS;
+@@ -39,66 +38,60 @@ export class SdkGenerationService {
+     commandMetadata: CommandMetadata,
+     authKey: string | null
+   ): Promise<Result<NodeJS.ReadableStream, ServiceError>> {
+-    const buildFileStream = await this.fileService.getStream(buildPath);
+-    const file = new FileWrapper(buildFileStream);
+-
+     const authInfo: AuthInfo | null = await getAuthInfo(configDir.toString());
+-    const authorizationHeader = this.createAuthorizationHeader(authInfo, authKey);
+-    const client = apiClientFactory.createApiClient(authorizationHeader, commandMetadata.shell);
+-    const v2sdkGenerationController = new V2SdkGenerationController(client);
++    const token = authKey || authInfo?.authKey;
++    if (!token) {
++      return err(ServiceError.unauthorizedWithHint(null));
++    }
+ 
++    const buildFileStream = await this.fileService.getStream(buildPath);
+     let generationId: string;
+     try {
+-      const response = await v2sdkGenerationController.generateV2SdkViaBuildInputAsync(
+-        this.CONTENT_TYPE,
+-        file,
+-        this.languageSdk[language],
+-        this.stabilityTag[stability],
+-        undefined,
+-        includeTests
+-      );
+-      generationId = response.result.id;
++      const formData = new FormData();
++      formData.append('file', buildFileStream);
++      formData.append('language', this.languageSdk[language]);
++      formData.append('stability', this.stabilityTag[stability]);
++      formData.append('includeTests', String(includeTests));
++
++      const response = await this.axiosInstance(commandMetadata.shell, token).post('/sdk/v2', formData, {
++        headers: formData.getHeaders(),
++        responseType: 'json'
++      });
++
++      const id = (response.data as SdkGenerationAsyncResponse | undefined)?.id;
++      if (!id) {
++        return err(ServiceError.InvalidResponse);
++      }
++      generationId = id;
+     } catch (error) {
+-      return err(handleServiceError(error));
++      return err(mapRequestError(error));
+     } finally {
+       buildFileStream.close();
+     }
+ 
+     const statusResult = await pollUntilCompleted({
+       pollIntervalMs: this.timings.pollIntervalMs,
+-      fetchStatus: () =>
+-        this.getSdkGenerationStatus(generationId, commandMetadata.shell, this.resolveToken(authInfo, authKey)),
++      fetchStatus: () => this.getSdkGenerationStatus(generationId, commandMetadata.shell, token),
+       timeout: { budgetMs: this.timings.generationTimeoutMs, label: 'SDK generation' }
+     });
+     if (statusResult.isErr()) {
+       return err(statusResult.error);
+     }
+ 
++    const client = apiClientFactory.createApiClient(`X-Auth-Key ${token}`, commandMetadata.shell);
+     try {
+-      const sdkResponse = await v2sdkGenerationController.downloadGeneratedV2Sdk(generationId);
++      const sdkResponse = await new V2SdkGenerationController(client).downloadGeneratedV2Sdk(generationId);
+       return ok(sdkResponse.result as NodeJS.ReadableStream);
+     } catch (error) {
+       return err(handleServiceError(error));
+     }
+   }
+ 
+-  private createAuthorizationHeader = (authInfo: AuthInfo | null, overrideAuthKey: string | null): string => {
+-    return `X-Auth-Key ${this.resolveToken(authInfo, overrideAuthKey) ?? ''}`;
+-  };
+-
+-  private resolveToken = (authInfo: AuthInfo | null, overrideAuthKey: string | null): string | undefined => {
+-    return overrideAuthKey || authInfo?.authKey;
+-  };
+-
+   private async getSdkGenerationStatus(
+     requestId: string,
+     shell: string,
+-    token: string | undefined
++    token: string
+   ): Promise<Result<GenerationStatusResponse, ServiceError>> {
+-    if (!token) {
+-      return err(ServiceError.UnAuthorized);
+-    }
+-
+     try {
+       const response = await this.axiosInstance(shell, token).get(`/sdk/v2/${requestId}/status`, {
+         headers: { Accept: 'application/json' },
+diff --git a/src/prompts/sdk/publish.ts b/src/prompts/sdk/publish.ts
+index bb2b827..a9a7dde 100644
+--- a/src/prompts/sdk/publish.ts
++++ b/src/prompts/sdk/publish.ts
+@@ -11,6 +11,7 @@ import { noteWrapped, withSpinner } from '../prompt.js';
+ import { format as f } from '../format.js';
+ import { PublishingProfile } from '../../types/publish/publishing-profile.js';
+ import { DirectoryPath } from '../../types/file/directoryPath.js';
++import { APIMATIC_CONFIG_FILE_NAME } from '../../types/apimatic-config/document.js';
+ 
+ export type PublishingOutcome = 'succeeded' | 'failed' | 'cancelled';
+ 
+@@ -42,6 +43,20 @@ export class SdkPublishPrompts {
+     );
+   }
+ 
++  public sourceCodeOnlyPublishingNotice() {
++    log.info(
++      'Version tags will not be created in your Git repository because you have opted to publish Source Code only.'
++    );
++  }
++
++  /** A publish records itself, and a dry run is the one publish that has nothing to record. */
++  public dryRunPluginConfigNotice() {
++    const message =
++      `Nothing was recorded in ${f.var(APIMATIC_CONFIG_FILE_NAME)} because ${f.flag('dry-run')} does not ` +
++      `publish the SDK. Re-run without ${f.flag('dry-run')} to record it.`;
++    log.info(message);
++  }
++
+   public publishingRunningNotice(publishingSummary: string): void {
+     log.info(`Publishing is running for the following:` + publishingSummary);
+   }
+@@ -132,6 +147,6 @@ export function formatPublishingDetails({
+     .join(' + ');
+ 
+   const level = stability ? `\n  Stability: ${stability}` : '';
+-  const tests = includeTests && LANGUAGES_WITH_TESTS.includes(language) ? '\n  Tests:     included' : '';
++  const tests = includeTests && LANGUAGES_WITH_TESTS.includes(language) ? '\n  Tests:     generated with the SDK' : '';
+   return `\n\n  Profile:   ${profile}\n  Language:  ${language}\n  Version:   ${version}\n  Targets:   ${targets}${level}${tests}`;
+ }
+diff --git a/src/prompts/sdk/publish/interactive.ts b/src/prompts/sdk/publish/interactive.ts
+index a0062ee..44d0867 100644
+--- a/src/prompts/sdk/publish/interactive.ts
++++ b/src/prompts/sdk/publish/interactive.ts
+@@ -182,7 +182,7 @@ export class SdkPublishInteractivePrompts {
+ 
+   public async includeTests(): Promise<boolean | undefined> {
+     const includeTests = await confirm({
+-      message: 'Include the tests project? Without it, tests generated earlier are removed.',
++      message: "Also generate the SDK's tests project? Without it, tests generated earlier are removed.",
+       initialValue: false
+     });
+ 
+@@ -234,10 +234,4 @@ export class SdkPublishInteractivePrompts {
+   public publishingCancelled() {
+     log.error('Publishing cancelled.');
+   }
+-
+-  public sourceCodeOnlyPublishingNotice() {
+-    log.info(
+-      'Version tags will not be created in your Git repository because you have opted to publish Source Code only.'
+-    );
+-  }
+ }
+diff --git a/src/prompts/sdk/publish/non-interactive.ts b/src/prompts/sdk/publish/non-interactive.ts
+index f3f10d5..0be7d7f 100644
+--- a/src/prompts/sdk/publish/non-interactive.ts
++++ b/src/prompts/sdk/publish/non-interactive.ts
+@@ -9,7 +9,6 @@ import { PublishingProfileItem } from '../../../types/publish-api/publishing-pro
+ import { ProfileId } from '../../../types/publish/profile-id.js';
+ import { Language } from '../../../types/sdk/generate.js';
+ import { SDK_PUBLISHING_OVERVIEW_URL } from '../../publishing/links.js';
+-import { APIMATIC_CONFIG_FILE_NAME } from '../../../types/apimatic-config/document.js';
+ 
+ export class SdkPublishNonInteractivePrompts {
+   public sourceDirectoryDoesNotExist(directory: DirectoryPath) {
+@@ -75,18 +74,4 @@ export class SdkPublishNonInteractivePrompts {
+       )}`
+     );
+   }
+-
+-  public sourceCodeOnlyPublishingNotice() {
+-    log.info(
+-      'Version tags will not be created in your Git repository because you have opted to publish Source Code only.'
+-    );
+-  }
+-
+-  /** A publish records itself, and a dry run is the one publish that has nothing to record. */
+-  public dryRunPluginConfigNotice() {
+-    const message =
+-      `Nothing was recorded in ${f.var(APIMATIC_CONFIG_FILE_NAME)} because ${f.flag('dry-run')} does not ` +
+-      `publish the SDK. Re-run without ${f.flag('dry-run')} to record it.`;
+-    log.info(message);
+-  }
+ }
+diff --git a/src/types/sdk/stability-choice.ts b/src/types/sdk/stability-choice.ts
+index c98703a..b3d9e4f 100644
+--- a/src/types/sdk/stability-choice.ts
++++ b/src/types/sdk/stability-choice.ts
+@@ -1,4 +1,4 @@
+-import { defaultStability, Language, Stability } from './generate.js';
++import { defaultStability, Language, Stability, stabilityLevelsFor } from './generate.js';
+ 
+ /** The level a run generates at, and whether the caller named it or took what the language offers. */
+ export class StabilityChoice {
+@@ -11,6 +11,11 @@ export class StabilityChoice {
+       : new StabilityChoice(flagValue as Stability, true);
+   }
+ 
++  /** A guided run asks only when the language offers more than one level; the only level is no choice. */
++  public static fromAnswer(language: Language, level: Stability): StabilityChoice {
++    return new StabilityChoice(level, stabilityLevelsFor(language).length > 1);
++  }
++
+   public stabilityLevel(): Stability {
+     return this.level;
+   }
+diff --git a/test/actions/sdk/publish-interactive.test.ts b/test/actions/sdk/publish-interactive.test.ts
+index a6f4d73..ad72a5f 100644
+--- a/test/actions/sdk/publish-interactive.test.ts
++++ b/test/actions/sdk/publish-interactive.test.ts
+@@ -79,7 +79,7 @@ describe('SdkPublishInteractiveAction — the tests project', () => {
+     sinon.stub(prompts, 'selectStability').resolves(Stability.STABLE);
+     sinon.stub(prompts, 'inputVersion').resolves(SemVersion.tryCreate('1.0.0')._unsafeUnwrap());
+     sinon.stub(prompts, 'confirmPublishing').resolves(true);
+-    sinon.stub(prompts, 'sourceCodeOnlyPublishingNotice');
++    sinon.stub(SdkPublishPrompts.prototype, 'sourceCodeOnlyPublishingNotice');
+     publishingSummary = sinon.stub(prompts, 'publishingSummary');
+     includeTests = sinon.stub(prompts, 'includeTests');
+ 
+@@ -97,14 +97,14 @@ describe('SdkPublishInteractiveAction — the tests project', () => {
+     fs.rmSync(root, { recursive: true, force: true });
+   });
+ 
+-  it('asks a C# run whether to include the tests project, and generates it on yes', async () => {
++  it('asks a C# run whether to generate the tests project, and generates it on yes', async () => {
+     includeTests.resolves(true);
+ 
+     expect((await publish(Language.CSHARP)).isSuccess()).to.be.true;
+ 
+     expect(includeTests.calledOnce).to.be.true;
+     expect(generateSdk.firstCall.args[3]).to.be.true;
+-    expect(publishingSummary.firstCall.args[0]).to.contain('Tests:     included');
++    expect(publishingSummary.firstCall.args[0]).to.contain('Tests:     generated with the SDK');
+   });
+ 
+   it('generates the C# SDK alone when the answer is no', async () => {
+@@ -133,3 +133,46 @@ describe('SdkPublishInteractiveAction — the tests project', () => {
+     expect(generateSdk.called).to.be.false;
+   });
+ });
++
++describe('SdkPublishInteractiveAction — the SDK directory', () => {
++  let root: string;
++
++  beforeEach(() => {
++    root = fs.mkdtempSync(path.join(os.tmpdir(), 'sdk-publish-guided-'));
++    sinon.stub(PublishingApiService.prototype, 'getPublishingProfiles').resolves(ok([PROFILE]));
++
++    const prompts = SdkPublishInteractivePrompts.prototype;
++    sinon.stub(prompts, 'inputWorkingDirectory').resolves(new DirectoryPath(root));
++    sinon.stub(prompts, 'getPublishingProfiles').callsFake((fn) => fn);
++    sinon.stub(prompts, 'selectPublishingProfile').resolves(PROFILE);
++    sinon.stub(prompts, 'selectLanguage').resolves(Language.PYTHON);
++    sinon.stub(prompts, 'noSdkDirectoryProvided').resolves();
++  });
++
++  afterEach(() => {
++    sinon.restore();
++    fs.rmSync(root, { recursive: true, force: true });
++  });
++
++  /** The check the question runs on each value typed, taken from a run that stops at the question. */
++  const sdkDirectoryCheck = async () => {
++    const inputSdkDirectory = sinon
++      .stub(SdkPublishInteractivePrompts.prototype, 'inputSdkDirectory')
++      .resolves(undefined);
++    await new SdkPublishInteractiveAction(new DirectoryPath(root), COMMAND_METADATA).execute(
++      new DirectoryPath(root),
++      false,
++      sinon.stub()
++    );
++    return inputSdkDirectory.firstCall.args[1];
++  };
++
++  // The SDK directory is emptied before the SDK is written, so one holding the source would delete it.
++  it('refuses a directory that holds the source while it is typed', async () => {
++    const check = await sdkDirectoryCheck();
++
++    expect(check(root)).to.contain('contains your source directory');
++    expect(check(path.join(root, 'sdk'))).to.be.undefined;
++    expect(check('')).to.be.undefined;
++  });
++});
+diff --git a/test/actions/sdk/publish.test.ts b/test/actions/sdk/publish.test.ts
+index 947c67a..6aedb3c 100644
+--- a/test/actions/sdk/publish.test.ts
++++ b/test/actions/sdk/publish.test.ts
+@@ -11,7 +11,8 @@ import { GitService } from '../../../src/infrastructure/git-service.js';
+ import { LauncherService } from '../../../src/infrastructure/launcher-service.js';
+ import { PublishingApiService } from '../../../src/infrastructure/services/publishing-api-service.js';
+ import { SdkGeneratePrompts } from '../../../src/prompts/sdk/generate.js';
+-import { SdkPublishPrompts } from '../../../src/prompts/sdk/publish.js';
++import { PublishingOutcome, SdkPublishPrompts } from '../../../src/prompts/sdk/publish.js';
++import { RecordPublishedSdkPrompts } from '../../../src/prompts/sdk/record-published-sdk.js';
+ import { SdkPublishNonInteractivePrompts } from '../../../src/prompts/sdk/publish/non-interactive.js';
+ import { CommandMetadata } from '../../../src/types/common/command-metadata.js';
+ import { DirectoryPath } from '../../../src/types/file/directoryPath.js';
+@@ -38,15 +39,25 @@ describe('SdkPublishAction', () => {
+   let onPublishSdkError: sinon.SinonStub;
+   let restoreConfig: () => void;
+ 
++  // A publish that succeeds also records itself, so the fake answers what the record reads too.
+   const withoutPackageSettings = {
+-    getPackageConfigurationDataForLanguage: () => undefined
++    getPackageConfigurationDataForLanguage: () => undefined,
++    getGitConfigurationForLanguage: () => undefined,
++    getPackageSettingsStateForLanguage: () => 'absent'
+   } as unknown as PublishingProfile;
+ 
+   const sdk = () => new DirectoryPath(path.join(root, 'sdk', 'python'));
+ 
+   const execute = (
+     dryRun = false,
+-    { force = true, canAsk = false, gitInit = true, language = Language.PYTHON, includeTests = false } = {}
++    {
++      force = true,
++      canAsk = false,
++      gitInit = true,
++      language = Language.PYTHON,
++      includeTests = false,
++      publishTypes = [PublishType.PackagePublishing]
++    } = {}
+   ) =>
+     new SdkPublishAction(new DirectoryPath(root), COMMAND_METADATA).execute(
+       ProjectContext.in(new DirectoryPath(root)),
+@@ -54,7 +65,7 @@ describe('SdkPublishAction', () => {
+       language,
+       Stability.STABLE,
+       includeTests,
+-      [PublishType.PackagePublishing],
++      publishTypes,
+       force,
+       canAsk,
+       gitInit,
+@@ -94,13 +105,18 @@ describe('SdkPublishAction', () => {
+     sinon.stub(SdkGeneratePrompts.prototype, 'shareHook');
+   };
+ 
+-  const stubPublishing = () => {
++  const stubPublishing = (outcome: PublishingOutcome = 'succeeded') => {
+     sinon.stub(SdkPublishPrompts.prototype, 'publishSdk').callsFake((fn) => fn);
+     sinon.stub(SdkPublishPrompts.prototype, 'publishingRunningNotice');
+     sinon.stub(SdkPublishPrompts.prototype, 'publishingLogsMessage');
+-    sinon.stub(SdkPublishPrompts.prototype, 'pollPublishingStatus').resolves('succeeded');
++    sinon.stub(SdkPublishPrompts.prototype, 'pollPublishingStatus').resolves(outcome);
++    sinon.stub(RecordPublishedSdkPrompts.prototype, 'sdkRecorded');
++    sinon.stub(RecordPublishedSdkPrompts.prototype, 'noSourceRepository');
+   };
+ 
++  /** Where a publish that succeeded records the SDK. */
++  const recordedConfig = () => path.join(root, 'src', 'apimatic.json');
++
+   it('uploads the SDK without the CLI’s record, the repository or what its ignore rules keep out', async () => {
+     await generates({
+       'README.md': '# sdk',
+@@ -120,6 +136,60 @@ describe('SdkPublishAction', () => {
+     expect(fs.existsSync(path.join(sdk().toString(), 'node_modules', 'dep.js'))).to.be.true;
+   });
+ 
++  it('records the published SDK in apimatic.json once the publishing succeeded', async () => {
++    quietGeneration();
++    stubPublishing();
++    uploads([]);
++
++    expect((await execute()).isSuccess()).to.be.true;
++
++    expect(JSON.parse(fs.readFileSync(recordedConfig(), 'utf8')).languages).to.have.property(Language.PYTHON);
++  });
++
++  it('records nothing when the publishing does not succeed', async () => {
++    quietGeneration();
++    stubPublishing('failed');
++    uploads([]);
++
++    expect((await execute()).isFailed()).to.be.true;
++
++    expect(fs.existsSync(recordedConfig())).to.be.false;
++  });
++
++  it('records nothing on a dry run, and says so', async () => {
++    quietGeneration();
++    sinon.stub(SdkPublishPrompts.prototype, 'dryRunNotice');
++    sinon.stub(LauncherService.prototype, 'openDirectoryInEditorOrFileExplorer').resolves();
++    const nothingRecorded = sinon.stub(SdkPublishPrompts.prototype, 'dryRunPluginConfigNotice');
++
++    expect((await execute(true)).isSuccess()).to.be.true;
++
++    expect(nothingRecorded.calledOnce).to.be.true;
++    expect(fs.existsSync(recordedConfig())).to.be.false;
++  });
++
++  it('says no version tags are made when the run publishes source code alone', async () => {
++    quietGeneration();
++    stubPublishing();
++    uploads([]);
++    const sourceCodeOnly = sinon.stub(SdkPublishPrompts.prototype, 'sourceCodeOnlyPublishingNotice');
++
++    expect((await execute(false, { publishTypes: [PublishType.SourceCodePublishing] })).isSuccess()).to.be.true;
++
++    expect(sourceCodeOnly.calledOnce).to.be.true;
++  });
++
++  it('says nothing about version tags when the run publishes the package', async () => {
++    quietGeneration();
++    stubPublishing();
++    uploads([]);
++    const sourceCodeOnly = sinon.stub(SdkPublishPrompts.prototype, 'sourceCodeOnlyPublishingNotice');
++
++    expect((await execute()).isSuccess()).to.be.true;
++
++    expect(sourceCodeOnly.called).to.be.false;
++  });
++
+   it('generates into the SDK directory on a dry run and opens it, uploading nothing', async () => {
+     quietGeneration();
+     const dryRunNotice = sinon.stub(SdkPublishPrompts.prototype, 'dryRunNotice');
+@@ -167,8 +237,8 @@ describe('SdkPublishAction', () => {
+     } satisfies PublishingProfileItem;
+     sinon.stub(PublishingApiService.prototype, 'getPublishingProfiles').resolves(ok([profile]));
+     sinon.stub(SdkPublishNonInteractivePrompts.prototype, 'getPublishingProfiles').callsFake((fn) => fn);
+-    sinon.stub(SdkPublishNonInteractivePrompts.prototype, 'sourceCodeOnlyPublishingNotice');
+-    sinon.stub(SdkPublishNonInteractivePrompts.prototype, 'dryRunPluginConfigNotice');
++    sinon.stub(SdkPublishPrompts.prototype, 'sourceCodeOnlyPublishingNotice');
++    sinon.stub(SdkPublishPrompts.prototype, 'dryRunPluginConfigNotice');
+     quietGeneration();
+     sinon.stub(SdkPublishPrompts.prototype, 'dryRunNotice');
+     const opened = sinon.stub(LauncherService.prototype, 'openDirectoryInEditorOrFileExplorer').resolves();
+diff --git a/test/infrastructure/services/sdk-generation-service.test.ts b/test/infrastructure/services/sdk-generation-service.test.ts
+index 7df7f4e..11837fd 100644
+--- a/test/infrastructure/services/sdk-generation-service.test.ts
++++ b/test/infrastructure/services/sdk-generation-service.test.ts
+@@ -24,7 +24,9 @@ describe('SdkGenerationService generation status polling', () => {
+   let configDir: DirectoryPath;
+   let service: SdkGenerationService;
+   let respondToStatus: (res: http.ServerResponse, attempt: number) => void;
++  let respondToGeneration: (res: http.ServerResponse) => void;
+   let generationRequest: string;
++  const generationRequests: { url: string; headers: http.IncomingHttpHeaders }[] = [];
+   const statusRequests: { url: string; headers: http.IncomingHttpHeaders }[] = [];
+ 
+   const json = (res: http.ServerResponse, statusCode: number, body: unknown) => {
+@@ -41,6 +43,15 @@ describe('SdkGenerationService generation status polling', () => {
+ 
+   const statusBody = (body: unknown) => (res: http.ServerResponse) => json(res, 200, body);
+ 
++  const acceptGeneration = (res: http.ServerResponse) =>
++    json(res, 202, {
++      id: GENERATION_ID,
++      links: {
++        status: `/sdk/v2/${GENERATION_ID}/status`,
++        download: `/sdk/v2/${GENERATION_ID}/download`
++      }
++    });
++
+   const drain = async (stream: NodeJS.ReadableStream) => {
+     let size = 0;
+     for await (const chunk of stream) size += chunk.length;
+@@ -56,13 +67,8 @@ describe('SdkGenerationService generation status polling', () => {
+         req.on('data', (chunk: Buffer) => chunks.push(chunk));
+         req.on('end', () => {
+           generationRequest = Buffer.concat(chunks).toString();
+-          json(res, 202, {
+-            id: GENERATION_ID,
+-            links: {
+-              status: `${url}/${GENERATION_ID}/status`,
+-              download: `${url}/${GENERATION_ID}/download`
+-            }
+-          });
++          generationRequests.push({ url, headers: req.headers });
++          respondToGeneration(res);
+         });
+         return;
+       }
+@@ -106,6 +112,8 @@ describe('SdkGenerationService generation status polling', () => {
+ 
+   beforeEach(() => {
+     statusRequests.length = 0;
++    generationRequests.length = 0;
++    respondToGeneration = acceptGeneration;
+   });
+ 
+   const errorFrom = (result: { _unsafeUnwrapErr(): unknown }) => result._unsafeUnwrapErr() as ServiceError;
+@@ -124,6 +132,59 @@ describe('SdkGenerationService generation status polling', () => {
+       });
+     }
+ 
++    it('posts the build to /sdk/v2 with the language, the stability and the auth key', async () => {
++      respondToStatus = (res) => redirectToDownload(res);
++
++      await drain((await generateSdk())._unsafeUnwrap());
++
++      expect(generationRequests.map((request) => request.url)).to.deep.equal(['/sdk/v2']);
++      expect(generationRequests[0].headers.authorization).to.equal(`X-Auth-Key ${AUTH_KEY}`);
++      expect(generationRequest).to.contain('name="file"; filename="build.zip"');
++      expect(generationRequest).to.contain('name="language"\r\n\r\ntypescript\r\n');
++      expect(generationRequest).to.contain('name="stability"\r\n\r\nbeta\r\n');
++    });
++
++    it('reports the reason a generation request was refused as a bad request', async () => {
++      respondToGeneration = (res) =>
++        json(res, 400, {
++          title: 'One or more validation errors occurred.',
++          errors: { file: ['The build file is not a valid zip archive.'] }
++        });
++
++      const result = await generateSdk();
++
++      expect(errorFrom(result).code).to.equal(ServiceErrorCode.BadRequest);
++      expect(errorFrom(result).errorMessage).to.equal(
++        'One or more validation errors occurred.\n- The build file is not a valid zip archive.'
++      );
++      expect(statusRequests).to.be.empty;
++    });
++
++    it('tells the user to log in when the generation request is unauthorized', async () => {
++      respondToGeneration = (res) => json(res, 401, { message: 'Authorization has been denied for this request.' });
++
++      const result = await generateSdk();
++
++      expect(errorFrom(result).code).to.equal(ServiceErrorCode.UnAuthorized);
++      expect(errorFrom(result).errorMessage).to.contain('to log in via browser');
++    });
++
++    it('asks nothing of the API without an auth key', async () => {
++      const result = await service.generateSdk(
++        buildPath,
++        Language.TYPESCRIPT,
++        Stability.BETA,
++        false,
++        configDir,
++        metadata,
++        null
++      );
++
++      expect(errorFrom(result).code).to.equal(ServiceErrorCode.UnAuthorized);
++      expect(errorFrom(result).errorMessage).to.contain('to log in via browser');
++      expect(generationRequests).to.be.empty;
++    });
++
+     it('polls the v4 status path and downloads once complete', async () => {
+       respondToStatus = (res) => redirectToDownload(res);
+ 
+diff --git a/test/prompts/sdk/publish/publishing-details.test.ts b/test/prompts/sdk/publish/publishing-details.test.ts
+index cf1be0d..6df7128 100644
+--- a/test/prompts/sdk/publish/publishing-details.test.ts
++++ b/test/prompts/sdk/publish/publishing-details.test.ts
+@@ -33,13 +33,13 @@ describe('formatPublishingDetails', () => {
+     expect(output).to.contain('Targets:   Source Code + Package');
+   });
+ 
+-  it('names the tests project when it is included', () => {
++  it('names the tests project when it is generated', () => {
+     const output = details([PublishType.PackagePublishing], { includeTests: true });
+ 
+-    expect(output).to.contain('Tests:     included');
++    expect(output).to.contain('Tests:     generated with the SDK');
+   });
+ 
+-  it('says nothing about tests when they are not included', () => {
++  it('says nothing about tests when they are not generated', () => {
+     const output = details([PublishType.PackagePublishing]);
+ 
+     expect(output).to.not.contain('Tests:');
+diff --git a/test/types/sdk/stability.test.ts b/test/types/sdk/stability.test.ts
+index c13b3fe..efd1df0 100644
+--- a/test/types/sdk/stability.test.ts
++++ b/test/types/sdk/stability.test.ts
+@@ -6,6 +6,7 @@ import {
+   Stability,
+   stabilityLevelsFor
+ } from '../../../src/types/sdk/generate';
++import { StabilityChoice } from '../../../src/types/sdk/stability-choice';
+ 
+ // The flag's own default is one string for every language. What a language actually offers is
+ // what an unasked run has to send, or the service refuses a request the caller did nothing to
+@@ -29,3 +30,20 @@ describe('the stability a language offers', () => {
+     expect(defaultStability(Language.JAVA)).to.equal(Stability.STABLE);
+   });
+ });
++
++// The publishing summary names the level only when the run had a choice to make.
++describe('the stability a guided run chose', () => {
++  it('counts an answered level as chosen when the language offers more than one', () => {
++    const choice = StabilityChoice.fromAnswer(Language.CSHARP, Stability.BETA);
++
++    expect(choice.chosenLevel()).to.equal(Stability.BETA);
++    expect(choice.stabilityLevel()).to.equal(Stability.BETA);
++  });
++
++  it('does not count the level of a language with no choice to make', () => {
++    const choice = StabilityChoice.fromAnswer(Language.JAVA, Stability.STABLE);
++
++    expect(choice.chosenLevel()).to.be.undefined;
++    expect(choice.stabilityLevel()).to.equal(Stability.STABLE);
++  });
++});
