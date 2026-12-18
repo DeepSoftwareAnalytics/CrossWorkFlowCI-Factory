@@ -1,0 +1,998 @@
+diff --git a/AppImage/components/catalog-tab.tsx b/AppImage/components/catalog-tab.tsx
+index af3bca4..5b5cad3 100644
+--- a/AppImage/components/catalog-tab.tsx
++++ b/AppImage/components/catalog-tab.tsx
+@@ -1130,6 +1130,7 @@ export function CatalogTab() {
+   // The collections of the session: Saved comes with them from the server,
+   // and the bookmark of every card and sheet shows them.
+   const [collections, setCollections] = useState<Collection[]>([])
++  const collectionsRevision = useRef(0)
+   const [picker, setPicker] = useState<CatalogItem | null>(null)
+   const [nameDialog, setNameDialog] = useState<{ mode: "create" } | { mode: "rename"; collection: Collection } | null>(null)
+   const [collectionBusy, setCollectionBusy] = useState(false)
+@@ -1197,17 +1198,53 @@ export function CatalogTab() {
+   // browsers and restarts without asking for the whole list after each change.
+   useEffect(() => {
+     let active = true
++    const initialRevision = collectionsRevision.current
++
++    async function loadLatestCollections() {
++      const revision = collectionsRevision.current
++      try {
++        const data = await fetchApi<{ collections?: Collection[] }>("/api/catalog/collections")
++        if (!active) return
++        if (revision !== collectionsRevision.current) {
++          await loadLatestCollections()
++          return
++        }
++        setCollections(sortCollections(data.collections || []))
++      } catch {
++        // La lista actual se conserva si la recarga también falla.
++      }
++    }
++
+     fetchApi<{ collections?: Collection[] }>("/api/catalog/collections")
+-      .then(data => { if (active) setCollections(sortCollections(data.collections || [])) })
+-      .catch(() => { if (active) setCollections([]) })
++      .then(data => {
++        if (!active) return
++        if (initialRevision !== collectionsRevision.current) {
++          void loadLatestCollections()
++          return
++        }
++        setCollections(sortCollections(data.collections || []))
++      })
++      .catch(() => {
++        if (!active) return
++        if (initialRevision !== collectionsRevision.current) {
++          void loadLatestCollections()
++          return
++        }
++        setCollections([])
++      })
+     return () => { active = false }
+   }, [])
+ 
+   // Used only when a mutation fails after its request may have reached the
+   // server: the stored state may have changed, so read it once more.
+   async function reloadCollections() {
++    const revision = collectionsRevision.current
+     try {
+       const data = await fetchApi<{ collections?: Collection[] }>("/api/catalog/collections")
++      if (revision !== collectionsRevision.current) {
++        await reloadCollections()
++        return
++      }
+       setCollections(sortCollections(data.collections || []))
+     } catch {
+       // Keep the current state; the next successful mutation updates it.
+@@ -1233,6 +1270,7 @@ export function CatalogTab() {
+       const updated = await fetchApi<{ collection: Collection }>(`/api/catalog/collections/${collectionId}/items`, {
+         method: "PUT", body: JSON.stringify({ item_key: picker.key, present }),
+       })
++      collectionsRevision.current += 1
+       setCollections(current => updateCollection(current, updated.collection))
+     } catch (error) {
+       collectionFailed(error)
+@@ -1253,10 +1291,12 @@ export function CatalogTab() {
+       const created = await fetchApi<{ collection: Collection }>("/api/catalog/collections", {
+         method: "POST", body: JSON.stringify({ name, item_key: picker.key }),
+       })
++      collectionsRevision.current += 1
+       setCollections(current => addCollection(current, created.collection))
+       setPicker(null)
+     } catch (error) {
+       collectionFailed(error)
++      collectionsRevision.current += 1
+       await reloadCollections()
+     } finally {
+       setCollectionBusy(false)
+@@ -1274,12 +1314,14 @@ export function CatalogTab() {
+         const created = await fetchApi<{ collection: Collection }>("/api/catalog/collections", {
+           method: "POST", body: JSON.stringify({ name }),
+         })
++        collectionsRevision.current += 1
+         setCollections(current => addCollection(current, created.collection))
+         setView({ type: "collection", id: created.collection.id })
+       } else {
+         const renamed = await fetchApi<{ collection: Collection }>(`/api/catalog/collections/${nameDialog.collection.id}`, {
+           method: "PATCH", body: JSON.stringify({ name }),
+         })
++        collectionsRevision.current += 1
+         setCollections(current => updateCollection(current, renamed.collection))
+       }
+       setNameDialog(null)
+@@ -1296,6 +1338,7 @@ export function CatalogTab() {
+     setRemoveError("")
+     try {
+       const removed = await fetchApi<{ success: boolean; id: number }>(`/api/catalog/collections/${removeTarget.id}`, { method: "DELETE" })
++      collectionsRevision.current += 1
+       setCollections(current => removeCollection(current, removed.id))
+       if (view?.type === "collection" && view.id === removed.id) setView(null)
+       setRemoveTarget(null)
+diff --git a/AppImage/scripts/auth_manager.py b/AppImage/scripts/auth_manager.py
+index 60454cf..b4f5de8 100644
+--- a/AppImage/scripts/auth_manager.py
++++ b/AppImage/scripts/auth_manager.py
+@@ -114,6 +114,17 @@ def load_auth_config():
+     try:
+         with open(AUTH_CONFIG_FILE, 'r') as f:
+             config = json.load(f)
++            if not isinstance(config, dict):
++                raise ValueError("auth.json debe contener un objeto")
++            if "users" in config:
++                users = config["users"]
++                if (not isinstance(users, list)
++                        or any(not isinstance(user, dict)
++                               or not isinstance(user.get("username"), str)
++                               or not user["username"]
++                               or not isinstance(user.get("uid"), str)
++                               or not user["uid"] for user in users)):
++                    raise ValueError("la lista de usuarios de auth.json no es válida")
+             # Ensure all required fields exist
+             config.setdefault("declined", False)
+             config.setdefault("configured", config.get("enabled", False) or config.get("declined", False))
+@@ -414,7 +425,7 @@ def access_mode(config=None):
+     return "undecided"
+ 
+ 
+-def profile_for(mode, username=None, scope=None):
++def profile_for(mode, username=None, scope=None, config=None):
+     """The profile of a request (see permissions.py): an open Monitor is
+     administered by whoever reaches it, a read-only one is observed. With an
+     account, a local user has their own profile, and a token with read-only
+@@ -429,7 +440,7 @@ def profile_for(mode, username=None, scope=None):
+     if username.startswith(OIDC_PREFIX):
+         import oidc_manager
+         return _stored_profile(oidc_manager.subject_choice(username[len(OIDC_PREFIX):]), scope)
+-    user = find_user(username)
++    user = find_user(username, config)
+     if user is not None:
+         return _stored_profile(user, scope)
+     # A Proxmox VE account: a rule of the Monitor, else what its privileges
+@@ -590,7 +601,7 @@ def choose_access_mode(mode):
+     return False, "Failed to save configuration"
+ 
+ 
+-def _get_jwt_secret():
++def _get_jwt_secret(config=None):
+     """Return the per-install JWT signing secret, generating one on first use.
+ 
+     The secret lives in `auth.json` under the `jwt_secret` key. On a fresh
+@@ -599,15 +610,15 @@ def _get_jwt_secret():
+     persisted it never changes (rotation would log out every active session).
+     Audit Tier 4 #22.
+     """
+-    config = load_auth_config()
++    config = load_auth_config() if config is None else config
+     sec = config.get("jwt_secret")
+     if isinstance(sec, str) and len(sec) >= 32:
+-        _audit_api_tokens_against_jwt_secret(sec)
++        _audit_api_tokens_against_jwt_secret(sec, config)
+         return sec
+     new_secret = secrets.token_urlsafe(48)
+     config["jwt_secret"] = new_secret
+     save_auth_config(config)
+-    _audit_api_tokens_against_jwt_secret(new_secret)
++    _audit_api_tokens_against_jwt_secret(new_secret, config)
+     return new_secret
+ 
+ 
+@@ -621,7 +632,7 @@ _TOKEN_AUDIT_DONE = False
+ _TOKEN_AUDIT_LOCK = threading.Lock()
+ 
+ 
+-def _audit_api_tokens_against_jwt_secret(current_secret: str) -> None:
++def _audit_api_tokens_against_jwt_secret(current_secret: str, config=None) -> None:
+     """One-time warning when stored api_tokens were signed under a
+     previous jwt_secret. Cheap: returns immediately after the first
+     successful run. Logs to stdout/stderr so the message lands in the
+@@ -634,7 +645,7 @@ def _audit_api_tokens_against_jwt_secret(current_secret: str) -> None:
+         _TOKEN_AUDIT_DONE = True
+ 
+     try:
+-        config = load_auth_config()
++        config = load_auth_config() if config is None else config
+         tokens = config.get("api_tokens", [])
+         if not tokens:
+             return
+@@ -841,7 +852,7 @@ _REVOKED_CACHE = {'set': None, 'mtime': 0.0, 'fetched_at': 0.0}
+ _REVOKED_TTL = 30.0
+ 
+ 
+-def _get_revoked_tokens_cached():
++def _get_revoked_tokens_cached(config=None):
+     """Return a frozenset of revoked-token hashes, cached for ~30s."""
+     import time
+     now = time.monotonic()
+@@ -855,7 +866,7 @@ def _get_revoked_tokens_cached():
+         and mtime == _REVOKED_CACHE['mtime']
+     ):
+         return _REVOKED_CACHE['set']
+-    config = load_auth_config()
++    config = load_auth_config() if config is None else config
+     revoked = frozenset(config.get("revoked_tokens", []))
+     _REVOKED_CACHE['set'] = revoked
+     _REVOKED_CACHE['mtime'] = mtime
+@@ -868,9 +879,9 @@ def _invalidate_revoked_cache():
+     _REVOKED_CACHE['set'] = None
+ 
+ 
+-def _token_user(payload):
++def _token_user(payload, config=None):
+     """The active local user a verified token belongs to, or None (see USER_FIELDS)."""
+-    config = load_auth_config()
++    config = load_auth_config() if config is None else config
+     uid = payload.get('uid')
+     for user in config.get("users") or []:
+         if (user.get("uid") == uid) if uid else user.get("legacy"):
+@@ -878,7 +889,7 @@ def _token_user(payload):
+     return None
+ 
+ 
+-def verify_token_full(token):
++def verify_token_full(token, config=None):
+     """Like `verify_token` but also returns the `scope` claim.
+ 
+     Returns `(username, scope)` on success, `(None, None)` otherwise.
+@@ -895,24 +906,24 @@ def verify_token_full(token):
+         return None, None
+     try:
+         token_hash = hashlib.sha256(token.encode()).hexdigest()
+-        if token_hash in _get_revoked_tokens_cached():
++        if token_hash in _get_revoked_tokens_cached(config):
+             _log_auth_failure_throttled("Session rejected: revoked")
+             return None, None
+         try:
+             payload = jwt.decode(
+-                token, _get_jwt_secret(),
++                token, _get_jwt_secret(config),
+                 algorithms=[JWT_ALGORITHM],
+                 audience=JWT_AUDIENCE, issuer=JWT_ISSUER,
+             )
+         except (jwt.MissingRequiredClaimError, jwt.InvalidAudienceError, jwt.InvalidIssuerError):
+-            payload = jwt.decode(token, _get_jwt_secret(), algorithms=[JWT_ALGORITHM])
++            payload = jwt.decode(token, _get_jwt_secret(config), algorithms=[JWT_ALGORITHM])
+         if not _session_is_current(payload):
+             return None, None
+         if payload.get('auth_method') == 'oidc':
+             # Its subject, whatever local account a session from before
+             # subjects had their own profile named.
+             return OIDC_PREFIX + str(payload.get('oidc_sub')), 'full_admin'
+-        user = _token_user(payload)
++        user = _token_user(payload, config)
+         if user is None:
+             _log_auth_failure_throttled("Session rejected: no such user")
+             return None, None
+diff --git a/AppImage/scripts/catalog_collections.py b/AppImage/scripts/catalog_collections.py
+index e0ac02c..3a66c14 100644
+--- a/AppImage/scripts/catalog_collections.py
++++ b/AppImage/scripts/catalog_collections.py
+@@ -36,7 +36,9 @@ Older versions keyed collections by username. ``migrate_owners`` moves those
+ rows to the stable keys while the account still matches (local accounts by
+ their current uid); rows of an account that no longer exists stay in the
+ database under an orphan key, so a later account with the same name cannot
+-claim them.
++claim them. La antigua clave ``local`` es ambigua: podría ser el propietario
++compartido de un Monitor sin cuentas o una cuenta local llamada ``local``.
++Esas filas se ponen en cuarentena para no exponerlas a ninguna identidad.
+ """
+ 
+ import hashlib
+@@ -60,6 +62,10 @@ OIDC_ACCOUNT_PREFIX = "oidc:"
+ PROXMOX_ACCOUNT_PREFIX = "proxmox:"
+ EXTERNAL_ACCOUNT_PREFIX = "account:"
+ ORPHAN_OWNER_PREFIX = "orphan:"
++# La antigua clave ``local`` podía ser compartida o pertenecer a una cuenta.
++# Se conservan las filas sin hacerlas accesibles ni asignarlas a una identidad.
++AMBIGUOUS_LOCAL_OWNER = ORPHAN_OWNER_PREFIX + "legacy-local"
++OWNER_MIGRATION_NAME = "stable-owner-keys-v1"
+ 
+ MAX_NAME = 64
+ MAX_ITEM_KEY = 200
+@@ -120,6 +126,12 @@ def create_tables(cursor):
+         CREATE INDEX IF NOT EXISTS idx_catalog_collection_items_key
+         ON catalog_collection_items(item_key)
+     ''')
++    cursor.execute('''
++        CREATE TABLE IF NOT EXISTS catalog_collection_migrations (
++            name TEXT PRIMARY KEY,
++            value TEXT NOT NULL
++        )
++    ''')
+ 
+ 
+ @contextmanager
+@@ -172,23 +184,86 @@ def owner_for(identity):
+ 
+ 
+ def _is_legacy_owner(owner):
+-    return not (owner == LOCAL_OWNER or owner.startswith(_STABLE_PREFIXES))
++    return owner == LOCAL_OWNER or not owner.startswith(_STABLE_PREFIXES)
++
++
++def _valid_migration_config(config):
++    """Migra nombres solo tras confirmar que auth.json tiene la estructura esperada.
++
++    ``load_auth_config`` devuelve deliberadamente una configuración vacía ante
++    errores. Esto permite que el Monitor siga funcionando, pero aquí sería
++    inseguro: un JSON válido con una estructura incorrecta no debe hacer que
++    las filas existentes parezcan pertenecer a cuentas eliminadas.
++    """
++    if not isinstance(config, dict):
++        return False
++    if "enabled" in config and not isinstance(config["enabled"], bool):
++        return False
++    for key in ("username", "password_hash"):
++        value = config.get(key)
++        if value is not None and (not isinstance(value, str) or not value):
++            return False
++    users = config.get("users", [])
++    if not isinstance(users, list):
++        return False
++    usernames, uids = set(), set()
++    for user in users:
++        if (not isinstance(user, dict)
++                or not isinstance(user.get("username"), str)
++                or not user["username"]
++                or not isinstance(user.get("uid"), str)
++                or not user["uid"]
++                or user["username"] in usernames
++                or user["uid"] in uids):
++            return False
++        usernames.add(user["username"])
++        uids.add(user["uid"])
++    return True
++
++
++def _auth_config_fingerprint(path):
++    """Devuelve un marcador barato para no volver a analizar el mismo archivo inválido."""
++    try:
++        stat = path.stat()
++        return f"{stat.st_mtime_ns}:{stat.st_size}"
++    except FileNotFoundError:
++        return "missing"
++    except OSError:
++        return "unreadable"
++
++
++def _load_migration_config(auth_manager):
++    """Carga una configuración válida o devuelve None sin poner filas en orfandad."""
++    path = auth_manager.AUTH_CONFIG_FILE
++    try:
++        try:
++            raw_config = json.loads(path.read_text(encoding="utf-8"))
++        except FileNotFoundError:
++            if path.is_symlink():
++                return None
++        else:
++            if not _valid_migration_config(raw_config):
++                return None
++        config = auth_manager.load_auth_config()
++        return config if _valid_migration_config(config) else None
++    except Exception:
++        return None
+ 
+ 
+-def _legacy_owner_target(owner, config_loader):
+-    """The stable key that replaces a legacy username owner, or None when the
+-    owner is already stable. Local usernames map to the current account's uid;
+-    OIDC subjects are already stable; Proxmox user ids gain their namespace;
+-    anything else (a deleted or unknown account) is kept as an orphan so no
+-    later account can claim it."""
++def _legacy_owner_target(owner, config, auth_manager):
++    """Devuelve la clave estable de un propietario antiguo, o None si ya lo es.
++
++    Los datos locales ambiguos se ponen en cuarentena; los nombres locales se
++    asignan al uid actual; los asuntos OIDC ya son estables; los usuarios de
++    Proxmox reciben su espacio de nombres. Las cuentas eliminadas o desconocidas
++    quedan en orfandad para que ninguna cuenta posterior pueda reclamarlas.
++    """
++    if owner == LOCAL_OWNER:
++        return AMBIGUOUS_LOCAL_OWNER
+     if not _is_legacy_owner(owner):
+         return None
+     if _PROXMOX_LEGACY_OWNER.match(owner):
+         return PROXMOX_ACCOUNT_PREFIX + owner
+-    import auth_manager
+-    config = config_loader()
+-    if config is None:
+-        return None
+     user = auth_manager.find_user(owner, config)
+     if user is not None and isinstance(user.get("uid"), str) and user["uid"]:
+         return LOCAL_ACCOUNT_PREFIX + user["uid"]
+@@ -230,42 +305,50 @@ def _merge_owner_rows(conn, old_owner, new_owner):
+ 
+ 
+ def migrate_owners(conn):
+-    """Move collections of older versions from username owners to stable
+-    account keys. Idempotent: rows already in a stable namespace (or already
+-    orphaned) are left alone. Called when the connections open and from the
+-    health persistence startup, so either module can be initialized first."""
++    """Mueve los propietarios antiguos a claves estables de cuenta.
++
++    Es idempotente: deja intactas las filas que ya tienen un espacio estable o
++    están en orfandad. Un marcador evita volver a recorrer los propietarios en
++    cada petición. Se invoca al abrir conexiones y al iniciar la persistencia
++    de salud, por lo que ambos módulos pueden inicializarse primero.
++    """
+     with _lock:
++        marker = conn.execute(
++            "SELECT value FROM catalog_collection_migrations WHERE name = ?",
++            (OWNER_MIGRATION_NAME,)).fetchone()
++        if marker and marker[0] == "complete":
++            return
++        import auth_manager
++        fingerprint = _auth_config_fingerprint(auth_manager.AUTH_CONFIG_FILE)
++        if marker and marker[0] == f"blocked:{fingerprint}":
++            return
+         owners = [row[0] for row in conn.execute(
+             "SELECT DISTINCT owner FROM catalog_collections").fetchall()]
+         legacy = [owner for owner in owners if _is_legacy_owner(owner)]
+-        if not legacy:
++        named_legacy = [owner for owner in legacy
++                        if owner != LOCAL_OWNER and not _PROXMOX_LEGACY_OWNER.match(owner)]
++        config = _load_migration_config(auth_manager) if named_legacy else None
++        if named_legacy and config is None:
++            # Este traslado no necesita datos de cuenta e impide que las filas
++            # ambiguas sigan visibles para el propietario local compartido.
++            for old_owner in legacy:
++                if old_owner == LOCAL_OWNER:
++                    _merge_owner_rows(conn, old_owner, AMBIGUOUS_LOCAL_OWNER)
++                elif _PROXMOX_LEGACY_OWNER.match(old_owner):
++                    _merge_owner_rows(conn, old_owner, PROXMOX_ACCOUNT_PREFIX + old_owner)
++            conn.execute(
++                "INSERT INTO catalog_collection_migrations (name, value) VALUES (?, ?) "
++                "ON CONFLICT(name) DO UPDATE SET value = excluded.value",
++                (OWNER_MIGRATION_NAME, f"blocked:{fingerprint}"))
+             return
+-        import auth_manager
+-        loaded = {}
+-
+-        def load_config():
+-            if "config" not in loaded:
+-                path = auth_manager.AUTH_CONFIG_FILE
+-                try:
+-                    if path.exists():
+-                        # Do not orphan legacy rows on a corrupt or unreadable
+-                        # config; leave them for a later attempt.
+-                        json.loads(path.read_text(encoding="utf-8"))
+-                    loaded["config"] = auth_manager.load_auth_config()
+-                except Exception:
+-                    loaded["config"] = None
+-                loaded["error"] = loaded["config"] is None
+-            if loaded.get("error"):
+-                return None
+-            return loaded["config"]
+-
+         for old_owner in legacy:
+-            target = _legacy_owner_target(old_owner, load_config)
+-            if target is None:
+-                # The account directory could not be read; keep this row
+-                # untouched so a later run can migrate it safely.
+-                continue
+-            _merge_owner_rows(conn, old_owner, target)
++            target = _legacy_owner_target(old_owner, config, auth_manager)
++            if target is not None:
++                _merge_owner_rows(conn, old_owner, target)
++        conn.execute(
++            "INSERT INTO catalog_collection_migrations (name, value) VALUES (?, 'complete') "
++            "ON CONFLICT(name) DO UPDATE SET value = 'complete'",
++            (OWNER_MIGRATION_NAME,))
+ 
+ 
+ def _clean_name(name):
+diff --git a/AppImage/scripts/health_persistence.py b/AppImage/scripts/health_persistence.py
+index 60e7c23..8f7ea37 100644
+--- a/AppImage/scripts/health_persistence.py
++++ b/AppImage/scripts/health_persistence.py
+@@ -486,6 +486,12 @@ class HealthPersistence:
+             CREATE INDEX IF NOT EXISTS idx_catalog_collection_items_key
+             ON catalog_collection_items(item_key)
+         ''')
++        cursor.execute('''
++            CREATE TABLE IF NOT EXISTS catalog_collection_migrations (
++                name TEXT PRIMARY KEY,
++                value TEXT NOT NULL
++            )
++        ''')
+ 
+         # Move collections stored under the old username owner key to the
+         # stable account keys while the accounts still match.
+@@ -504,7 +510,8 @@ class HealthPersistence:
+                           'notification_history', 'notification_last_sent', 'notification_delivery_claims',
+                           'disk_registry', 'disk_observations', 
+                           'excluded_storages', 'excluded_interfaces', 'excluded_disks',
+-                          'catalog_collections', 'catalog_collection_items'}
++                          'catalog_collections', 'catalog_collection_items',
++                          'catalog_collection_migrations'}
+         missing = required_tables - tables
+         if missing:
+             print(f"[HealthPersistence] WARNING: Missing tables after init: {missing}")
+diff --git a/AppImage/scripts/jwt_middleware.py b/AppImage/scripts/jwt_middleware.py
+index 787acf7..bc98f7e 100644
+--- a/AppImage/scripts/jwt_middleware.py
++++ b/AppImage/scripts/jwt_middleware.py
+@@ -41,30 +41,30 @@ def _insufficient(identity, need):
+     return jsonify({"error": "Insufficient scope", "message": message, "permission": need}), 403
+ 
+ 
+-def _token_identity():
++def _token_identity(config=None):
+     """(username, scope, error response) for the Bearer token of the request,
+     when the Monitor has an account."""
+     auth_header = request.headers.get('Authorization')
+     if not auth_header:
+-        verify_token_full(None)  # Guarded, credential-free rejection diagnostic.
++        verify_token_full(None, config=config)  # Guarded, credential-free rejection diagnostic.
+         return None, None, (jsonify({"error": "Authentication required",
+                                      "message": "No authorization header provided"}), 401)
+     parts = auth_header.split()
+     if len(parts) != 2 or parts[0].lower() != 'bearer':
+-        verify_token_full(None)
++        verify_token_full(None, config=config)
+         return None, None, (jsonify({"error": "Invalid authorization header",
+                                      "message": "Authorization header must be in format: Bearer <token>"}), 401)
+-    username, scope = verify_token_full(parts[1])
++    username, scope = verify_token_full(parts[1], config=config)
+     if not username:
+         return None, None, (jsonify({"error": "Invalid or expired token",
+                                      "message": "Please log in again"}), 401)
+     return username, scope, None
+ 
+ 
+-def _identity(username, profile, scope=None):
++def _identity(username, profile, scope=None, *, config=None):
+     return {"username": username, "profile": profile,
+             "permissions": permissions.permissions_of(profile),
+-            "owner": account_owner_key(username), "scope": scope}
++            "owner": account_owner_key(username, config), "scope": scope}
+ 
+ 
+ def request_identity():
+@@ -72,19 +72,20 @@ def request_identity():
+     holds `username` (None without an account), `profile`, `permissions` and
+     the verified `scope` of its token (None when there is none); in read-only
+     and open modes a token is not needed and not looked at."""
+-    mode = access_mode(load_auth_config())
++    config = load_auth_config()
++    mode = access_mode(config)
+     if mode == 'undecided':
+         return mode, None, _setup_required()
+     if mode in ('open', 'read_only'):
+-        return mode, _identity(None, profile_for(mode)), None
+-    username, scope, error = _token_identity()
++        return mode, _identity(None, profile_for(mode), config=config), None
++    username, scope, error = _token_identity(config)
+     if error:
+         return mode, None, error
+-    profile = profile_for(mode, username, scope)
++    profile = profile_for(mode, username, scope, config)
+     if not profile:
+         return mode, None, (jsonify({"error": "Invalid or expired token",
+                                      "message": "Please log in again"}), 401)
+-    return mode, _identity(username, profile, scope), None
++    return mode, _identity(username, profile, scope, config=config), None
+ 
+ 
+ def _internal_call():
+diff --git a/AppImage/scripts/tests/test_catalog_collections.py b/AppImage/scripts/tests/test_catalog_collections.py
+index dc3bfc6..3b05054 100644
+--- a/AppImage/scripts/tests/test_catalog_collections.py
++++ b/AppImage/scripts/tests/test_catalog_collections.py
+@@ -7,8 +7,10 @@ on a temporary auth.json.
+ """
+ 
+ import contextlib
++import hashlib
+ import importlib.util
+ import io
++import json
+ import os
+ from contextlib import contextmanager
+ from pathlib import Path
+@@ -580,10 +582,67 @@ class OwnerMigrationTests(CollectionTestCase):
+         alice = self.local_account("local")
+         self.legacy_rows([("local", "Saved", True, ["oci:jellyfin"])])
+         local = collections.list_collections(collections.LOCAL_OWNER)
+-        self.assertEqual(local[0]["item_keys"], ["oci:jellyfin"])
++        self.assertEqual(local[0]["item_keys"], [])
+         account = collections.list_collections(
+             collections.LOCAL_ACCOUNT_PREFIX + alice["uid"])
+         self.assertEqual([(c["name"], c["item_keys"]) for c in account], [("Saved", [])])
++        quarantine = collections.AMBIGUOUS_LOCAL_OWNER
++        self.assertIn(quarantine, self.owners_in_db())
++        conn = sqlite3.connect(self.db)
++        try:
++            rows = conn.execute(
++                "SELECT i.item_key FROM catalog_collection_items i "
++                "JOIN catalog_collections c ON c.id = i.collection_id WHERE c.owner = ?",
++                (quarantine,)).fetchall()
++            self.assertEqual([row[0] for row in rows], ["oci:jellyfin"])
++        finally:
++            conn.close()
++
++    def test_a_structurally_invalid_auth_config_does_not_orphan_legacy_rows(self):
++        alice = self.local_account("alice")
++        target = collections.LOCAL_ACCOUNT_PREFIX + alice["uid"]
++        self.legacy_rows([("alice", "Saved", True, ["oci:jellyfin"])])
++        auth_path = auth_manager.AUTH_CONFIG_FILE
++        valid_config = auth_path.read_text(encoding="utf-8")
++        malformed_config = json.dumps({"enabled": False, "users": [{"bad": "record"}]})
++        auth_path.write_text(malformed_config, encoding="utf-8")
++        auth_manager.load_auth_config()
++        self.assertEqual(auth_path.read_text(encoding="utf-8"), malformed_config)
++
++        with mock.patch.object(auth_manager, "load_auth_config",
++                               wraps=auth_manager.load_auth_config) as load_config:
++            conn = sqlite3.connect(self.db)
++            try:
++                collections.migrate_owners(conn)
++                conn.commit()
++            finally:
++                conn.close()
++            load_config.assert_not_called()
++        self.assertIn("alice", self.owners_in_db())
++        self.assertNotIn(collections.ORPHAN_OWNER_PREFIX + hashlib.sha256(b"alice").hexdigest(),
++                         self.owners_in_db())
++
++        # Al reparar el archivo, se reintenta la migración sin perder el propietario.
++        auth_path.write_text(valid_config + "\n", encoding="utf-8")
++        listed = collections.list_collections(target)
++        self.assertEqual(listed[0]["item_keys"], ["oci:jellyfin"])
++        self.assertNotIn("alice", self.owners_in_db())
++
++    def test_completed_owner_migration_does_not_rescan_legacy_owners(self):
++        alice = self.local_account("alice")
++        target = collections.LOCAL_ACCOUNT_PREFIX + alice["uid"]
++        self.legacy_rows([("alice", "Saved", True, ["oci:jellyfin"])])
++        self.assertEqual(collections.list_collections(target)[0]["item_keys"], ["oci:jellyfin"])
++
++        conn = sqlite3.connect(self.db)
++        queries = []
++        try:
++            conn.set_trace_callback(queries.append)
++            collections.migrate_owners(conn)
++        finally:
++            conn.close()
++        self.assertFalse(any("SELECT DISTINCT owner FROM catalog_collections" in query
++                             for query in queries))
+ 
+     def test_migrating_into_an_existing_collection_merges_its_entries(self):
+         alice = self.local_account("alice")
+@@ -666,7 +725,7 @@ class CollectionSchemaTests(unittest.TestCase):
+     The two initializers must produce the same columns, types, keys and
+     indexes, not merely mention the same table names."""
+ 
+-    TABLES = ("catalog_collections", "catalog_collection_items")
++    TABLES = ("catalog_collections", "catalog_collection_items", "catalog_collection_migrations")
+ 
+     @staticmethod
+     def schema_of(db_path):
+diff --git a/AppImage/scripts/tests/test_catalog_collections_routes.py b/AppImage/scripts/tests/test_catalog_collections_routes.py
+index 84e3751..00f725f 100644
+--- a/AppImage/scripts/tests/test_catalog_collections_routes.py
++++ b/AppImage/scripts/tests/test_catalog_collections_routes.py
+@@ -434,6 +434,19 @@ class CollectionRoutes(unittest.TestCase):
+             self.assertEqual((mode, identity["username"], identity["scope"]),
+                              ("read_only", None, None))
+ 
++    def test_authenticated_request_reuses_auth_config_for_token_validation(self):
++        token = self.add_user("alice")
++        load_config = auth_manager.load_auth_config
++        with mock.patch.object(auth_manager, "load_auth_config", wraps=load_config) as auth_load, \
++                mock.patch.object(jwt_middleware, "load_auth_config", wraps=load_config) as request_load:
++            response = self.call("GET", "/api/catalog/collections", token)
++
++        self.assertEqual(response.status_code, 200)
++        self.assertEqual(request_load.call_count, 1)
++        # La validación JWT, el perfil y el propietario reutilizan la
++        # configuración ya cargada al inicio de la petición.
++        self.assertEqual(auth_load.call_count, 0)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/AppImage/scripts/tests/test_guest_firewall.py b/AppImage/scripts/tests/test_guest_firewall.py
+index 2fe4e65..3b2c635 100644
+--- a/AppImage/scripts/tests/test_guest_firewall.py
++++ b/AppImage/scripts/tests/test_guest_firewall.py
+@@ -90,7 +90,7 @@ class GuestFirewallReadTests(unittest.TestCase):
+                                                 CalledProcessError=subprocess.CalledProcessError))
+         exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"), scope)
+         config = patch.object(jwt_middleware, "load_auth_config", side_effect=lambda: self.monitor_config)
+-        self.verify_token = Mock(side_effect=lambda token:
++        self.verify_token = Mock(side_effect=lambda token, config=None:
+                                  ("fixture@pve", "full_admin") if token in (self.ticket, "local") else (None, None))
+         verify = patch.object(jwt_middleware, "verify_token_full", self.verify_token)
+         profile_for = jwt_middleware.profile_for
+diff --git a/AppImage/scripts/tests/test_lxc_remove.py b/AppImage/scripts/tests/test_lxc_remove.py
+index 2cdc5f5..d993710 100644
+--- a/AppImage/scripts/tests/test_lxc_remove.py
++++ b/AppImage/scripts/tests/test_lxc_remove.py
+@@ -86,9 +86,11 @@ class LxcRemoveTests(unittest.TestCase):
+         self.enterContext(patch.object(jwt_middleware, "load_auth_config", return_value={}))
+         self.enterContext(patch.object(jwt_middleware, "access_mode", return_value="password"))
+         self.enterContext(patch.object(jwt_middleware, "verify_token_full",
+-                                       side_effect=lambda token: (token, "full") if token in {"admin", "observer"} else (None, None)))
++                                       side_effect=lambda token, config=None: (token, "full")
++                                       if token in {"admin", "observer"} else (None, None)))
+         self.enterContext(patch.object(jwt_middleware, "profile_for",
+-                                       side_effect=lambda _mode, user=None, _scope=None: "admin" if user == "admin" else "observer"))
++                                       side_effect=lambda _mode, user=None, _scope=None, config=None:
++                                       "admin" if user == "admin" else "observer"))
+         app = Flask(__name__)
+         app.testing = True
+         app.register_blueprint(routes.lxc_removal_bp)
+diff --git a/AppImage/scripts/tests/test_monitor_links_i18n.py b/AppImage/scripts/tests/test_monitor_links_i18n.py
+index 9d43b03..52f5dec 100644
+--- a/AppImage/scripts/tests/test_monitor_links_i18n.py
++++ b/AppImage/scripts/tests/test_monitor_links_i18n.py
+@@ -30,9 +30,10 @@ class MonitorLinksI18nTests(unittest.TestCase):
+             load_auth_config=lambda: {"enabled": True},
+             access_mode=lambda config=None: "password",
+             verify_token=lambda token: "fixture" if token in ("admin", "reader") else None,
+-            verify_token_full=lambda token: ("fixture", "full_admin" if token == "admin" else "read_only")
++            verify_token_full=lambda token, config=None: ("fixture", "full_admin" if token == "admin" else "read_only")
+             if token in ("admin", "reader") else (None, None),
+-            profile_for=lambda mode, username=None, scope=None: {"full_admin": "admin", "read_only": "observer"}.get(scope))
++            profile_for=lambda mode, username=None, scope=None, config=None: {"full_admin": "admin", "read_only": "observer"}.get(scope),
++            account_owner_key=lambda username, config=None: "fixture-owner" if username else None)
+         middleware_spec = importlib.util.spec_from_file_location("fixture_jwt_middleware", ROOT / "AppImage/scripts/jwt_middleware.py")
+         middleware = importlib.util.module_from_spec(middleware_spec)
+         # Execute the shipped decorators; only credential verification is faked.
+diff --git a/AppImage/scripts/tests/test_monitor_plain_lxc.py b/AppImage/scripts/tests/test_monitor_plain_lxc.py
+index 75b8c0a..9acc382 100644
+--- a/AppImage/scripts/tests/test_monitor_plain_lxc.py
++++ b/AppImage/scripts/tests/test_monitor_plain_lxc.py
+@@ -56,14 +56,14 @@ class PlainLxcMonitorTests(unittest.TestCase):
+             "access": {"mode": "password"}, "rootfs": {"storage": "local-lvm"}, "network": None,
+         }
+ 
+-    def profile(self, mode, username=None, _scope=None):
++    def profile(self, mode, username=None, _scope=None, config=None):
+         if mode == "open":
+             return "admin"
+         if mode == "read_only":
+             return "observer"
+         return self.users.get(username)
+ 
+-    def token(self, token):
++    def token(self, token, config=None):
+         return (token, "full_admin") if token in self.users else (None, None)
+ 
+     def run_engine(self, command, **kwargs):
+diff --git a/AppImage/scripts/tests/test_pbs_i18n.py b/AppImage/scripts/tests/test_pbs_i18n.py
+index 104959b..72e2b3e 100644
+--- a/AppImage/scripts/tests/test_pbs_i18n.py
++++ b/AppImage/scripts/tests/test_pbs_i18n.py
+@@ -30,8 +30,8 @@ class PBSI18nTests(unittest.TestCase):
+         self.id = pbs.save_server(self.server)
+         pbs._remote_get.reset_mock(); pbs._status_cache.clear()
+         auth = types.SimpleNamespace(load_auth_config=auth_manager.load_auth_config, access_mode=auth_manager.access_mode, verify_token=lambda _: "fixture",
+-            verify_token_full=lambda token: ("fixture", "full_admin" if token == "admin" else "read_only"),
+-            profile_for=auth_manager.profile_for)
++            verify_token_full=lambda token, config=None: ("fixture", "full_admin" if token == "admin" else "read_only"),
++            profile_for=auth_manager.profile_for, account_owner_key=auth_manager.account_owner_key)
+         spec = importlib.util.spec_from_file_location("fixture_pbs_jwt", ROOT / "AppImage/scripts/jwt_middleware.py")
+         middleware = importlib.util.module_from_spec(spec)
+         with mock.patch.dict(sys.modules, {"auth_manager": auth}): spec.loader.exec_module(middleware)
+diff --git a/AppImage/scripts/tests/test_permissions.py b/AppImage/scripts/tests/test_permissions.py
+index 89d41bf..3db743e 100644
+--- a/AppImage/scripts/tests/test_permissions.py
++++ b/AppImage/scripts/tests/test_permissions.py
+@@ -240,7 +240,8 @@ class Enforcement(unittest.TestCase):
+     def as_profile(self, profile):
+         """The session of the account, as if its user had `profile`."""
+         import jwt_middleware
+-        return mock.patch.object(jwt_middleware, "profile_for", lambda mode, username=None, scope=None: profile)
++        return mock.patch.object(jwt_middleware, "profile_for",
++                                 lambda mode, username=None, scope=None, *args, **kwargs: profile)
+ 
+     def call(self, method, path, **kwargs):
+         headers = {"Authorization": f"Bearer {self.token}"}
+diff --git a/tests/monitor_websocket_transport_fixture.py b/tests/monitor_websocket_transport_fixture.py
+index e9ba947..3303d31 100644
+--- a/tests/monitor_websocket_transport_fixture.py
++++ b/tests/monitor_websocket_transport_fixture.py
+@@ -117,6 +117,7 @@ class MonitorWebSocketTransport(unittest.TestCase):
+         app.add_url_rule('/api/vms', view_func=lambda: jsonify([{'vmid': 100, 'type': 'lxc'}]))
+         auth = ModuleType('auth_manager')
+         auth.access_mode = lambda: 'open'
++        auth.account_owner_key = lambda username, config=None: None
+         options = {'ssl_context': server_context} if server_context else {}
+         options['handler_class'] = terminal.gevent_websocket_handler()
+         server = pywsgi.WSGIServer(('127.0.0.1', 0), app, log=None, **options)
+diff --git a/tests/test_guest_backup_archives.py b/tests/test_guest_backup_archives.py
+index e84f3ff..60992cb 100644
+--- a/tests/test_guest_backup_archives.py
++++ b/tests/test_guest_backup_archives.py
+@@ -184,8 +184,9 @@ class RouteTests(unittest.TestCase):
+         auth.load_auth_config = lambda: {"enabled": True}
+         auth.access_mode = lambda config=None: "password"
+         auth.verify_token = lambda token: "tester" if token == "admin" else None
+-        auth.verify_token_full = lambda token: ("tester", "full_admin" if token == "admin" else "read_only")
+-        auth.profile_for = lambda mode, username=None, scope=None: {"full_admin": "admin", "read_only": "observer"}.get(scope)
++        auth.verify_token_full = lambda token, config=None: ("tester", "full_admin" if token == "admin" else "read_only")
++        auth.profile_for = lambda mode, username=None, scope=None, config=None: {"full_admin": "admin", "read_only": "observer"}.get(scope)
++        auth.account_owner_key = lambda username, config=None: "fixture-owner" if username else None
+         spec = importlib.util.spec_from_file_location("guest_backup_test_middleware", SCRIPTS / "jwt_middleware.py")
+         middleware = importlib.util.module_from_spec(spec)
+         with patch.dict(sys.modules, auth_manager=auth):
+diff --git a/tests/test_host_update_auth.py b/tests/test_host_update_auth.py
+index 76cebc0..7672e91 100644
+--- a/tests/test_host_update_auth.py
++++ b/tests/test_host_update_auth.py
+@@ -25,8 +25,8 @@ class AuthReasons(unittest.TestCase):
+                      and n.targets[0].id in {'TOKEN_EXPIRATION_HOURS', 'JWT_ALGORITHM', 'JWT_ISSUER', 'JWT_AUDIENCE'}}
+         self.revoked = set()
+         self.scope = dict(jwt=jwt, JWT_AVAILABLE=True, hashlib=hashlib, time=time,
+-                          _get_jwt_secret=lambda: 'fixture-only-secret-for-offline-auth-tests',
+-                          _get_revoked_tokens_cached=lambda: self.revoked,
++                          _get_jwt_secret=lambda config=None: 'fixture-only-secret-for-offline-auth-tests',
++                          _get_revoked_tokens_cached=lambda config=None: self.revoked,
+                           # These are Monitor JWTs, never Proxmox VE tickets.
+                           _pve_ticket_session=lambda token: None,
+                           # The account of the Monitor as it was before users existed:
+diff --git a/tests/test_host_update_controls.py b/tests/test_host_update_controls.py
+index f7b0262..9ea852f 100644
+--- a/tests/test_host_update_controls.py
++++ b/tests/test_host_update_controls.py
+@@ -249,8 +249,9 @@ class Routes(unittest.TestCase):
+         auth.load_auth_config=lambda:{'enabled':True}
+         auth.access_mode=lambda config=None:'password'
+         auth.verify_token=lambda token:'fixture' if token=='admin' else None
+-        auth.verify_token_full=lambda token:('fixture','full_admin') if token=='admin' else ('fixture','read_only') if token=='reader' else (None,None)
+-        auth.profile_for=lambda mode, username=None, scope=None: {'full_admin': 'admin', 'read_only': 'observer'}.get(scope)
++        auth.verify_token_full=lambda token, config=None:('fixture','full_admin') if token=='admin' else ('fixture','read_only') if token=='reader' else (None,None)
++        auth.profile_for=lambda mode, username=None, scope=None, config=None: {'full_admin': 'admin', 'read_only': 'observer'}.get(scope)
++        auth.account_owner_key=lambda username, config=None: 'fixture-owner' if username else None
+         patches={'auth_manager':auth,'health_monitor':SimpleNamespace(health_monitor=object()),
+                  'health_persistence':SimpleNamespace(health_persistence=object()),'mount_monitor':ModuleType('mount_monitor')}
+         self.modules=patch.dict(sys.modules,patches);self.modules.start();self.addCleanup(self.modules.stop)
+diff --git a/tests/test_host_update_jobs.py b/tests/test_host_update_jobs.py
+index c878432..2daa21a 100644
+--- a/tests/test_host_update_jobs.py
++++ b/tests/test_host_update_jobs.py
+@@ -173,7 +173,7 @@ class Jobs(unittest.TestCase):
+ 
+     def test_symlink_response_is_not_overwritten(self):
+         job = self.start()
+-        wait(self.events.exists)
++        wait(lambda: self.events.exists() and job.state == 'running')
+         identity = 'host-fixture-' + os.urandom(8).hex()
+         target = Path('/tmp/proxmenux_response_' + identity)
+         target.symlink_to(self.events)
+@@ -231,8 +231,9 @@ class Routes(unittest.TestCase):
+         auth.load_auth_config = lambda: {'enabled':True}
+         auth.access_mode = lambda config=None: 'password'
+         auth.verify_token = lambda token: 'fixture' if token=='valid' else None
+-        auth.verify_token_full = lambda token: ('fixture','full_admin') if token=='valid' else ('fixture','read_only') if token=='read-only' else (None,None)
+-        auth.profile_for = lambda mode, username=None, scope=None: {'full_admin': 'admin', 'read_only': 'observer'}.get(scope)
++        auth.verify_token_full = lambda token, config=None: ('fixture','full_admin') if token=='valid' else ('fixture','read_only') if token=='read-only' else (None,None)
++        auth.profile_for = lambda mode, username=None, scope=None, config=None: {'full_admin': 'admin', 'read_only': 'observer'}.get(scope)
++        auth.account_owner_key = lambda username, config=None: 'fixture-owner' if username else None
+         modules = patch.dict(sys.modules, {'auth_manager':auth})
+         modules.start()
+         self.addCleanup(modules.stop)
+diff --git a/tests/test_host_update_transport.py b/tests/test_host_update_transport.py
+index fe85393..f5642b5 100644
+--- a/tests/test_host_update_transport.py
++++ b/tests/test_host_update_transport.py
+@@ -26,8 +26,9 @@ def wire_fixture():
+     auth.load_auth_config = lambda: {'enabled': True}
+     auth.access_mode = lambda config=None: 'password'
+     auth.verify_token = lambda token: 'fixture' if token == 'valid' else None
+-    auth.verify_token_full = lambda token: ('fixture', 'full_admin') if token == 'valid' else ('fixture', 'read_only') if token == 'read-only' else (None, None)
+-    auth.profile_for = lambda mode, username=None, scope=None: {'full_admin': 'admin', 'read_only': 'observer'}.get(scope)
++    auth.verify_token_full = lambda token, config=None: ('fixture', 'full_admin') if token == 'valid' else ('fixture', 'read_only') if token == 'read-only' else (None, None)
++    auth.profile_for = lambda mode, username=None, scope=None, config=None: {'full_admin': 'admin', 'read_only': 'observer'}.get(scope)
++    auth.account_owner_key = lambda username, config=None: 'fixture-owner' if username else None
+     sys.modules['auth_manager'] = auth
+     import flask_terminal_routes as routes
+     import host_update_jobs as jobs
+diff --git a/tests/test_lxc_update_jobs.py b/tests/test_lxc_update_jobs.py
+index 514c732..883d0a6 100644
+--- a/tests/test_lxc_update_jobs.py
++++ b/tests/test_lxc_update_jobs.py
+@@ -467,10 +467,11 @@ class RouteTests(unittest.TestCase):
+         self.auth.load_auth_config = lambda: {"enabled": True}
+         self.auth.access_mode = lambda config=None: "password"
+         self.auth.verify_token = lambda token: "fixture" if token == "valid" else None
+-        self.auth.verify_token_full = lambda token: (
++        self.auth.verify_token_full = lambda token, config=None: (
+             ("fixture", "full_admin") if token == "valid" else
+             ("fixture", "read_only") if token == "read-only" else (None, None))
+-        self.auth.profile_for = lambda mode, username=None, scope=None: {"full_admin": "admin", "read_only": "observer"}.get(scope)
++        self.auth.profile_for = lambda mode, username=None, scope=None, config=None: {"full_admin": "admin", "read_only": "observer"}.get(scope)
++        self.auth.account_owner_key = lambda username, config=None: "fixture-owner" if username else None
+         self.auth_patch = patch.dict(sys.modules, {"auth_manager": self.auth})
+         self.auth_patch.start()
+         self.addCleanup(self.auth_patch.stop)
+diff --git a/tests/test_post_install_i18n.py b/tests/test_post_install_i18n.py
+index b0d08b1..c6453a3 100644
+--- a/tests/test_post_install_i18n.py
++++ b/tests/test_post_install_i18n.py
+@@ -17,6 +17,7 @@ def run(source,params,language='en',utilities=True):
+         binary=tmp/'bin';binary.mkdir()
+         for name in ('qm','pct','pvesh','pvesm','apt-get','curl','wget','mount','systemctl','reboot'):
+             p=binary/name;p.write_text('#!/bin/sh\necho '+shlex.quote(name)+' >> "$FIXTURE_BLOCKED"\nexit 97\n');p.chmod(0o755)
++        jq=binary/'jq';jq.write_text('#!/usr/bin/env python3\nimport json,sys\ntry:\n key=sys.argv[sys.argv.index("--arg")+2]\n with open(sys.argv[-1],encoding="utf-8") as source: print(json.load(source).get(key,""))\nexcept Exception:\n sys.exit(2)\n');jq.chmod(0o755)
+         rewritten=source.replace('/usr/local/share/proxmenux',str(base)).replace('/var/run/proxmenux-update-',str(tmp/'proxmenux-update-'))
+         script=tmp/'wrapper.sh';script.write_text(rewritten)
+         env={**os.environ,'PATH':str(binary)+':'+os.environ['PATH'],'FIXTURE_TRACE':str(trace),'FIXTURE_BLOCKED':str(blocked),'FIXTURE_LANG':language,'SOURCE_TYPE':'','FUNCTION_NAME':'','TOOL_KEY':'','FUNCTIONS_BATCH':'',**params}
+diff --git a/tests/test_remaining_cli_i18n.py b/tests/test_remaining_cli_i18n.py
+index fea9f5a..bf22dde 100644
+--- a/tests/test_remaining_cli_i18n.py
++++ b/tests/test_remaining_cli_i18n.py
+@@ -10,12 +10,20 @@ TRANSLATE=re.search(r'(?ms)^translate\(\) \{.*?^\}',(ROOT/'scripts/utils.sh').re
+ FILES=('scripts/vm/synology.sh','scripts/utilities/uup_dump_iso_creator.sh')
+ DISPLAY=re.compile(r'^\s*(?:msg_(?:info2?|ok|warn|error|success|title)|echo -[en])\s+".*"\s*(?:>&2)?\s*$')
+ 
++def install_jq_fixture(binary):
++    binary.mkdir(parents=True,exist_ok=True)
++    jq=binary/'jq'
++    jq.write_text('#!/usr/bin/env python3\nimport json,sys\ntry:\n index=sys.argv.index("--arg")\n key=sys.argv[index+2]\n with open(sys.argv[-1],encoding="utf-8") as source: catalog=json.load(source)\n value=catalog.get(key,catalog.get(key.replace("\\\\n","\\n"),""))\n if value: print(value)\nexcept Exception:\n sys.exit(2)\n')
++    jq.chmod(0o755)
++    return binary
++
+ def display_calls(source):
+     return [line for line in source.splitlines() if DISPLAY.fullmatch(line) and not re.search(r'\$\((?!(?:translate|printf|basename)\b)',line)]
+ 
+ def render(calls,language):
+     with tempfile.TemporaryDirectory(prefix='remaining-sk-display-') as tmp:
+         blocked=Path(tmp)/'blocked';blocked.write_text('')
++        binary=install_jq_fixture(Path(tmp)/'bin')
+         definitions='\n'.join(name+'() { printf "%s\\n" "$1"; }' for name in ('msg_info','msg_info2','msg_ok','msg_warn','msg_error','msg_success','msg_title'))
+         forbidden='\n'.join(name+'() { echo '+shlex.quote(name)+' >> '+shlex.quote(str(blocked))+'; return 97; }' for name in ('qm','pct','pvesh','apt-get','curl','wget','mount','reboot','systemctl','rm','touch','mkdir','chmod'))
+         values={'NAME':'Synology VM','VMID':'999','IMAGES_DIR':'/fixture/images','EFI_STORAGE':'efi-store','LOADER_STORAGE':'loader-store','STORAGE':'data-store','STORAGE_TYPE':'zfspool','LOADER_NAME':'Arc','LOADER_FILE':'/fixture/loader.img','FILE':'loader.img','DISK_NUM':'2','SATA_ID':'sata2','SIZE':'32','DISK_MODEL':'Fixture SSD','DISK_SIZE':'32G','DISK_ID':'sata3','DISK':'/dev/fixture','PCI_DEV':'0000:01:00.0','HOSTPCI_INDEX':'0','HN':'fixture-vm','CORE_COUNT':'2','RAM_SIZE':'4096','BRG':'vmbr0','MAC':'02:00:00:00:00:01','VLAN1':'Default','MTU1':'Default','SERIAL_PORT':'socket','START_VM':'no','MACH':'q35','OUT_DIR':'/fixture/iso','BUILD_ID':'fixture','EDITION':'professional','ARCH':'amd64','DEFAULT_TMP':'/fixture/tmp','TMP_DIR':'/fixture/tmp','ISO_FILE':'fixture.iso','user_path':'/fixture'}
+@@ -23,7 +31,8 @@ def render(calls,language):
+         values.update({key:catalog.get('Default','Default') for key in ('VLAN1','MTU1')})
+         assignments='\n'.join(key+'='+shlex.quote(value) for key,value in values.items())
+         script='LANGUAGE='+shlex.quote(language)+'\nLANG_DIR='+shlex.quote(str(ROOT/'lang'))+'\n'+TRANSLATE+'\n'+definitions+'\n'+forbidden+'\n'+assignments+'\n'+'\n'.join(calls)+'\n'
+-        result=subprocess.run(['bash','-c',script],text=True,capture_output=True,timeout=15,check=True)
++        environment=os.environ.copy();environment['PATH']=str(binary)+os.pathsep+environment.get('PATH','')
++        result=subprocess.run(['bash','-c',script],text=True,capture_output=True,timeout=15,check=True,env=environment)
+         assert blocked.read_text()==''
+         return result.stdout+result.stderr
+ 
+@@ -53,16 +62,21 @@ class RemainingCliI18n(unittest.TestCase):
+         for action in ('default_settings','advanced_settings'):
+             with tempfile.TemporaryDirectory(prefix='remaining-sk-cancel-') as tmp:
+                 blocked=Path(tmp)/'blocked';blocked.write_text('');dialog_log=Path(tmp)/'dialog';dialog_log.write_text('')
++                binary=install_jq_fixture(Path(tmp)/'bin')
+                 forbidden='\n'.join(name+'() { echo '+shlex.quote(name)+' >> '+shlex.quote(str(blocked))+'; return 97; }' for name in ('qm','pct','pvesh','pvesm','curl','wget','apt-get','mount','systemctl','reboot','select_loader'))
+                 script='LANGUAGE=sk\nLANG_DIR='+shlex.quote(str(ROOT/'lang'))+'\n'+TRANSLATE+'\n'+forbidden+'\n'+functions+'\nclear(){ :; }; sleep(){ :; }; header_info(){ :; }; msg_warn(){ echo "$1"; }; whiptail(){ printf "%s\\n" "$*" >> '+shlex.quote(str(dialog_log))+'; return 1; }; NAME="Synology VM"; NEXTID=999; GEN_MAC="02:00:00:00:00:01"; '+action
+-                result=subprocess.run(['bash','-c',script],text=True,capture_output=True,timeout=10)
++                environment=os.environ.copy();environment['PATH']=str(binary)+os.pathsep+environment.get('PATH','')
++                result=subprocess.run(['bash','-c',script],text=True,capture_output=True,timeout=10,env=environment)
+                 self.assertEqual(blocked.read_text(),'')
+                 self.assertIn('Zrušiť' if action=='default_settings' else 'Ukončiť skript',dialog_log.read_text())
+                 self.assertNotIn('command not found',result.stderr)
+     def test_generated_uup_helper_is_localized_and_valid_without_execution(self):
+         source=(ROOT/FILES[1]).read_text();body=source.split('cat > uup_download_linux.sh <<EOF\n',1)[1].split('\nEOF',1)[0]
+         script='LANGUAGE=sk\nLANG_DIR='+shlex.quote(str(ROOT/'lang'))+'\n'+TRANSLATE+'\ncat <<EOF\n'+body+'\nEOF\n'
+-        generated=subprocess.check_output(['bash','-c',script],text=True,timeout=10)
++        with tempfile.TemporaryDirectory(prefix='remaining-sk-uup-') as tmp:
++            binary=install_jq_fixture(Path(tmp)/'bin')
++            environment=os.environ.copy();environment['PATH']=str(binary)+os.pathsep+environment.get('PATH','')
++            generated=subprocess.check_output(['bash','-c',script],text=True,timeout=10,env=environment)
+         self.assertIn('Príkaz sa nenašiel.',generated);self.assertIn('Vytvorenie zoznamu súborov UUP',generated)
+         subprocess.run(['bash','-n'],input=generated,text=True,check=True)
+     def test_slovak_display_errors_without_host_calls(self):
+diff --git a/tests/test_vm_backup_jobs_api.py b/tests/test_vm_backup_jobs_api.py
+index 1676795..7bfcf62 100644
+--- a/tests/test_vm_backup_jobs_api.py
++++ b/tests/test_vm_backup_jobs_api.py
+@@ -35,8 +35,9 @@ class StorageRetentionAuthorizationTests(unittest.TestCase):
+         auth.load_auth_config = lambda: {"enabled": True}
+         auth.access_mode = lambda config=None: "password"
+         auth.verify_token = lambda token: "tester" if token in ("admin", "reader") else None
+-        auth.verify_token_full = lambda token: ("tester", "full_admin" if token == "admin" else "read_only")
+-        auth.profile_for = lambda mode, username=None, scope=None: {"full_admin": "admin", "read_only": "observer"}.get(scope)
++        auth.verify_token_full = lambda token, config=None: ("tester", "full_admin" if token == "admin" else "read_only")
++        auth.profile_for = lambda mode, username=None, scope=None, config=None: {"full_admin": "admin", "read_only": "observer"}.get(scope)
++        auth.account_owner_key = lambda username, config=None: "fixture-owner" if username else None
+         spec = importlib.util.spec_from_file_location("storage_retention_middleware", scripts / "jwt_middleware.py")
+         middleware = importlib.util.module_from_spec(spec)
+         with patch.dict(sys.modules, auth_manager=auth):
