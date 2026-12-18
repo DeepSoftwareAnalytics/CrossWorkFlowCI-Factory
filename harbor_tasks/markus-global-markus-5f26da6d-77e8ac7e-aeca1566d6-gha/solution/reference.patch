@@ -1,0 +1,468 @@
+diff --git a/packages/core/src/agent.ts b/packages/core/src/agent.ts
+index b7d98f5..5751bf8 100644
+--- a/packages/core/src/agent.ts
++++ b/packages/core/src/agent.ts
+@@ -518,39 +518,6 @@ export class Agent {
+    *  pinned at the TAIL of history instead of inside the system message. Keeping
+    *  the system message byte-identical across turns preserves the prefix cache. */
+   private get volatileState(): string | undefined { return this.workspace().volatileState; }
+-
+-  /**
+-   * Per-round state for action turns (`requirement_action` / `workflow_action`).
+-   *
+-   * The contract for these scenarios is stated ONCE in the system prompt — it
+-   * is the turn's job, not a per-round demand. Repeating an imperative on every
+-   * call while never reporting progress is what let a session re-plan forever:
+-   * the model could re-read the rule but had no way to see where it stood
+-   * (2026-11-14: 33 rounds, and 166 in another session, with
+-   * finishReason=tool_use on every single call).
+-   *
+-   * So from round 2 on we send state instead: which action tools already ran,
+-   * how much budget is spent, and that ending without a tool is the correct end.
+-   * Appended to the volatile tail — the stable prefix stays cacheable.
+-   */
+-  private withActionTurnState(
+-    base: string | undefined,
+-    scenario: string | undefined,
+-    used: Map<string, number>,
+-    round: number,
+-  ): string | undefined {
+-    if (scenario !== 'requirement_action' && scenario !== 'workflow_action') return base;
+-    const usedList = [...used.entries()].map(([name, count]) => `${name} ×${count}`).join(', ') || 'none yet';
+-    const comments = used.get('requirement_comment') ?? 0;
+-    const statusWrites = used.get('requirement_update_status') ?? 0;
+-    const state = [
+-      `## TURN STATE (round ${round + 1} — read this instead of re-deriving progress from the transcript)`,
+-      `- action tools used so far: ${usedList}`,
+-      `- action budget used: comments ${comments}/2, status writes ${statusWrites}/2`,
+-      '- if the completion criterion already holds: END THE TURN NOW. Calling no tool is the correct end, not a failure.',
+-    ].join('\n');
+-    return base ? `${base}\n\n${state}` : state;
+-  }
+   private set volatileState(v: string | undefined) { this.workspace().volatileState = v; }
+   private pathPolicy?: PathAccessPolicy;
+   private skillRegistry?: SkillRegistry;
+@@ -5546,7 +5513,7 @@ export class Agent {
+       let toolIterations = 0;
+       const effectiveMaxIter = options?.maxToolIterations ?? this._maxToolIterations;
+       const commentToolUsed = new Set<string>();
+-      const requirementActionToolUsed = new Map<string, number>();
++      const requirementActionToolUsed = new Set<string>();
+ 
+       while (
+         shouldContinueToolLoop(response, { endTurnRequested: this.endTurnRequested })
+@@ -5663,9 +5630,9 @@ export class Agent {
+             if (tc.name === 'task_comment' || tc.name === 'requirement_comment') {
+               commentToolUsed.add(tc.name);
+             }
+-            const REQ_ACTION_TOOLS = ['requirement_update_status', 'requirement_comment', 'task_create', 'notify_user', 'request_user_input', 'request_user_approval'];
++            const REQ_ACTION_TOOLS = ['requirement_update_status', 'requirement_comment', 'task_create', 'notify_user', 'request_user_input', 'request_user_approval', 'end_turn'];
+             if (REQ_ACTION_TOOLS.includes(tc.name)) {
+-              requirementActionToolUsed.set(tc.name, (requirementActionToolUsed.get(tc.name) ?? 0) + 1);
++              requirementActionToolUsed.add(tc.name);
+             }
+           }
+           const loopCheck = this.loopDetector.check();
+@@ -5748,8 +5715,7 @@ export class Agent {
+           ...this.getPrepareBudgetOpts(updatedSessionMessages),
+           toolDefinitions: llmTools,
+           systemCacheSegments,
+-          // Rounds ≥2 carry state, not a restated demand (see withActionTurnState).
+-          volatileState: this.withActionTurnState(this.volatileState, scenario, requirementActionToolUsed, toolIterations),
++          volatileState: this.volatileState,
+         });
+         const updatedMessages = prepared2.messages;
+ 
+@@ -5777,56 +5743,218 @@ export class Agent {
+         this.emitLlmRequestAudit('chat', response, Date.now() - llmStart2, tokens2);
+       }
+ 
+-      // Ending a comment_response turn without posting a reply is a legitimate
+-      // terminal state ("nothing to add"), not a failure to be corrected.
+-      //
+-      // This block used to inject "You MUST either post a comment OR call
+-      // end_turn" and re-run the model — the same forcing shape that made action
+-      // turns impossible to end (see withActionTurnState). It survived only
+-      // because `end_turn` was an escape hatch; it still burned one extra LLM
+-      // round on every "no reply warranted" turn, and it taught the model that
+-      // ending requires a tool call. A disposition is recorded instead.
+-      if (scenario === 'comment_response' && commentToolUsed.size === 0) {
+-        log.info('comment_response turn ended without posting — recording no_reply disposition', {
+-          agentId: this.id,
++      // Safeguard: if agent finishes comment_response without calling
++      // task_comment/requirement_comment, remind it and give one more chance.
++      // The agent MUST either call the tool or call `end_turn` to explicitly
++      // signal that no response is warranted.
++      if (scenario === 'comment_response' && commentToolUsed.size === 0
++        && !this.endTurnRequested && toolIterations < effectiveMaxIter) {
++        this.memory.appendMessage(sessionId, {
++          role: 'assistant',
++          content: response.content,
++          toolCalls: response.toolCalls,
++          reasoningContent: response.reasoningContent,
++        });
++        this.memory.appendMessage(sessionId, {
++          role: 'user',
++          content: '[SYSTEM] You are about to end your turn WITHOUT posting a reply and WITHOUT calling the end_turn tool. In this scenario your text output is NOT visible to anyone. You MUST either: (1) call `task_comment` or `requirement_comment` tool to post your reply in the comment thread, OR (2) call the end_turn tool if you have determined that no response is warranted. Do it now.',
++        });
++
++        const reminderMessages = this.requestHistory(sessionId);
++        const preparedReminder = await this.contextEngine.prepareMessages({
++          systemPrompt,
++          sessionMessages: reminderMessages,
++          memory: this.memory,
+           sessionId,
+-          endTurnRequested: this.endTurnRequested,
++          agentId: this.id,
++          ...this.getPrepareBudgetOpts(reminderMessages),
++          toolDefinitions: llmTools,
++          systemCacheSegments,
++          volatileState: this.volatileState,
+         });
+-        if (!this.endTurnRequested) {
++
++        response = await this.withNetworkRetry(
++          () => this.llmRouter.chat({
++            messages: preparedReminder.messages,
++            tools: llmTools.length > 0 ? llmTools : undefined,
++            metadata: this.getLLMMetadata(sessionId),
++            compaction: useCompaction,
++            systemCacheSegments,
++            ...(this.getEffectiveModel() ? { model: this.getEffectiveModel() } : {}),
++          }, this.getEffectiveProvider(), { sessionId: sessionId ?? this.currentSessionId }),
++          'Chat LLM comment-reminder',
++        );
++
++        // Execute tool calls from the reminder response
++        if (response.finishReason === 'tool_use' && response.toolCalls?.length) {
++          const currentActId = this.workspaceActivity?.id;
+           this.memory.appendMessage(sessionId, {
+             role: 'assistant',
+             content: response.content,
++            toolCalls: response.toolCalls,
+             reasoningContent: response.reasoningContent,
+           });
++          const toolResults = await Promise.all(
++            response.toolCalls.map(async tc => {
++              const toolStart = Date.now();
++              if (currentActId) {
++                this.emitActivityLog(currentActId, 'tool_start', tc.name, { arguments: tc.arguments });
++              }
++              try {
++                let result = await this.executeTool(tc, undefined, sessionId);
++                result = this.offloadLargeResult(tc.name, result);
++                if (currentActId) {
++                  this.emitActivityLog(currentActId, 'tool_end', tc.name, {
++                    durationMs: Date.now() - toolStart,
++                    success: !isErrorResult(result),
++                    arguments: tc.arguments,
++                    result,
++                  });
++                }
++                return { toolCallId: tc.id, content: result, error: false };
++              } catch (toolErr) {
++                if (currentActId) {
++                  this.emitActivityLog(currentActId, 'error', `Tool ${tc.name} failed: ${String(toolErr)}`);
++                }
++                return { toolCallId: tc.id, content: `Error: ${String(toolErr)}`, error: true };
++              }
++            })
++          );
++          for (const tr of toolResults) {
++            this.memory.appendMessage(sessionId, { role: 'tool', content: tr.content, toolCallId: tr.toolCallId });
++          }
++
++          // One final LLM call to get the closing text
++          const finalMessages = this.requestHistory(sessionId);
++          const preparedFinal = await this.contextEngine.prepareMessages({
++            systemPrompt,
++            sessionMessages: finalMessages,
++            memory: this.memory,
++            sessionId,
++            agentId: this.id,
++            ...this.getPrepareBudgetOpts(finalMessages),
++            toolDefinitions: llmTools,
++            systemCacheSegments,
++            volatileState: this.volatileState,
++          });
++          response = await this.withNetworkRetry(
++            () => this.llmRouter.chat({
++              messages: preparedFinal.messages,
++              tools: llmTools.length > 0 ? llmTools : undefined,
++              metadata: this.getLLMMetadata(sessionId),
++              compaction: useCompaction,
++              systemCacheSegments,
++              ...(this.getEffectiveModel() ? { model: this.getEffectiveModel() } : {}),
++            }, this.getEffectiveProvider(), { sessionId: sessionId ?? this.currentSessionId }),
++            'Chat LLM comment-reminder-final',
++          );
+         }
+       }
+ 
+-      // Ending an action turn without an action tool is a legitimate terminal
+-      // state ("nothing needed changing"), not a failure to be corrected.
+-      // The old safeguard injected a mandatory-action system message and
+-      // re-ran the model, which made the turn impossible to end: the
+-      // 2026-11-14 incident logged 33/33 (and 166/166 in another session)
+-      // finishReason=tool_use with zero natural stops. Forcing is replaced by
+-      // the per-turn cap below plus this recorded disposition.
+-      if (scenario === 'requirement_action' && requirementActionToolUsed.size === 0) {
+-        log.info('requirement_action turn ended without an action tool — recording no_action disposition', {
+-          agentId: this.id,
++      // Safeguard: if agent finishes requirement_action without calling any
++      // action tool, remind it and give one more chance.
++      if (scenario === 'requirement_action' && requirementActionToolUsed.size === 0
++        && toolIterations < effectiveMaxIter) {
++        this.memory.appendMessage(sessionId, {
++          role: 'assistant',
++          content: response.content,
++          toolCalls: response.toolCalls,
++          reasoningContent: response.reasoningContent,
++        });
++        this.memory.appendMessage(sessionId, {
++          role: 'user',
++          content: '[SYSTEM] You are about to end your turn WITHOUT taking any action. In requirement_action mode your text output is NOT visible to anyone. You MUST do exactly one thing: call `end_turn` if you have determined that nothing needs to change (that is a recorded, legitimate decision — not a failure), OR call an action tool: requirement_update_status, requirement_comment, task_create, or notify_user. Call requirement_get first if you need context, then decide.',
++        });
++
++        const reminderMessages = this.requestHistory(sessionId);
++        const preparedReminder = await this.contextEngine.prepareMessages({
++          systemPrompt,
++          sessionMessages: reminderMessages,
++          memory: this.memory,
+           sessionId,
+-          iterations: toolIterations,
++          agentId: this.id,
++          ...this.getPrepareBudgetOpts(reminderMessages),
++          toolDefinitions: llmTools,
++          systemCacheSegments,
++          volatileState: this.volatileState,
+         });
+-        if (!this.endTurnRequested) {
++
++        response = await this.withNetworkRetry(
++          () => this.llmRouter.chat({
++            messages: preparedReminder.messages,
++            tools: llmTools.length > 0 ? llmTools : undefined,
++            metadata: this.getLLMMetadata(sessionId),
++            compaction: useCompaction,
++            systemCacheSegments,
++            ...(this.getEffectiveModel() ? { model: this.getEffectiveModel() } : {}),
++          }, this.getEffectiveProvider(), { sessionId: sessionId ?? this.currentSessionId }),
++          'Chat LLM requirement-action-reminder',
++        );
++
++        if (response.finishReason === 'tool_use' && response.toolCalls?.length) {
++          const currentActId = this.workspaceActivity?.id;
+           this.memory.appendMessage(sessionId, {
+             role: 'assistant',
+             content: response.content,
+             toolCalls: response.toolCalls,
+             reasoningContent: response.reasoningContent,
+           });
++          const toolResults = await Promise.all(
++            response.toolCalls.map(async tc => {
++              const toolStart = Date.now();
++              if (currentActId) {
++                this.emitActivityLog(currentActId, 'tool_start', tc.name, { arguments: tc.arguments });
++              }
++              try {
++                let result = await this.executeTool(tc, undefined, sessionId);
++                result = this.offloadLargeResult(tc.name, result);
++                if (currentActId) {
++                  this.emitActivityLog(currentActId, 'tool_end', tc.name, {
++                    durationMs: Date.now() - toolStart,
++                    success: !isErrorResult(result),
++                    arguments: tc.arguments,
++                    result,
++                  });
++                }
++                return { toolCallId: tc.id, content: result, error: false };
++              } catch (toolErr) {
++                if (currentActId) {
++                  this.emitActivityLog(currentActId, 'error', `Tool ${tc.name} failed: ${String(toolErr)}`);
++                }
++                return { toolCallId: tc.id, content: `Error: ${String(toolErr)}`, error: true };
++              }
++            })
++          );
++          for (const tr of toolResults) {
++            this.memory.appendMessage(sessionId, { role: 'tool', content: tr.content, toolCallId: tr.toolCallId });
++          }
++
++          const finalMessages = this.requestHistory(sessionId);
++          const preparedFinal = await this.contextEngine.prepareMessages({
++            systemPrompt,
++            sessionMessages: finalMessages,
++            memory: this.memory,
++            sessionId,
++            agentId: this.id,
++            ...this.getPrepareBudgetOpts(finalMessages),
++            toolDefinitions: llmTools,
++            systemCacheSegments,
++            volatileState: this.volatileState,
++          });
++          response = await this.withNetworkRetry(
++            () => this.llmRouter.chat({
++              messages: preparedFinal.messages,
++              tools: llmTools.length > 0 ? llmTools : undefined,
++              metadata: this.getLLMMetadata(sessionId),
++              compaction: useCompaction,
++              systemCacheSegments,
++              ...(this.getEffectiveModel() ? { model: this.getEffectiveModel() } : {}),
++            }, this.getEffectiveProvider(), { sessionId: sessionId ?? this.currentSessionId }),
++            'Chat LLM requirement-action-reminder-final',
++          );
+         }
+       }
+ 
+-      // (the one-shot "reminder" round that used to live here is deleted — see
+-      // the disposition log above for why)
+-
+       // end_turn: the agent explicitly ended the turn — deliver nothing. Returning ''
+       // is what makes this work end-to-end: the DM path in api-server already suppresses
+       // on an empty reply, so the peer is not auto-chained and the loop dies here.
+diff --git a/packages/core/src/capability-packs.ts b/packages/core/src/capability-packs.ts
+index 7da58dd..4301efd 100644
+--- a/packages/core/src/capability-packs.ts
++++ b/packages/core/src/capability-packs.ts
+@@ -348,13 +348,11 @@ export const TASK_EXECUTION_EXTRA_TOOLS = [
+  * Tools an entity-bound **action** scenario is allowed to call.
+  *
+  * These scenarios are `converse` pack (so they do not get the execute pack's
+- * keyword-independent tool set) yet their prompt names specific tools —
+- * e.g. `requirement_action` points at `requirement_get`,
+- * `requirement_update_status`, `requirement_comment`, `task_create`,
+- * `notify_user`; `workflow_action` points at `workflow_status` /
+- * `workflow_cancel`. (Since the 2026-11-15 fix these are "candidate actions"
+- * plus a stop condition, not hard mandates — but they still have to be
+- * reachable.) None of those names is in {@link BASE_TOOL_NAMES} or
++ * keyword-independent tool set) yet their prompt gives hard mandates —
++ * e.g. `requirement_action` says "**MANDATORY**: before deciding, call
++ * `requirement_get`" and "you MUST call at least one action tool" listing
++ * `requirement_update_status`; `workflow_action` says "use `workflow_status`"
++ * / "`workflow_cancel`". None of those names is in {@link BASE_TOOL_NAMES} or
+  * {@link TOOL_DEF_CORE_KEEP}, and there is no `requirement`/`workflow` tool
+  * group, so they were unreachable — the model had to burn a turn on
+  * `discover_tools` (or fail) before it could obey its own instructions.
+diff --git a/packages/core/src/context-engine.ts b/packages/core/src/context-engine.ts
+index c0b9e9a..c402d08 100644
+--- a/packages/core/src/context-engine.ts
++++ b/packages/core/src/context-engine.ts
+@@ -2027,7 +2027,7 @@ export class ContextEngine {
+         lines.push('- **Approve**: `task_update` with `status: "completed"` and a `note` summarizing your review findings. If there is a task branch, merge it first.');
+         lines.push('- **Request revision**: `task_update` with `status: "in_progress"` and a `note` explaining what needs to change. This auto-restarts the task with your feedback.');
+         lines.push('');
+-        lines.push('**How this review ends**: the review is not finished until the decision lands on the task — call `task_update` with either `completed` or `in_progress` (a text-only reply leaves the task stuck in `review`). If you already made that call in this turn, you are done: end without further tool calls.');
++        lines.push('**CRITICAL: You MUST call `task_update` to finalize the review.** Simply writing a text response is NOT sufficient — the task will remain stuck in "review" status until you explicitly call `task_update` with either "completed" or "in_progress".');
+         lines.push('Do NOT review or change the status of any task other than the one you were asked to review.');
+         break;
+ 
+@@ -2093,14 +2093,11 @@ export class ContextEngine {
+         lines.push('2. **Create follow-up tasks**: `task_create` with the `requirement_id` if additional work is needed to fulfill the requirement.');
+         lines.push('3. **Post a comment**: `requirement_comment` to leave notes or reasoning visible in the requirement thread.');
+         lines.push('4. **Notify a human**: `notify_user` if the requirement outcome needs human attention or decision.');
++        lines.push('5. **Nothing needs to change**: call `end_turn` — this is a recorded, legitimate disposition, and it is the right choice when the requirement is already in the right state. Do not post a "nothing to do" comment in place of it.');
+         lines.push('');
+-        lines.push('**Read the current state once, then decide**: call `requirement_get` at the start of the turn **if you do not already hold** the requirement\'s current state (status, linked tasks, comments). Do not re-read it in a later round unless something changed — repeated reads do not advance the work.');
++        lines.push('**MANDATORY**: Before deciding, call `requirement_get` to understand the full current state of the requirement, including linked tasks, status, and comments.');
+         lines.push('');
+         lines.push('**How this turn ends**: text is not delivered, so anything that must be communicated has to land on an object (status / tasks / comment). But once the criterion holds, **call no further tools** — ending here is the correct terminal state of the turn.');
+-        lines.push('');
+-        lines.push('**This contract is stated once for the whole turn, not per round.** From round 2 on, the context carries a `TURN STATE` block telling you which action tools already ran and how much of the budget is spent — read that instead of re-deriving your progress from the transcript.');
+-        lines.push('');
+-        lines.push('**If nothing needs to change: call the `end_turn` tool.** Ending quietly is the correct, expected outcome — it is recorded as a decision, needs no explanation, and must not be replaced by a "nothing to do" comment.');
+         break;
+ 
+       case 'workflow_action':
+@@ -2117,12 +2114,7 @@ export class ContextEngine {
+         lines.push('3. **Handle failures**: If a step failed, use `task_get` to understand the failure, then decide: retry (update status back to in_progress), cancel the run (`workflow_cancel`), or notify a human (`notify_user`).');
+         lines.push('4. **Notify humans**: Use `notify_user` for important outcomes that need human attention.');
+         lines.push('');
+-        lines.push('**Stop condition**: once the workflow\'s disposition is decided and recorded, **stop** — call no further tools and end the turn.');
+-        lines.push('**Action budget**: within one turn, at most 2 status writes and 2 comments on the same object; correct the object itself instead of posting "correcting my previous comment" follow-ups.');
+-        lines.push('');
+-        lines.push('**How this turn ends**: ending without a tool call is a legitimate terminal state — it means nothing needed changing. If something must be communicated or changed, land it on an object before ending.');
+-        lines.push('');
+-        lines.push('**If nothing needs to change: call the `end_turn` tool.** Ending quietly is the correct, expected outcome — it is recorded as a decision and needs no explanation.');
++        lines.push('**CRITICAL**: You MUST call at least one action tool before finishing. Do NOT just output text — it will be lost.');
+         break;
+     }
+ 
+diff --git a/packages/core/test/action-turn-termination.test.ts b/packages/core/test/action-turn-termination.test.ts
+index 367b3f3..13d5cd6 100644
+--- a/packages/core/test/action-turn-termination.test.ts
++++ b/packages/core/test/action-turn-termination.test.ts
+@@ -1,18 +1,19 @@
+ /**
+  * Regression fence for the "action turn can never end" bug (2026-11-14).
+  *
+- * Evidence that motivated it (real LLM logs, not unit fixtures):
+- *   ~/.markus/llm-logs/2026-11-14.jsonl
+- *   session requirement_req_dcbf7ddf997c6346e0ee1ba2_1794674299383
+- *     → 33/33 calls finishReason=tool_use, zero natural stops, input 32,795→149,389
+- *   session requirement_req_7799660f21473201546d9cca_1794643697418
+- *     → 166/166 calls finishReason=tool_use, input 31,942→419,320
+- *   Both ended only because a human typed something.
++ * Root cause was NOT the mandatory-action wording: `end_turn` was missing from
++ * `REQ_ACTION_TOOLS`, so a turn that legitimately decided "nothing needs to
++ * change" could never satisfy the requirement or the reminder interceptor —
++ * the only lawful exit was closed. Every attempt to stop got pushed back, which
++ * is why sessions ran 33 and 166 rounds with finishReason=tool_use on every
++ * call (evidence: ~/.markus/llm-logs/2026-11-14.jsonl).
+  *
+- * These are source-text assertions on purpose: the artifact under test IS the
+- * prompt text and the removal of a code path. They are a fence, not a proof of
+- * runtime behaviour — the runtime proof is the真机 probe described in the PR
+- * (a requirement_action turn that ends with finishReason=stop).
++ * The fix is one concept: make `end_turn` a legal action and say what it is for.
++ * The musts stay — an event still has to reach a disposition, just not
++ * necessarily a *mutation*.
++ *
++ * Source-text assertions on purpose: the artifact under test is the prompt text
++ * and the membership of the action-tool set.
+  */
+ import { describe, it, expect } from 'vitest';
+ import { readFileSync } from 'node:fs';
+@@ -22,28 +23,28 @@ import { fileURLToPath } from 'node:url';
+ const here = dirname(fileURLToPath(import.meta.url));
+ const src = (file: string) => readFileSync(resolve(here, '../src', file), 'utf8');
+ 
+-describe('action turns are allowed to end', () => {
++describe('an action turn has a lawful way to end', () => {
+   const agent = src('agent.ts');
+   const engine = src('context-engine.ts');
+ 
+-  it('no longer re-runs the model with a "you MUST call at least one action tool" veto', () => {
+-    expect(agent).not.toContain('WITHOUT taking any action');
+-    expect(agent).not.toContain('You MUST call at least one action tool');
++  it('end_turn is a legal action (not only a mutation tool)', () => {
++    const reqActionTools = agent.match(/REQ_ACTION_TOOLS = \[([^\]]+)\]/)?.[1] ?? '';
++    expect(reqActionTools).toContain("'end_turn'");
++    expect(reqActionTools).toContain("'requirement_comment'");
+   });
+ 
+-  it('no longer leaves dead code behind where the forcing round used to be', () => {
+-    expect(agent).not.toContain('if (false)');
+-    expect(agent).not.toContain('requirement-action-reminder');
++  it('the reminder offers end_turn first, as a recorded decision rather than a failure', () => {
++    expect(agent).toContain('call `end_turn` if you have determined that nothing needs to change');
++    expect(agent).toContain('legitimate decision');
+   });
+ 
+-  it('prompt no longer demands a mandatory first tool call or a mandatory action', () => {
+-    expect(engine).not.toContain('MUST call at least one action tool');
+-    expect(engine).not.toContain('**MANDATORY**: Before deciding, call');
++  it('the requirement prompt lists "nothing needs to change" as a valid outcome', () => {
++    expect(engine).toContain('**Nothing needs to change**: call `end_turn`');
+   });
+ 
+-  it('prompt states a stop condition and treats ending without a tool call as legitimate', () => {
+-    expect(engine).toContain('Stop condition');
+-    expect(engine).toContain('legitimate terminal state');
++  it('the obligation itself is NOT weakened — a disposition is still required', () => {
++    // The musts must survive: this bug was a missing exit, not a missing duty.
++    expect(engine).toContain('MUST call at least one action tool');
++    expect(agent).toContain('WITHOUT taking any action');
+   });
+-
+ });
