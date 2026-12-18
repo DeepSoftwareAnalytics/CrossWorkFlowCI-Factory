@@ -1,0 +1,389 @@
+diff --git a/CAT_pack/assets/BLOSUM62_background.tsv b/CAT_pack/assets/BLOSUM62_background.tsv
+new file mode 100644
+index 0000000..797f1c2
+--- /dev/null
++++ b/CAT_pack/assets/BLOSUM62_background.tsv
+@@ -0,0 +1,24 @@
++# BLOSUM62 background frequencies, extracted from NCBI BLAST+ 2.17.0.
++# Source: c++/src/algo/blast/composition_adjustment/matrix_frequency_data.c, BLOSUM62_bg.
++# Download: https://ftp.ncbi.nlm.nih.gov/blast/executables/blast%2B/LATEST/ncbi-blast-2.17.0%2B-src.tar.gz
++# amino_acid	frequency
++A	7.4216205067993410e-02
++R	5.1614486141284638e-02
++N	4.4645808512757915e-02
++D	5.3626000838554413e-02
++C	2.4687457167944848e-02
++Q	3.4259650591416023e-02
++E	5.4311925684587502e-02
++G	7.4146941452644999e-02
++H	2.6212984805266227e-02
++I	6.7917367618953756e-02
++L	9.8907868497150955e-02
++K	5.8155682303079680e-02
++M	2.4990197579643110e-02
++F	4.7418459742284751e-02
++P	3.8538003320306206e-02
++S	5.7229029476494421e-02
++T	5.0891364550287033e-02
++W	1.3029956129972148e-02
++Y	3.2281512313758580e-02
++V	7.2919098205619245e-02
+diff --git a/CAT_pack/cli_options.py b/CAT_pack/cli_options.py
+index e49296e..d499d28 100644
+--- a/CAT_pack/cli_options.py
++++ b/CAT_pack/cli_options.py
+@@ -42,10 +42,14 @@ def diamond_options(
+     )] = DiamondOptions.no_self_hits,
+     no_tiny_out: Annotated[bool, Option("--blast6_out", help="Save the default blast6 twelve column alignment table instead of the default compact table.", show_default=False)] = not DiamondOptions.tiny_out,
+     path_to_diamond: DiamondPathOption = DiamondOptions.path_to_diamond,
++    comp_based_stats: Annotated[int, Option(
++        "--comp_based_stats", min=0, max=6, rich_help_panel="DIAMOND",
++    )] = DiamondOptions.comp_based_stats,
+ ) -> DiamondOptions:
+     return DiamondOptions(
+         mode=diamond_mode, block_size=block_size, index_chunks=index_chunks,
+-        no_self_hits=no_self_hits, path_to_diamond=path_to_diamond, tiny_out=not no_tiny_out
++        no_self_hits=no_self_hits, path_to_diamond=path_to_diamond, tiny_out=not no_tiny_out,
++        comp_based_stats=comp_based_stats,
+     )
+ 
+ 
+@@ -66,10 +70,13 @@ def mmseqs_options(
+         "--gpu", rich_help_panel="MMseqs2",
+         help="Use MMseqs2 GPU search. Requires a database prepared with --build_mmseqs2 --gpu.",
+     )] = MMseqsOptions.gpu,
++    comp_bias_corr: Annotated[int, Option(
++        "--comp_bias_corr", min=0, max=1, rich_help_panel="MMseqs2",
++    )] = MMseqsOptions.comp_bias_corr,
+ ) -> MMseqsOptions:
+     return MMseqsOptions(
+         sensitivity=sensitivity, split_memory_limit=split_memory_limit,
+-        executable=path_to_mmseqs, gpu=gpu,
++        executable=path_to_mmseqs, gpu=gpu, comp_bias_corr=comp_bias_corr,
+     )
+ 
+ 
+diff --git a/CAT_pack/config/options.py b/CAT_pack/config/options.py
+index de1983b..d8107ed 100644
+--- a/CAT_pack/config/options.py
++++ b/CAT_pack/config/options.py
+@@ -29,6 +29,7 @@ class DiamondOptions:
+     index_chunks: int = 1
+     tiny_out: bool = True
+     path_to_diamond: Path | None = None
++    comp_based_stats: int = 1
+ 
+ 
+ @dataclass(frozen=True)
+@@ -37,6 +38,7 @@ class MMseqsOptions:
+     split_memory_limit: str = "0"
+     executable: Path | None = None
+     gpu: bool = False
++    comp_bias_corr: int = 1
+ 
+ 
+ @dataclass(frozen=True)
+diff --git a/CAT_pack/config/settings.py b/CAT_pack/config/settings.py
+index 81fb9a2..286c04a 100644
+--- a/CAT_pack/config/settings.py
++++ b/CAT_pack/config/settings.py
+@@ -68,6 +68,7 @@ class DiamondParameters:
+     no_self_hits: bool
+     block_size: float
+     index_chunks: int
++    comp_based_stats: int = field(default=1, kw_only=True)
+ 
+ 
+ @dataclass(frozen=True)
+@@ -97,6 +98,7 @@ class DiamondSettings(DiamondParameters):
+             "-p", self.threads,
+             "--block-size", self.block_size,
+             "--index-chunks", self.index_chunks,
++            "--comp-based-stats", self.comp_based_stats,
+             "--tmpdir", self.tmpdir,
+             "--compress", int(self.compression),
+             f"--{self.mode}" if self.mode != 'default' else "",
+@@ -124,6 +126,7 @@ class MMseqsSettings:
+     tiny_out: bool = True
+     gpu: bool = False
+     search_type: int | None = None
++    comp_bias_corr: int = 1
+ 
+     def get_command(self) -> list[str]:
+         command = [
+@@ -133,6 +136,7 @@ class MMseqsSettings:
+             "--threads", self.threads,
+             "--compressed", int(self.compression),
+             "--split-memory-limit", self.split_memory_limit,
++            "--comp-bias-corr", self.comp_bias_corr,
+         ]
+ 
+         if self.gpu:
+diff --git a/CAT_pack/config/validation.py b/CAT_pack/config/validation.py
+index 11be7cf..f82bacf 100644
+--- a/CAT_pack/config/validation.py
++++ b/CAT_pack/config/validation.py
+@@ -96,15 +96,18 @@ def validate_aligner_options(args: AnnotationOptions) -> AlignerName:
+ def validate_diamond(options: DiamondOptions) -> DiamondParameters:
+     checks = ValErrorCollector()
+     executable = checks.check(check_diamond, options.path_to_diamond)
++    correction = checks.check(check_integer, options.comp_based_stats, "DIAMOND comp_based_stats", 0, 6)
+     if options.mode not in DIAMOND_MODES:
+         checks.add(InputError("Unknown DIAMOND mode.", hint=", ".join(DIAMOND_MODES)))
+     checks.finish()
+     return DiamondParameters(
+         executable, options.mode, options.no_self_hits,
+         options.block_size, options.index_chunks,
++        comp_based_stats=correction,
+     )
+ 
+ def validate_mmseqs(options: MMseqsOptions) -> Path:
++    check_integer(options.comp_bias_corr, "MMseqs2 comp_bias_corr", 0, 6)
+     command = str(options.executable.resolve()) if options.executable else "mmseqs"
+     executable = shutil.which(command)
+ 
+@@ -422,6 +425,7 @@ def validate_cat(args: CatOptions | BatOptions, *, reuse: CatSettings | None = N
+         aligner = DiamondSettings(
+             diamond=diamond.diamond, mode=diamond.mode, no_self_hits=diamond.no_self_hits,
+             block_size=diamond.block_size, index_chunks=diamond.index_chunks,
++            comp_based_stats=diamond.comp_based_stats,
+             query=files.proteins_fasta, database=files.diamond_database,
+             alignment=files.alignment, tmpdir=tmpdir, threads=execution.threads,
+             top=top, compression=args.compress, verbose=execution.verbose,
+@@ -437,6 +441,7 @@ def validate_cat(args: CatOptions | BatOptions, *, reuse: CatSettings | None = N
+             top=top, compression=args.compress, verbose=execution.verbose,
+             tiny_out=args.diamond.tiny_out,
+             gpu=args.mmseqs.gpu,
++            comp_bias_corr=args.mmseqs.comp_bias_corr,
+         )
+ 
+     if isinstance(args, BatOptions):
+@@ -681,12 +686,14 @@ def validate_rat_args(args: RatOptions) -> RatSettings:
+                 compression=args.compress, verbose=execution.verbose,
+                 tiny_out=args.diamond.tiny_out, gpu=args.mmseqs.gpu,
+                 search_type=2,
++                comp_bias_corr=args.mmseqs.comp_bias_corr,
+             )
+         else:
+             aligner = DiamondSettings(
+                 diamond=diamond.diamond, mode=diamond.mode,
+                 no_self_hits=diamond.no_self_hits, block_size=diamond.block_size,
+                 index_chunks=diamond.index_chunks, query=files.unclassified_fasta,
++                comp_based_stats=diamond.comp_based_stats,
+                 database=database, alignment=files.alignment_unmapped, tmpdir=tmpdir,
+                 threads=execution.threads, top=top, compression=args.compress,
+                 verbose=execution.verbose, blast_flavour="blastx", tiny_out=args.diamond.tiny_out,
+diff --git a/CAT_pack/io/writers.py b/CAT_pack/io/writers.py
+index 8663828..875c843 100644
+--- a/CAT_pack/io/writers.py
++++ b/CAT_pack/io/writers.py
+@@ -1,8 +1,8 @@
+ """Write the shared CAT/BAT classification report format."""
+-import math
+ from decimal import Decimal
+ from importlib.resources import files
+ from itertools import groupby
++from math import log
+ from pathlib import Path
+ from typing import TextIO, IO, Literal
+ 
+@@ -19,7 +19,8 @@ class ClassificationWriter:
+     def __init__(
+         self, classification_out: TextIO, orf_out: TextIO | None = None, *,
+         entity_type: EntityType, fraction: Decimal, range_: Decimal,
+-        branches: set[str], no_stars: bool = False, fasta_path: Path
++        branches: set[str], no_stars: bool = False, fasta_path: Path | None = None,
++        comp_bias_corr: bool = True,
+     ) -> None:
+         self.classification_out = classification_out
+         self.orf_out = orf_out
+@@ -29,32 +30,63 @@ class ClassificationWriter:
+         self.range_ = range_
+         self.branches = branches
+         self.no_stars = no_stars
+-        self.self_scores = self.calculate_self_bitscores(fasta_path)
++        self.self_scores = self.calculate_self_bitscores(fasta_path, comp_bias_corr) if fasta_path is not None else None
+         self._lineage_taxonomy: Taxonomy | None = None
+         self._lineages: dict[int, str] = {}
+         self._write_headers()
+ 
+-    def load_self_scores(self) -> dict[str, int]:
++    def load_self_scores(self):
+         """Read only the scores of a self-hit"""
+         self_scores = {}
+         with files("CAT_pack").joinpath("assets/BLOSUM62").open() as f1:
+             col_index = 0
+             for line in f1:
+-                if not line.strip() or line.startswith("#") or '*' in line:
++                if not line.strip() or line.startswith("#"):
+                     continue
+                 scores = line.split()
+-                self_scores[scores[0]] = int(scores[1 + col_index])
++                if col_index == 0:
++                    columns = scores
++                else:
++                    self_scores[scores[0]] = dict(zip(columns, map(int, scores[1:])))
+                 col_index += 1
+         return self_scores
+ 
+-    def calculate_self_bitscores(self, proteins_fasta: Path) -> dict[str, float]:
++    def calculate_self_bitscores(self, proteins_fasta: Path, comp_bias_corr: bool = True) -> dict[str, float]:
+         self_scores = self.load_self_scores()
++        background = {}
++        with files("CAT_pack").joinpath("assets/BLOSUM62_background.tsv").open() as f1:
++            for line in f1:
++                if line.startswith("#"):
++                    continue
++                residue, frequency = line.split()
++                background[residue] = float(frequency)
++        background_scores = {
++            residue: sum(frequency * scores[amino_acid] for amino_acid, frequency in background.items())
++            for residue, scores in self_scores.items()
++        }
++        log_K = log(0.041)
++        log_2 = log(2)
+         orf_self_bitscores = {}
+         for record in FastaParser(proteins_fasta):
+-            score = sum(self_scores[residue] for residue in record.sequence.upper().rstrip("*"))
++            sequence = record.sequence.upper().rstrip("*")
++            score = 0
++            best_score = 0
++            for i, residue in enumerate(sequence):
++                scores = self_scores[residue]
++                correction = 0
++                if comp_bias_corr and residue in background:
++                    # Hauser 2016: +/-20 residues, excluding itself.
++                    neighbours = sequence[max(0, i - 20):i] + sequence[i + 1:i + 21]
++                    if neighbours:
++                        correction = background_scores[residue] - sum(scores[amino_acid] for amino_acid in neighbours) / len(neighbours)
++                        # DIAMOND 2.2.8 rounds each correction to an integer,
++                        # with half values rounded from zero.
++                        correction = int(correction - 0.5 if correction < 0 else correction + 0.5)
++                score = max(0, score + scores[residue] + correction)
++                best_score = max(best_score, score)
+             # B = (lambda * S - ln K) / ln 2. BLOSUM62, gap 11/1 table:
+             # https://github.com/ncbi/ncbi-cxx-toolkit-public/blob/master/src/algo/blast/core/blast_stat.c
+-            orf_self_bitscores[record.name] = (0.267 * score - math.log(0.041)) / math.log(2)
++            orf_self_bitscores[record.name] = (0.267 * best_score - log_K) / log_2
+         return orf_self_bitscores
+ 
+     def _write_headers(self) -> None:
+@@ -81,7 +113,7 @@ class ClassificationWriter:
+         comparison = ""
+         if self.self_scores is not None:
+             actual = format_bitscore(int(result.weighted.total[entity]))
+-            self_score = sum(self.self_scores[ORF] for ORF in result.orf_names[orfs])
++            self_score = sum((self.self_scores[ORF] for ORF in result.orf_names[orfs]), 0.0)
+             comparison = f"\t{actual}\t{self_score:.1f}"
+         if status != ClassificationStatus.ASSIGNED:
+             empty_lineage = "\t\t" if self.self_scores is not None else ""
+diff --git a/CAT_pack/pipeline.py b/CAT_pack/pipeline.py
+index bef13a5..0e66eff 100644
+--- a/CAT_pack/pipeline.py
++++ b/CAT_pack/pipeline.py
+@@ -17,7 +17,7 @@ from .classification import ClassificationEngine
+ from .config.options import BatOptions, CatOptions, PrepareOptions, DownloadOptions, RatOptions, AddNamesOptions, \
+     SummariseOptions
+ from .config.settings import BatFiles, BatSettings, CatFiles, CatSettings, DownloadOutputs, AddNamesSettings, \
+-    SummariseSettings
++    SummariseSettings, DiamondSettings
+ from .config.validation import check_orfs_match_contigs, get_file_names, get_validated_settings, make_prefix, \
+     validate_download, get_download_file_names, make_cat_options, make_bat_options
+ from .io.parsers import ClassificationParser, optionally_compressed_handle, import_contig_lengths
+@@ -195,6 +195,10 @@ def run_classification(settings: CatSettings | BatSettings, report: Report) -> t
+         "Writing classifications to %s and %s.",
+         files.report, files.orf_report,
+     )
++    comp_bias_corr = True
++    if settings.aligner is not None:
++        comp_bias_corr = bool(settings.aligner.comp_based_stats if isinstance(settings.aligner, DiamondSettings)
++                              else settings.aligner.comp_bias_corr)
+     with (
+         files.report.open("w", encoding="utf-8") as classification_out,
+         files.orf_report.open("w", encoding="utf-8") as orf_out,
+@@ -207,6 +211,8 @@ def run_classification(settings: CatSettings | BatSettings, report: Report) -> t
+             range_=settings.range_,
+             branches=inputs.branches,
+             no_stars=settings.no_stars,
++            fasta_path=files.proteins_fasta,
++            comp_bias_corr=comp_bias_corr,
+         )
+         for entity in range(len(result)):
+             writer.write(result, entity)
+diff --git a/CAT_pack/reads.py b/CAT_pack/reads.py
+index 04bca08..4b25d04 100644
+--- a/CAT_pack/reads.py
++++ b/CAT_pack/reads.py
+@@ -55,7 +55,7 @@ def process_annotation_table(settings: RatSettings, output_table: Path)-> dict[s
+ 
+             # Build a list of tuples for the lineage:
+             # (tax_id1,tax_id2...), (rank1,rank2,...), (score1,score2...)]
+-            if len(contig_cols)>3:
++            if contig_cols[1].startswith("taxid assigned") and len(contig_cols)>3:
+                 tax_ids=contig_cols[3].strip().split(';')
+                 scores=contig_cols[4].strip().split(';')
+                 c2c[contig_id]=[tuple([t for t in tax_ids]),
+diff --git a/pyproject.toml b/pyproject.toml
+index d6de4c1..229879c 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -37,7 +37,7 @@ include = ["CAT_pack", "CAT_pack.*"]
+ namespaces = true
+ 
+ [tool.setuptools.package-data]
+-CAT_pack = ["assets/BLOSUM62"]
++CAT_pack = ["assets/BLOSUM62", "assets/BLOSUM62_background.tsv"]
+ 
+ [tool.cat_pack]
+ release_date = 2026-11-09
+diff --git a/tests/test_cli.py b/tests/test_cli.py
+index feeb1e9..cf746b8 100644
+--- a/tests/test_cli.py
++++ b/tests/test_cli.py
+@@ -86,6 +86,7 @@ class CliTests(unittest.TestCase):
+                     "--block_size", "4",
+                     "--index_chunks", "2",
+                     "--no_self_hits",
++                    "--comp_based_stats", "0",
+                     "--path_to_diamond", "diamond.exe",
+                 ]
+ 
+@@ -98,6 +99,7 @@ class CliTests(unittest.TestCase):
+                 self.assertEqual(options.diamond.block_size, 4)
+                 self.assertEqual(options.diamond.index_chunks, 2)
+                 self.assertTrue(options.diamond.no_self_hits)
++                self.assertEqual(options.diamond.comp_based_stats, 0)
+                 self.assertEqual(options.diamond.path_to_diamond, Path("diamond.exe"))
+ 
+     def test_annotation_commands_forward_mmseqs_options(self):
+@@ -109,6 +111,7 @@ class CliTests(unittest.TestCase):
+                     "--aligner", "mmseqs2",
+                     "--sensitivity", "6.5",
+                     "--split_memory_limit", "1G",
++                    "--comp_bias_corr", "0",
+                     "--path_to_mmseqs", "mmseqs.exe",
+                 ]
+ 
+@@ -120,6 +123,7 @@ class CliTests(unittest.TestCase):
+                 self.assertEqual(options.aligner, "mmseqs2")
+                 self.assertEqual(options.mmseqs.sensitivity, 6.5)
+                 self.assertEqual(options.mmseqs.split_memory_limit, "1G")
++                self.assertEqual(options.mmseqs.comp_bias_corr, 0)
+                 self.assertEqual(options.mmseqs.executable, Path("mmseqs.exe"))
+ 
+     def test_annotation_commands_use_default_aligner_options(self):
+@@ -144,6 +148,14 @@ class CliTests(unittest.TestCase):
+         self.assertEqual(result.exit_code, 2, result.output)
+         run_annotation.assert_not_called()
+ 
++    def test_composition_correction_outside_zero_or_siz_is_rejected(self):
++        for flag in ("--comp_based_stats", "--comp_bias_corr"):
++            for value in ("-1", "8"):
++                with self.subTest(flag=flag, value=value), patch("CAT_pack.cli.run_annotation_cli") as run_annotation:
++                    result = self.runner.invoke(app, ["cat", "-c", "input.fna", "-d", "database", flag, value])
++                    self.assertEqual(result.exit_code, 2, result.output)
++                    run_annotation.assert_not_called()
++
+     def test_mmseqs_sensitivity_above_the_limit_is_rejected(self):
+         arguments = ["cat", "-c", "input.fna", "-d", "database", "--sensitivity", "8"]
+ 
