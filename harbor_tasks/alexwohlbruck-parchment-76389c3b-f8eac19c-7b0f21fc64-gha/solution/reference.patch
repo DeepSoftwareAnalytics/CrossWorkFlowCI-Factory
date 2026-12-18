@@ -1,0 +1,2105 @@
+diff --git a/server/src/controllers/ask.controller.ts b/server/src/controllers/ask.controller.ts
+index 1796c57..b0a0455 100644
+--- a/server/src/controllers/ask.controller.ts
++++ b/server/src/controllers/ask.controller.ts
+@@ -4,7 +4,7 @@ import { i18nPlugin } from '../lib/i18n/plugin'
+ import { logError } from '../lib/logger'
+ import { resolveAskAccess } from '../services/ask/ask-model.service'
+ import { runAsk } from '../services/ask/ask-agent.service'
+-import type { AskEvent } from '../services/ask/ask-tools'
++import type { AskAccess, AskEvent } from '../types/ask.types'
+ import type { Place } from '../types/place.types'
+ 
+ const encoder = new TextEncoder()
+@@ -21,9 +21,10 @@ const app = new Elysia()
+     '/ask/access',
+     async ({ user }) => {
+       const access = await resolveAskAccess(user.id)
+-      return access.allowed
++      const result: AskAccess = access.allowed
+         ? { allowed: true, keySource: access.keySource }
+         : { allowed: false, reason: access.reason }
++      return result
+     },
+     {
+       detail: {
+diff --git a/server/src/controllers/osm-edit.controller.ts b/server/src/controllers/osm-edit.controller.ts
+index bb4cb56..3ed5cad 100644
+--- a/server/src/controllers/osm-edit.controller.ts
++++ b/server/src/controllers/osm-edit.controller.ts
+@@ -25,7 +25,7 @@ import { IntegrationId } from '../types/integration.enums'
+ import type { OverpassIntegration } from '../services/integrations/overpass-integration'
+ import { getOsmConfig } from '../config/osm.config'
+ import { logError } from '../lib/logger'
+-import { haversineMeters } from '../util/geometry-conversion'
++import { metersBetween } from '../util/geometry-conversion'
+ 
+ const OSM_ELEMENT_TYPE = t.Union([
+   t.Literal('node'),
+@@ -230,7 +230,7 @@ publicApi.get(
+             lat: center.lat,
+             lng: center.lng,
+             distanceM: Math.round(
+-              haversineMeters(query.lat, query.lng, center.lat, center.lng),
++              metersBetween(query, center),
+             ),
+           }]
+         }),
+diff --git a/server/src/lib/ask/place-summary.test.ts b/server/src/lib/ask/place-summary.test.ts
+index 6ab677c..0d78ea4 100644
+--- a/server/src/lib/ask/place-summary.test.ts
++++ b/server/src/lib/ask/place-summary.test.ts
+@@ -27,6 +27,7 @@ function place(hours: Partial<OpeningHours> | null): Place {
+     timezone: 'America/New_York',
+     sources: [],
+     lastUpdated: '2026-11-14T00:00:00Z',
++    createdAt: '2026-11-14T00:00:00Z',
+   }
+ }
+ 
+diff --git a/server/src/lib/route-hazards.ts b/server/src/lib/route-hazards.ts
+index 6239513..3ffbe7c 100644
+--- a/server/src/lib/route-hazards.ts
++++ b/server/src/lib/route-hazards.ts
+@@ -9,6 +9,7 @@ import type {
+   RouteHazardKind,
+   RouteInstruction,
+ } from '../types/unified-routing.types'
++import { metersBetween } from '../util/geometry-conversion'
+ 
+ export interface HazardSegment {
+   mode: string
+@@ -37,15 +38,6 @@ const CURVE_PROBE_METERS = 15
+ const CURVE_SAMPLE_METERS = 10
+ const MANEUVER_CLEARANCE_METERS = 30
+ 
+-const R = 6371000
+-function haversine(a: Coordinate, b: Coordinate): number {
+-  const toRad = Math.PI / 180
+-  const dLat = (b.lat - a.lat) * toRad
+-  const dLng = (b.lng - a.lng) * toRad
+-  const s = Math.sin(dLat / 2) ** 2 + Math.cos(a.lat * toRad) * Math.cos(b.lat * toRad) * Math.sin(dLng / 2) ** 2
+-  return 2 * R * Math.asin(Math.sqrt(s))
+-}
+-
+ function bearing(a: Coordinate, b: Coordinate): number {
+   const toRad = Math.PI / 180
+   const y = Math.sin((b.lng - a.lng) * toRad) * Math.cos(b.lat * toRad)
+@@ -68,7 +60,7 @@ function search(values: number[], target: number, lo: number, hi: number, after
+ /** A polyline with lookups by distance along it. */
+ function measure(geometry: Coordinate[]) {
+   const cumulative = [0]
+-  for (let i = 1; i < geometry.length; i++) cumulative.push(cumulative[i - 1] + haversine(geometry[i - 1], geometry[i]))
++  for (let i = 1; i < geometry.length; i++) cumulative.push(cumulative[i - 1] + metersBetween(geometry[i - 1], geometry[i]))
+   const length = cumulative[cumulative.length - 1] ?? 0
+   /** End index of the span holding distance d. */
+   const spanAt = (d: number) => search(cumulative, d, 1, Math.max(1, cumulative.length - 1))
+@@ -262,7 +254,7 @@ function nearestSample(samples: Coordinate[], point: Coordinate): number {
+   let best = 0
+   let bestGap = Infinity
+   const consider = (k: number) => {
+-    const gap = haversine(samples[k], point)
++    const gap = metersBetween(samples[k], point)
+     if (gap < bestGap || (gap === bestGap && k < best)) {
+       bestGap = gap
+       best = k
+diff --git a/server/src/lib/route-lanes.ts b/server/src/lib/route-lanes.ts
+index ff04d8e..7011931 100644
+--- a/server/src/lib/route-lanes.ts
++++ b/server/src/lib/route-lanes.ts
+@@ -14,6 +14,7 @@ import type {
+   RouteLanes,
+   RouteLanesRequest,
+ } from '../types/unified-routing.types'
++import { metersBetween } from '../util/geometry-conversion'
+ 
+ export interface LanedSegment {
+   mode: string
+@@ -58,15 +59,6 @@ const TURNS: Record<string, string> = {
+   'u-turn': 'reverse',
+ }
+ 
+-const R = 6371000
+-function haversine(a: Coordinate, b: Coordinate): number {
+-  const toRad = Math.PI / 180
+-  const dLat = (b.lat - a.lat) * toRad
+-  const dLng = (b.lng - a.lng) * toRad
+-  const s = Math.sin(dLat / 2) ** 2 + Math.cos(a.lat * toRad) * Math.cos(b.lat * toRad) * Math.sin(dLng / 2) ** 2
+-  return 2 * R * Math.asin(Math.sqrt(s))
+-}
+-
+ /** The modes drawn in their lanes, as barrelman's lane profiles; planned trips say biking, reroutes cycling. */
+ const LANE_PROFILES: Record<string, LanesProfile> = { driving: 'car', biking: 'bike', cycling: 'bike' }
+ 
+@@ -87,7 +79,7 @@ export function lanesRequest(segment: LanedSegment): RouteLanesRequest | null {
+   if (!profile || geometry.length < 2 || ways.length === 0) return null
+ 
+   const cumulative = [0]
+-  for (let i = 1; i < geometry.length; i++) cumulative.push(cumulative[i - 1] + haversine(geometry[i - 1], geometry[i]))
++  for (let i = 1; i < geometry.length; i++) cumulative.push(cumulative[i - 1] + metersBetween(geometry[i - 1], geometry[i]))
+   // Each instruction stands at a vertex of the geometry; find it in order.
+   let from = 0
+   const maneuvers = (segment.instructions ?? []).map(instruction => {
+diff --git a/server/src/lib/transit/entrance-choice.ts b/server/src/lib/transit/entrance-choice.ts
+index 5028ad9..ffa6669 100644
+--- a/server/src/lib/transit/entrance-choice.ts
++++ b/server/src/lib/transit/entrance-choice.ts
+@@ -2,9 +2,7 @@
+ // The path inside the station is estimated from the straight line until a station graph exists.
+ 
+ import type { Coordinate } from '../../types/unified-routing.types'
+-import { haversineMeters } from '../../util/geometry-conversion'
+-
+-const metersBetween = (a: Coordinate, b: Coordinate) => haversineMeters(a.lat, a.lng, b.lat, b.lng)
++import { metersBetween } from '../../util/geometry-conversion'
+ 
+ export type EntrancePurpose = 'enter' | 'exit'
+ 
+diff --git a/server/src/services/air-quality.service.ts b/server/src/services/air-quality.service.ts
+index 9281408..919a48a 100644
+--- a/server/src/services/air-quality.service.ts
++++ b/server/src/services/air-quality.service.ts
+@@ -12,6 +12,7 @@
+  * OpenAQ v3 API: https://docs.openaq.org/ — auth via `X-API-Key` header.
+  */
+ 
++import { distance } from '@turf/turf'
+ import { computeAirQuality, type AqiComponents } from '../lib/aqi'
+ import { logWarn } from '../lib/logger'
+ import { IntegrationId, type AirQuality } from '../types/integration.types'
+@@ -127,24 +128,6 @@ export function assembleStation(
+   }
+ }
+ 
+-function haversineKm(
+-  lat1: number,
+-  lng1: number,
+-  lat2?: number,
+-  lng2?: number,
+-): number | null {
+-  if (lat2 == null || lng2 == null) return null
+-  const R = 6371
+-  const dLat = ((lat2 - lat1) * Math.PI) / 180
+-  const dLng = ((lng2 - lng1) * Math.PI) / 180
+-  const a =
+-    Math.sin(dLat / 2) ** 2 +
+-    Math.cos((lat1 * Math.PI) / 180) *
+-      Math.cos((lat2 * Math.PI) / 180) *
+-      Math.sin(dLng / 2) ** 2
+-  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))
+-}
+-
+ // ---------------------------------------------------------------------------
+ // Network (defensive; degrades to null/[] without a key)
+ // ---------------------------------------------------------------------------
+@@ -335,10 +318,15 @@ export async function getNearestStationAirQuality(
+   )
+   const locations: OpenAqLocation[] = data?.results ?? []
+   const ranked = locations
+-    .map((loc) => ({
+-      loc,
+-      d: haversineKm(lat, lng, loc.coordinates?.latitude, loc.coordinates?.longitude),
+-    }))
++    .map((loc) => {
++      const c = loc.coordinates
++      return {
++        loc,
++        d: c?.latitude == null || c?.longitude == null
++          ? null
++          : distance([lng, lat], [c.longitude, c.latitude], { units: 'kilometers' }),
++      }
++    })
+     .filter((x): x is { loc: OpenAqLocation; d: number } => x.d != null)
+     .sort((a, b) => a.d - b.d)
+     .slice(0, AGGREGATE_STATIONS)
+diff --git a/server/src/services/ask/ask-agent.service.test.ts b/server/src/services/ask/ask-agent.service.test.ts
+index d962cb6..acd33fb 100644
+--- a/server/src/services/ask/ask-agent.service.test.ts
++++ b/server/src/services/ask/ask-agent.service.test.ts
+@@ -19,7 +19,8 @@ mock.module('../geocoding.service', () => ({ forwardGeocode: mock(async () => ({
+ mock.module('../barrelman.service', () => ({ requestBarrelman: mock(async () => new Response('{}')) }))
+ 
+ const { runAsk, groundAnswer, MAX_STEPS } = await import('./ask-agent.service')
+-import type { AskContext, AskEvent } from './ask-tools'
++import type { AskContext } from './ask-tools'
++import type { AskEvent } from '../../types/ask.types'
+ 
+ function place(id: string, name: string): Place {
+   return {
+@@ -36,6 +37,7 @@ function place(id: string, name: string): Place {
+     amenities: {},
+     sources: [],
+     lastUpdated: '2026-11-14T00:00:00Z',
++    createdAt: '2026-11-14T00:00:00Z',
+   }
+ }
+ 
+diff --git a/server/src/services/ask/ask-agent.service.ts b/server/src/services/ask/ask-agent.service.ts
+index 1cf7adc..6456519 100644
+--- a/server/src/services/ask/ask-agent.service.ts
++++ b/server/src/services/ask/ask-agent.service.ts
+@@ -11,19 +11,14 @@ import {
+   toChatTools,
+   type AskContext,
+   type AskTool,
+-  type LatLng,
+ } from './ask-tools'
++import type { AskCitation, AskTurn, LatLng } from '../../types/ask.types'
+ 
+ /** Model round trips per question before the answer is forced. */
+ export const MAX_STEPS = 6
+ const MAX_TOKENS = 1200
+ const MAX_TOOL_RESULT_CHARS = 12_000
+ 
+-export interface AskTurn {
+-  role: 'user' | 'assistant'
+-  content: string
+-}
+-
+ export interface AskRequest {
+   question: string
+   history?: AskTurn[]
+@@ -40,7 +35,8 @@ function systemPrompt(context: AskContext): string {
+     'Use the tools to find real places; never name a place a tool did not return.',
+     'Prefer browse_category with tags for kinds of places, and get_place to check hours or reviews before recommending.',
+     'Results carry openNow and hours from the map data. Trust them over anything a review says.',
+-    `Finish by calling ${ANSWER_TOOL}. If nothing fits, say what is missing and return no places.`,
++    `Finish by calling ${ANSWER_TOOL}. Its text is one short sentence; the app shows each place's distance, hours and address on a card, so never repeat them.`,
++    'If nothing fits, say what is missing and return no places.',
+   ].join('\n')
+ }
+ 
+@@ -84,7 +80,7 @@ async function runTool(
+ 
+ export interface GroundedAnswer {
+   text: string
+-  places: { place: Place; reason: string }[]
++  places: AskCitation[]
+   unknownIds: string[]
+ }
+ 
+diff --git a/server/src/services/ask/ask-model.service.ts b/server/src/services/ask/ask-model.service.ts
+index c45f3de..8df7ea2 100644
+--- a/server/src/services/ask/ask-model.service.ts
++++ b/server/src/services/ask/ask-model.service.ts
+@@ -5,7 +5,7 @@ import { IntegrationCapabilityId } from '../../types/integration.enums'
+ import { PermissionId } from '../../types/auth.types'
+ import type { LanguageModelCapability } from '../../types/language-model.types'
+ 
+-export type AskAccess =
++export type AskModelAccess =
+   | { allowed: true; model: LanguageModelCapability; keySource: 'own' | 'system' }
+   | { allowed: false; reason: 'not-configured' | 'not-permitted' }
+ 
+@@ -33,7 +33,7 @@ function configuredModel(userId: string | null): LanguageModelCapability | null
+ }
+ 
+ /** A user's own key always works; the system key needs the premium permission. */
+-export async function resolveAskAccess(userId: string): Promise<AskAccess> {
++export async function resolveAskAccess(userId: string): Promise<AskModelAccess> {
+   const own = configuredModel(userId)
+   if (own) return { allowed: true, model: own, keySource: 'own' }
+ 
+diff --git a/server/src/services/ask/ask-tools.ts b/server/src/services/ask/ask-tools.ts
+index 16df0ae..8f4a9e3 100644
+--- a/server/src/services/ask/ask-tools.ts
++++ b/server/src/services/ask/ask-tools.ts
+@@ -6,24 +6,14 @@ import { categoryService } from '../category.service'
+ import { forwardGeocode } from '../geocoding.service'
+ import { requestBarrelman } from '../barrelman.service'
+ import { describePlace, openNow, summarizePlace } from '../../lib/ask/place-summary'
+-import { ISOCHRONE_MODES, maxDurationForMode, type IsochroneMode } from '../../types/isochrone.types'
++import { ISOCHRONE_MODES, maxDurationForMode, type IsochroneGeometry, type IsochroneMode } from '../../types/isochrone.types'
+ import type { Language } from '../../lib/i18n/i18n.types'
+ import type { MapBounds } from '../../types/integration.types'
+ import type { Place } from '../../types/place.types'
+ import type { Source } from '../../lib/constants'
+ import type { ChatTool } from '../../types/language-model.types'
++import type { AskEvent, LatLng } from '../../types/ask.types'
+ 
+-export interface LatLng {
+-  lat: number
+-  lng: number
+-}
+-
+-export type AskEvent =
+-  | { type: 'step'; id: string; label: string; status: 'running' | 'done' | 'failed' }
+-  | { type: 'reach'; geometry: Polygon | MultiPolygon }
+-  | { type: 'answer'; text: string; places: { place: Place; reason: string }[] }
+-  | { type: 'error'; message: string }
+-  | { type: 'done' }
+ 
+ export interface AskContext {
+   userId: string
+@@ -266,7 +256,7 @@ const placesWithinReach: AskTool<{
+     if (!args.category_id && !args.query) throw new Error('Give category_id or query')
+     const origin = centre(args.from, context)
+     const reach = await reachPolygon(origin, args.mode, args.minutes)
+-    context.emit({ type: 'reach', geometry: reach.geometry })
++    context.emit({ type: 'reach', geometry: reach.geometry as IsochroneGeometry })
+ 
+     const [west, south, east, north] = bbox(reach)
+     const candidates = args.category_id
+@@ -313,7 +303,7 @@ export const answerTool: ChatTool = {
+       properties: {
+         text: {
+           type: 'string',
+-          description: 'One or two plain sentences answering the question. No lists, no markdown.',
++          description: 'One short sentence answering the question. No lists, markdown, distances or hours.',
+         },
+         places: {
+           type: 'array',
+@@ -321,7 +311,7 @@ export const answerTool: ChatTool = {
+             type: 'object',
+             properties: {
+               id: { type: 'string' },
+-              reason: { type: 'string', description: 'Why it fits, under 12 words' },
++              reason: { type: 'string', description: 'What sets it apart for this question, under 10 words. Not its distance or hours.' },
+             },
+             required: ['id', 'reason'],
+           },
+diff --git a/server/src/services/integrations/dawarich-integration.ts b/server/src/services/integrations/dawarich-integration.ts
+index ba3065f..71e72c7 100644
+--- a/server/src/services/integrations/dawarich-integration.ts
++++ b/server/src/services/integrations/dawarich-integration.ts
+@@ -1,5 +1,6 @@
+ import { createHash } from 'node:crypto'
+ import axios, { type AxiosInstance } from 'axios'
++import { distance } from '@turf/turf'
+ import {
+   IntegrationConfig,
+   IntegrationTestResult,
+@@ -239,7 +240,7 @@ export class DawarichIntegration
+ 
+     // Filter to visits whose place coordinate is within radius of the
+     // target. Bbox is rectangular so corners can be ~1.4× the radius;
+-    // Haversine refines that to a circle. We deliberately don't pick
++    // the distance check refines that to a circle. We deliberately don't pick
+     // a single `place_id` — Dawarich often splits visits at the same
+     // physical spot across multiple place IDs (GPS drift, re-detection),
+     // and the user mentally treats them as one location.
+@@ -247,7 +248,7 @@ export class DawarichIntegration
+       const lat = v.place?.latitude
+       const lng = v.place?.longitude
+       if (typeof lat !== 'number' || typeof lng !== 'number') return false
+-      return haversineMeters(request.lat, request.lng, lat, lng) <= radiusM
++      return distance([request.lng, request.lat], [lng, lat], { units: 'meters' }) <= radiusM
+     })
+     if (ownVisits.length === 0) return empty()
+ 
+@@ -449,8 +450,8 @@ function computePlaceRadius(request: PlaceVisitHistoryRequest): number {
+   }
+   if (request.bounds) {
+     const { minLat, minLng, maxLat, maxLng } = request.bounds
+-    const widthM = haversineMeters(minLat, minLng, minLat, maxLng)
+-    const heightM = haversineMeters(minLat, minLng, maxLat, minLng)
++    const widthM = distance([minLng, minLat], [maxLng, minLat], { units: 'meters' })
++    const heightM = distance([minLng, minLat], [minLng, maxLat], { units: 'meters' })
+     const halfDiagonalM = Math.sqrt(widthM * widthM + heightM * heightM) / 2
+     const fromBounds = halfDiagonalM + BOUNDS_RADIUS_PADDING_M
+     return Math.min(
+@@ -461,22 +462,6 @@ function computePlaceRadius(request: PlaceVisitHistoryRequest): number {
+   return DEFAULT_PLACE_RADIUS_M
+ }
+ 
+-/** Haversine distance in meters. */
+-function haversineMeters(
+-  lat1: number,
+-  lng1: number,
+-  lat2: number,
+-  lng2: number,
+-): number {
+-  const R = 6371000
+-  const toRad = (d: number) => (d * Math.PI) / 180
+-  const dLat = toRad(lat2 - lat1)
+-  const dLng = toRad(lng2 - lng1)
+-  const a =
+-    Math.sin(dLat / 2) ** 2 +
+-    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2
+-  return 2 * R * Math.asin(Math.sqrt(a))
+-}
+ 
+ function hashInstanceUrl(url: string): string {
+   // Match the adapter's hashing — same 16-char SHA-256 truncation. Lets the
+diff --git a/server/src/services/integrations/graphhopper-integration.ts b/server/src/services/integrations/graphhopper-integration.ts
+index 4b8323c..6b8d5f5 100644
+--- a/server/src/services/integrations/graphhopper-integration.ts
++++ b/server/src/services/integrations/graphhopper-integration.ts
+@@ -32,6 +32,7 @@ import type {
+ } from '../../types/graphhopper.types'
+ import { logError, logWarn, logger } from '../../lib/logger'
+ import { graphHopperSigns } from '../../lib/graphhopper-signs'
++import { metersBetween } from '../../util/geometry-conversion'
+ 
+ /**
+  * GraphHopper integration for routing
+@@ -829,41 +830,19 @@ export class GraphHopperIntegration implements Integration<GraphHopperConfig> {
+   }
+ 
+   /**
+-   * Build cumulative distance array from geometry coordinates (Haversine)
++   * Build cumulative distance array from geometry coordinates
+    */
+   private buildCumulativeDistances(geometry: Coordinate[]): number[] {
+     const distances: number[] = [0]
+     for (let i = 1; i < geometry.length; i++) {
+       const prev = geometry[i - 1]
+       const curr = geometry[i]
+-      const d = this.haversineDistance(prev.lat, prev.lng, curr.lat, curr.lng)
++      const d = metersBetween(prev, curr)
+       distances.push(distances[i - 1] + d)
+     }
+     return distances
+   }
+ 
+-  /**
+-   * Haversine distance in meters between two coordinates
+-   * TODO: Extract to a shared utility (e.g. server/src/lib/geo-utils.ts) —
+-   * this duplicates logic that may also be needed by other integrations.
+-   */
+-  private haversineDistance(
+-    lat1: number,
+-    lng1: number,
+-    lat2: number,
+-    lng2: number,
+-  ): number {
+-    const R = 6371000 // Earth radius in meters
+-    const dLat = ((lat2 - lat1) * Math.PI) / 180
+-    const dLng = ((lng2 - lng1) * Math.PI) / 180
+-    const a =
+-      Math.sin(dLat / 2) ** 2 +
+-      Math.cos((lat1 * Math.PI) / 180) *
+-        Math.cos((lat2 * Math.PI) / 180) *
+-        Math.sin(dLng / 2) ** 2
+-    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))
+-  }
+-
+   /**
+    * Look up which value covers a given point index in a GraphHopper detail array
+    * Detail format: [startPointIndex, endPointIndex, value]
+diff --git a/server/src/services/integrations/mapillary-integration.ts b/server/src/services/integrations/mapillary-integration.ts
+index 58a971a..dd06839 100644
+--- a/server/src/services/integrations/mapillary-integration.ts
++++ b/server/src/services/integrations/mapillary-integration.ts
+@@ -1,3 +1,4 @@
++import { distance } from '@turf/turf'
+ import {
+   IntegrationConfig,
+   IntegrationTestResult,
+@@ -14,25 +15,6 @@ export interface MapillaryConfig extends IntegrationConfig {
+ /** Mapillary image radius search caps the radius at 50 m. */
+ const MAX_RADIUS_METERS = 50
+ 
+-/**
+- * Great-circle distance in metres between two coordinates.
+- */
+-function haversineMeters(
+-  lat1: number,
+-  lng1: number,
+-  lat2: number,
+-  lng2: number,
+-): number {
+-  const R = 6371000
+-  const toRad = (d: number) => (d * Math.PI) / 180
+-  const dLat = toRad(lat2 - lat1)
+-  const dLng = toRad(lng2 - lng1)
+-  const a =
+-    Math.sin(dLat / 2) ** 2 +
+-    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2
+-  return 2 * R * Math.asin(Math.sqrt(a))
+-}
+-
+ export class MapillaryIntegration implements Integration<MapillaryConfig> {
+   private initialized = false
+ 
+@@ -161,7 +143,7 @@ export class MapillaryIntegration implements Integration<MapillaryConfig> {
+       compassAngle: image.compass_angle,
+       lat: imgLat,
+       lng: imgLng,
+-      distanceMeters: Math.round(haversineMeters(lat, lng, imgLat, imgLng)),
++      distanceMeters: Math.round(distance([lng, lat], [imgLng, imgLat], { units: 'meters' })),
+     }
+   }
+ }
+diff --git a/server/src/services/mode-estimates.service.ts b/server/src/services/mode-estimates.service.ts
+index 5082b57..908f1a7 100644
+--- a/server/src/services/mode-estimates.service.ts
++++ b/server/src/services/mode-estimates.service.ts
+@@ -4,7 +4,7 @@ import { transitRoutingService } from './transit-routing.service'
+ import { TransitPriority } from '../lib/transit/transit-gate'
+ import { MemoCache } from '../lib/memo-cache'
+ import { logWarn } from '../lib/logger'
+-import { haversineMeters } from '../util/geometry-conversion'
++import { metersBetween } from '../util/geometry-conversion'
+ import {
+   type EstimateMode,
+   type ModeEstimates,
+@@ -17,7 +17,7 @@ import {
+ function pathMeters(points: Coordinate[]): number {
+   let total = 0
+   for (let i = 1; i < points.length; i++) {
+-    total += haversineMeters(points[i - 1].lat, points[i - 1].lng, points[i].lat, points[i].lng)
++    total += metersBetween(points[i - 1], points[i])
+   }
+   return total
+ }
+diff --git a/server/src/services/trip.service.test.ts b/server/src/services/trip.service.test.ts
+index 391eb46..11ebe62 100644
+--- a/server/src/services/trip.service.test.ts
++++ b/server/src/services/trip.service.test.ts
+@@ -2359,8 +2359,6 @@ describe('TripService — validateRequest', () => {
+   })
+ })
+ 
+-// ── Haversine distance ──────────────────────────────────────────────────────
+-
+ // ── getTripMode ─────────────────────────────────────────────────────────────
+ 
+ describe('TripService — getTripMode', () => {
+diff --git a/server/src/services/trip.service.ts b/server/src/services/trip.service.ts
+index 64518ed..901e260 100644
+--- a/server/src/services/trip.service.ts
++++ b/server/src/services/trip.service.ts
+@@ -48,7 +48,7 @@ import {
+ } from '../lib/transit/entrance-choice'
+ import { chosenEntrance, entranceRef, entranceWaypointLabel } from '../lib/transit/entrance-ref'
+ import type { StationEntrance } from '../types/integration.types'
+-import { haversineMeters } from '../util/geometry-conversion'
++import { metersBetween } from '../util/geometry-conversion'
+ import { MemoCache } from '../lib/memo-cache'
+ import { dropDominatedTransitTrips } from '../lib/directions/dominated-trips'
+ import { activeExclusions, dropExcludedTrips } from '../lib/directions/excluded-modes'
+@@ -61,8 +61,6 @@ import {
+ } from '../lib/directions/departure-profile'
+ import { expectedMissPenaltySec } from '../lib/directions/connection-risk'
+ 
+-const metersBetween = (a: Coordinate, b: Coordinate) => haversineMeters(a.lat, a.lng, b.lat, b.lng)
+-
+ /** A leg that carries an already-chosen journey on to the next stop. */
+ interface Continuation {
+   strategy: string
+diff --git a/server/src/types/ask.types.ts b/server/src/types/ask.types.ts
+new file mode 100644
+index 0000000..ab649bf
+--- /dev/null
++++ b/server/src/types/ask.types.ts
+@@ -0,0 +1,28 @@
++import type { Place } from './place.types'
++import type { IsochroneGeometry } from './isochrone.types'
++
++export interface LatLng {
++  lat: number
++  lng: number
++}
++
++export interface AskTurn {
++  role: 'user' | 'assistant'
++  content: string
++}
++
++export interface AskCitation {
++  place: Place
++  reason: string
++}
++
++export type AskEvent =
++  | { type: 'step'; id: string; label: string; status: 'running' | 'done' | 'failed' }
++  | { type: 'reach'; geometry: IsochroneGeometry }
++  | { type: 'answer'; text: string; places: AskCitation[] }
++  | { type: 'error'; message: string }
++  | { type: 'done' }
++
++export type AskAccess =
++  | { allowed: true; keySource: 'own' | 'system' }
++  | { allowed: false; reason: 'not-configured' | 'not-permitted' }
+diff --git a/server/src/util/geometry-conversion.test.ts b/server/src/util/geometry-conversion.test.ts
+index b869dbd..4d86039 100644
+--- a/server/src/util/geometry-conversion.test.ts
++++ b/server/src/util/geometry-conversion.test.ts
+@@ -1,29 +1,27 @@
+ import { describe, test, expect } from 'bun:test'
+-import { haversineMeters } from './geometry-conversion'
++import { metersBetween } from './geometry-conversion'
+ 
+-describe('haversineMeters', () => {
++describe('metersBetween', () => {
+   const charlotte = { lat: 35.2271, lng: -80.8431 }
+   const raleigh = { lat: 35.7796, lng: -78.6382 }
+-  const between = (a: typeof charlotte, b: typeof charlotte) =>
+-    haversineMeters(a.lat, a.lng, b.lat, b.lng)
+ 
+   test('same point returns 0', () => {
+-    expect(between(charlotte, charlotte)).toBe(0)
++    expect(metersBetween(charlotte, charlotte)).toBe(0)
+   })
+ 
+   test('Charlotte to Raleigh is about 209 km', () => {
+-    const dist = between(charlotte, raleigh)
++    const dist = metersBetween(charlotte, raleigh)
+     expect(dist).toBeGreaterThan(204_000)
+     expect(dist).toBeLessThan(214_000)
+   })
+ 
+   test('half a kilometre north is about 500 m', () => {
+-    const dist = between(charlotte, { lat: 35.2316, lng: -80.8431 })
++    const dist = metersBetween(charlotte, { lat: 35.2316, lng: -80.8431 })
+     expect(dist).toBeGreaterThan(400)
+     expect(dist).toBeLessThan(600)
+   })
+ 
+   test('is symmetric', () => {
+-    expect(between(charlotte, raleigh)).toBeCloseTo(between(raleigh, charlotte), 6)
++    expect(metersBetween(charlotte, raleigh)).toBeCloseTo(metersBetween(raleigh, charlotte), 6)
+   })
+ })
+diff --git a/server/src/util/geometry-conversion.ts b/server/src/util/geometry-conversion.ts
+index a63b108..6bb3a31 100644
+--- a/server/src/util/geometry-conversion.ts
++++ b/server/src/util/geometry-conversion.ts
+@@ -82,12 +82,9 @@ export function calculateOSMCenter(
+   return null
+ }
+ 
+-/** Great-circle distance between two points, in meters. */
+-export function haversineMeters(
+-  lat1: number,
+-  lng1: number,
+-  lat2: number,
+-  lng2: number,
++export function metersBetween(
++  a: { lat: number; lng: number },
++  b: { lat: number; lng: number },
+ ): number {
+-  return turf.distance([lng1, lat1], [lng2, lat2], { units: 'meters' })
++  return turf.distance([a.lng, a.lat], [b.lng, b.lat], { units: 'meters' })
+ }
+diff --git a/web/src/components/ask/AskExchange.vue b/web/src/components/ask/AskExchange.vue
+new file mode 100644
+index 0000000..3736242
+--- /dev/null
++++ b/web/src/components/ask/AskExchange.vue
+@@ -0,0 +1,68 @@
++<script setup lang="ts">
++import { useI18n } from 'vue-i18n'
++import { PlaceCard } from '@/components/place/card'
++import { ITEM_ROW_SURFACES } from '@/components/ui/item-row'
++import ErrorMessage from '@/components/ErrorMessage.vue'
++import { EmptyState } from '@/components/ui/empty-state'
++import { MapPinOffIcon } from 'lucide-vue-next'
++import AskSteps from './AskSteps.vue'
++import type { AskExchange } from '@/stores/ask.store'
++
++defineProps<{
++  exchange: AskExchange
++}>()
++
++const emit = defineEmits<{
++  retry: []
++  'place-hover': [placeId: string]
++  'place-leave': []
++}>()
++
++const { t } = useI18n()
++</script>
++
++<template>
++  <section class="flex flex-col gap-3">
++    <h2 class="text-lg font-bold text-foreground tracking-tight leading-tight">
++      {{ exchange.question }}
++    </h2>
++
++    <AskSteps :steps="exchange.steps" :running="exchange.status === 'running'" />
++
++    <ErrorMessage
++      v-if="exchange.status === 'error'"
++      type="error"
++      :title="t('ask.error')"
++      :message="exchange.error"
++      :button-text="t('ask.retry')"
++      @action="emit('retry')"
++    />
++
++    <p v-if="exchange.text" class="text-sm text-foreground leading-relaxed">
++      {{ exchange.text }}
++    </p>
++
++    <EmptyState
++      v-if="exchange.status === 'done' && !exchange.places.length && !exchange.text"
++      :icon="MapPinOffIcon"
++      :title="t('ask.empty.title')"
++      :description="t('ask.empty.description')"
++      variant="inline"
++    />
++
++    <ol v-if="exchange.places.length" class="flex flex-col gap-2">
++      <li
++        v-for="{ place, reason } in exchange.places"
++        :key="place.id"
++        :class="ITEM_ROW_SURFACES.row"
++        @mouseenter="emit('place-hover', place.id)"
++        @mouseleave="emit('place-leave')"
++      >
++        <PlaceCard :place="place" variant="plain" size="sm" density="rich" />
++        <p v-if="reason" class="px-3 pb-2.5 text-sm text-foreground">
++          {{ reason }}
++        </p>
++      </li>
++    </ol>
++  </section>
++</template>
+diff --git a/web/src/components/ask/AskSteps.vue b/web/src/components/ask/AskSteps.vue
+new file mode 100644
+index 0000000..da21881
+--- /dev/null
++++ b/web/src/components/ask/AskSteps.vue
+@@ -0,0 +1,44 @@
++<script setup lang="ts">
++import { computed, ref } from 'vue'
++import { useI18n } from 'vue-i18n'
++import { CheckIcon, ChevronDownIcon, XIcon } from 'lucide-vue-next'
++import { Spinner } from '@/components/ui/spinner'
++import type { AskStep } from '@/stores/ask.store'
++
++const props = defineProps<{
++  steps: AskStep[]
++  running: boolean
++}>()
++
++const { t } = useI18n()
++const expanded = ref(false)
++const visible = computed(() => props.running || expanded.value)
++</script>
++
++<template>
++  <div class="text-sm text-muted-foreground">
++    <div v-if="running && !steps.length" class="flex items-center gap-2">
++      <Spinner class="size-3.5" />
++      <span>{{ t('ask.starting') }}</span>
++    </div>
++
++    <button
++      v-else-if="!running && steps.length"
++      type="button"
++      class="flex items-center gap-1 hover:text-foreground transition-colors"
++      @click="expanded = !expanded"
++    >
++      <span>{{ t('ask.searches', steps.length) }}</span>
++      <ChevronDownIcon class="size-3.5 transition-transform" :class="expanded && 'rotate-180'" />
++    </button>
++
++    <ul v-if="visible && steps.length" class="mt-1 flex flex-col gap-1">
++      <li v-for="step in steps" :key="step.id" class="flex items-center gap-2">
++        <Spinner v-if="step.status === 'running'" class="size-3.5" />
++        <XIcon v-else-if="step.status === 'failed'" class="size-3.5 text-destructive" />
++        <CheckIcon v-else class="size-3.5" />
++        <span>{{ step.label }}</span>
++      </li>
++    </ul>
++  </div>
++</template>
+diff --git a/web/src/components/dialogs/AboutDialog.vue b/web/src/components/dialogs/AboutDialog.vue
+index 0f59a55..ea0b65a 100644
+--- a/web/src/components/dialogs/AboutDialog.vue
++++ b/web/src/components/dialogs/AboutDialog.vue
+@@ -22,6 +22,7 @@ import ParchmentLogo from '@/assets/parchment.svg'
+ import parchmentMapBg from '@/assets/img/parchment-map.png'
+ import { Button } from '@/components/ui/button'
+ import Chip from '@/components/ui/chip/Chip.vue'
++import { toLngLat } from '@/lib/geo/lng-lat'
+ 
+ const props = defineProps<{
+   open?: boolean
+@@ -44,11 +45,7 @@ const internalOpen = computed({
+ 
+ const feedbackUrl = computed(() => {
+   const { center, zoom } = camera.value
+-  const [lng, lat] = Array.isArray(center)
+-    ? center
+-    : 'lon' in center
+-    ? [center.lon, center.lat]
+-    : [center.lng, center.lat]
++  const { lng, lat } = toLngLat(center)
+   return `https://apps.mapbox.com/feedback/#/${lng}/${lat}/${zoom}`
+ })
+ 
+diff --git a/web/src/components/map/tools/RadiusTool.vue b/web/src/components/map/tools/RadiusTool.vue
+index d5791e3..3b12258 100644
+--- a/web/src/components/map/tools/RadiusTool.vue
++++ b/web/src/components/map/tools/RadiusTool.vue
+@@ -10,8 +10,8 @@ import MeasureToolPanel from './MeasureToolPanel.vue'
+ import MeasureReadout from './MeasureReadout.vue'
+ import UnitSystemToggle from './UnitSystemToggle.vue'
+ import MeasureDot from './MeasureDot.vue'
++import { haversineMeters } from '@/lib/geo/geo-line'
+ import {
+-  distanceMeters,
+   circleCircumferenceMeters,
+   circleAreaSquareMeters,
+ } from '@/lib/measure/measure'
+@@ -239,12 +239,12 @@ function syncRadiusMarkers() {
+           isDraggingEdge.value = true
+           setRadiusEdgePoint(newLngLat)
+           const c = radiusCenter.value
+-          if (c) setRadiusMeters(distanceMeters(c, newLngLat))
++          if (c) setRadiusMeters(haversineMeters(c.lat, c.lng, newLngLat.lat, newLngLat.lng))
+         },
+         onDragEnd: (newLngLat: LngLat) => {
+           setRadiusEdgePoint(newLngLat)
+           const c = radiusCenter.value
+-          if (c) setRadiusMeters(distanceMeters(c, newLngLat))
++          if (c) setRadiusMeters(haversineMeters(c.lat, c.lng, newLngLat.lat, newLngLat.lng))
+           isDraggingEdge.value = false
+           // Don't sync here: watch will run on store change and sync once (avoids duplicate center)
+         },
+@@ -265,7 +265,7 @@ function handleMapClick(data: { lngLat: LngLat }) {
+     return
+   }
+   if (radiusConfirmed.value) return
+-  const meters = distanceMeters(center, data.lngLat)
++  const meters = haversineMeters(center.lat, center.lng, data.lngLat.lat, data.lngLat.lng)
+   setRadiusEdgePoint(data.lngLat)
+   setRadiusMeters(meters)
+   confirmRadius()
+@@ -290,7 +290,7 @@ function setupMouseMove() {
+   mouseMoveHandler = (e: { lngLat: LngLat }) => {
+     const center = radiusCenter.value
+     if (!center || radiusConfirmed.value) return
+-    const meters = distanceMeters(center, e.lngLat)
++    const meters = haversineMeters(center.lat, center.lng, e.lngLat.lat, e.lngLat.lng)
+     setRadiusMeters(meters)
+   }
+   ;(map as { on: (ev: string, fn: (e: { lngLat: LngLat }) => void) => void }).on(
+diff --git a/web/src/components/palette/Palette.vue b/web/src/components/palette/Palette.vue
+index eeeba3b..348e4fd 100644
+--- a/web/src/components/palette/Palette.vue
++++ b/web/src/components/palette/Palette.vue
+@@ -42,6 +42,8 @@ import { TransitionSlide } from '@morev/vue-transitions'
+ import { useSettingsIndex } from '@/composables/settings/useSettingsIndex'
+ import { useSettingsScrollTarget } from '@/composables/settings/useSettingsScrollTarget'
+ import { Spinner } from '@/components/ui/spinner'
++import { ASK_OPTION } from '@/services/search-suggestions.service'
++import { useAskStore } from '@/stores/ask.store'
+ 
+ const emit = defineEmits<{
+   (e: 'inputFocused'): void
+@@ -83,6 +85,7 @@ const { t } = useI18n()
+ const route = useRoute()
+ const commandStore = useCommandStore()
+ const appStore = useAppStore()
++const askStore = useAskStore()
+ const router = useRouter()
+ const {
+   activeCommand,
+@@ -148,6 +151,7 @@ const filteredArgumentOptions = computed(() => {
+ })
+ 
+ const SEARCH_GROUP_ORDER = [
++  'ask',
+   'frequents',
+   'suggestedCategories',
+   'fullSearch',
+@@ -155,6 +159,7 @@ const SEARCH_GROUP_ORDER = [
+   'brands',
+   'categories',
+   'places',
++  'askLast',
+ ] as const
+ 
+ /**
+@@ -308,6 +313,14 @@ onClickOutside(container as any, event => {
+   resetCommand()
+ })
+ 
++function onTab(event: KeyboardEvent) {
++  if (!isSearch.value || !query.value.trim()) return
++  const access = askStore.access
++  if (!access || (!access.allowed && access.reason === 'not-configured')) return
++  event.preventDefault()
++  onArgumentSelected(ASK_OPTION)
++}
++
+ function onBackspace() {
+   if (query.value === '') {
+     resetCommand()
+@@ -480,6 +493,7 @@ const filterFunction = computed(() => {
+         :placeholder="placeholder"
+         @focus="inputFocused($event)"
+         @keydown.backspace="onBackspace()"
++        @keydown.tab="onTab"
+       >
+         <template v-slot:prefix>
+           <component :is="icon" class="size-4! shrink-0 opacity-50" />
+diff --git a/web/src/composables/friends/useE2eeLocationBroadcast.ts b/web/src/composables/friends/useE2eeLocationBroadcast.ts
+index ac434eb..eebd393 100644
+--- a/web/src/composables/friends/useE2eeLocationBroadcast.ts
++++ b/web/src/composables/friends/useE2eeLocationBroadcast.ts
+@@ -5,6 +5,7 @@ import { useIdentityStore } from '@/stores/identity.store'
+ import { useFriendsStore } from '@/stores/friends.store'
+ import { useLocationService } from '@/services/location.service'
+ import { useGeolocationService } from '@/services/geolocation.service'
++import { haversineMeters } from '@/lib/geo/geo-line'
+ import {
+   buildRelationshipId,
+   encryptLocationForFriendV2,
+@@ -40,23 +41,6 @@ const MIN_DISTANCE_M = 3
+ const STATIONARY_REFRESH_MS = 5 * 60_000
+ const HEARTBEAT_MS = 60_000
+ 
+-/**
+- * Equirectangular distance in meters between two lat/lng pairs. Accurate
+- * enough at the 10 m threshold we care about and avoids the cost of a
+- * full haversine. We never compare points more than a kilometer apart in
+- * this code path.
+- */
+-function distanceMeters(
+-  a: { lat: number; lng: number },
+-  b: { lat: number; lng: number },
+-): number {
+-  const R = 6_371_000
+-  const toRad = (d: number) => (d * Math.PI) / 180
+-  const x = (toRad(b.lng) - toRad(a.lng)) * Math.cos(toRad((a.lat + b.lat) / 2))
+-  const y = toRad(b.lat) - toRad(a.lat)
+-  return Math.sqrt(x * x + y * y) * R
+-}
+-
+ /**
+  * Composable for broadcasting encrypted location to friends. SHARED via
+  * `createSharedComposable` — every caller across the app sees the same
+@@ -142,7 +126,8 @@ function e2eeLocationBroadcastComposable() {
+     if (elapsed < MIN_BROADCAST_INTERVAL_MS) return false
+ 
+     if (elapsed >= STATIONARY_REFRESH_MS) return true
+-    return distanceMeters(lastBroadcastPosition, coords) >= MIN_DISTANCE_M
++    const { lat, lng } = lastBroadcastPosition
++    return haversineMeters(lat, lng, coords.lat, coords.lng) >= MIN_DISTANCE_M
+   }
+ 
+   /**
+diff --git a/web/src/lib/ask/ask-intent.test.ts b/web/src/lib/ask/ask-intent.test.ts
+new file mode 100644
+index 0000000..c11c683
+--- /dev/null
++++ b/web/src/lib/ask/ask-intent.test.ts
+@@ -0,0 +1,27 @@
++import { describe, expect, it } from 'vitest'
++import { prefersAsk } from './ask-intent'
++
++describe('prefersAsk', () => {
++  it.each([
++    'quiet cafe with outdoor seating',
++    'where can I get pho after 10',
++    'bars open late',
++    'pizza within a 10 min walk',
++    'somewhere good for a date',
++    'coffee?',
++  ])('asks for %s', (query) => {
++    expect(prefersAsk(query)).toBe(true)
++  })
++
++  it.each(['starbucks', 'coffee', 'central park', '123 main st', 'thai food', ''])(
++    'looks up %s',
++    (query) => {
++      expect(prefersAsk(query)).toBe(false)
++    },
++  )
++
++  it('treats an exact result name as a lookup unless it ends in a question mark', () => {
++    expect(prefersAsk('The Coffee Shop With Wifi', { exactMatch: true })).toBe(false)
++    expect(prefersAsk('Is The Coffee Shop open?', { exactMatch: true })).toBe(true)
++  })
++})
+diff --git a/web/src/lib/ask/ask-intent.ts b/web/src/lib/ask/ask-intent.ts
+new file mode 100644
+index 0000000..dc371e2
+--- /dev/null
++++ b/web/src/lib/ask/ask-intent.ts
+@@ -0,0 +1,18 @@
++const QUESTION_START = /^(where|what|which|who|when|how|is there|are there|any|anywhere|find me|show me|recommend|suggest|best|good|somewhere|i need|i want|looking for)\b/i
++const CONSTRAINTS = /\b(open (now|late|early|until|till|after|on)|with|without|that|near|nearby|close to|around|within|minutes?|mins?|walk|walking|drive|for (kids|dogs|groups|families|work|working|studying|a date)|good for|cheap|quiet|cozy|romantic|outdoor|wheelchair|vegan|vegetarian|gluten|late night|24 hours?|tonight|today|tomorrow|this weekend)\b/i
++const LONG_QUERY_WORDS = 5
++
++/**
++ * Whether a palette query reads as a question for Ask rather than a lookup.
++ * A query that names a result exactly ("Starbucks", "Central Park") is a lookup
++ * however it is phrased.
++ */
++export function prefersAsk(query: string, options: { exactMatch?: boolean } = {}): boolean {
++  const text = query.trim()
++  if (!text) return false
++  if (text.endsWith('?')) return true
++  if (options.exactMatch) return false
++  const words = text.split(/\s+/).length
++  if (words < 2) return false
++  return QUESTION_START.test(text) || CONSTRAINTS.test(text) || words >= LONG_QUERY_WORDS
++}
+diff --git a/web/src/lib/ask/sse-events.test.ts b/web/src/lib/ask/sse-events.test.ts
+new file mode 100644
+index 0000000..5e12de8
+--- /dev/null
++++ b/web/src/lib/ask/sse-events.test.ts
+@@ -0,0 +1,16 @@
++import { describe, expect, it } from 'vitest'
++import { createSseParser } from './sse-events'
++
++describe('createSseParser', () => {
++  it('emits each data payload, including frames split across chunks', () => {
++    const events: unknown[] = []
++    const feed = createSseParser(event => events.push(event))
++    feed('event: step\ndata: {"type":"step","id":"1"}\n\nevent: ans')
++    feed('wer\ndata: {"type":"answer"')
++    feed(',"text":"hi"}\n\n')
++    expect(events).toEqual([
++      { type: 'step', id: '1' },
++      { type: 'answer', text: 'hi' },
++    ])
++  })
++})
+diff --git a/web/src/lib/ask/sse-events.ts b/web/src/lib/ask/sse-events.ts
+new file mode 100644
+index 0000000..d4d785d
+--- /dev/null
++++ b/web/src/lib/ask/sse-events.ts
+@@ -0,0 +1,21 @@
++/**
++ * Splits a Server-Sent Events byte stream into the JSON payloads of its
++ * `data:` lines. Frames may arrive split across chunks, so the tail of each
++ * chunk is carried into the next.
++ */
++export function createSseParser<T>(onEvent: (event: T) => void) {
++  let buffer = ''
++  return (chunk: string) => {
++    buffer += chunk
++    const frames = buffer.split('\n\n')
++    buffer = frames.pop() ?? ''
++    for (const frame of frames) {
++      const data = frame
++        .split('\n')
++        .filter(line => line.startsWith('data:'))
++        .map(line => line.slice(5).trimStart())
++        .join('\n')
++      if (data) onEvent(JSON.parse(data) as T)
++    }
++  }
++}
+diff --git a/web/src/lib/canvas/canvas-annotations.test.ts b/web/src/lib/canvas/canvas-annotations.test.ts
+index e324afe..e85103a 100644
+--- a/web/src/lib/canvas/canvas-annotations.test.ts
++++ b/web/src/lib/canvas/canvas-annotations.test.ts
+@@ -18,7 +18,6 @@ import {
+   guideFeature,
+   insertNode,
+   isComplete,
+-  metersBetween,
+   moveNode,
+   removeNode,
+   TOOL_AUTOCOMPLETES,
+@@ -213,12 +212,6 @@ describe('tool rules', () => {
+     expect(isComplete('polygon', TOOL_MINIMUM.polygon)).toBe(true)
+     expect(isComplete('polygon', TOOL_MINIMUM.polygon - 1)).toBe(false)
+   })
+-
+-  it('measures a radius in metres', () => {
+-    // ~0.01° of longitude at the equator is a bit over a kilometre.
+-    expect(metersBetween([0, 0], [0.01, 0])).toBeGreaterThan(1000)
+-    expect(metersBetween([0, 0], [0.01, 0])).toBeLessThan(1200)
+-  })
+ })
+ 
+ describe('guideFeature', () => {
+@@ -334,8 +327,8 @@ describe('constrainPosition', () => {
+     ]
+     const constrained = constrainPosition('rectangle', positions, [0.008, 0.004])
+ 
+-    const baseline = metersBetween(positions[0], positions[1])
+-    const depth = metersBetween(positions[1], constrained)
++    const baseline = turf.distance(positions[0], positions[1], { units: 'meters' })
++    const depth = turf.distance(positions[1], constrained, { units: 'meters' })
+     expect(depth).toBeCloseTo(baseline, 0)
+   })
+ 
+@@ -362,7 +355,7 @@ describe('constrainPosition', () => {
+       units: 'meters',
+     }).geometry.coordinates
+     const constrained = constrainPosition('circle', [centre], rough)
+-    expect(metersBetween(centre, constrained)).toBeCloseTo(500, 0)
++    expect(turf.distance(centre, constrained, { units: 'meters' })).toBeCloseTo(500, 0)
+   })
+ 
+   it('leaves a pin exactly where it was put', () => {
+@@ -384,7 +377,7 @@ describe('reshaping a mark', () => {
+       annotation({ tool: 'circle', positions: [[0, 0]], radiusMeters: 500 }),
+     )
+     expect(nodes.map(node => node.kind)).toEqual(['vertex', 'radius'])
+-    expect(metersBetween([0, 0], nodes[1].position)).toBeCloseTo(500, 0)
++    expect(turf.distance([0, 0], nodes[1].position, { units: 'meters' })).toBeCloseTo(500, 0)
+   })
+ 
+   it('resizes a circle rather than moving its centre', () => {
+diff --git a/web/src/lib/canvas/canvas-annotations.ts b/web/src/lib/canvas/canvas-annotations.ts
+index 6ab8e0d..bb56e60 100644
+--- a/web/src/lib/canvas/canvas-annotations.ts
++++ b/web/src/lib/canvas/canvas-annotations.ts
+@@ -158,10 +158,6 @@ export function annotationMarkerSpec(
+  */
+ const DOODLE_TOLERANCE = 0.00002
+ 
+-export function metersBetween(a: Position, b: Position): number {
+-  return turf.distance(turf.point(a), turf.point(b), { units: 'meters' })
+-}
+-
+ /** Web Mercator metres, where a rectangle's corners can be found with vectors. */
+ const merc = (position: Position) =>
+   turf.toMercator(position as [number, number]) as Position
+@@ -259,7 +255,7 @@ export function constrainPosition(
+     const from = positions[0]
+     const bearing = turf.bearing(turf.point(from), turf.point(cursor))
+     const snapped = Math.round(bearing / SNAP_DEGREES) * SNAP_DEGREES
+-    const distance = metersBetween(from, cursor)
++    const distance = turf.distance(from, cursor, { units: 'meters' })
+     return turf.destination(turf.point(from), distance, snapped, {
+       units: 'meters',
+     }).geometry.coordinates
+@@ -278,7 +274,7 @@ export function constrainPosition(
+ 
+   if (tool === 'circle' && positions.length === 1) {
+     const centre = positions[0]
+-    const radius = niceRadius(metersBetween(centre, cursor))
++    const radius = niceRadius(turf.distance(centre, cursor, { units: 'meters' }))
+     const bearing = turf.bearing(turf.point(centre), turf.point(cursor))
+     return turf.destination(turf.point(centre), radius, bearing, {
+       units: 'meters',
+@@ -290,7 +286,7 @@ export function constrainPosition(
+     if (!from) return cursor
+     const bearing = turf.bearing(turf.point(from), turf.point(cursor))
+     const snapped = Math.round(bearing / SNAP_DEGREES) * SNAP_DEGREES
+-    const distance = metersBetween(from, cursor)
++    const distance = turf.distance(from, cursor, { units: 'meters' })
+     return turf.destination(turf.point(from), distance, snapped, {
+       units: 'meters',
+     }).geometry.coordinates
+@@ -415,7 +411,7 @@ export function annotationFeature(
+ 
+     case 'circle': {
+       const radius =
+-        annotation.radiusMeters ?? metersBetween(positions[0], positions[1])
++        annotation.radiusMeters ?? turf.distance(positions[0], positions[1], { units: 'meters' })
+       if (!radius) return null
+       const circle = turf.circle(positions[0], radius, {
+         steps: CIRCLE_STEPS,
+@@ -519,7 +515,7 @@ export function createAnnotation(
+   // A circle's radius is fixed when it's drawn: keeping it as a distance
+   // means the shape survives its centre being moved later.
+   if (tool === 'circle' && positions.length >= 2) {
+-    annotation.radiusMeters = metersBetween(positions[0], positions[1])
++    annotation.radiusMeters = turf.distance(positions[0], positions[1], { units: 'meters' })
+     annotation.positions = [positions[0]]
+   }
+   return annotation
+@@ -614,7 +610,7 @@ export function moveNode(
+   to: Position,
+ ): Partial<CanvasAnnotation> {
+   if (node.kind === 'radius') {
+-    return { radiusMeters: metersBetween(annotation.positions[0], to) }
++    return { radiusMeters: turf.distance(annotation.positions[0], to, { units: 'meters' }) }
+   }
+   return {
+     positions: annotation.positions.map((position, index) =>
+diff --git a/web/src/lib/geo/geo-densify.test.ts b/web/src/lib/geo/geo-densify.test.ts
+index e75e4eb..5938ccb 100644
+--- a/web/src/lib/geo/geo-densify.test.ts
++++ b/web/src/lib/geo/geo-densify.test.ts
+@@ -1,19 +1,12 @@
+ import { describe, it, expect } from 'vitest'
++import { distance } from '@turf/turf'
+ import { densifyLine } from './geo-densify'
+ 
+ /** Largest gap (m) between consecutive points. */
+ function maxGapMeters(coords: [number, number][]): number {
+-  const R = 6371000
+   let max = 0
+   for (let i = 1; i < coords.length; i++) {
+-    const [lng1, lat1] = coords[i - 1]
+-    const [lng2, lat2] = coords[i]
+-    const dLat = ((lat2 - lat1) * Math.PI) / 180
+-    const dLng = ((lng2 - lng1) * Math.PI) / 180
+-    const a =
+-      Math.sin(dLat / 2) ** 2 +
+-      Math.cos((lat1 * Math.PI) / 180) * Math.cos((lat2 * Math.PI) / 180) * Math.sin(dLng / 2) ** 2
+-    max = Math.max(max, 2 * R * Math.asin(Math.sqrt(a)))
++    max = Math.max(max, distance(coords[i - 1], coords[i], { units: 'meters' }))
+   }
+   return max
+ }
+diff --git a/web/src/lib/geo/geo-densify.ts b/web/src/lib/geo/geo-densify.ts
+index e984770..a45acd7 100644
+--- a/web/src/lib/geo/geo-densify.ts
++++ b/web/src/lib/geo/geo-densify.ts
+@@ -9,7 +9,7 @@
+  * so the full line always renders. Interpolation is linear (lng/lat) — fine
+  * at these distances and only adds collinear points, never changing the path.
+  */
+-import { haversineMeters } from './geo-line'
++import { distance } from '@turf/turf'
+ 
+ export function densifyLine(
+   coordinates: [number, number][],
+@@ -20,7 +20,7 @@ export function densifyLine(
+   for (let i = 1; i < coordinates.length; i++) {
+     const [lng1, lat1] = coordinates[i - 1]
+     const [lng2, lat2] = coordinates[i]
+-    const meters = haversineMeters(lat1, lng1, lat2, lng2)
++    const meters = distance(coordinates[i - 1], coordinates[i], { units: 'meters' })
+     if (meters > maxMeters) {
+       const steps = Math.ceil(meters / maxMeters)
+       for (let s = 1; s < steps; s++) {
+diff --git a/web/src/lib/geo/geo-line.ts b/web/src/lib/geo/geo-line.ts
+index 61d529c..0ea74e9 100644
+--- a/web/src/lib/geo/geo-line.ts
++++ b/web/src/lib/geo/geo-line.ts
+@@ -9,18 +9,15 @@
+  * what units anyone else measured the line in.
+  */
+ 
++import { distance } from '@turf/turf'
++
++// Guidance's dead reckoning and test routes project on a 6,371,000 m sphere; measuring on turf's own radius drifts off them.
++const EARTH_RADIUS_M = 6_371_000
++
+ export function haversineMeters(
+   lat1: number, lng1: number, lat2: number, lng2: number,
+ ): number {
+-  const R = 6371000
+-  const dLat = ((lat2 - lat1) * Math.PI) / 180
+-  const dLng = ((lng2 - lng1) * Math.PI) / 180
+-  const a =
+-    Math.sin(dLat / 2) ** 2 +
+-    Math.cos((lat1 * Math.PI) / 180) *
+-      Math.cos((lat2 * Math.PI) / 180) *
+-      Math.sin(dLng / 2) ** 2
+-  return 2 * R * Math.asin(Math.sqrt(a))
++  return distance([lng1, lat1], [lng2, lat2], { units: 'radians' }) * EARTH_RADIUS_M
+ }
+ 
+ /**
+diff --git a/web/src/lib/geo/grid-orientation.ts b/web/src/lib/geo/grid-orientation.ts
+index a54f667..eec9473 100644
+--- a/web/src/lib/geo/grid-orientation.ts
++++ b/web/src/lib/geo/grid-orientation.ts
+@@ -1,3 +1,4 @@
++import { distance } from '@turf/turf'
+ import { GRIDDED_CITIES, type GriddedCity } from '@/lib/geo/gridded-cities'
+ import { GridSnapMode } from '@/types/map.types'
+ 
+@@ -8,25 +9,6 @@ import { GridSnapMode } from '@/types/map.types'
+  */
+ export const GRID_SNAP_THRESHOLD_DEG = 7
+ 
+-const EARTH_RADIUS_KM = 6371
+-
+-function toRad(deg: number): number {
+-  return (deg * Math.PI) / 180
+-}
+-
+-/** Great-circle distance between two lng/lat points, in kilometers. */
+-function distanceKm(
+-  a: { lng: number; lat: number },
+-  b: { lng: number; lat: number },
+-): number {
+-  const dLat = toRad(b.lat - a.lat)
+-  const dLng = toRad(b.lng - a.lng)
+-  const h =
+-    Math.sin(dLat / 2) ** 2 +
+-    Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.sin(dLng / 2) ** 2
+-  return 2 * EARTH_RADIUS_KM * Math.asin(Math.sqrt(h))
+-}
+-
+ /** Normalize an angle to the [0, 360) range. */
+ function normalizeBearing(deg: number): number {
+   return ((deg % 360) + 360) % 360
+@@ -49,7 +31,7 @@ export function findGriddedCity(center: {
+   let best: GriddedCity | null = null
+   let bestDist = Infinity
+   for (const city of GRIDDED_CITIES) {
+-    const d = distanceKm(center, city.center)
++    const d = distance([center.lng, center.lat], [city.center.lng, city.center.lat], { units: 'kilometers' })
+     if (d <= city.radiusKm && d < bestDist) {
+       best = city
+       bestDist = d
+diff --git a/web/src/lib/geo/lng-lat.ts b/web/src/lib/geo/lng-lat.ts
+new file mode 100644
+index 0000000..50fd364
+--- /dev/null
++++ b/web/src/lib/geo/lng-lat.ts
+@@ -0,0 +1,7 @@
++import type { MapCamera } from '@/types/map.types'
++
++export function toLngLat(center: MapCamera['center']): { lng: number; lat: number } {
++  if (Array.isArray(center)) return { lng: center[0], lat: center[1] }
++  if ('lon' in center) return { lng: center.lon, lat: center.lat }
++  return { lng: center.lng, lat: center.lat }
++}
+diff --git a/web/src/lib/i18n/en-US.json b/web/src/lib/i18n/en-US.json
+index 8f353dd..a87c3cc 100644
+--- a/web/src/lib/i18n/en-US.json
++++ b/web/src/lib/i18n/en-US.json
+@@ -202,7 +202,9 @@
+           "recents": "Recents",
+           "brands": "Brands",
+           "categories": "Categories",
+-          "places": "Places"
++          "places": "Places",
++          "ask": "Ask",
++          "askLast": "Ask"
+         },
+         "commonCategories": {
+           "restaurants": "Restaurants",
+@@ -4052,5 +4054,24 @@
+   "myLocation": {
+     "title": "My location",
+     "accuracy": "Within {distance}"
++  },
++  "ask": {
++    "title": "Ask",
++    "row": "Ask for places that fit",
++    "starting": "Reading your question",
++    "searches": "1 search | {count} searches",
++    "followUp": "Ask a follow-up",
++    "empty": {
++      "title": "Nothing fits that yet",
++      "description": "Try a wider area or fewer details"
++    },
++    "error": "Couldn't answer that",
++    "retry": "Try again",
++    "locked": {
++      "title": "Ask is part of Premium",
++      "description": "Or add your own OpenRouter key to use it on any plan",
++      "addKey": "Add a key"
++    },
++    "notConfigured": "Ask isn't set up on this server"
+   }
+ }
+diff --git a/web/src/lib/i18n/es-ES.json b/web/src/lib/i18n/es-ES.json
+index c4d6923..5cdef52 100644
+--- a/web/src/lib/i18n/es-ES.json
++++ b/web/src/lib/i18n/es-ES.json
+@@ -200,7 +200,9 @@
+           "recents": "Recientes",
+           "brands": "Marcas",
+           "categories": "Categorías",
+-          "places": "Lugares"
++          "places": "Lugares",
++          "ask": "Preguntar",
++          "askLast": "Preguntar"
+         },
+         "commonCategories": {
+           "restaurants": "Restaurantes",
+@@ -3778,5 +3780,24 @@
+   "myLocation": {
+     "title": "Mi ubicación",
+     "accuracy": "Precisión de {distance}"
++  },
++  "ask": {
++    "title": "Preguntar",
++    "row": "Busca lugares que encajen",
++    "starting": "Leyendo tu pregunta",
++    "searches": "1 búsqueda | {count} búsquedas",
++    "followUp": "Haz otra pregunta",
++    "empty": {
++      "title": "Nada encaja todavía",
++      "description": "Prueba una zona más amplia o menos detalles"
++    },
++    "error": "No se pudo responder",
++    "retry": "Reintentar",
++    "locked": {
++      "title": "Preguntar es parte de Premium",
++      "description": "O añade tu propia clave de OpenRouter para usarlo en cualquier plan",
++      "addKey": "Añadir clave"
++    },
++    "notConfigured": "Preguntar no está configurado en este servidor"
+   }
+ }
+diff --git a/web/src/lib/measure/measure.test.ts b/web/src/lib/measure/measure.test.ts
+index 19e8fee..a72a6f1 100644
+--- a/web/src/lib/measure/measure.test.ts
++++ b/web/src/lib/measure/measure.test.ts
+@@ -5,7 +5,6 @@
+ 
+ import { describe, test, expect } from 'vitest'
+ import {
+-  distanceMeters,
+   pathLengthMeters,
+   polygonAreaSquareMeters,
+   circleCircumferenceMeters,
+@@ -17,24 +16,16 @@ import {
+   formatMeasureArea,
+ } from '@/lib/measure/measure'
+ import type { LngLat } from '@/types/map.types'
++import { haversineMeters } from '@/lib/geo/geo-line'
+ import type { Point2D } from '@/lib/measure/measure'
+ 
+ describe('measure', () => {
+-  describe('distanceMeters', () => {
+-    test('is symmetric and returns positive distance for distinct points', () => {
+-      const a: LngLat = { lng: -122.4194, lat: 37.7749 }
+-      const b: LngLat = { lng: -122.4094, lat: 37.7849 }
+-      expect(distanceMeters(a, b)).toBe(distanceMeters(b, a))
+-      expect(distanceMeters(a, b)).toBeGreaterThan(0)
+-    })
+-  })
+-
+   describe('pathLengthMeters', () => {
+     test('sums segment lengths for multiple points', () => {
+       const a: LngLat = { lng: 0, lat: 0 }
+       const b: LngLat = { lng: 0.001, lat: 0 }
+       const c: LngLat = { lng: 0.001, lat: 0.001 }
+-      const expected = distanceMeters(a, b) + distanceMeters(b, c)
++      const expected = haversineMeters(a.lat, a.lng, b.lat, b.lng) + haversineMeters(b.lat, b.lng, c.lat, c.lng)
+       expect(pathLengthMeters([a, b, c])).toBeCloseTo(expected, 5)
+     })
+   })
+diff --git a/web/src/lib/measure/measure.ts b/web/src/lib/measure/measure.ts
+index 3831e0e..60abcf4 100644
+--- a/web/src/lib/measure/measure.ts
++++ b/web/src/lib/measure/measure.ts
+@@ -1,6 +1,7 @@
+ import * as turf from '@turf/turf'
+ import convert from 'convert'
+ import type { LngLat } from '@/types/map.types'
++import { haversineMeters } from '@/lib/geo/geo-line'
+ 
+ export type UnitSystem = 'metric' | 'imperial'
+ 
+@@ -151,21 +152,12 @@ export function formatMeasureAreaInUnit(
+   }
+ }
+ 
+-/** Distance between two points in meters */
+-export function distanceMeters(a: LngLat, b: LngLat): number {
+-  return turf.distance(
+-    [a.lng, a.lat],
+-    [b.lng, b.lat],
+-    { units: 'meters' },
+-  )
+-}
+-
+ /** Total path distance in meters */
+ export function pathLengthMeters(points: LngLat[]): number {
+   if (points.length < 2) return 0
+   let sum = 0
+   for (let i = 0; i < points.length - 1; i++) {
+-    sum += distanceMeters(points[i], points[i + 1])
++    sum += haversineMeters(points[i].lat, points[i].lng, points[i + 1].lat, points[i + 1].lng)
+   }
+   return sum
+ }
+@@ -174,7 +166,7 @@ export function pathLengthMeters(points: LngLat[]): number {
+ export function segmentDistancesMeters(points: LngLat[]): number[] {
+   const out: number[] = []
+   for (let i = 0; i < points.length - 1; i++) {
+-    out.push(distanceMeters(points[i], points[i + 1]))
++    out.push(haversineMeters(points[i].lat, points[i].lng, points[i + 1].lat, points[i + 1].lng))
+   }
+   return out
+ }
+diff --git a/web/src/lib/transit/transit-reachability.ts b/web/src/lib/transit/transit-reachability.ts
+index 604709f..c52436f 100644
+--- a/web/src/lib/transit/transit-reachability.ts
++++ b/web/src/lib/transit/transit-reachability.ts
+@@ -12,7 +12,7 @@
+  */
+ 
+ import type { LngLat } from '@/types/map.types'
+-import { distanceMeters } from '@/lib/measure/measure'
++import { haversineMeters } from '@/lib/geo/geo-line'
+ 
+ /** Walking pace assumed when the plan carries no usable distance. */
+ const DEFAULT_WALK_SPEED_MPS = 1.35
+@@ -61,7 +61,7 @@ export function remainingAccessWalkSec(walk: AccessWalk, nowMs: number): number
+     const planPace = walk.distanceM ? walk.distanceM / planned : DEFAULT_WALK_SPEED_MPS
+     const pace = walk.ridden ? planPace : clamp(planPace, MIN_WALK_SPEED_MPS, MAX_WALK_SPEED_MPS)
+     const remaining =
+-      (distanceMeters(walk.position, walk.stop) * DETOUR_FACTOR) / pace
++      (haversineMeters(walk.position.lat, walk.position.lng, walk.stop.lat, walk.stop.lng) * DETOUR_FACTOR) / pace
+     return clamp(remaining, 0, planned)
+   }
+ 
+@@ -135,6 +135,6 @@ const RIDING_CLEAR_M = 400
+ /** Whether the rider looks to be on the run rather than to have missed it. */
+ export function seemsAboard(here: LngLat | null | undefined, stop: LngLat | undefined, start: LngLat | undefined): boolean {
+   if (!here || !stop) return false
+-  const away = (p?: LngLat) => !p || distanceMeters(here, p) > RIDING_CLEAR_M
++  const away = (p?: LngLat) => !p || haversineMeters(here.lat, here.lng, p.lat, p.lng) > RIDING_CLEAR_M
+   return away(stop) && away(start)
+ }
+diff --git a/web/src/router/index.ts b/web/src/router/index.ts
+index 76a61cf..4f9b20b 100644
+--- a/web/src/router/index.ts
++++ b/web/src/router/index.ts
+@@ -37,6 +37,7 @@ export enum AppRoute {
+   GUIDANCE = 'guidance',
+   ROUTE_PREVIEW = 'route-preview',
+   SEARCH_RESULTS = 'search-results',
++  ASK = 'ask',
+   LIBRARY = 'library',
+   LIBRARY_COLLECTIONS = 'library-collections',
+   LIBRARY_ROUTES = 'library-routes',
+@@ -158,6 +159,12 @@ const router = createRouter({
+             overpassQuery: route.query.overpassQuery,
+           }),
+         },
++        {
++          path: '/ask',
++          name: AppRoute.ASK,
++          component: () => import('@/views/ask/Ask.vue'),
++          props: route => ({ question: route.query.q }),
++        },
+         {
+           path: '/directions/trip/:id',
+           name: AppRoute.TRIP,
+diff --git a/web/src/services/ask/ask.service.ts b/web/src/services/ask/ask.service.ts
+new file mode 100644
+index 0000000..743ee85
+--- /dev/null
++++ b/web/src/services/ask/ask.service.ts
+@@ -0,0 +1,83 @@
++import { api } from '@/lib/api'
++import { i18n, storedLocale } from '@/lib/i18n'
++import { createSseParser } from '@/lib/ask/sse-events'
++import { toLngLat } from '@/lib/geo/lng-lat'
++import { useAskStore } from '@/stores/ask.store'
++import { useMapStore } from '@/stores/map.store'
++import type { AskAccess, AskEvent } from '@/types/ask.types'
++
++let controller: AbortController | null = null
++
++const t = (key: string) =>
++  (i18n.global as unknown as { t: (key: string) => string }).t(key)
++
++function requestHeaders(): Record<string, string> {
++  const headers: Record<string, string> = {
++    'Content-Type': 'application/json',
++    'Accept-Language': storedLocale.value,
++  }
++  const authorization = api.defaults.headers.common['Authorization']
++  if (typeof authorization === 'string') headers.Authorization = authorization
++  return headers
++}
++
++async function errorMessage(response: Response): Promise<string> {
++  const body = await response.json().catch(() => null)
++  return body?.message ?? t('ask.error')
++}
++
++export function useAskService() {
++  const askStore = useAskStore()
++  const mapStore = useMapStore()
++
++  async function loadAccess(): Promise<AskAccess> {
++    if (askStore.access) return askStore.access
++    const { data } = await api.get<AskAccess>('/ask/access', { silent: true })
++    askStore.access = data
++    return data
++  }
++
++  function cancel() {
++    controller?.abort()
++    controller = null
++  }
++
++  async function ask(question: string, { followUp = false } = {}) {
++    cancel()
++    const history = followUp ? askStore.history : []
++    askStore.start(question, { followUp })
++    controller = new AbortController()
++    const { signal } = controller
++
++    try {
++      const response = await fetch(`${api.defaults.baseURL}/ask`, {
++        method: 'POST',
++        credentials: api.defaults.withCredentials ? 'include' : 'omit',
++        headers: requestHeaders(),
++        body: JSON.stringify({
++          question,
++          history,
++          ...toLngLat(mapStore.mapCamera.center),
++        }),
++        signal,
++      })
++      if (!response.ok || !response.body) {
++        askStore.fail(await errorMessage(response))
++        return
++      }
++
++      const feed = createSseParser<AskEvent>(askStore.apply)
++      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
++      for (;;) {
++        const { value, done } = await reader.read()
++        if (done) break
++        feed(value)
++      }
++      askStore.apply({ type: 'done' })
++    } catch (error) {
++      if (!signal.aborted) askStore.fail(t('ask.error'))
++    }
++  }
++
++  return { loadAccess, ask, cancel }
++}
+diff --git a/web/src/services/place/place-display.test.ts b/web/src/services/place/place-display.test.ts
+index 8f082b5..1534fac 100644
+--- a/web/src/services/place/place-display.test.ts
++++ b/web/src/services/place/place-display.test.ts
+@@ -75,6 +75,16 @@ describe('placeToDisplay', () => {
+     expect(placeToDisplay(place(), opts).rating).toBeNull()
+   })
+ 
++  it('evaluates regular hours against the place clock', () => {
++    const always = [0, 1, 2, 3, 4, 5, 6].map(day => ({ day, open: '00:00', close: '00:00' }))
++    const open = placeToDisplay(
++      place({ openingHours: { value: { regularHours: always } } }),
++      opts,
++    )
++    expect(open.openState).toBe('open')
++    expect(open.hoursText).toBeNull()
++  })
++
+   it('reports open/closed only where the hours data states it', () => {
+     expect(placeToDisplay(place(), opts).openState).toBeNull()
+ 
+diff --git a/web/src/services/place/place-display.ts b/web/src/services/place/place-display.ts
+index 5b6640d..2647868 100644
+--- a/web/src/services/place/place-display.ts
++++ b/web/src/services/place/place-display.ts
+@@ -9,6 +9,7 @@ import type { ThemeColor } from '@/lib/utils'
+ import { AppRoute } from '@/router'
+ import { getPlaceRoute, getPlaceRouteFromExternalIds, getTransitStopRoute } from '@/lib/place/place-route'
+ import { formatAddress } from '@/lib/place/place-details'
++import { resolveOpeningStatus } from '@/lib/place/place-hours'
+ import { getCategoryColor } from '@/services/place/place-colors'
+ import { frequentChipMeta } from '@/lib/frequents'
+ import {
+@@ -108,22 +109,27 @@ const UNINFORMATIVE_PLACE_TYPES = new Set([
+ ])
+ 
+ 
+-/** Open/closed state, but only where the hours data actually states it. */
++/** Open/closed against the place's own clock, wherever its hours can be evaluated. */
+ function resolveHours(
+   place: Place,
+   t: TFn,
+ ): { openState: 'open' | 'closed' | null; hoursText: string | null } {
+-  const hours = place.openingHours?.value
+-  if (!hours) return { openState: null, hoursText: null }
+-
+-  if (hours.isPermanentlyClosed)
+-    return { openState: 'closed', hoursText: t('place.hours.permanentlyClosed') }
+-  if (hours.isTemporarilyClosed)
+-    return { openState: 'closed', hoursText: t('place.hours.temporarilyClosed') }
+-  if (hours.isOpen24_7)
+-    return { openState: 'open', hoursText: t('place.hours.open24hours') }
+-
+-  return { openState: null, hoursText: null }
++  const status = resolveOpeningStatus(place.openingHours?.value, place.timezone)
++  switch (status?.state) {
++    case 'permanentlyClosed':
++      return { openState: 'closed', hoursText: t('place.hours.permanentlyClosed') }
++    case 'temporarilyClosed':
++      return { openState: 'closed', hoursText: t('place.hours.temporarilyClosed') }
++    case 'open24_7':
++      return { openState: 'open', hoursText: t('place.hours.open24hours') }
++    case 'open':
++      return { openState: 'open', hoursText: null }
++    case 'opensLater':
++    case 'closed':
++      return { openState: 'closed', hoursText: null }
++    default:
++      return { openState: null, hoursText: null }
++  }
+ }
+ 
+ export function placeToDisplay(
+diff --git a/web/src/services/search-suggestions.service.ts b/web/src/services/search-suggestions.service.ts
+index e4532dc..e0f25f3 100644
+--- a/web/src/services/search-suggestions.service.ts
++++ b/web/src/services/search-suggestions.service.ts
+@@ -19,6 +19,11 @@ import { useCommandService } from '@/services/command.service'
+ import { useSearchService } from '@/services/search.service'
+ import { useMapStore } from '@/stores/map.store'
+ import { useRecentsStore } from '@/stores/recents.store'
++import { toLngLat } from '@/lib/geo/lng-lat'
++import { prefersAsk } from '@/lib/ask/ask-intent'
++import { useAskService } from '@/services/ask/ask.service'
++
++export const ASK_OPTION = 'ask'
+ 
+ export async function buildSearchSuggestions(
+   _query?: string,
+@@ -196,6 +201,25 @@ export async function buildSearchSuggestions(
+   const recentIdentities = new Set(recentEntries.map(r => r.identity))
+   const recentItems = recentEntries.map(r => r.option)
+ 
++  const askAccess = useAskService().loadAccess().catch(() => null)
++  const askItem = async (
++    results: CommandArgumentOption[],
++  ): Promise<CommandArgumentOption[]> => {
++    const access = await askAccess
++    if (!access || (!access.allowed && access.reason === 'not-configured')) return []
++    const exactMatch = results.some(r => r.name.trim().toLowerCase() === q)
++    return [
++      {
++        value: ASK_OPTION,
++        name: searchText,
++        description: t('ask.row'),
++        iconName: 'MessageCircleQuestion',
++        iconColor: getCategoryColor('default', isDark.value),
++        group: prefersAsk(searchText, { exactMatch }) ? 'ask' : 'askLast',
++      },
++    ]
++  }
++
+   const fullSearchItem = searchText.trim()
+     ? [
+         {
+@@ -211,20 +235,7 @@ export async function buildSearchSuggestions(
+   try {
+     // Get map center for location-aware search
+     const mapStore = useMapStore()
+-    const center = mapStore.mapCamera.center
+-
+-    let lng, lat
+-    if (Array.isArray(center)) {
+-      ;[lng, lat] = center
+-    } else if (typeof center === 'object') {
+-      lng =
+-        'lng' in center
+-          ? center.lng
+-          : 'lon' in center
+-          ? center.lon
+-          : 0
+-      lat = center.lat || 0
+-    }
++    const { lng, lat } = toLngLat(mapStore.mapCamera.center)
+ 
+     // The server returns categories and places interleaved by relevance score.
+     // Trust the server's ordering — no client-side category search or re-sort.
+@@ -333,10 +344,10 @@ export async function buildSearchSuggestions(
+       .filter(r => !recentIdentities.has(r.identity))
+       .map(r => r.option)
+ 
+-    return [...fullSearchItem, ...recentItems, ...results]
++    return [...(await askItem(results)), ...fullSearchItem, ...recentItems, ...results]
+   } catch (error) {
+     console.error('Error loading search suggestions:', error)
+     // Still surface recents even when the server search fails.
+-    return [...fullSearchItem, ...recentItems]
++    return [...(await askItem([])), ...fullSearchItem, ...recentItems]
+   }
+ }
+diff --git a/web/src/stores/ask.store.ts b/web/src/stores/ask.store.ts
+new file mode 100644
+index 0000000..5b184a5
+--- /dev/null
++++ b/web/src/stores/ask.store.ts
+@@ -0,0 +1,97 @@
++import { computed, ref, shallowRef } from 'vue'
++import { defineStore } from 'pinia'
++import type { AskAccess, AskCitation, AskEvent, AskTurn } from '@/types/ask.types'
++
++export interface AskStep {
++  id: string
++  label: string
++  status: 'running' | 'done' | 'failed'
++}
++
++export interface AskExchange {
++  question: string
++  steps: AskStep[]
++  text: string
++  places: AskCitation[]
++  status: 'running' | 'done' | 'error'
++  error?: string
++}
++
++export const useAskStore = defineStore('ask', () => {
++  const access = ref<AskAccess | null>(null)
++  const exchanges = shallowRef<AskExchange[]>([])
++
++  const current = computed(() => exchanges.value.at(-1) ?? null)
++  const isRunning = computed(() => current.value?.status === 'running')
++
++  /** Earlier exchanges as model turns, so a follow-up can refer back to them. */
++  const history = computed<AskTurn[]>(() =>
++    exchanges.value
++      .filter(exchange => exchange.status === 'done')
++      .flatMap(exchange => [
++        { role: 'user' as const, content: exchange.question },
++        {
++          role: 'assistant' as const,
++          content: [
++            exchange.text,
++            ...exchange.places.map(({ place }) => `${place.name.value} (${place.id})`),
++          ].join('\n'),
++        },
++      ]),
++  )
++
++  function updateCurrent(change: (exchange: AskExchange) => AskExchange) {
++    const last = exchanges.value.at(-1)
++    if (!last) return
++    exchanges.value = [...exchanges.value.slice(0, -1), change(last)]
++  }
++
++  function start(question: string, { followUp }: { followUp: boolean }) {
++    const exchange: AskExchange = {
++      question,
++      steps: [],
++      text: '',
++      places: [],
++      status: 'running',
++    }
++    exchanges.value = followUp ? [...exchanges.value, exchange] : [exchange]
++  }
++
++  function apply(event: AskEvent) {
++    switch (event.type) {
++      case 'step':
++        updateCurrent(exchange => {
++          const { type, ...step } = event
++          const known = exchange.steps.some(s => s.id === step.id)
++          return {
++            ...exchange,
++            steps: known
++              ? exchange.steps.map(s => (s.id === step.id ? step : s))
++              : [...exchange.steps, step],
++          }
++        })
++        break
++      case 'answer':
++        updateCurrent(exchange => ({ ...exchange, text: event.text, places: event.places }))
++        break
++      case 'error':
++        fail(event.message)
++        break
++      case 'done':
++        updateCurrent(exchange =>
++          exchange.status === 'running' ? { ...exchange, status: 'done' } : exchange,
++        )
++        break
++    }
++  }
++
++  function fail(message: string) {
++    updateCurrent(exchange => ({ ...exchange, status: 'error', error: message }))
++  }
++
++  function reset() {
++    exchanges.value = []
++  }
++
++  return { access, exchanges, current, isRunning, history, start, apply, fail, reset }
++})
+diff --git a/web/src/stores/command.store.ts b/web/src/stores/command.store.ts
+index 967b8be..6e0341a 100644
+--- a/web/src/stores/command.store.ts
++++ b/web/src/stores/command.store.ts
+@@ -1,5 +1,5 @@
+ import { defineStore, storeToRefs } from 'pinia'
+-import { buildSearchSuggestions } from '@/services/search-suggestions.service'
++import { ASK_OPTION, buildSearchSuggestions } from '@/services/search-suggestions.service'
+ import { computed } from 'vue'
+ import { useRouter } from 'vue-router'
+ import { Command, CommandArgumentOption } from '@/types/command.types'
+@@ -272,6 +272,15 @@ export const useCommandStore = defineStore('command', () => {
+             return
+           }
+ 
++          if (itemId === ASK_OPTION) {
++            const { currentSearchQuery } = useCommandService()
++            router.push({
++              name: AppRoute.ASK,
++              query: { q: currentSearchQuery.value },
++            })
++            return
++          }
++
+           if (itemId === 'search-more-results') {
+             const { currentSearchQuery } = useCommandService()
+             router.push({
+diff --git a/web/src/types/ask.types.ts b/web/src/types/ask.types.ts
+new file mode 100644
+index 0000000..2ddca29
+--- /dev/null
++++ b/web/src/types/ask.types.ts
+@@ -0,0 +1,6 @@
++export type {
++  AskAccess,
++  AskCitation,
++  AskEvent,
++  AskTurn,
++} from '@server/types/ask.types'
+diff --git a/web/src/views/ask/Ask.vue b/web/src/views/ask/Ask.vue
+new file mode 100644
+index 0000000..46cd381
+--- /dev/null
++++ b/web/src/views/ask/Ask.vue
+@@ -0,0 +1,160 @@
++<script setup lang="ts">
++import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
++import { useI18n } from 'vue-i18n'
++import { useRouter } from 'vue-router'
++import { ArrowUpIcon, MessageCircleQuestionIcon } from 'lucide-vue-next'
++import { AppRoute } from '@/router'
++import { useAskStore } from '@/stores/ask.store'
++import { useSearchStore } from '@/stores/search.store'
++import { useAskService } from '@/services/ask/ask.service'
++import { useMapService } from '@/services/map/map.service'
++import { usePlaceService } from '@/services/place/place.service'
++import { getPlaceRoute } from '@/lib/place/place-route'
++import { boundsOfPoints } from '@/lib/geo/map-bounds'
++import AskExchange from '@/components/ask/AskExchange.vue'
++import UpgradeBanner from '@/components/subscription/UpgradeBanner.vue'
++import { EmptyState } from '@/components/ui/empty-state'
++import { Button } from '@/components/ui/button'
++import { Input } from '@/components/ui/input'
++import { Spinner } from '@/components/ui/spinner'
++import type { Place } from '@/types/place.types'
++
++const props = defineProps<{
++  question?: string
++}>()
++
++const { t } = useI18n()
++const router = useRouter()
++const askStore = useAskStore()
++const searchStore = useSearchStore()
++const askService = useAskService()
++const mapService = useMapService()
++const { setPartialPlace } = usePlaceService()
++
++const followUp = ref('')
++const loadingAccess = ref(!askStore.access)
++const access = computed(() => askStore.access)
++
++async function start(question: string | undefined) {
++  const text = question?.trim()
++  if (!text || text === askStore.current?.question) return
++  const result = await askService.loadAccess().catch(() => null)
++  loadingAccess.value = false
++  if (result?.allowed) askService.ask(text)
++}
++
++function retry() {
++  const question = askStore.current?.question
++  if (question) askService.ask(question, { followUp: askStore.exchanges.length > 1 })
++}
++
++function submitFollowUp() {
++  const text = followUp.value.trim()
++  if (!text || askStore.isRunning) return
++  followUp.value = ''
++  askService.ask(text, { followUp: true })
++}
++
++function openPlace(place: Place) {
++  setPartialPlace(place)
++  router.push(getPlaceRoute(place.id))
++}
++
++function onMarkerClick(event: Event) {
++  const { place } = (event as CustomEvent).detail
++  if (place?.id) openPlace(place)
++}
++
++const citedPlaces = computed(() =>
++  askStore.current?.places.map(({ place }) => place) ?? [],
++)
++
++watch(citedPlaces, places => {
++  searchStore.setSearchResults(places)
++  const bounds = boundsOfPoints(
++    places.flatMap(place => place.geometry?.value?.center ?? []),
++  )
++  if (bounds) mapService.fitBounds(bounds, { maxZoom: 16 })
++})
++
++watch(() => props.question, start)
++
++onMounted(() => {
++  document.addEventListener('search-result-click', onMarkerClick)
++  if (props.question === askStore.current?.question) {
++    searchStore.setSearchResults(citedPlaces.value)
++    loadingAccess.value = false
++  } else {
++    start(props.question)
++  }
++})
++
++onUnmounted(() => {
++  document.removeEventListener('search-result-click', onMarkerClick)
++  askService.cancel()
++  searchStore.clearSearchResults()
++})
++</script>
++
++<template>
++  <div class="min-h-full flex flex-col gap-6 pt-4 px-4 pb-4">
++    <div v-if="loadingAccess" class="py-12 flex justify-center">
++      <Spinner size="icon" class="text-muted-foreground" />
++    </div>
++
++    <template v-else-if="access && !access.allowed">
++      <EmptyState
++        v-if="access.reason === 'not-configured'"
++        :icon="MessageCircleQuestionIcon"
++        :title="t('ask.notConfigured')"
++      />
++      <div v-else class="flex flex-col gap-3">
++        <UpgradeBanner
++          required-tier="premium"
++          :title="t('ask.locked.title')"
++          :description="t('ask.locked.description')"
++        />
++        <Button
++          variant="outline"
++          class="self-start"
++          @click="router.push({ name: AppRoute.INTEGRATIONS })"
++        >
++          {{ t('ask.locked.addKey') }}
++        </Button>
++      </div>
++    </template>
++
++    <template v-else>
++      <AskExchange
++        v-for="(exchange, index) in askStore.exchanges"
++        :key="index"
++        :exchange="exchange"
++        :class="index < askStore.exchanges.length - 1 && 'opacity-60'"
++        @retry="retry"
++        @place-hover="searchStore.setHoveredPlace($event)"
++        @place-leave="searchStore.setHoveredPlace(null)"
++      />
++
++      <form
++        v-if="askStore.exchanges.length"
++        class="sticky bottom-4 mt-auto flex items-center gap-2"
++        @submit.prevent="submitFollowUp"
++      >
++        <Input
++          v-model="followUp"
++          :placeholder="t('ask.followUp')"
++          :disabled="askStore.isRunning"
++          class="flex-1 bg-background/85 backdrop-blur-xl"
++        />
++        <Button
++          type="submit"
++          size="icon"
++          :disabled="askStore.isRunning || !followUp.trim()"
++          :aria-label="t('ask.followUp')"
++        >
++          <ArrowUpIcon class="size-4" />
++        </Button>
++      </form>
++    </template>
++  </div>
++</template>
