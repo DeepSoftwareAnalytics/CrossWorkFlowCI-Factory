@@ -1,0 +1,276 @@
+diff --git a/nf-app/rules/analytics/fragments/mwr_oat_carry.sql b/nf-app/rules/analytics/fragments/mwr_oat_carry.sql
+index 19b9e52..70fc570 100644
+--- a/nf-app/rules/analytics/fragments/mwr_oat_carry.sql
++++ b/nf-app/rules/analytics/fragments/mwr_oat_carry.sql
+@@ -9,11 +9,22 @@ oat_win AS (
+   WHERE s.site_id = {site_id}
+ ),
+ stream AS (
+-  SELECT equipment_id, role, family, t, week_ms, occ_flag, on_ms, 2 AS src, CAST(NULL AS DOUBLE PRECISION) AS oat
++  SELECT equipment_id, role, family, t, week_ms, occ_flag,
++         CAST(COALESCE(on_ms, 0) AS BIGINT) AS on_ms,
++         2 AS src,
++         CAST(NULL AS DOUBLE PRECISION) AS oat
+   FROM counted
+   WHERE week_ms IS NOT NULL
+   UNION ALL
+-  SELECT equipment_id, NULL, NULL, t, NULL, NULL, NULL, 1, value
++  SELECT equipment_id,
++         CAST(NULL AS VARCHAR) AS role,
++         CAST(NULL AS VARCHAR) AS family,
++         t,
++         CAST(NULL AS BIGINT) AS week_ms,
++         CAST(NULL AS INTEGER) AS occ_flag,
++         CAST(0 AS BIGINT) AS on_ms,
++         1 AS src,
++         value AS oat
+   FROM oat_win
+   WHERE 1 = 1{window_filter}
+ ),
+diff --git a/nf-app/rules/analytics/motor_weekly_runtime.sql b/nf-app/rules/analytics/motor_weekly_runtime.sql
+index 0626acc..7f78b0b 100644
+--- a/nf-app/rules/analytics/motor_weekly_runtime.sql
++++ b/nf-app/rules/analytics/motor_weekly_runtime.sql
+@@ -5,8 +5,8 @@ WITH {{> mwr_src_chosen_series}},
+ {{> mwr_aligned_intervals}},
+ counted AS (
+   SELECT equipment_id, role, family, t, week_ms, occ_flag,
+-         CASE WHEN (CASE WHEN value > 1.5 THEN value / 100.0 ELSE value END) > 0.05
+-              AND dt_ms > 0 AND dt_ms <= {max_gap_ms} THEN dt_ms ELSE 0 END AS on_ms
++         CAST(CASE WHEN (CASE WHEN value > 1.5 THEN value / 100.0 ELSE value END) > 0.05
++              AND dt_ms > 0 AND dt_ms <= {max_gap_ms} THEN dt_ms ELSE 0 END AS BIGINT) AS on_ms
+   FROM aligned
+ ),
+ {{> mwr_oat_carry}},
+diff --git a/open_fdd/analytics/core.py b/open_fdd/analytics/core.py
+index cb437a6..83b5ae7 100644
+--- a/open_fdd/analytics/core.py
++++ b/open_fdd/analytics/core.py
+@@ -1647,6 +1647,18 @@ def _mech_oat_sql_bin(oat_c: float) -> tuple[int, str]:
+     return len(edges), labels[-1]
+ 
+ 
++def _mech_oat_label_for_bin_start(bin_start: int) -> str:
++    """Label for a bucket index (same lookup as ``_mech_oat_sql_bin``)."""
++    edges = MECH_OAT_BIN_EDGES_C
++    if bin_start == 0:
++        probe = float(edges[0]) - 1.0
++    elif bin_start < len(edges):
++        probe = (float(edges[bin_start - 1]) + float(edges[bin_start])) / 2.0
++    else:
++        probe = float(edges[-1]) + 1.0
++    return _mech_oat_sql_bin(probe)[1]
++
++
+ def _mech_mask_durations(mask: pd.Series, nominal_seconds: float) -> tuple[pd.Series, pd.Series]:
+     """Full interval durations on the mask timeline and on flags (coverage uses all durations)."""
+     aligned_mask = mask.groupby(level=0).max().sort_index().fillna(False).astype(bool)
+@@ -1744,15 +1756,10 @@ def _bin_runtime_rows(
+     coverage_pct = round(100.0 * valid_elapsed / span, 2) if span > 0 else 0.0
+     rows: list[dict[str, Any]] = []
+     if metric:
+-        tmp = pd.DataFrame(
+-            {
+-                "bin_key": [_mech_oat_sql_bin(float(v))[1] for v in oat_np],
+-                "bin_start": [_mech_oat_sql_bin(float(v))[0] for v in oat_np],
+-                "seconds": sec_np,
+-            }
+-        )
+-        for (bin_key, b_start), g in tmp.groupby(["bin_key", "bin_start"], sort=False):
+-            hours = float(g["seconds"].sum() / 3600.0)
++        by_start = _seconds_in_oat_bins_si(oat_np, sec_np)
++        for b_start in sorted(by_start):
++            hours = float(by_start[b_start] / 3600.0)
++            bin_key = _mech_oat_label_for_bin_start(b_start)
+             rows.append(
+                 {
+                     "equipment_id": equipment_id,
+diff --git a/open_fdd/data/analytics_fragments.json b/open_fdd/data/analytics_fragments.json
+index 1818948..c87ceb9 100644
+--- a/open_fdd/data/analytics_fragments.json
++++ b/open_fdd/data/analytics_fragments.json
+@@ -5,7 +5,7 @@
+   "mwr_src_chosen_series": "src AS (\n  SELECT s.point_key, p.equipment_id, p.role, {ts_ms} AS t, CAST(s.value AS DOUBLE PRECISION) AS value\n  FROM fdd.input_sample s\n  JOIN fdd.point p ON p.site_id = s.site_id AND p.point_key = s.point_key\n  WHERE s.site_id = {site_id}\n    AND p.equipment_id IS NOT NULL\n    AND p.role IN ({motor_roles}){equipment_filter}\n),\nwindowed AS (\n  SELECT point_key, equipment_id, role, t, value\n  FROM src\n  WHERE 1 = 1{window_filter}\n),\ntagged AS (\n  SELECT DISTINCT equipment_id, role, point_key,\n         {family_case} AS family,\n         CASE WHEN role IN ({status_roles}) THEN 1 ELSE 2 END AS pref\n  FROM windowed\n),\ntiered AS (\n  SELECT t.equipment_id, t.role, t.point_key, t.family,\n         COUNT(*) OVER (PARTITION BY t.equipment_id, t.family, t.pref) AS n_points\n  FROM tagged t\n  WHERE t.pref = (SELECT MIN(t2.pref) FROM tagged t2\n                  WHERE t2.equipment_id = t.equipment_id AND t2.family = t.family)\n),\nchosen AS (\n  SELECT equipment_id, role, point_key, family\n  FROM tiered\n  WHERE n_points = 1\n),\nseries AS (\n  SELECT c.equipment_id, c.role, c.family, w.t, w.value,\n         LEAD(w.t) OVER (PARTITION BY c.point_key ORDER BY w.t) - w.t AS dt_ms\n  FROM chosen c\n  JOIN windowed w ON w.point_key = c.point_key\n)\n",
+   "mwr_week_occ_slots": "weeks AS (\n{weeks}\n),\nocc AS (\n{occ}\n)\n",
+   "mwr_aligned_intervals": "aligned AS (\n  SELECT x.equipment_id, x.role, x.family, x.t, x.dt_ms, x.value,\n         CASE WHEN EXISTS (SELECT 1 FROM weeks w WHERE w.equipment_id = x.equipment_id)\n              THEN (SELECT MAX(w.week_ms) FROM weeks w WHERE w.equipment_id = x.equipment_id AND w.week_ms <= x.t)\n              ELSE x.t - ((x.t - 345600000) % 604800000) END AS week_ms,\n         CASE WHEN EXISTS (SELECT 1 FROM occ o\n                            WHERE o.equipment_id = x.equipment_id AND o.start_ms <= x.t AND x.t < o.end_ms)\n              THEN 1 ELSE 0 END AS occ_flag\n  FROM series x\n)\n",
+-  "mwr_oat_carry": "oatsrc AS (\n{oats}\n),\noat_win AS (\n  SELECT os.equipment_id, {ts_ms} AS t, CAST(s.value AS DOUBLE PRECISION) AS value\n  FROM fdd.input_sample s\n  JOIN oatsrc os ON os.point_key = s.point_key\n  WHERE s.site_id = {site_id}\n),\nstream AS (\n  SELECT equipment_id, role, family, t, week_ms, occ_flag, on_ms, 2 AS src, CAST(NULL AS DOUBLE PRECISION) AS oat\n  FROM counted\n  WHERE week_ms IS NOT NULL\n  UNION ALL\n  SELECT equipment_id, NULL, NULL, t, NULL, NULL, NULL, 1, value\n  FROM oat_win\n  WHERE 1 = 1{window_filter}\n),\ngrouped AS (\n  SELECT equipment_id, role, family, t, week_ms, occ_flag, on_ms, src, oat,\n         COUNT(oat) OVER (PARTITION BY equipment_id ORDER BY t, src ROWS UNBOUNDED PRECEDING) AS grp\n  FROM stream\n),\ncarried AS (\n  SELECT equipment_id, role, family, t, week_ms, occ_flag, on_ms, src,\n         MAX(oat) OVER (PARTITION BY equipment_id, grp) AS oat,\n         MAX(CASE WHEN src = 1 THEN t END) OVER (PARTITION BY equipment_id, grp) AS oat_t\n  FROM grouped\n)\n",
++  "mwr_oat_carry": "oatsrc AS (\n{oats}\n),\noat_win AS (\n  SELECT os.equipment_id, {ts_ms} AS t, CAST(s.value AS DOUBLE PRECISION) AS value\n  FROM fdd.input_sample s\n  JOIN oatsrc os ON os.point_key = s.point_key\n  WHERE s.site_id = {site_id}\n),\nstream AS (\n  SELECT equipment_id, role, family, t, week_ms, occ_flag,\n         CAST(COALESCE(on_ms, 0) AS BIGINT) AS on_ms,\n         2 AS src,\n         CAST(NULL AS DOUBLE PRECISION) AS oat\n  FROM counted\n  WHERE week_ms IS NOT NULL\n  UNION ALL\n  SELECT equipment_id,\n         CAST(NULL AS VARCHAR) AS role,\n         CAST(NULL AS VARCHAR) AS family,\n         t,\n         CAST(NULL AS BIGINT) AS week_ms,\n         CAST(NULL AS INTEGER) AS occ_flag,\n         CAST(0 AS BIGINT) AS on_ms,\n         1 AS src,\n         value AS oat\n  FROM oat_win\n  WHERE 1 = 1{window_filter}\n),\ngrouped AS (\n  SELECT equipment_id, role, family, t, week_ms, occ_flag, on_ms, src, oat,\n         COUNT(oat) OVER (PARTITION BY equipment_id ORDER BY t, src ROWS UNBOUNDED PRECEDING) AS grp\n  FROM stream\n),\ncarried AS (\n  SELECT equipment_id, role, family, t, week_ms, occ_flag, on_ms, src,\n         MAX(oat) OVER (PARTITION BY equipment_id, grp) AS oat,\n         MAX(CASE WHEN src = 1 THEN t END) OVER (PARTITION BY equipment_id, grp) AS oat_t\n  FROM grouped\n)\n",
+   "mwr_weekly_extra_metrics": "       COUNT(*) AS n_samples,\n       CASE WHEN MAX(t) - MIN(t) < 518400000 THEN 1 ELSE 0 END AS partial_week,\n       AVG(CASE WHEN on_ms > 0 AND oat IS NOT NULL AND t - oat_t <= {max_gap_ms} THEN oat END) AS avg_oat_c,\n       CASE WHEN {use_occ} = 1 THEN SUM(CASE WHEN occ_flag = 1 THEN on_ms ELSE 0 END) / 3600000.0 END AS in_hours\n",
+   "mwr_weekly_from_carried": "FROM carried\nWHERE src = 2\nGROUP BY equipment_id, role, family, week_ms\nHAVING SUM(on_ms) > 0\n",
+   "mwr_weekly_capped": "capped AS (\n  SELECT w.*, MAX(week_start_ms) OVER (PARTITION BY equipment_id, motor_family) AS last_week_ms\n  FROM weekly w\n)\n",
+diff --git a/open_fdd/data/motor_weekly_runtime.sql b/open_fdd/data/motor_weekly_runtime.sql
+index 0f2dd0c..5fbe256 100644
+--- a/open_fdd/data/motor_weekly_runtime.sql
++++ b/open_fdd/data/motor_weekly_runtime.sql
+@@ -4,8 +4,8 @@ WITH {{> mwr_src_chosen_series}},
+ {{> mwr_aligned_intervals}},
+ counted AS (
+   SELECT equipment_id, role, family, t, week_ms, occ_flag,
+-         CASE WHEN (CASE WHEN value > 1.5 THEN value / 100.0 ELSE value END) > 0.05
+-              AND dt_ms > 0 AND dt_ms <= {max_gap_ms} THEN dt_ms ELSE 0 END AS on_ms
++         CAST(CASE WHEN (CASE WHEN value > 1.5 THEN value / 100.0 ELSE value END) > 0.05
++              AND dt_ms > 0 AND dt_ms <= {max_gap_ms} THEN dt_ms ELSE 0 END AS BIGINT) AS on_ms
+   FROM aligned
+ ),
+ {{> mwr_oat_carry}},
+diff --git a/open_fdd/parity/datafusion_sql.py b/open_fdd/parity/datafusion_sql.py
+index 40504a3..c18d97c 100644
+--- a/open_fdd/parity/datafusion_sql.py
++++ b/open_fdd/parity/datafusion_sql.py
+@@ -236,6 +236,30 @@ _MOTOR_ON_MS = re.compile(
+     re.IGNORECASE,
+ )
+ 
++_MOTOR_ALIGNED_ON_MS = re.compile(
++    r"CAST\(CASE WHEN \(CASE WHEN value > 1\.5 THEN value / 100\.0 ELSE value END\) > 0\.05\s+"
++    r"AND dt_ms > 0 AND dt_ms <= (\d+) THEN dt_ms ELSE 0 END AS BIGINT\) AS on_ms",
++    re.IGNORECASE,
++)
++
++_MOTOR_PLAIN_ON_MS = re.compile(
++    r"CASE WHEN \(CASE WHEN value > 1\.5 THEN value / 100\.0 ELSE value END\) > 0\.05\s+"
++    r"AND dt_ms > 0 AND dt_ms <= (\d+) THEN dt_ms ELSE 0 END AS on_ms",
++    re.IGNORECASE,
++)
++
++_NON_NULL_DOUBLE_ON_MS = (
++    r"CASE WHEN (CASE WHEN value > 1.5 THEN value / 100.0 ELSE value END) > 0.05 "
++    r"AND COALESCE(dt_ms, 0) > 0 AND COALESCE(dt_ms, 0) <= \1 "
++    r"THEN CAST(COALESCE(dt_ms, 0.0) AS DOUBLE) ELSE CAST(0.0 AS DOUBLE) END AS on_ms"
++)
++
++_NON_NULL_DOUBLE_ON_MS_X = (
++    r"CASE WHEN (CASE WHEN x.value > 1.5 THEN x.value / 100.0 ELSE x.value END) > 0.05 "
++    r"AND COALESCE(x.dt_ms, 0) > 0 AND COALESCE(x.dt_ms, 0) <= \1 "
++    r"THEN CAST(COALESCE(x.dt_ms, 0.0) AS DOUBLE) ELSE CAST(0.0 AS DOUBLE) END AS on_ms"
++)
++
+ def rewrite_analytics_scalars_for_datafusion(sql: str) -> str:
+     """Correlated scalars in analytics templates that DataFusion 55 cannot plan yet."""
+     gap = _BOX_ALIGNED.search(sql)
+@@ -277,12 +301,14 @@ def rewrite_analytics_scalars_for_datafusion(sql: str) -> str:
+         r"THEN CAST(COALESCE(dt_ms, 0.0) AS DOUBLE) ELSE CAST(0.0 AS DOUBLE) END AS on_ms",
+         sql,
+     )
+-    sql = _MOTOR_ON_MS.sub(
+-        r"CASE WHEN (CASE WHEN x.value > 1.5 THEN x.value / 100.0 ELSE x.value END) > 0.05 "
+-        r"AND COALESCE(x.dt_ms, 0) > 0 AND COALESCE(x.dt_ms, 0) <= \1 "
+-        r"THEN CAST(COALESCE(x.dt_ms, 0.0) AS DOUBLE) ELSE CAST(0.0 AS DOUBLE) END AS on_ms",
+-        sql,
++    sql = _MOTOR_ON_MS.sub(_NON_NULL_DOUBLE_ON_MS_X, sql)
++    sql = _MOTOR_ALIGNED_ON_MS.sub(_NON_NULL_DOUBLE_ON_MS, sql)
++    sql = _MOTOR_PLAIN_ON_MS.sub(_NON_NULL_DOUBLE_ON_MS, sql)
++    sql = sql.replace(
++        "CAST(COALESCE(on_ms, 0) AS BIGINT) AS on_ms",
++        "CAST(COALESCE(on_ms, 0.0) AS DOUBLE) AS on_ms",
+     )
++    sql = sql.replace("CAST(0 AS BIGINT) AS on_ms", "CAST(0.0 AS DOUBLE) AS on_ms")
+     return sql
+ 
+ 
+diff --git a/sql/analytics/fragments/mwr_oat_carry.sql b/sql/analytics/fragments/mwr_oat_carry.sql
+index 3562c77..7842cfb 100644
+--- a/sql/analytics/fragments/mwr_oat_carry.sql
++++ b/sql/analytics/fragments/mwr_oat_carry.sql
+@@ -8,11 +8,22 @@ oat_win AS (
+   WHERE s.site_id = {site_id}
+ ),
+ stream AS (
+-  SELECT equipment_id, role, family, t, week_ms, occ_flag, on_ms, 2 AS src, CAST(NULL AS DOUBLE PRECISION) AS oat
++  SELECT equipment_id, role, family, t, week_ms, occ_flag,
++         CAST(COALESCE(on_ms, 0) AS BIGINT) AS on_ms,
++         2 AS src,
++         CAST(NULL AS DOUBLE PRECISION) AS oat
+   FROM counted
+   WHERE week_ms IS NOT NULL
+   UNION ALL
+-  SELECT equipment_id, NULL, NULL, t, NULL, NULL, NULL, 1, value
++  SELECT equipment_id,
++         CAST(NULL AS VARCHAR) AS role,
++         CAST(NULL AS VARCHAR) AS family,
++         t,
++         CAST(NULL AS BIGINT) AS week_ms,
++         CAST(NULL AS INTEGER) AS occ_flag,
++         CAST(0 AS BIGINT) AS on_ms,
++         1 AS src,
++         value AS oat
+   FROM oat_win
+   WHERE 1 = 1{window_filter}
+ ),
+diff --git a/sql/analytics/motor_weekly_runtime.sql b/sql/analytics/motor_weekly_runtime.sql
+index 0f2dd0c..5fbe256 100644
+--- a/sql/analytics/motor_weekly_runtime.sql
++++ b/sql/analytics/motor_weekly_runtime.sql
+@@ -4,8 +4,8 @@ WITH {{> mwr_src_chosen_series}},
+ {{> mwr_aligned_intervals}},
+ counted AS (
+   SELECT equipment_id, role, family, t, week_ms, occ_flag,
+-         CASE WHEN (CASE WHEN value > 1.5 THEN value / 100.0 ELSE value END) > 0.05
+-              AND dt_ms > 0 AND dt_ms <= {max_gap_ms} THEN dt_ms ELSE 0 END AS on_ms
++         CAST(CASE WHEN (CASE WHEN value > 1.5 THEN value / 100.0 ELSE value END) > 0.05
++              AND dt_ms > 0 AND dt_ms <= {max_gap_ms} THEN dt_ms ELSE 0 END AS BIGINT) AS on_ms
+   FROM aligned
+ ),
+ {{> mwr_oat_carry}},
+diff --git a/tests/fixtures/textbook_pilot_expanded_lines.json b/tests/fixtures/textbook_pilot_expanded_lines.json
+index db602c9..76e9fde 100644
+--- a/tests/fixtures/textbook_pilot_expanded_lines.json
++++ b/tests/fixtures/textbook_pilot_expanded_lines.json
+@@ -508,8 +508,8 @@
+       "),",
+       "counted AS (",
+       "  SELECT equipment_id, role, family, t, week_ms, occ_flag,",
+-      "         CASE WHEN (CASE WHEN value > 1.5 THEN value / 100.0 ELSE value END) > 0.05",
+-      "              AND dt_ms > 0 AND dt_ms <= 3600000 THEN dt_ms ELSE 0 END AS on_ms",
++      "         CAST(CASE WHEN (CASE WHEN value > 1.5 THEN value / 100.0 ELSE value END) > 0.05",
++      "              AND dt_ms > 0 AND dt_ms <= 3600000 THEN dt_ms ELSE 0 END AS BIGINT) AS on_ms",
+       "  FROM aligned",
+       "),",
+       "oatsrc AS (",
+@@ -522,11 +522,22 @@
+       "  WHERE s.site_id = 'local'",
+       "),",
+       "stream AS (",
+-      "  SELECT equipment_id, role, family, t, week_ms, occ_flag, on_ms, 2 AS src, CAST(NULL AS DOUBLE PRECISION) AS oat",
++      "  SELECT equipment_id, role, family, t, week_ms, occ_flag,",
++      "         CAST(COALESCE(on_ms, 0) AS BIGINT) AS on_ms,",
++      "         2 AS src,",
++      "         CAST(NULL AS DOUBLE PRECISION) AS oat",
+       "  FROM counted",
+       "  WHERE week_ms IS NOT NULL",
+       "  UNION ALL",
+-      "  SELECT equipment_id, NULL, NULL, t, NULL, NULL, NULL, 1, value",
++      "  SELECT equipment_id,",
++      "         CAST(NULL AS VARCHAR) AS role,",
++      "         CAST(NULL AS VARCHAR) AS family,",
++      "         t,",
++      "         CAST(NULL AS BIGINT) AS week_ms,",
++      "         CAST(NULL AS INTEGER) AS occ_flag,",
++      "         CAST(0 AS BIGINT) AS on_ms,",
++      "         1 AS src,",
++      "         value AS oat",
+       "  FROM oat_win",
+       "  WHERE 1 = 1",
+       "),",
+diff --git a/tests/test_notebooks.py b/tests/test_notebooks.py
+index ffe8f51..ea177cb 100644
+--- a/tests/test_notebooks.py
++++ b/tests/test_notebooks.py
+@@ -198,7 +198,8 @@ def test_textbook_mech_pandas_helpers_on_bin_runtime_path():
+     durs, on = _mech_mask_durations(mask, 300.0)
+     oat_c, sec = _mech_oat_run_seconds_si(durs, on, oat, oat_needs_f_to_c=False)
+     assert sec.size > 0
+-    assert _seconds_in_oat_bins_si(oat_c, sec)
++    by_bin = _seconds_in_oat_bins_si(oat_c, sec)
++    assert by_bin
+     rows = _bin_runtime_rows(
+         equipment_id="eq1",
+         source="eq1 (proof)",
+@@ -212,6 +213,7 @@ def test_textbook_mech_pandas_helpers_on_bin_runtime_path():
+         unit_system="metric",
+     )
+     assert rows and sum(r["runtime_hours"] for r in rows) > 0
++    assert sum(r["runtime_hours"] for r in rows) == round(sum(by_bin.values()) / 3600.0, 2)
+ 
+ 
+ def test_textbook_zone_pandas_source_shows_coverage_fraction():
