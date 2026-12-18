@@ -1,0 +1,729 @@
+diff --git a/keepercommander/commands/pam_import/delinea_import.py b/keepercommander/commands/pam_import/delinea_import.py
+index 4890ad6..85de310 100644
+--- a/keepercommander/commands/pam_import/delinea_import.py
++++ b/keepercommander/commands/pam_import/delinea_import.py
+@@ -331,6 +331,11 @@ class DelineaImportOrchestrator:
+             self.findings.add(
+                 'Gateway', ', '.join(sites),
+                 'More than one Delinea site; Keeper uses one gateway per PAM configuration')
++        for key, entity_id in getattr(self.client, 'unreadable', ()) or ():
++            self.findings.add(
++                'Secret Server read', f'{key} {entity_id}',
++                'Could not be read; related settings were imported '
++                'with defaults')
+         return DelineaMappedImport(
+             resources=SecretMapper.merge_resources(resources),
+             users=users,
+diff --git a/keepercommander/importer/thycotic/pam/client.py b/keepercommander/importer/thycotic/pam/client.py
+index 79ec7fc..3d0be0d 100644
+--- a/keepercommander/importer/thycotic/pam/client.py
++++ b/keepercommander/importer/thycotic/pam/client.py
+@@ -7,7 +7,7 @@
+ # Keeper Commander — Delinea PAM import
+ 
+ import logging
+-from typing import Dict, Iterable, List, Optional
++from typing import Dict, Iterable, List, Optional, Set, Tuple
+ 
+ from ..thycotic import ThycoticAuth, ThycoticMixin, normalize_checkout_comment
+ 
+@@ -34,6 +34,9 @@ ENDPOINTS = {
+     'sites': '/v1/distributed-engine/sites',
+ }
+ 
++# Cache only inaccessible replies. Retry network errors, throttling, and 5xx.
++_CACHED_MISS = (403, 404)
++
+ 
+ class DelineaPamClient:
+     """Read-only Secret Server REST access for the PAM import.
+@@ -52,6 +55,8 @@ class DelineaPamClient:
+         self._password_types: Optional[Dict[int, dict]] = None
+         self._sites: Optional[Dict[int, dict]] = None
+         self._secrets: Dict[int, Optional[dict]] = {}
++        self.unreadable: List[Tuple[str, int]] = []
++        self._unreadable_seen: Set[Tuple[str, int]] = set()
+ 
+     @classmethod
+     def connect(cls, server: str, proxy: Optional[dict] = None,
+@@ -63,14 +68,32 @@ class DelineaPamClient:
+             auth.checkout_comment = normalize_checkout_comment(checkout_comment)
+         return cls(auth)
+ 
+-    def _get(self, key: str, entity_id: int) -> Optional[dict]:
+-        """Fetch and cache an entity by key and id. None responses are cached 
+-        to avoid re-fetching inaccessible entities during a single import session."""
++    def _get_cached_entity(self, key: str, entity_id: int) -> Optional[dict]:
++        """Cache 403 and 404. Retry other misses. Record every miss."""
+         bucket = self._cache.setdefault(key, {})
+-        if entity_id not in bucket:
+-            bucket[entity_id] = self.auth.thycotic_entity(
+-                ENDPOINTS[key].format(id=entity_id))
+-        return bucket[entity_id]
++        if entity_id in bucket:
++            return bucket[entity_id]
++        data, status = self._read_entity_or_record_miss(key, entity_id)
++        if data is not None or status in _CACHED_MISS:
++            bucket[entity_id] = data
++        return data
++
++    def _read_entity_or_record_miss(
++            self, key: str, entity_id: int, ignored: tuple = ()):
++        """Read one entity. A miss is recorded unless its status is ignored."""
++        response = self.auth._read_entity(ENDPOINTS[key].format(id=entity_id))
++        if response.data is not None:
++            return response.data, response.status
++        if response.status not in ignored:
++            self._record_unreadable_entity(key, entity_id)
++        return None, response.status
++
++    def _record_unreadable_entity(self, key: str, entity_id: int) -> None:
++        entry = (key, entity_id)
++        if entry in self._unreadable_seen:
++            return
++        self._unreadable_seen.add(entry)
++        self.unreadable.append(entry)
+ 
+     def _list(self, key: str, entity_id: Optional[int] = None) -> List[dict]:
+         return self.auth.thycotic_search(ENDPOINTS[key].format(id=entity_id))
+@@ -91,7 +114,7 @@ class DelineaPamClient:
+ 
+     def folder(self, folder_id: int) -> Optional[dict]:
+         """FolderModel: ``inheritSecretPolicy``, ``secretPolicyId``, ``secretTemplates[]``."""
+-        return self._get('folder', folder_id)
++        return self._get_cached_entity('folder', folder_id)
+ 
+     def users(self) -> Dict[int, dict]:
+         if self._users is None:
+@@ -185,30 +208,35 @@ class DelineaPamClient:
+                 logging.warning('Secret %s field %s: %s', secret_id, slug, exc)
+ 
+     def rpc_script_secrets(self, secret_id: int) -> Optional[dict]:
+-        """``GET /v3/secrets/{id}/rpc-script-secrets``."""
+-        payload = self.auth.thycotic_entity(ENDPOINTS['rpc_script_secrets'].format(id=secret_id))
+-        return payload if isinstance(payload, dict) else None
++        """Privileged-account and script schedule for one secret."""
++        data, _status = self._read_entity_or_record_miss(
++            'rpc_script_secrets', secret_id)
++        return data if isinstance(data, dict) else None
+ 
+     def secret_settings(self, secret_id: int) -> Optional[dict]:
+         """``expirationDayInterval``, ``rdpLauncherSettings``, ``sshLauncherSettings``."""
+-        return self.auth.thycotic_entity(ENDPOINTS['secret_settings'].format(id=secret_id))
++        data, _status = self._read_entity_or_record_miss(
++            'secret_settings', secret_id)
++        return data
+ 
+     def secret_rpc(self, secret_id: int) -> Optional[dict]:
+-        """SecretDetailRpcModel; ``None`` on servers that don't expose it (pre-11.7)."""
+-        return self.auth.thycotic_entity(ENDPOINTS['secret_rpc'].format(id=secret_id))
++        """Remote password-change settings. HTTP 404 is pre-11.7, not a miss."""
++        data, _status = self._read_entity_or_record_miss(
++            'secret_rpc', secret_id, ignored=(404,))
++        return data if isinstance(data, dict) else None
+ 
+     def secret_permissions(self, secret_id: int) -> List[dict]:
+         return self._list('secret_permissions', secret_id)
+ 
+     def secret_policy(self, policy_id: int) -> Optional[dict]:
+         """SecretPolicyDetailModelV2: ``rpcItems``, ``launcherItems``, ``securityItems``, ``generalItems``."""
+-        return self._get('secret_policy', policy_id)
++        return self._get_cached_entity('secret_policy', policy_id)
+ 
+     def secret_templates(self) -> List[dict]:
+         return self._list('secret_templates')
+ 
+     def secret_template(self, template_id: int) -> Optional[dict]:
+-        return self._get('secret_template', template_id)
++        return self._get_cached_entity('secret_template', template_id)
+ 
+     def secrets_for_template(self, template_id: int, limit: int) -> List[dict]:
+         """Up to *limit* SecretSummary rows (``id``, ``name``) using *template_id*; one page, no items."""
+@@ -226,10 +254,10 @@ class DelineaPamClient:
+ 
+     def password_type(self, password_type_id: int) -> Optional[dict]:
+         """Changer detail: ``customPort``, ``windowsCustomPorts``, ``isWeb``, ``runnerType``."""
+-        return self._get('password_type', password_type_id)
++        return self._get_cached_entity('password_type', password_type_id)
+ 
+     def password_requirement(self, requirement_id: int) -> Optional[dict]:
+-        return self._get('password_requirement', requirement_id)
++        return self._get_cached_entity('password_requirement', requirement_id)
+ 
+     def sites(self) -> Dict[int, dict]:
+         if self._sites is None:
+diff --git a/keepercommander/importer/thycotic/pam/crosswalk.py b/keepercommander/importer/thycotic/pam/crosswalk.py
+index e2a4f7a..9239730 100644
+--- a/keepercommander/importer/thycotic/pam/crosswalk.py
++++ b/keepercommander/importer/thycotic/pam/crosswalk.py
+@@ -25,6 +25,19 @@ _CSV_FORMULA_PREFIXES = ('=', '+', '-', '@')
+ # Record types SecretMapper can build from a crosswalk row.
+ RECORD_TYPES = frozenset(('pamMachine', 'pamDatabase', 'pamDirectory', 'login'))
+ 
++# Field names from Delinea API responses
++FIELD_CUSTOM_PORT = 'customPort'
++FIELD_PASSWORD_TYPE_ID = 'passwordTypeId'
++FIELD_PASSWORD_TYPE_IDS = 'passwordTypeIds'
++FIELD_SECRET_TEMPLATE_PASSWORD_TYPES = 'secretTemplatePasswordTypes'
++FIELD_PASSWORD_TYPES = 'passwordTypes'
++FIELD_NAME = 'name'
++FIELD_PASSWORD_TYPE_NAME = 'passwordTypeName'
++FIELD_ITEMS = 'items'
++FIELD_SLUG = 'slug'
++FIELD_ITEM_VALUE = 'itemValue'
++FIELD_ID = 'id'
++
+ 
+ def _row(name: str, record_type: str, rotation: Optional[str], protocol: Optional[str], port: str,
+          **extra: str) -> ChangerMapping:
+@@ -73,8 +86,8 @@ def _index(mappings: Iterable[ChangerMapping]) -> Dict[str, ChangerMapping]:
+ # The RDP connection stays on connection_port 3389: Delinea changes the
+ # password over Windows RPC, which is not the connection port.
+ _BUILTIN_CHANGERS: Tuple[ChangerMapping, ...] = (
+-    _row('Windows Account', 'pamMachine', 'general', 'rdp', '3389', operating_system='windows'),
+-    _row('Windows Account (Powershell)', 'pamMachine', 'general', 'rdp', '3389',
++    _row('Windows Account', 'pamMachine', 'general', 'rdp', '5986', connection_port='3389', operating_system='windows'),
++    _row('Windows Account (Powershell)', 'pamMachine', 'general', 'rdp', '5986', connection_port='3389',
+          operating_system='windows'),
+     _directory('Microsoft AD Secret Template for RPC', 'active_directory'),
+     _directory('Active Directory Account', 'active_directory'),
+@@ -220,7 +233,7 @@ def _custom_port(password_type: Optional[dict]) -> str:
+     """Non-zero ``customPort`` from a password type detail, or ''."""
+     if not isinstance(password_type, dict):
+         return ''
+-    raw = password_type.get('customPort')
++    raw = password_type.get(FIELD_CUSTOM_PORT)
+     if raw in (None, '', 0, '0'):
+         return ''
+     text = str(raw).strip()
+@@ -242,14 +255,14 @@ def _password_type_ids(template: dict) -> List[int]:
+         if isinstance(value, str) and value.strip().isdigit():
+             found.append(int(value.strip()))
+ 
+-    add(template.get('passwordTypeId'))
+-    for key in ('passwordTypeIds', 'secretTemplatePasswordTypes', 'passwordTypes'):
++    add(template.get(FIELD_PASSWORD_TYPE_ID))
++    for key in (FIELD_PASSWORD_TYPE_IDS, FIELD_SECRET_TEMPLATE_PASSWORD_TYPES, FIELD_PASSWORD_TYPES):
+         value = template.get(key)
+         if not isinstance(value, list):
+             continue
+         for item in value:
+             if isinstance(item, dict):
+-                add(item.get('passwordTypeId', item.get('id')))
++                add(item.get(FIELD_PASSWORD_TYPE_ID, item.get(FIELD_ID)))
+             else:
+                 add(item)
+     unique: List[int] = []
+@@ -262,23 +275,23 @@ def _password_type_ids(template: dict) -> List[int]:
+ 
+ 
+ def _changer_name(password_type: dict) -> str:
+-    return str(password_type.get('name') or password_type.get('passwordTypeName') or '').strip()
++    return str(password_type.get(FIELD_NAME) or password_type.get(FIELD_PASSWORD_TYPE_NAME) or '').strip()
+ 
+ 
+ def _has_slug(secret: dict, slugs: frozenset) -> bool:
+-    for item in secret.get('items') or []:
++    for item in secret.get(FIELD_ITEMS) or []:
+         if not isinstance(item, dict):
+             continue
+-        if item.get('slug') in slugs and str(item.get('itemValue') or '').strip():
++        if item.get(FIELD_SLUG) in slugs and str(item.get(FIELD_ITEM_VALUE) or '').strip():
+             return True
+     return False
+ 
+ 
+ def _secret_port(secret: dict, mapping: Optional[ChangerMapping]) -> str:
+-    for item in secret.get('items') or []:
+-        if not isinstance(item, dict) or item.get('slug') not in _PORT_SLUGS:
++    for item in secret.get(FIELD_ITEMS) or []:
++        if not isinstance(item, dict) or item.get(FIELD_SLUG) not in _PORT_SLUGS:
+             continue
+-        text = str(item.get('itemValue') or '').strip()
++        text = str(item.get(FIELD_ITEM_VALUE) or '').strip()
+         if text:
+             return text
+     if mapping and mapping.port:
+@@ -300,7 +313,11 @@ class Crosswalk:
+ 
+     @classmethod
+     def load(cls, path: str) -> 'Crosswalk':
+-        """Read a CSV produced by ``write_template``; rows with empty ``record_type`` are skipped."""
++        """Read a CSV produced by ``write_template``; rows with empty ``record_type`` are skipped.
++
++        Empty cells and Delinea's port sentinel ``-1`` keep the matching built-in
++        defaults so a discover dump does not wipe known ports / connection_port.
++        """
+         overrides: Dict[str, ChangerMapping] = {}
+         try:
+             handle = open(path, newline='', encoding='utf-8-sig')
+@@ -321,18 +338,30 @@ class Crosswalk:
+                     raise ValueError(
+                         f'Crosswalk line {reader.line_num}: record_type "{record_type}" must be one of '
+                         f'{", ".join(sorted(RECORD_TYPES))}')
+-                rotation = _uncsv_cell(rec.get('rotation') or '') or None
+-                protocol = _uncsv_cell(rec.get('protocol') or '') or None
++                base = DEFAULT_CROSSWALK.get(name.casefold())
++                rotation = _uncsv_cell(rec.get('rotation') or '') or (base.rotation if base else None)
++                protocol = _uncsv_cell(rec.get('protocol') or '') or (base.protocol if base else None)
++                port = _uncsv_cell(rec.get('port') or '')
++                if port in ('', '-1'):
++                    port = base.port if base else ''
++                connection_port = _uncsv_cell(rec.get('connection_port') or '') or (
++                    base.connection_port if base else '')
++                database_type = _uncsv_cell(rec.get('database_type') or '') or (
++                    base.database_type if base else '')
++                directory_type = _uncsv_cell(rec.get('directory_type') or '') or (
++                    base.directory_type if base else '')
++                operating_system = _uncsv_cell(rec.get('operating_system') or '') or (
++                    base.operating_system if base else '')
+                 overrides[name.casefold()] = ChangerMapping(
+                     changer_name=name,
+                     record_type=record_type,
+                     rotation=rotation,
+                     protocol=protocol,
+-                    port=_uncsv_cell(rec.get('port') or ''),
+-                    connection_port=_uncsv_cell(rec.get('connection_port') or ''),
+-                    database_type=_uncsv_cell(rec.get('database_type') or ''),
+-                    directory_type=_uncsv_cell(rec.get('directory_type') or ''),
+-                    operating_system=_uncsv_cell(rec.get('operating_system') or ''),
++                    port=port,
++                    connection_port=connection_port,
++                    database_type=database_type,
++                    directory_type=directory_type,
++                    operating_system=operating_system,
+                 )
+         return cls(overrides)
+ 
+diff --git a/keepercommander/importer/thycotic/pam/rotation_mapper.py b/keepercommander/importer/thycotic/pam/rotation_mapper.py
+index b40c454..17c1b78 100644
+--- a/keepercommander/importer/thycotic/pam/rotation_mapper.py
++++ b/keepercommander/importer/thycotic/pam/rotation_mapper.py
+@@ -65,8 +65,8 @@ class RotationMapper:
+         rpc_script_secrets = {}
+         if policy == {}:
+             rpc_script_secrets = self.client.rpc_script_secrets(secret_id) or {}
+-        rpc = self._rpc(secret_id)
+-        changer_id, changer_name = self._changer(secret, rpc)
++        rpc = self._get_secret_rpc(secret_id)
++        changer_id, changer_name = self._get_password_changer(secret, rpc)
+         rpc_items = (policy or {}).get('rpcItems') or {}
+ 
+         auto_raw = rpc.get('autoChangeEnabled')
+@@ -74,7 +74,8 @@ class RotationMapper:
+             auto_raw = secret.get('autoChangeEnabled')
+         auto_value, auto_source = SecretPolicyResolver.effective(
+             auto_raw, rpc_items.get('autoChangeOnExpiration'))
+-        mapping = self.crosswalk.resolve(changer_name, self._password_type(changer_id))
++        mapping = self.crosswalk.resolve(
++            changer_name, self._get_password_type_detail(changer_id))
+         if mapping is None or not mapping.rotation:
+             state = RotationState.UNSUPPORTED
+         elif auto_value:
+@@ -106,7 +107,8 @@ class RotationMapper:
+         site_id = site_value if isinstance(site_value, int) and site_value > 0 else None
+         try:
+             sites = self.client.sites() or {}
+-        except Exception:
++        except Exception as exc:
++            self._record_read_failure('sites', exc)
+             sites = {}
+         site = sites.get(site_id) if site_id else None
+         site_name = ''
+@@ -127,7 +129,7 @@ class RotationMapper:
+             changer_id=changer_id,
+             changer_name=changer_name,
+             schedule=schedule,
+-            complexity=self._complexity(secret, changer_name),
++            complexity=self._get_password_complexity(secret, changer_name),
+             site_id=site_id,
+             site_name=site_name,
+             admin_secret_id=admin_secret_id,
+@@ -332,60 +334,80 @@ class RotationMapper:
+             counts[bucket] += amount
+         return PasswordComplexity(length=length, **counts)
+ 
+-    def _rpc(self, secret_id: int) -> dict:
++    def _record_read_failure(self, label: str, exc: Exception) -> None:
++        self.findings.add(
++            'Secret Server read', label, f'Could not be read: {exc}')
++
++    def _get_secret_rpc(self, secret_id: int) -> dict:
+         if secret_id <= 0:
+             return {}
+         try:
+             rpc = self.client.secret_rpc(secret_id)
+-        except Exception:
++        except Exception as exc:
++            self._record_read_failure(f'secret_rpc {secret_id}', exc)
+             return {}
+         return rpc if isinstance(rpc, dict) else {}
+ 
+-    def _changer(self, secret: dict, rpc: dict) -> Tuple[Optional[int], str]:
++    def _get_password_changer(
++            self, secret: dict, rpc: dict) -> Tuple[Optional[int], str]:
+         changer_id = _positive(rpc.get('passwordTypeId'))
+         changer_name = str(rpc.get('passwordTypeName') or '').strip()
+         if changer_id is None:
+-            template_id = secret.get('secretTemplateId')
+-            template = None
+-            if isinstance(template_id, int):
+-                try:
+-                    template = self.client.secret_template(template_id)
+-                except Exception:
+-                    template = None
+-            if isinstance(template, dict):
+-                changer_id = _positive(template.get('passwordTypeId'))
+-                if not changer_name:
+-                    changer_name = str(template.get('passwordTypeName') or '').strip()
+-        detail = self._password_type(changer_id)
++            changer_id, changer_name = (
++                self._get_password_changer_from_secret_template(
++                    secret, changer_name))
++        detail = self._get_password_type_detail(changer_id)
+         if isinstance(detail, dict) and not changer_name:
+-            changer_name = str(detail.get('name') or detail.get('passwordTypeName') or '').strip()
++            changer_name = str(
++                detail.get('name') or detail.get('passwordTypeName') or '')
++            changer_name = changer_name.strip()
+         return changer_id, changer_name
+ 
+-    def _password_type(self, changer_id: Optional[int]) -> Optional[dict]:
++    def _get_password_changer_from_secret_template(
++            self, secret: dict,
++            changer_name: str) -> Tuple[Optional[int], str]:
++        template = self._get_secret_template(secret.get('secretTemplateId'))
++        if not isinstance(template, dict):
++            return None, changer_name
++        changer_id = _positive(template.get('passwordTypeId'))
++        if changer_name:
++            return changer_id, changer_name
++        return changer_id, str(template.get('passwordTypeName') or '').strip()
++
++    def _get_password_type_detail(
++            self, changer_id: Optional[int]) -> Optional[dict]:
+         if not changer_id:
+             return None
+         try:
+             detail = self.client.password_type(changer_id)
+-        except Exception:
++        except Exception as exc:
++            self._record_read_failure(f'password_type {changer_id}', exc)
+             return None
+         return detail if isinstance(detail, dict) else None
+ 
+-    def _complexity(self, secret: dict, changer_name: str) -> Optional[PasswordComplexity]:
+-        template_id = secret.get('secretTemplateId')
+-        template = None
+-        if isinstance(template_id, int):
+-            try:
+-                template = self.client.secret_template(template_id)
+-            except Exception:
+-                template = None
++    def _get_secret_template(self, template_id) -> Optional[dict]:
++        if not isinstance(template_id, int):
++            return None
++        try:
++            template = self.client.secret_template(template_id)
++        except Exception as exc:
++            self._record_read_failure(f'secret_template {template_id}', exc)
++            return None
++        return template if isinstance(template, dict) else None
++
++    def _get_password_complexity(
++            self, secret: dict,
++            changer_name: str) -> Optional[PasswordComplexity]:
++        template = self._get_secret_template(secret.get('secretTemplateId'))
+         requirement_id = _requirement_id(template)
+         if not requirement_id:
+             return None
+         try:
+             requirement = self.client.password_requirement(requirement_id)
+         except Exception as exc:
+-            self.findings.add('Password complexity', changer_name or str(requirement_id),
+-                              f'Password requirement could not be read: {exc}')
++            self.findings.add(
++                'Password complexity', changer_name or str(requirement_id),
++                f'Password requirement could not be read: {exc}')
+             return None
+         return self.complexity_from_requirement(requirement, self.findings)
+ 
+diff --git a/keepercommander/importer/thycotic/pam/secret_mapper.py b/keepercommander/importer/thycotic/pam/secret_mapper.py
+index a02a0de..7ec921b 100644
+--- a/keepercommander/importer/thycotic/pam/secret_mapper.py
++++ b/keepercommander/importer/thycotic/pam/secret_mapper.py
+@@ -23,7 +23,7 @@ PORT_SLUGS = ('port',)
+ DOMAIN_SLUGS = ('domain',)
+ PRIVATE_KEY_SLUGS = ('private-key',)
+ DATABASE_SLUGS = ('database', 'database-name', 'initial-catalog')
+-DN_SLUGS = ('distinguished-name', 'distinguishedname')
++DISTINGUISHED_NAME_SLUGS = ('distinguished-name', 'distinguishedname')
+ URL_SLUGS = ('url', 'website')
+ 
+ 
+@@ -90,7 +90,8 @@ class SecretMapper:
+         """
+         secret_id = _positive(secret.get('id')) or 0
+         name = str(secret.get('name') or secret_id)
+-        settings = _dict(self._call(self.client.secret_settings, secret_id))
++        settings = _dict(self._read_entity_or_record_failure(
++            self.client.secret_settings, secret_id))
+         policy = self.resolver.policy_for(secret)
+         rotation = self.rotation.resolve(secret, settings)
+         mapping = self._mapping(rotation)
+@@ -119,7 +120,8 @@ class SecretMapper:
+                                 mapping=mapping, login=record)
+ 
+         host = self.item_value(secret, HOST_SLUGS)
+-        port = self.item_value(secret, PORT_SLUGS) or mapping.port or ''
++        secret_port = self.item_value(secret, PORT_SLUGS)
++        port = secret_port or mapping.port or ''
+         if port != mapping.port:
+             mapping = replace(mapping, port=port)
+         if mapping.record_type == 'pamDirectory':
+@@ -147,8 +149,8 @@ class SecretMapper:
+ 
+         resource = {
+             'type': mapping.record_type,
+-            'title': resource_host or name,
+-            'host': resource_host,
++            'title': host or name,
++            'host': host,
+             'port': port,
+             'folder_path': resources_path(folder_name),
+             'users': [pam_user],
+@@ -172,7 +174,7 @@ class SecretMapper:
+                 # Directory secrets often launch via RDP against a DC/host; keep LDAP port on resource.
+                 connection_mapping = replace(mapping, protocol='rdp', port='3389')
+         elif self._is_windows(mapping):
+-            connection_port = port or '3389'
++            session_port = secret_port or mapping.connection_port or '3389'
+             resource['port'] = '5986'
+             resource['ssl_verification'] = True
+             if mapping.operating_system:
+@@ -180,7 +182,7 @@ class SecretMapper:
+                     else mapping.operating_system
+             if domain:
+                 resource['domain_name'] = domain
+-            connection_mapping = replace(mapping, port=connection_port)
++            connection_mapping = replace(mapping, port='', connection_port=session_port)
+         elif domain:
+             resource['domain_name'] = domain
+ 
+@@ -217,7 +219,7 @@ class SecretMapper:
+         private_key = str(user.get('private_pem_key') or '')
+         if password or private_key:
+             user['managed'] = True
+-        dn = self.item_value(secret, DN_SLUGS)
++        dn = self.item_value(secret, DISTINGUISHED_NAME_SLUGS)
+         if dn:
+             user['distinguished_name'] = dn
+         if mapping and mapping.record_type == 'pamDatabase':
+@@ -231,7 +233,8 @@ class SecretMapper:
+         ``pamUser`` is ``None`` when the secret cannot be read. The title still
+         names that secret so ``administrative_credentials`` stays stable.
+         """
+-        secret = self._call(self.client.secret, secret_id)
++        secret = self._read_entity_or_record_failure(
++            self.client.secret, secret_id)
+         if not isinstance(secret, dict):
+             self.findings.add('Administrative credentials', str(secret_id), 'Could not be read')
+             return self.title_for(secret_id, f'Secret {secret_id}'), None
+@@ -274,25 +277,30 @@ class SecretMapper:
+     def _mapping(self, rotation: RotationPolicy) -> Optional[ChangerMapping]:
+         detail = None
+         if rotation.changer_id:
+-            detail = self._call(self.client.password_type, rotation.changer_id)
++            detail = self._read_entity_or_record_failure(
++                self.client.password_type, rotation.changer_id)
+         name = rotation.changer_name
+         if isinstance(detail, dict) and not name:
+             name = str(detail.get('name') or detail.get('passwordTypeName') or '')
+         return self.crosswalk.resolve(name, detail if isinstance(detail, dict) else None)
+ 
+     def _secret_name(self, secret_id: int) -> str:
+-        secret = self._call(self.client.secret, secret_id)
++        secret = self._read_entity_or_record_failure(
++            self.client.secret, secret_id)
+         if isinstance(secret, dict) and secret.get('name'):
+             return str(secret['name'])
+         return f'Secret {secret_id}'
+ 
+-    @staticmethod
+-    def _call(method, entity_id: int):
++    def _read_entity_or_record_failure(self, method, entity_id: int):
++        """Record a finding when the read raises. Skip ids below 1."""
+         if entity_id <= 0:
+             return None
+         try:
+             return method(entity_id)
+-        except Exception:
++        except Exception as exc:
++            self.findings.add(
++                'Secret Server read', f'{method.__name__} {entity_id}',
++                f'Could not be read: {exc}')
+             return None
+ 
+     def title_for(self, secret_id: int, name: str) -> str:
+diff --git a/unit-tests/pam/test_delinea_crosswalk.py b/unit-tests/pam/test_delinea_crosswalk.py
+index f753606..11f5006 100644
+--- a/unit-tests/pam/test_delinea_crosswalk.py
++++ b/unit-tests/pam/test_delinea_crosswalk.py
+@@ -95,12 +95,25 @@ class TestCrosswalk(unittest.TestCase):
+         win_ps = crosswalk.resolve('Windows Account (Powershell)')
+         self.assertEqual(
+             (win_ps.record_type, win_ps.protocol, win_ps.port, win_ps.operating_system),
+-            ('pamMachine', 'rdp', '3389', 'windows'))
++            ('pamMachine', 'rdp', '5986', 'windows'))
+         self.assertEqual(crosswalk.resolve('TeraDataDB account').port, '1025')
+         self.assertEqual(crosswalk.resolve('Okta Account').record_type, 'login')
+         self.assertEqual(crosswalk.resolve('Nutanix Prism Central Account').port, '9440')
+         self.assertEqual(crosswalk.resolve('Splunk account').port, '8089')
+ 
++    def test_load_keeps_builtin_defaults_for_sentinel_port(self):
++        # Discover CSVs use Delinea's -1 "no custom port" sentinel and often omit
++        # connection_port; loading must not wipe built-in management/RDP ports.
++        self.write(
++            'changer_name,record_type,rotation,protocol,port,operating_system\n'
++            "Windows Account,pamMachine,general,rdp,'-1,windows\n"
++            "Entra ID Password,login,,,'-1,\n"
++        )
++        loaded = Crosswalk.load(self.path)
++        windows = loaded.resolve('Windows Account')
++        self.assertEqual((windows.port, windows.connection_port), ('5986', '3389'))
++        self.assertEqual(loaded.resolve('Entra ID Password').port, '443')
++
+     def test_repo_crosswalk_csv_fills_former_gaps(self):
+         root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+         path = os.path.join(root, 'crosswalk.csv')
+@@ -108,7 +121,8 @@ class TestCrosswalk(unittest.TestCase):
+             self.skipTest('crosswalk.csv not at repo root')
+         loaded = Crosswalk.load(path)
+         self.assertEqual(loaded.resolve('Entra ID Password').port, '443')
+-        self.assertEqual(loaded.resolve('Windows Account').port, '3389')
++        windows = loaded.resolve('Windows Account')
++        self.assertEqual((windows.port, windows.connection_port), ('5986', '3389'))
+         self.assertEqual(loaded.resolve('Active Directory Account').port, '636')
+         self.assertEqual(loaded.resolve('Windows Account (Powershell)').protocol, 'rdp')
+         self.assertNotEqual(loaded.resolve('Unix Account Custom (SSH)').port, '-1')
+@@ -235,6 +249,24 @@ class TestPrivilegedAccount(unittest.TestCase):
+         self.assertNotEqual(found.schedule['cron'], RotationMapper.schedule_to_cron(daily))
+ 
+ 
++class TestReadFailures(unittest.TestCase):
++    def test_unreadable_template_and_sites_are_findings(self):
++        client = mock.Mock()
++        client.secret_rpc.return_value = {}
++        client.rpc_script_secrets.return_value = None
++        client.secret_template.side_effect = OSError('reset')
++        client.password_type.return_value = None
++        client.sites.side_effect = OSError('reset')
++        findings = FindingLog()
++        resolver = mock.Mock(spec=SecretPolicyResolver)
++        resolver.policy_for.return_value = None
++        RotationMapper(client, resolver, Crosswalk(), findings).resolve(
++            secret(4, 'acct', 6007, folderId=5, siteId=2), None)
++        self.assertEqual(
++            [finding.item for finding in findings],
++            ['secret_template 6007', 'sites'])
++
++
+ class TestUnmappedSchedule(unittest.TestCase):
+     def test_schedule_type_without_cron_is_a_finding(self):
+         client = mock.Mock()
+diff --git a/unit-tests/pam/test_delinea_import_command.py b/unit-tests/pam/test_delinea_import_command.py
+index 3683208..e981868 100644
+--- a/unit-tests/pam/test_delinea_import_command.py
++++ b/unit-tests/pam/test_delinea_import_command.py
+@@ -48,6 +48,7 @@ class FakeClient:
+         }
+         self.folder_permission_rows = {}
+         self.secret_permission_rows = {}
++        self.unreadable = []
+         self.folder_permissions = mock.Mock(side_effect=lambda fid: self.folder_permission_rows.get(fid, []))
+ 
+     def folders(self):
+@@ -221,15 +222,17 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
+             2: secret(2, 'ldap', folderId=5, autoChangeEnabled=False,
+                       items=items(domain='corp.local', username='svc', password='pw', port='389')),
+         })
++        # AD template stores Domain + bare Username; SecretMapper qualifies
++        # pamUser.login as user@domain for Keeper (same idea as CyberArk).
+         by_login = {resource['users'][0]['login']: resource for resource in mapped.resources}
+-        directory = by_login['jdoe']
++        directory = by_login['jdoe@corp.local']
+         self.assertEqual((directory['type'], directory['title'], directory['host'],
+                           directory['domain_name'], directory['directory_type'], directory['port']),
+                          ('pamDirectory', 'corp.local', 'corp.local', 'corp.local',
+                           'active_directory', '636'))
+         self.assertTrue(directory['use_ssl'])
+-        self.assertFalse(by_login['svc']['use_ssl'])
+-        self.assertEqual(by_login['svc']['port'], '389')
++        self.assertFalse(by_login['svc@corp.local']['use_ssl'])
++        self.assertEqual(by_login['svc@corp.local']['port'], '389')
+         self.assertFalse(any(finding.category == 'Host' for finding in orchestrator.findings))
+ 
+     def test_same_host_merges_users(self):
+@@ -359,6 +362,15 @@ class TestDelineaImportOrchestrator(unittest.TestCase):
+         self.client.folder_permissions.assert_not_called()
+         self.assertEqual(mapped.folder_grants, {'Servers': [], 'Other': []})
+ 
++    def test_unreadable_entities_are_reported(self):
++        self.client.unreadable.append(('secret_policy', 12))
++        orchestrator = self.orchestrator(folders=['Servers'])
++        orchestrator.map(Crosswalk())
++        found = [f for f in orchestrator.findings
++                 if f.category == 'Secret Server read']
++        self.assertEqual(found[0].item, 'secret_policy 12')
++        self.assertIn('imported with defaults', found[0].action)
++
+     def test_dry_run_writes_redacted_file_prints_and_never_imports(self):
+         with mock.patch(f'{DELINEA_IMPORT}.run_with_classic_fallback') as fallback:
+             output = self.run_quiet(self.orchestrator(dry_run=True, yes=True))
+diff --git a/unit-tests/pam/test_delinea_pam_client.py b/unit-tests/pam/test_delinea_pam_client.py
+index 5d33ce6..d0bca48 100644
+--- a/unit-tests/pam/test_delinea_pam_client.py
++++ b/unit-tests/pam/test_delinea_pam_client.py
+@@ -138,6 +138,42 @@ class TestFolders(_ClientCase):
+         ])
+ 
+ 
++class _EntityResponse:
++    def __init__(self, data=None, status=None):
++        self.data = data
++        self.status = status
++
++
++class TestCachedEntityReads(_ClientCase):
++    def test_missing_is_cached_and_throttle_is_retried(self):
++        client = self.client()
++        self.auth._read_entity = mock.Mock(side_effect=[
++            _EntityResponse(status=404),
++            _EntityResponse(status=429),
++            _EntityResponse(data={'name': 'Unix'}),
++        ])
++        self.assertIsNone(client.secret_policy(12))
++        self.assertIsNone(client.secret_policy(12))
++        self.assertIsNone(client.password_type(9))
++        self.assertEqual(client.password_type(9)['name'], 'Unix')
++        self.assertEqual(self.auth._read_entity.call_count, 3)
++        self.assertEqual(
++            client.unreadable, [('secret_policy', 12), ('password_type', 9)])
++
++    def test_old_rpc_endpoint_is_quiet_and_other_misses_are_recorded(self):
++        client = self.client()
++        self.auth._read_entity = mock.Mock(side_effect=[
++            _EntityResponse(status=404),
++            _EntityResponse(status=429),
++            _EntityResponse(status=500),
++        ])
++        self.assertIsNone(client.secret_rpc(4))
++        self.assertIsNone(client.secret_rpc(4))
++        self.assertIsNone(client.rpc_script_secrets(4))
++        self.assertEqual(client.unreadable, [
++            ('secret_rpc', 4), ('rpc_script_secrets', 4)])
++
++
+ class TestSecretRead(_ClientCase):
+     def test_secret_uses_checkout_aware_read_secret(self):
+         client = self.client(entities={'/v1/secrets/7': {'id': 7, 'items': []}})
