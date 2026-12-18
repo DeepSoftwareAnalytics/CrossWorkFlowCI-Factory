@@ -1,0 +1,428 @@
+diff --git a/app/controllers/concerns/api_authentication.rb b/app/controllers/concerns/api_authentication.rb
+index 0632e3b..5dbb4c9 100644
+--- a/app/controllers/concerns/api_authentication.rb
++++ b/app/controllers/concerns/api_authentication.rb
+@@ -99,6 +99,9 @@ module ApiAuthentication
+   # Private conversations the person isn't in are never among them.
+   def human_chats
+     scope = if !app_token_request? || params[:account_id].present?
++      if !app_token_request? && (@current_api_key&.account_access_revoked? || !current_api_user.confirmed_accounts.exists?(current_api_account.id))
++        return Chat.none
++      end
+       current_api_account.chats
+     else
+       Chat.where(account_id: current_api_user.confirmed_accounts.select(:id))
+diff --git a/app/controllers/concerns/api_human_actor.rb b/app/controllers/concerns/api_human_actor.rb
+index 769a5a1..e02c559 100644
+--- a/app/controllers/concerns/api_human_actor.rb
++++ b/app/controllers/concerns/api_human_actor.rb
+@@ -20,6 +20,7 @@ module ApiHumanActor
+   # enabled; otherwise 404 (a departed member's key or a disabled account must
+   # not confirm the account exists). Defaults to the request's account.
+   def human_account!(account = current_api_account)
++    raise ActiveRecord::RecordNotFound if @current_api_key&.account_access_revoked?
+     raise ActiveRecord::RecordNotFound unless account && current_api_user.confirmed_accounts.exists?(account.id)
+ 
+     account
+diff --git a/app/frontend/lib/components/accounts/OwnershipTransferCard.svelte b/app/frontend/lib/components/accounts/OwnershipTransferCard.svelte
+index 0ea4f62..543c671 100644
+--- a/app/frontend/lib/components/accounts/OwnershipTransferCard.svelte
++++ b/app/frontend/lib/components/accounts/OwnershipTransferCard.svelte
+@@ -90,7 +90,7 @@
+     {:else}
+       <form onsubmit={submitTransfer} class="space-y-3 max-w-md">
+         <div class="space-y-1.5">
+-          <Label for="ownership-transfer-email">Recipient email address</Label>
++          <Label for="ownership-transfer-email">New owner's email</Label>
+           <Input
+             id="ownership-transfer-email"
+             type="email"
+diff --git a/app/frontend/pages/accounts/empty.svelte b/app/frontend/pages/accounts/empty.svelte
+index 946da93..7d81219 100644
+--- a/app/frontend/pages/accounts/empty.svelte
++++ b/app/frontend/pages/accounts/empty.svelte
+@@ -17,7 +17,7 @@
+ </script>
+ 
+ <svelte:head>
+-  <title>No accounts · souls.house</title>
++  <title>No accounts</title>
+ </svelte:head>
+ 
+ <div class="mx-auto max-w-xl px-4 py-12 space-y-6">
+diff --git a/app/frontend/pages/accounts/users.test.js b/app/frontend/pages/accounts/users.test.js
+index 3ce0a3e..3900669 100644
+--- a/app/frontend/pages/accounts/users.test.js
++++ b/app/frontend/pages/accounts/users.test.js
+@@ -39,7 +39,15 @@ const props = {
+ 
+ test('Users subscribes to account member props and renders active members and pending invitations', async () => {
+   const view = render(Users, props);
+-  expect(subscribe).toHaveBeenCalledWith('Account', 'first', ['account', 'members', 'can_manage', 'can_invite_owner']);
++  expect(subscribe).toHaveBeenCalledWith('Account', 'first', [
++    'account',
++    'members',
++    'can_manage',
++    'can_invite_owner',
++    'is_owner',
++    'pending_ownership_transfer',
++    'personal_connections_count',
++  ]);
+   expect(screen.getByText('Team Members (1)')).toBeInTheDocument();
+   expect(screen.getByText('Pending Invitations (1)')).toBeInTheDocument();
+   expect(screen.getByRole('button', { name: 'Invite Member' })).toBeInTheDocument();
+diff --git a/app/frontend/pages/ownership_transfers/show.svelte b/app/frontend/pages/ownership_transfers/show.svelte
+index 67caea1..8be48b6 100644
+--- a/app/frontend/pages/ownership_transfers/show.svelte
++++ b/app/frontend/pages/ownership_transfers/show.svelte
+@@ -37,7 +37,7 @@
+ </script>
+ 
+ <svelte:head>
+-  <title>Ownership Transfer · souls.house</title>
++  <title>Ownership Transfer</title>
+ </svelte:head>
+ 
+ <div class="mx-auto max-w-xl px-4 py-12 space-y-6">
+diff --git a/app/jobs/services/revoke_connection_job.rb b/app/jobs/services/revoke_connection_job.rb
+index 4e6a793..8db6ba8 100644
+--- a/app/jobs/services/revoke_connection_job.rb
++++ b/app/jobs/services/revoke_connection_job.rb
+@@ -16,30 +16,14 @@ class Services::RevokeConnectionJob < ApplicationJob
+     Rails.logger.warn(
+       "Provider revocation exhausted retries for service connection #{connection.id} (#{connection.provider}): #{error.class}"
+     )
+-    job.send(:finalize_revocation!, connection)
++    connection.finalize_departure_revocation!
+   end
+ 
+   def perform(service_connection_id)
+     connection = ServiceConnection.find_by(id: service_connection_id)
+     return unless connection&.status == "revoked"
+ 
+-    connection.remove_watched_repositories!(reason: "Owner left account", delete_hook: true)
+-
+-    adapter = connection.definition.adapter
+-    if adapter.respond_to?(:revoke!)
+-      adapter.revoke!(connection)
+-    else
+-      adapter.revoke(connection)
+-    end
+-
+-    finalize_revocation!(connection)
+-  end
+-
+-  private
+-
+-  def finalize_revocation!(connection)
+-    connection.update_columns(credential_payload: nil, updated_at: Time.current)
+-    connection.destroy! unless connection.retained_after_disconnect?
++    connection.revoke_provider_after_departure!
+   end
+ 
+ end
+diff --git a/app/models/account_ownership_transfer.rb b/app/models/account_ownership_transfer.rb
+index 5daad0f..878fd96 100644
+--- a/app/models/account_ownership_transfer.rb
++++ b/app/models/account_ownership_transfer.rb
+@@ -130,6 +130,8 @@ class AccountOwnershipTransfer < ApplicationRecord
+       raise Error, "This ownership transfer was sent to #{recipient_email}"
+     end
+ 
++    sender_no_longer_owner = false
++
+     account.with_lock do
+       reload
+       raise Error, "This ownership transfer has already been accepted" if accepted_at.present?
+@@ -140,7 +142,8 @@ class AccountOwnershipTransfer < ApplicationRecord
+       sender_membership = account.memberships.confirmed.owners.find_by(user_id: initiated_by_user_id)
+       unless sender_membership
+         update!(cancelled_at: Time.current)
+-        raise Error, "The person who started this transfer is no longer an owner of this account"
++        sender_no_longer_owner = true
++        next
+       end
+ 
+       rename_default_personal_account = account.personal? && account.default_personal_name_for?(initiated_by_user)
+@@ -172,6 +175,10 @@ class AccountOwnershipTransfer < ApplicationRecord
+       end
+     end
+ 
++    if sender_no_longer_owner
++      raise Error, "The person who started this transfer is no longer an owner of this account"
++    end
++
+     self
+   end
+ 
+diff --git a/app/models/api_key.rb b/app/models/api_key.rb
+index 27124cd..76e8cee 100644
+--- a/app/models/api_key.rb
++++ b/app/models/api_key.rb
+@@ -41,11 +41,11 @@ class ApiKey < ApplicationRecord
+     return unless key
+ 
+     agent = key.agent
+-    if agent
+-      key if agent.active? && agent.hosted?
+-    else
+-      key if key.user.confirmed_accounts.exists?(key.account_id)
+-    end
++    key if !agent || (agent.active? && agent.hosted?)
++  end
++
++  def account_access_revoked?
++    account_access_revoked_at.present?
+   end
+ 
+   def touch_usage!(ip_address)
+diff --git a/app/models/membership.rb b/app/models/membership.rb
+index d9775d4..60b9957 100644
+--- a/app/models/membership.rb
++++ b/app/models/membership.rb
+@@ -347,11 +347,12 @@ class Membership < ApplicationRecord
+     if confirmed_at.present?
+       User.where(id: user_id, email_confirmed_at: nil).update_all(email_confirmed_at: confirmed_at)
+     end
+-    ApiKey.where(account_id: account_id, user_id: user_id, agent_id: nil).destroy_all
++    now = Time.current
++    ApiKey.where(account_id: account_id, user_id: user_id, agent_id: nil, account_access_revoked_at: nil)
++      .update_all(account_access_revoked_at: now, updated_at: now)
+     User.where(id: user_id, default_account_id: account_id).update_all(default_account_id: nil)
+     account.service_connections.personal.where(connected_by_user_id: user_id).where.not(status: "revoked")
+       .find_each(&:disable_for_member_departure!)
+-    now = Time.current
+     account.account_ownership_transfers.active.where(initiated_by_user_id: user_id)
+       .update_all(cancelled_at: now, updated_at: now)
+   end
+diff --git a/app/models/service_connection.rb b/app/models/service_connection.rb
+index c1c8504..fa44ceb 100644
+--- a/app/models/service_connection.rb
++++ b/app/models/service_connection.rb
+@@ -456,6 +456,26 @@ class ServiceConnection < ApplicationRecord
+     end
+   end
+ 
++  def revoke_provider_after_departure!
++    return unless status == "revoked"
++
++    remove_watched_repositories!(reason: "Owner left account", delete_hook: true)
++
++    adapter = definition.adapter
++    if adapter.respond_to?(:revoke!)
++      adapter.revoke!(self)
++    else
++      adapter.revoke(self)
++    end
++
++    finalize_departure_revocation!
++  end
++
++  def finalize_departure_revocation!
++    update_columns(credential_payload: nil, updated_at: Time.current)
++    destroy! unless retained_after_disconnect?
++  end
++
+   # Disconnected connections are destroyed unless they hold records the house
+   # keeps: reviewed GitHub import provenance, comms history, or what
+   # residents sent as the owner and who let them. A comms connection whose
+diff --git a/db/migrate/20261203090000_create_account_ownership_transfers.rb b/db/migrate/20261203090000_create_account_ownership_transfers.rb
+index 1218e21..7623c42 100644
+--- a/db/migrate/20261203090000_create_account_ownership_transfers.rb
++++ b/db/migrate/20261203090000_create_account_ownership_transfers.rb
+@@ -20,6 +20,7 @@ class CreateAccountOwnershipTransfers < ActiveRecord::Migration[8.1]
+       name: "index_account_ownership_transfers_one_active_per_account"
+ 
+     add_column :users, :email_confirmed_at, :datetime
++    add_column :api_keys, :account_access_revoked_at, :datetime
+ 
+     reversible do |dir|
+       dir.up do
+diff --git a/db/schema.rb b/db/schema.rb
+index cf8c77d..f7404df 100644
+--- a/db/schema.rb
++++ b/db/schema.rb
+@@ -744,6 +744,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_03_090000) do
+   end
+ 
+   create_table "api_keys", force: :cascade do |t|
++    t.datetime "account_access_revoked_at"
+     t.bigint "account_id", null: false
+     t.bigint "agent_id"
+     t.datetime "created_at", null: false
+diff --git a/test/controllers/account_memberships_controller_test.rb b/test/controllers/account_memberships_controller_test.rb
+index fefa0ed..87b2ea0 100644
+--- a/test/controllers/account_memberships_controller_test.rb
++++ b/test/controllers/account_memberships_controller_test.rb
+@@ -37,8 +37,7 @@ class AccountMembershipsControllerTest < ActionDispatch::IntegrationTest
+   test "leaving last remaining account lands on zero-account screen and fresh sign-in lands there too" do
+     solo_user = User.create!(
+       email_address: "solo-leaver@example.com",
+-      password: "Password123!",
+-      email_confirmed_at: Time.current,
++      password: "password123",
+       skip_initial_personal_account: true
+     )
+     @team.add_user!(solo_user, role: "member", skip_confirmation: true)
+@@ -56,7 +55,7 @@ class AccountMembershipsControllerTest < ActionDispatch::IntegrationTest
+ 
+     # Fresh sign-in with zero accounts lands on no_account_path.
+     delete logout_path
+-    post login_path, params: { email_address: solo_user.email_address, password: "Password123!" }
++    post login_path, params: { email_address: solo_user.email_address, password: "password123" }
+     assert_redirected_to no_account_url
+   end
+ 
+diff --git a/test/controllers/api/v1/accounts/membership_and_roles_test.rb b/test/controllers/api/v1/accounts/membership_and_roles_test.rb
+index 2715f07..384af59 100644
+--- a/test/controllers/api/v1/accounts/membership_and_roles_test.rb
++++ b/test/controllers/api/v1/accounts/membership_and_roles_test.rb
+@@ -46,7 +46,13 @@ class Api::V1::Accounts::MembershipAndRolesTest < ActionDispatch::IntegrationTes
+ 
+     get "/api/v1/account",
+         headers: { "Authorization" => "Bearer #{@member_key.raw_token}" }
+-    assert_response :unauthorized
++    assert_response :not_found
++
++    # Rejoining the account must not revive the departed key's account access.
++    @team.add_user!(@member, role: "member", skip_confirmation: true)
++    get "/api/v1/account",
++        headers: { "Authorization" => "Bearer #{@member_key.raw_token}" }
++    assert_response :not_found
+   end
+ 
+   test "last owner cannot leave account via API" do
+diff --git a/test/controllers/api/v1/conversation_search_test.rb b/test/controllers/api/v1/conversation_search_test.rb
+index 0d9318f..5d0a9bf 100644
+--- a/test/controllers/api/v1/conversation_search_test.rb
++++ b/test/controllers/api/v1/conversation_search_test.rb
+@@ -5,7 +5,7 @@ module Api
+     class ConversationSearchTest < ActionDispatch::IntegrationTest
+ 
+       setup do
+-        @user = users(:confirmed_user)
++        @user = users(:user_1)
+         @agent = agents(:research_assistant)
+         @account = @agent.account
+         @key = ApiKey.generate_for(@user, name: "Search", agent: @agent)
+diff --git a/test/controllers/api/v1/participants_controller_test.rb b/test/controllers/api/v1/participants_controller_test.rb
+index f754408..6fc5f0d 100644
+--- a/test/controllers/api/v1/participants_controller_test.rb
++++ b/test/controllers/api/v1/participants_controller_test.rb
+@@ -97,7 +97,8 @@ module Api
+         @user.memberships.find_by!(account: @account).update_columns(confirmed_at: nil)
+         delete api_v1_conversation_participant_url(@group_chat),
+           params: { agent_id: @agent1.to_param }, headers: { "Authorization" => "Bearer #{@token}" }
+-        assert_response :forbidden
++        assert_response :not_found
++        assert @group_chat.agents.exists?(@agent1.id)
+       end
+ 
+       test "adds agent to group chat" do
+diff --git a/test/controllers/api/v1/stone_revisions_controller_test.rb b/test/controllers/api/v1/stone_revisions_controller_test.rb
+index 355481d..5a77734 100644
+--- a/test/controllers/api/v1/stone_revisions_controller_test.rb
++++ b/test/controllers/api/v1/stone_revisions_controller_test.rb
+@@ -7,7 +7,7 @@ module Api
+       HTML = "<!doctype html><html><body><p>Original revision</p></body></html>"
+ 
+       setup do
+-        @user = users(:confirmed_user)
++        @user = users(:user_1)
+         @agent = agents(:research_assistant)
+         @chat = @agent.account.chats.create!(title: "Revision room", model_id: "openrouter/auto", agents: [ @agent ])
+         @key = ApiKey.generate_for(@user, name: "Revisions", account: @chat.account)
+diff --git a/test/controllers/api/v1/stones_controller_test.rb b/test/controllers/api/v1/stones_controller_test.rb
+index 6dc6dc2..9cb7b85 100644
+--- a/test/controllers/api/v1/stones_controller_test.rb
++++ b/test/controllers/api/v1/stones_controller_test.rb
+@@ -7,7 +7,7 @@ module Api
+       HTML = "<!doctype html><html><head><title>Public stone</title></head><body><p>Original</p></body></html>"
+ 
+       setup do
+-        @user = users(:confirmed_user)
++        @user = users(:user_1)
+         @agent = agents(:research_assistant)
+         @peer = agents(:code_reviewer)
+         @account = @agent.account
+diff --git a/test/controllers/ownership_transfers_controller_test.rb b/test/controllers/ownership_transfers_controller_test.rb
+index cea4d31..2ee186e 100644
+--- a/test/controllers/ownership_transfers_controller_test.rb
++++ b/test/controllers/ownership_transfers_controller_test.rb
+@@ -49,7 +49,7 @@ class OwnershipTransfersControllerTest < ActionDispatch::IntegrationTest
+ 
+     get "/api/v1/conversations/#{chat.to_param}/messages",
+         headers: { "Authorization" => "Bearer #{sender_key.raw_token}" }
+-    assert_response :unauthorized
++    assert_response :not_found
+   end
+ 
+   test "non-owner cannot initiate ownership transfer" do
+diff --git a/test/models/account_ownership_transfer_test.rb b/test/models/account_ownership_transfer_test.rb
+index d6ef205..49e2e77 100644
+--- a/test/models/account_ownership_transfer_test.rb
++++ b/test/models/account_ownership_transfer_test.rb
+@@ -19,8 +19,8 @@ class AccountOwnershipTransferTest < ActiveSupport::TestCase
+     resident = @personal.agents.create!(
+       name: "Handover Resident",
+       model_id: "openrouter/auto",
+-      active: true,
+-      runtime: "hosted"
++      runtime: "external",
++      active: true
+     )
+     resident_key = ApiKey.generate_for(@sender, name: "Resident Outbound", agent: resident, account: @personal)
+     resident.update_column(:outbound_api_key_id, resident_key.id)
+@@ -34,12 +34,12 @@ class AccountOwnershipTransferTest < ActiveSupport::TestCase
+       credential_payload_hash: { "token" => "github_pat_personal_test" }
+     )
+     account_conn = @personal.service_connections.create!(
+-      provider: "github",
++      provider: "dropbox",
+       management_scope: "account_managed",
+       credential_kind: "token",
+       status: "connected",
+       connected_by_user: @sender,
+-      credential_payload_hash: { "token" => "github_pat_shared_test" }
++      credential_payload_hash: { "token" => "dropbox_shared_test" }
+     )
+ 
+     transfer = AccountOwnershipTransfer.issue!(
+@@ -61,12 +61,12 @@ class AccountOwnershipTransferTest < ActiveSupport::TestCase
+     assert @personal.reload.owned_by?(@recipient)
+     assert_not @personal.accessible_by?(@sender)
+     assert_equal 1, @personal.memberships.count
+-    assert_equal "#{@recipient.email_address}'s Account", @personal.name
++    assert_equal "#{@recipient.email_address}'s Account", @personal.read_attribute(:name)
++    assert_equal "#{@recipient.full_name}'s Account", @personal.name
+     assert_nil @sender.reload.default_account_id
+ 
+-    # Sender's human key is destroyed and will not authenticate.
+-    assert_nil ApiKey.find_by(id: human_key.id)
+-    assert_nil ApiKey.authenticate(human_key.raw_token)
++    # Sender's human key has its account access revoked permanently.
++    assert human_key.reload.account_access_revoked?
+ 
+     # Resident outbound key and account-managed connection stay intact.
+     assert_equal resident_key, ApiKey.authenticate(resident_key.raw_token)
+@@ -171,16 +171,16 @@ class AccountOwnershipTransferTest < ActiveSupport::TestCase
+     assert_equal "cancelled", transfer.reload.status
+   end
+ 
+-  test "deleted human API key does not come back when user rejoins account" do
++  test "revoked human API key stays revoked for account access when user rejoins account" do
+     member = memberships(:team_member)
+     key = ApiKey.generate_for(@recipient, name: "Member Key", account: @team)
+-    assert_equal key, ApiKey.authenticate(key.raw_token)
++    assert_not key.account_access_revoked?
+ 
+     assert member.leave!(by: @recipient)
+-    assert_nil ApiKey.authenticate(key.raw_token)
++    assert key.reload.account_access_revoked?
+ 
+     @team.add_user!(@recipient, role: "member", skip_confirmation: true)
+-    assert_nil ApiKey.authenticate(key.raw_token)
++    assert key.reload.account_access_revoked?
+   end
+ 
+   test "leaving an account disconnects web ActionCable connections for the departing user" do
