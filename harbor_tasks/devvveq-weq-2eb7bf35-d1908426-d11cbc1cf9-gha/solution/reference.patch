@@ -1,0 +1,274 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 062a61a..a116ba3 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -350,3 +350,5 @@
+ - 意图分析与推荐回复可分别选择 API 模型，分析仍支持本地模型，推荐回复不再依赖分析引擎就绪；旧 API 选择迁移后独立保存，失败冷却也分别处理。
+ - QQ 邮箱右上角新增与空间一致的设置齿轮，可直接打开邮箱设置，保留当前邮件与写信草稿。
+ - 消息免打扰与群消息接收改为切换后直接提交，不再手动保存；在途阻止重复操作，未知状态仍明确标为待确认，失败或取消不伪装成功。
++- 空间和邮箱局部设置浮窗收窄；带遮罩的弹窗统一居中，局部菜单和资料浮层保持无遮罩锚定，不再出现有遮罩却贴着点击位置的混合布局。
++- 群待办移除“已读取待办”计数，列表、空状态与操作区统一沿用公告样式，保留自动刷新和逐项反馈。
+diff --git a/apps/desktop/src/renderer/src/components/Dialog.tsx b/apps/desktop/src/renderer/src/components/Dialog.tsx
+index 16715e4..9403358 100644
+--- a/apps/desktop/src/renderer/src/components/Dialog.tsx
++++ b/apps/desktop/src/renderer/src/components/Dialog.tsx
+@@ -170,9 +170,7 @@ export function Modal({
+   const placement = useOverlayAnchor(
+     ref,
+     active && !windowed,
+-    presentation === 'popover' ||
+-      presentation === 'panel' ||
+-      (presentation === 'modal' && !!onClose && !centered),
++    presentation === 'popover' && !centered,
+     anchor,
+   );
+   useSurfaceEscape(
+diff --git a/apps/desktop/src/renderer/src/components/OverlayLayer.tsx b/apps/desktop/src/renderer/src/components/OverlayLayer.tsx
+index ba2943d..b200805 100644
+--- a/apps/desktop/src/renderer/src/components/OverlayLayer.tsx
++++ b/apps/desktop/src/renderer/src/components/OverlayLayer.tsx
+@@ -121,14 +121,7 @@ function OpenOverlayLayer({
+   const document = useRenderDocument();
+   const layer = useOverlayLayer(true);
+   const ref = useRef<HTMLDivElement>(null);
+-  const placement = useOverlayAnchor(
+-    ref,
+-    true,
+-    presentation === 'popover' ||
+-      presentation === 'panel' ||
+-      (presentation === 'modal' && !!onClose),
+-    anchor,
+-  );
++  const placement = useOverlayAnchor(ref, true, presentation === 'popover', anchor);
+   // onClose 多半是每次渲染新写的箭头函数；用 ref 稳住，避免每帧重挂 keydown。
+   const onCloseRef = useRef(onClose);
+   onCloseRef.current = onClose;
+diff --git a/apps/desktop/src/renderer/src/components/qq-actions/GroupActions.tsx b/apps/desktop/src/renderer/src/components/qq-actions/GroupActions.tsx
+index b7206ab..dd0d01b 100644
+--- a/apps/desktop/src/renderer/src/components/qq-actions/GroupActions.tsx
++++ b/apps/desktop/src/renderer/src/components/qq-actions/GroupActions.tsx
+@@ -163,61 +163,82 @@ function GroupTodosBody({ groupId, embedded = false }: { groupId: number; embedd
+     if (r.error) throw r.error;
+   };
+   return (
+-    <section className="weq-qq-actions weq-todo-content" aria-label="群待办列表">
+-      <div className="weq-content-toolbar">
+-        {embedded ? <span>{todos.data?.length ?? 0} 项已读取待办</span> : <h3>群待办</h3>}
+-      </div>
+-      {!a.available && <p>QQ 在线能力未就绪</p>}
+-      {a.available && todos.isFetching && !todos.data && <p role="status">读取待办中…</p>}
+-      {todos.error && <p role="alert">{todos.error.message}</p>}
+-      {todos.data?.length === 0 && <p>暂无群待办</p>}
+-      <ul className="weq-qq-action-list">
++    <section className="weq-notice-management weq-todo-content" aria-label="群待办列表">
++      {!embedded ? (
++        <div className="weq-content-toolbar">
++          <h3>群待办</h3>
++        </div>
++      ) : null}
++      {!a.available && (
++        <p className="weq-content-status" role="status">
++          QQ 在线能力未就绪
++        </p>
++      )}
++      {a.available && todos.isFetching && !todos.data && (
++        <p className="weq-content-status" role="status">
++          读取待办中…
++        </p>
++      )}
++      {todos.error && (
++        <p className="weq-content-error" role="alert">
++          {todos.error.message}
++        </p>
++      )}
++      {a.available && !todos.isFetching && !todos.error && todos.data?.length === 0 && (
++        <div className="group-announcements-empty">暂无群待办</div>
++      )}
++      <ul className="group-bulletins-list weq-todo-list">
+         {todos.data?.map((t) => (
+           <li
+             key={t.sequence}
++            className="group-bulletin-item"
+             onContextMenu={(event) => {
+               if (!permissions.data?.canManage || a.disabled) return;
+               event.preventDefault();
+               setMenu({ x: event.clientX, y: event.clientY, sequence: String(t.sequence) });
+             }}
+           >
+-            <span>
+-              {t.text || `消息 ${t.sequence}`}
+-              {t.completed ? ' · 已完成' : ''}
+-            </span>
+-            <ActionIcon
+-              label="完成待办"
+-              disabled={a.disabled || t.completed}
+-              onClick={() =>
+-                void a.perform(
+-                  (b) =>
+-                    client.account.qqActions.todo.mutate({
+-                      ...b,
+-                      groupId,
+-                      sequence: String(t.sequence),
+-                      action: 'complete',
+-                    }),
+-                  refresh,
+-                )
+-              }
+-            >
+-              <Check size={15} />
+-            </ActionIcon>
+-            {permissions.data?.canManage && (
+-              <button
+-                type="button"
+-                className="weq-set-iconbtn"
+-                title="待办操作"
+-                aria-label={`待办操作 ${t.sequence}`}
+-                disabled={a.disabled}
+-                onClick={(event) => {
+-                  const rect = event.currentTarget.getBoundingClientRect();
+-                  setMenu({ x: rect.left, y: rect.bottom, sequence: String(t.sequence) });
+-                }}
+-              >
+-                <MoreHorizontal size={16} />
+-              </button>
+-            )}
++            <div className="group-bulletin-header">
++              <span className="group-bulletin-date">{t.completed ? '已完成' : '待完成'}</span>
++              <div className="weq-todo-row-actions">
++                <ActionIcon
++                  label="完成待办"
++                  disabled={a.disabled || t.completed}
++                  onClick={() =>
++                    void a.perform(
++                      (b) =>
++                        client.account.qqActions.todo.mutate({
++                          ...b,
++                          groupId,
++                          sequence: String(t.sequence),
++                          action: 'complete',
++                        }),
++                      refresh,
++                    )
++                  }
++                >
++                  <Check size={15} />
++                </ActionIcon>
++                {permissions.data?.canManage && (
++                  <button
++                    type="button"
++                    className="weq-set-iconbtn"
++                    title="待办操作"
++                    aria-label={`待办操作 ${t.sequence}`}
++                    disabled={a.disabled}
++                    onClick={(event) => {
++                      const rect = event.currentTarget.getBoundingClientRect();
++                      setMenu({ x: rect.left, y: rect.bottom, sequence: String(t.sequence) });
++                    }}
++                  >
++                    <MoreHorizontal size={16} />
++                  </button>
++                )}
++              </div>
++            </div>
++            <div className="group-bulletin-content">
++              <p>{t.text || `消息 ${t.sequence}`}</p>
++            </div>
+           </li>
+         ))}
+       </ul>
+diff --git a/apps/desktop/src/renderer/src/styles/group-content-management.css b/apps/desktop/src/renderer/src/styles/group-content-management.css
+index 8b9d9e7..63757d8 100644
+--- a/apps/desktop/src/renderer/src/styles/group-content-management.css
++++ b/apps/desktop/src/renderer/src/styles/group-content-management.css
+@@ -22,8 +22,9 @@
+ .weq-notice-editor input[type="checkbox"] { accent-color: var(--weq-accent-effective); }
+ .weq-notice-management button:focus-visible, .weq-notice-editor textarea:focus-visible, .weq-todo-content button:focus-visible { outline: 2px solid var(--weq-accent-effective); outline-offset: 2px; }
+ .weq-todo-content .weq-content-toolbar { margin-bottom: 6px; }
+-.weq-todo-content .weq-qq-action-list li { align-items: flex-start; }
+-.weq-todo-content .weq-qq-action-list li > span { align-self: center; white-space: pre-wrap; overflow-wrap: anywhere; }
++.weq-todo-list { list-style: none; margin: 0; padding: 0; }
++.weq-todo-row-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; flex: none; }
++.weq-todo-content .group-bulletin-header { margin-bottom: 0; }
+ .weq-todo-content .weq-set-iconbtn { flex: none; }
+ html[data-theme="dark"] .group-announcements-dialog { background: color-mix(in srgb, var(--weq-bg-surface) 96%, transparent); }
+ html[data-theme="dark"] .weq-notice-editor { border-color: var(--weq-border-strong); }
+diff --git a/apps/desktop/src/renderer/src/views/MailView.tsx b/apps/desktop/src/renderer/src/views/MailView.tsx
+index 97359ab..16e419b 100644
+--- a/apps/desktop/src/renderer/src/views/MailView.tsx
++++ b/apps/desktop/src/renderer/src/views/MailView.tsx
+@@ -41,7 +41,7 @@ export const MailWorkspace = memo(function MailWorkspace({
+       {settingsOpen && active ? (
+         <Modal
+           presentation="panel"
+-          width={760}
++          width={480}
+           labelledBy="weq-mail-settings-title"
+           onClose={() => setSettingsOpen(false)}
+         >
+diff --git a/apps/desktop/src/renderer/src/views/QzoneView.tsx b/apps/desktop/src/renderer/src/views/QzoneView.tsx
+index d6b1896..f2ac79b 100644
+--- a/apps/desktop/src/renderer/src/views/QzoneView.tsx
++++ b/apps/desktop/src/renderer/src/views/QzoneView.tsx
+@@ -677,7 +677,7 @@ export function QzoneView({
+         <Modal
+           presentation="panel"
+           onClose={() => setSettingsOpen(false)}
+-          width={760}
++          width={480}
+           labelledBy="weq-qzone-settings-title"
+         >
+           <header className="weq-tools-header">
+diff --git a/apps/desktop/test/data_maintenance.test.ts b/apps/desktop/test/data_maintenance.test.ts
+index a7a3c92..15ecffb 100644
+--- a/apps/desktop/test/data_maintenance.test.ts
++++ b/apps/desktop/test/data_maintenance.test.ts
+@@ -145,7 +145,7 @@ describe('设置的数据与维护', () => {
+       f.dispose();
+     }
+   });
+-  it('模型使用统计在设置内展示，不要求进入克隆对话', () => {
++  it('API 用量在设置内展示，不要求进入克隆对话', () => {
+     const f = mount(
+       createElement(SettingsDialog, {
+         open: true,
+@@ -157,7 +157,7 @@ describe('设置的数据与维护', () => {
+     );
+     try {
+       expect(f.host.querySelector('.weq-settings-model-usage')).not.toBeNull();
+-      expect(f.host.textContent).toContain('模型使用统计');
++      expect(f.host.textContent).toContain('API 用量');
+     } finally {
+       f.dispose();
+     }
+diff --git a/apps/desktop/test/nested_surfaces.test.ts b/apps/desktop/test/nested_surfaces.test.ts
+index 0c4e2d5..1abcf3f 100644
+--- a/apps/desktop/test/nested_surfaces.test.ts
++++ b/apps/desktop/test/nested_surfaces.test.ts
+@@ -56,7 +56,7 @@ it.each(['popover', 'floating', 'overlay'] as const)(
+ );
+ 
+ it.each(['popover', 'panel', 'modal', 'overlay'] as const)(
+-  '%s 子窗沿用实际入口位置，入口收起后仍能避让视口边缘',
++  '%s 子窗按用途定位：popover 避让入口，模态框与 panel 保持居中',
+   (kind) => {
+     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+     vi.stubGlobal('innerWidth', 375);
+@@ -91,9 +91,15 @@ it.each(['popover', 'panel', 'modal', 'overlay'] as const)(
+       const layer = document
+         .querySelector('[data-positioned]')!
+         .closest<HTMLElement>('.weq-dialog-layer, .weq-overlay-layer')!;
+-      expect(layer.classList.contains('is-anchored-popover')).toBe(true);
+-      expect(layer.style.getPropertyValue('--weq-popover-left')).toBe('127px');
+-      expect(layer.style.getPropertyValue('--weq-popover-top')).toBe('552px');
++      if (kind === 'popover' || kind === 'overlay') {
++        expect(layer.classList.contains('is-anchored-popover')).toBe(true);
++        expect(layer.style.getPropertyValue('--weq-popover-left')).toBe('127px');
++        expect(layer.style.getPropertyValue('--weq-popover-top')).toBe('552px');
++      } else {
++        expect(layer.classList.contains('is-anchored-popover')).toBe(false);
++        expect(layer.style.getPropertyValue('--weq-popover-left')).toBe('');
++        expect(layer.style.getPropertyValue('--weq-popover-top')).toBe('');
++      }
+     } finally {
+       act(() => root.unmount());
+       host.remove();
