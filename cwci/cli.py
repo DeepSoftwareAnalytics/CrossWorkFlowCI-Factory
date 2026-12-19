@@ -277,6 +277,28 @@ def cmd_publish_accepted(args: argparse.Namespace) -> None:
     )
 
 
+def cmd_eval_prep(args: argparse.Namespace) -> None:
+    from cwci import eval_modes
+
+    argv = ["--tasks-dir", str(args.tasks_dir), "--out-dir", str(args.out_dir), "--mode", args.mode]
+    if args.preserve_instruction:
+        argv.append("--preserve-instruction")
+    for jr in args.jobs_root or []:
+        argv.extend(["--jobs-root", str(jr)])
+    eval_modes.main(argv)
+
+
+def cmd_eval_audit(args: argparse.Namespace) -> None:
+    from cwci import eval_auditor
+
+    argv = [str(args.job_dir)]
+    if args.markdown:
+        argv.append("--markdown")
+    if args.out_json:
+        argv.extend(["--out-json", str(args.out_json)])
+    eval_auditor.main(argv)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="cwci", description="CrossWorkFlowCI-Factory unified CLI")
     sub = p.add_subparsers(dest="command", required=True)
@@ -366,6 +388,20 @@ def build_parser() -> argparse.ArgumentParser:
     s_pub.add_argument("--interval", type=int, default=30, help="Polling interval in seconds")
     s_pub.add_argument("--no-push", action="store_true", help="Commit locally without pushing to origin")
     s_pub.set_defaults(func=cmd_publish_accepted)
+
+    s_ep = sub.add_parser("eval-prep", help="Prepare 3-regime (nolog/wfonly/offline_log) Harbor task overlays")
+    s_ep.add_argument("--tasks-dir", type=Path, default=Path("harbor_tasks"))
+    s_ep.add_argument("--out-dir", type=Path, required=True)
+    s_ep.add_argument("--mode", choices=("nolog", "wfonly", "offline_log"), default="nolog")
+    s_ep.add_argument("--preserve-instruction", action="store_true")
+    s_ep.add_argument("--jobs-root", action="append", default=[])
+    s_ep.set_defaults(func=cmd_eval_prep)
+
+    s_ea = sub.add_parser("eval-audit", help="Zero-pollution failure classifier and trajectory anti-cheat auditor")
+    s_ea.add_argument("job_dir", type=Path)
+    s_ea.add_argument("--markdown", action="store_true")
+    s_ea.add_argument("--out-json", type=Path, default=None)
+    s_ea.set_defaults(func=cmd_eval_audit)
 
     return p
 

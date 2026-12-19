@@ -523,9 +523,9 @@ elif [ "${{1:-}}" = "create" ]; then
     esac
   done
   shift 1
-  extra_args=(--label cwci.gha=1 --label "cwci.gha.run=$RUN_LABEL" --cpus "$JOB_CPUS" --memory "$JOB_MEM" --sysctl net.ipv6.conf.lo.disable_ipv6=0 --security-opt seccomp=unconfined)
+  extra_args=(--label cwci.gha=1 --label "cwci.gha.run=$RUN_LABEL" --cpus "$JOB_CPUS" --memory "$JOB_MEM" --sysctl net.ipv6.conf.all.disable_ipv6=0 --security-opt seccomp=unconfined)
   if [ "$is_job_img" = "1" ]; then
-    extra_args+=(--shm-size=2g --cap-drop=DAC_OVERRIDE --cap-drop=DAC_READ_SEARCH)
+    extra_args+=(--init --shm-size=2g --cap-drop=DAC_OVERRIDE --cap-drop=DAC_READ_SEARCH)
     if [ "$has_tmp_tmpfs" = "0" ]; then
       extra_args+=(--tmpfs /tmp:rw,exec,size=6g)
     fi

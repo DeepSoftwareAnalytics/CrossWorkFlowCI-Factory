@@ -123,6 +123,11 @@ CLOUD_ONLY_ACTIONS = {
     "goreleaser/goreleaser-action",
     "helm/chart-releaser-action",
     "docker/build-push-action",
+    "gradle/actions/wrapper-validation",
+    "gradle/wrapper-validation-action",
+    "ScalableCapital/action-surefire-report",
+    "tsickert/discord-webhook",
+    "qltysh/qlty-action",
 }
 
 LOCAL_MIRRORED_ACTIONS = {
@@ -176,6 +181,22 @@ OFFLINE_ONLY_SETUP_ACTIONS = {
     "oven-sh/setup-bun",
     "ruby/setup-ruby",
     "jdx/mise-action",
+    "hecrj/setup-rust-action",
+    "taiki-e/cache-cargo-install-action",
+    "taiki-e/setup-cross-toolchain-action",
+    "baptiste0928/cargo-install",
+    "arduino/setup-protoc",
+    "bahmutov/npm-install",
+    "denoland/setup-deno",
+    "erlef/setup-beam",
+    "lukka/get-cmake",
+    "jwlawson/actions-setup-cmake",
+    "goto-bus-stop/setup-zig",
+    "mlugg/setup-zig",
+    "vercel-labs/setup-zig",
+    "drawmeanelephant/zig-zouave",
+    "prefix-dev/setup-pixi",
+    "bytecodealliance/actions/wasmtime/setup",
 }
 
 PREBAKED_SETUP_ACTIONS = CORE_PREBAKED_SETUP_ACTIONS | OFFLINE_ONLY_SETUP_ACTIONS
@@ -243,8 +264,33 @@ def _triggers_on_code_change(on_block: Any) -> bool:
     return False
 
 
+def _is_non_blocking_or_pr_only_step(step: Any) -> bool:
+    if not isinstance(step, dict):
+        return False
+    if step.get("continue-on-error") is True:
+        return True
+    cond = step.get("if")
+    if isinstance(cond, str) and re.search(
+        r"github\.event_name\s*==\s*['\"]pull_request(?:_target)?['\"]", cond
+    ):
+        return True
+    return False
+
+
 def _job_uses_external_secrets(job_obj: Any) -> list[str]:
-    blob = yaml.safe_dump(job_obj)
+    cleaned = copy.deepcopy(job_obj)
+    if isinstance(cleaned, dict) and isinstance(cleaned.get("steps"), list):
+        kept_steps = []
+        for s in cleaned["steps"]:
+            if isinstance(s, dict) and isinstance(s.get("uses"), str):
+                base = s["uses"].split("@")[0]
+                if base in CLOUD_ONLY_ACTIONS or any(base.startswith(p + "/") for p in CLOUD_ONLY_ACTIONS):
+                    continue
+            if _is_non_blocking_or_pr_only_step(s):
+                continue
+            kept_steps.append(s)
+        cleaned["steps"] = kept_steps
+    blob = yaml.safe_dump(cleaned)
     found = set(EXTERNAL_SECRET_RE.findall(blob))
     found.discard("GITHUB_TOKEN")
     return sorted(found)
@@ -703,6 +749,284 @@ def _neutralize_offline_commands(line: str) -> tuple[str, bool]:
     return line, changed
 
 
+def _substitute_action_inputs(obj: Any, inputs_map: dict[str, str], action_rel: str) -> Any:
+    """Substitute `${{ inputs.<k> }}` and `${{ github.action_path }}` inside an inlined composite step."""
+    if isinstance(obj, str):
+        def _repl_input(m: re.Match[str]) -> str:
+            return inputs_map.get(m.group(1), "")
+        s = re.sub(r"\$\{\{\s*inputs\.([A-Za-z0-9_-]+)\s*\}\}", _repl_input, obj)
+        s = re.sub(r"\$\{\{\s*github\.action_path\s*\}\}", f"${{GITHUB_WORKSPACE}}/{action_rel}", s)
+        return s
+    if isinstance(obj, list):
+        return [_substitute_action_inputs(x, inputs_map, action_rel) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _substitute_action_inputs(v, inputs_map, action_rel) for k, v in obj.items()}
+    return obj
+
+
+def _try_inline_local_composite(
+    step: dict[str, Any],
+    uses: str,
+    repo_dir: Path,
+    *,
+    action_mirror_mode: str,
+    forgejo_mirror_base: str,
+    use_prebaked_toolchains: bool,
+    discovered_actions: set[str],
+    rule_notes: list[str],
+    online_record_mode: bool,
+    has_artifact_consumer: bool,
+    inline_depth: int,
+) -> list[Any] | None:
+    """Inline a local composite action into the normalized workflow YAML so repo_dir stays 100% untouched."""
+    if inline_depth >= 5:
+        return None
+    rel = uses[2:].split("@", 1)[0].strip("/")
+    if not rel:
+        return None
+    act_dir = (repo_dir / rel).resolve()
+    try:
+        act_dir.relative_to(repo_dir.resolve())
+    except ValueError:
+        return None
+    act_file = None
+    for fname in ("action.yml", "action.yaml"):
+        cand = act_dir / fname
+        if cand.exists():
+            act_file = cand
+            break
+    if act_file is None:
+        return None
+    adoc = _yaml_load(act_file.read_text(encoding="utf-8", errors="replace"))
+    if not isinstance(adoc, dict):
+        return None
+    runs = adoc.get("runs")
+    if not isinstance(runs, dict) or runs.get("using") != "composite" or not isinstance(runs.get("steps"), list):
+        return None
+    if adoc.get("outputs"):
+        return None
+    inputs_map: dict[str, str] = {}
+    raw_inputs = adoc.get("inputs")
+    if isinstance(raw_inputs, dict):
+        for k, meta in raw_inputs.items():
+            if isinstance(meta, dict) and meta.get("default") is not None:
+                inputs_map[str(k)] = str(meta["default"])
+            else:
+                inputs_map[str(k)] = ""
+    caller_with = step.get("with")
+    if isinstance(caller_with, dict):
+        for k, v in caller_with.items():
+            if v is not None:
+                inputs_map[str(k)] = str(v)
+
+    raw_steps = copy.deepcopy(runs["steps"])
+    sub_steps = _substitute_action_inputs(raw_steps, inputs_map, rel)
+    if re.search(r"\binputs\.[A-Za-z0-9_-]+", yaml.safe_dump(sub_steps)):
+        return None
+    if any(
+        isinstance(st, dict) and isinstance(st.get("shell"), str) and "${{" in st["shell"]
+        for st in sub_steps
+    ):
+        return None
+
+    parent_env = step.get("env") if isinstance(step.get("env"), dict) else None
+    parent_if = step.get("if") if isinstance(step.get("if"), str) else None
+    for st in sub_steps:
+        if not isinstance(st, dict):
+            continue
+        if parent_env:
+            merged_env = dict(parent_env)
+            if isinstance(st.get("env"), dict):
+                merged_env.update(st["env"])
+            st["env"] = merged_env
+        if parent_if:
+            if isinstance(st.get("if"), str):
+                st["if"] = f"({parent_if}) && ({st['if']})"
+            else:
+                st["if"] = parent_if
+
+    inlined_notes: list[str] = []
+    inlined_discovered: set[str] = set()
+    norm_sub = _normalize_steps(
+        sub_steps,
+        action_mirror_mode=action_mirror_mode,
+        forgejo_mirror_base=forgejo_mirror_base,
+        use_prebaked_toolchains=use_prebaked_toolchains,
+        discovered_actions=inlined_discovered,
+        rule_notes=inlined_notes,
+        online_record_mode=online_record_mode,
+        has_artifact_consumer=has_artifact_consumer,
+        is_composite_action=True,
+        repo_dir=repo_dir,
+        inline_local_composites=True,
+        inline_depth=inline_depth + 1,
+    )
+    if not inlined_notes and not uses.startswith("$/"):
+        return None
+    discovered_actions |= inlined_discovered
+    rule_notes.append(f"R4: inlined local composite action `{uses}` into workflow YAML (preserving untouched repo_dir)")
+    rule_notes.extend(inlined_notes)
+    return norm_sub
+
+
+def _substitute_workflow_call_inputs(obj: Any, inputs_map: dict[str, Any]) -> Any:
+    """Substitute `${{ inputs.<k> }}` and `inputs.<k>` expressions in an expanded local workflow_call."""
+    if isinstance(obj, str):
+        def _repl_braced(m: re.Match[str]) -> str:
+            val = inputs_map.get(m.group(1), "")
+            if isinstance(val, bool):
+                return "true" if val else "false"
+            return "" if val is None else str(val)
+
+        m_exact = re.fullmatch(r"\$\{\{\s*inputs\.([A-Za-z0-9_-]+)\s*\}\}", obj.strip())
+        if m_exact:
+            val = inputs_map.get(m_exact.group(1), "")
+            return "" if val is None else val
+
+        s = re.sub(r"\$\{\{\s*inputs\.([A-Za-z0-9_-]+)\s*\}\}", _repl_braced, obj)
+
+        def _repl_expr_token(m: re.Match[str]) -> str:
+            key = m.group(1)
+            if key not in inputs_map:
+                return "''"
+            val = inputs_map[key]
+            if isinstance(val, bool):
+                return "true" if val else "false"
+            if isinstance(val, (int, float)):
+                return str(val)
+            if isinstance(val, str):
+                m_expr = re.fullmatch(r"\$\{\{\s*(.+?)\s*\}\}", val.strip())
+                if m_expr:
+                    return f"({m_expr.group(1)})"
+            escaped = str(val).replace("'", "''")
+            return f"'{escaped}'"
+
+        if "inputs." in s:
+            s = re.sub(r"\binputs\.([A-Za-z0-9_-]+)\b", _repl_expr_token, s)
+        return s
+    if isinstance(obj, list):
+        return [_substitute_workflow_call_inputs(x, inputs_map) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _substitute_workflow_call_inputs(v, inputs_map) for k, v in obj.items()}
+    return obj
+
+
+def _expand_local_reusable_jobs(
+    jobs: dict[str, Any],
+    repo_dir: Path,
+    allowed_jobs: dict[str, list[str]] | dict[str, set[str]] | None,
+    wf_name: str,
+) -> tuple[dict[str, Any], dict[str, list[str]]]:
+    """Expand local `uses: ./.github/workflows/*.yml` reusable workflow_call jobs in-memory.
+
+    Skips expansion for caller jobs whose outputs are referenced via `needs.<caller>.outputs.*`
+    (e.g. path/change-filter workflows handled by `_stub_skipped_change_gates`).
+    """
+    jobs_blob = yaml.safe_dump(jobs)
+    expanded: dict[str, Any] = {}
+    caller_map: dict[str, list[str]] = {}
+    for jid, job in jobs.items():
+        if not isinstance(job, dict):
+            expanded[jid] = job
+            continue
+        uses = job.get("uses")
+        if not (isinstance(uses, str) and uses.startswith("./.github/workflows/")):
+            expanded[jid] = job
+            continue
+        if allowed_jobs and wf_name in allowed_jobs and jid not in allowed_jobs[wf_name]:
+            expanded[jid] = job
+            continue
+        if re.search(rf"\bneeds(?:\.{re.escape(jid)}|\[\s*['\"]{re.escape(jid)}['\"]\s*\])\.outputs\b", jobs_blob):
+            expanded[jid] = job
+            continue
+        rel = uses[2:].split("@", 1)[0].strip("/")
+        callee_path = (repo_dir / rel).resolve()
+        try:
+            callee_path.relative_to(repo_dir.resolve())
+        except ValueError:
+            expanded[jid] = job
+            continue
+        if not callee_path.exists():
+            expanded[jid] = job
+            continue
+        cdoc = _yaml_load(callee_path.read_text(encoding="utf-8", errors="replace"))
+        cjobs = cdoc.get("jobs") if isinstance(cdoc, dict) else None
+        if not isinstance(cjobs, dict) or not cjobs:
+            expanded[jid] = job
+            continue
+
+        inputs_map: dict[str, Any] = {}
+        on_blk = cdoc.get("on")
+        if isinstance(on_blk, dict) and isinstance(on_blk.get("workflow_call"), dict):
+            raw_in = on_blk["workflow_call"].get("inputs")
+            if isinstance(raw_in, dict):
+                for k, meta in raw_in.items():
+                    if isinstance(meta, dict) and "default" in meta:
+                        inputs_map[str(k)] = meta["default"]
+                    else:
+                        inputs_map[str(k)] = ""
+        if isinstance(job.get("with"), dict):
+            for k, v in job["with"].items():
+                inputs_map[str(k)] = v
+
+        callee_top_env = cdoc.get("env") if isinstance(cdoc.get("env"), dict) else {}
+        caller_needs = job.get("needs")
+        caller_if = job.get("if")
+        caller_strategy = job.get("strategy")
+        single_callee = len(cjobs) == 1
+        sub_id_map: dict[str, str] = {}
+        for sub_jid in cjobs:
+            sub_id_map[sub_jid] = jid if single_callee else f"{jid}__{sub_jid}"
+
+        exp_ids: list[str] = []
+        for sub_jid, sub_job in cjobs.items():
+            if not isinstance(sub_job, dict):
+                continue
+            target_id = sub_id_map[sub_jid]
+            nj = _substitute_workflow_call_inputs(copy.deepcopy(sub_job), inputs_map)
+            if callee_top_env:
+                merged_env = _substitute_workflow_call_inputs(copy.deepcopy(callee_top_env), inputs_map)
+                if isinstance(nj.get("env"), dict):
+                    merged_env.update(nj["env"])
+                nj["env"] = merged_env
+            sub_needs = nj.get("needs")
+            remapped_needs: list[str] = []
+            if isinstance(sub_needs, str):
+                remapped_needs = [sub_id_map.get(sub_needs, sub_needs)]
+            elif isinstance(sub_needs, list):
+                remapped_needs = [sub_id_map.get(str(n), str(n)) for n in sub_needs]
+            if not remapped_needs and caller_needs:
+                if isinstance(caller_needs, str):
+                    remapped_needs = [caller_needs]
+                elif isinstance(caller_needs, list):
+                    remapped_needs = [str(n) for n in caller_needs]
+            if remapped_needs:
+                nj["needs"] = remapped_needs if len(remapped_needs) > 1 else remapped_needs[0]
+            if caller_if and not nj.get("if"):
+                nj["if"] = caller_if
+            if caller_strategy and not nj.get("strategy"):
+                nj["strategy"] = copy.deepcopy(caller_strategy)
+            expanded[target_id] = nj
+            exp_ids.append(target_id)
+        caller_map[jid] = exp_ids
+
+    if caller_map:
+        for _, nj in expanded.items():
+            if not isinstance(nj, dict) or "needs" not in nj:
+                continue
+            raw_n = nj["needs"]
+            nlist = [raw_n] if isinstance(raw_n, str) else (list(raw_n) if isinstance(raw_n, list) else [])
+            new_n: list[str] = []
+            for n in nlist:
+                if str(n) in caller_map:
+                    new_n.extend(caller_map[str(n)])
+                else:
+                    new_n.append(str(n))
+            if new_n:
+                nj["needs"] = new_n if len(new_n) > 1 else new_n[0]
+    return expanded, caller_map
+
+
 def _normalize_steps(
     steps: list[Any],
     action_mirror_mode: str,
@@ -712,8 +1036,13 @@ def _normalize_steps(
     rule_notes: list[str],
     online_record_mode: bool = False,
     has_artifact_consumer: bool = True,
+    is_composite_action: bool = False,
+    repo_dir: Path | None = None,
+    inline_local_composites: bool = False,
+    inline_depth: int = 0,
 ) -> list[Any]:
     out_steps = []
+    seen_checkout = False
     has_nextest_archive = any("--archive-file" in str(st.get("run") or "") for st in steps if isinstance(st, dict))
     for step in steps:
         if not isinstance(step, dict):
@@ -788,6 +1117,8 @@ def _normalize_steps(
                         r"|sudo\s+apt(?:-get)?\s+(update|install|remove|purge)\b|apt(?:-get)?\s+(update|install|remove|purge)\b"
                         r"|sudo\s+apt-add-repository\b|apt-add-repository\b"
                         r"|sudo\s+dpkg\s+--add-architecture\b|dpkg\s+--add-architecture\b"
+                        r"|pip3?\s+install\s+(?:tox\b|--upgrade\s+pip\b|pip\s+--upgrade\b)|python3?\s+-m\s+pip\s+install\s+--upgrade\s+pip\b"
+                        r"|tox\s+run\s+.*--notest\b"
                         r"|curl\s+[^\n|]*\|\s*(?:sudo\s+)?(?:ba)?sh\b"
                         r"|npm\s+install\s+(?:-g|--global)\s+(?:npm|corepack|pnpm|yarn|bun)(?:@\S+)?\b"
                         r"|go\s+install\s+\S+@\S+"
@@ -815,6 +1146,9 @@ def _normalize_steps(
                             changed = True
                         if re.search(r"\$\{\{\s*runner\.workspace\s*\}\}", ln):
                             ln = re.sub(r"\$\{\{\s*runner\.workspace\s*\}\}", "${GITHUB_WORKSPACE}/..", ln)
+                            changed = True
+                        if re.search(r"\$\{\{\s*github\.workspace\s*\}\}", ln):
+                            ln = re.sub(r"\$\{\{\s*github\.workspace\s*\}\}", "${GITHUB_WORKSPACE}", ln)
                             changed = True
                         if not online_record_mode:
                             if re.match(r"^(?:\./)?mvnw?\s+(?!.*(?:\s-o\b|\s--offline\b))", s):
@@ -862,9 +1196,9 @@ def _normalize_steps(
             else:
                 out_steps.append(step)
             continue
-        if uses.startswith("./"):
+        if uses.startswith("./") or uses.startswith("$/"):
             if not online_record_mode and re.match(
-                r"^\./\.github/actions/(?:setup|install|download)[-_](?:protoc|protobuf|z3|mold|buf|cmake|ninja|just|nextest|sqlx|diesel|grpcurl|helm)(?:/|$)",
+                r"^(?:\./|\$/)\.github/actions/(?:setup|install|download)[-_](?:protoc|protobuf|z3|mold|buf|cmake|ninja|just|nextest|sqlx|diesel|grpcurl|helm)(?:/|$)",
                 uses,
                 re.I,
             ):
@@ -875,6 +1209,44 @@ def _normalize_steps(
                 })
                 rule_notes.append(f"R4: neutralized local composite tool downloader {uses}")
                 continue
+            if inline_local_composites and repo_dir is not None:
+                inlined = _try_inline_local_composite(
+                    step,
+                    uses,
+                    repo_dir,
+                    action_mirror_mode=action_mirror_mode,
+                    forgejo_mirror_base=forgejo_mirror_base,
+                    use_prebaked_toolchains=use_prebaked_toolchains,
+                    discovered_actions=discovered_actions,
+                    rule_notes=rule_notes,
+                    online_record_mode=online_record_mode,
+                    has_artifact_consumer=has_artifact_consumer,
+                    inline_depth=inline_depth,
+                )
+                if inlined is not None:
+                    for ist in inlined:
+                        if isinstance(ist, dict) and isinstance(ist.get("uses"), str) and "checkout" in ist["uses"]:
+                            seen_checkout = True
+                    out_steps.extend(inlined)
+                    continue
+            if uses.startswith("$/"):
+                if not is_composite_action and not seen_checkout:
+                    checkout_uses = LOCAL_MIRRORED_ACTIONS.get("actions/checkout", "actions/checkout@v4")
+                    discovered_actions.add(checkout_uses)
+                    if action_mirror_mode == "forgejo":
+                        ref = checkout_uses.split("@", 1)[1] if "@" in checkout_uses else "v4"
+                        checkout_uses = f"{forgejo_mirror_base}/actions__checkout@{ref}"
+                    out_steps.append({
+                        "name": "[cwci R4] Bootstrap checkout for root-relative local action",
+                        "uses": checkout_uses,
+                    })
+                    seen_checkout = True
+                    rule_notes.append(f"R4: prepended bootstrap checkout before server-resolved `{uses}`")
+                new_step = copy.deepcopy(step)
+                new_step["uses"] = "./" + uses[2:]
+                out_steps.append(new_step)
+                rule_notes.append(f"R4: normalized root-relative local action `{uses}` -> `{new_step['uses']}`")
+                continue
             out_steps.append(step)
             continue
         if uses.startswith("docker://"):
@@ -882,6 +1254,8 @@ def _normalize_steps(
             continue
 
         base = uses.split("@")[0]
+        if base == "actions/checkout":
+            seen_checkout = True
         if base in ("dorny/paths-filter", "tj-actions/changed-files"):
             w = step.get("with") or {}
             filter_keys: list[str] = []
@@ -1002,6 +1376,52 @@ def _normalize_steps(
                 "name": step.get("name") or f"[offline-noop] {base}",
                 "run": f"echo '[cwci offline normalizer R3] skipped cloud/cache action: {uses}'",
             })
+            continue
+
+        if use_prebaked_toolchains and not online_record_mode and base == "PyO3/maturin-action":
+            step_with = step.get("with") if isinstance(step.get("with"), dict) else {}
+            m_cmd = str(step_with.get("command") or "build").strip()
+            m_args = str(step_with.get("args") or "").strip()
+            m_wd = step.get("working-directory") or step_with.get("working-directory")
+            run_step_m: dict[str, Any] = {
+                "name": step.get("name") or "[hermetic-maturin] PyO3/maturin-action",
+                "shell": "bash",
+                "run": f"maturin {m_cmd} {m_args}".strip(),
+            }
+            if m_wd:
+                run_step_m["working-directory"] = m_wd
+            if step.get("env"):
+                run_step_m["env"] = copy.deepcopy(step["env"])
+            if step.get("if"):
+                run_step_m["if"] = step["if"]
+            rule_notes.append(f"R4: rewrote `{uses}` -> `maturin {m_cmd} {m_args}` (using pre-baked maturin)")
+            out_steps.append(run_step_m)
+            continue
+
+        if use_prebaked_toolchains and not online_record_mode and base == "golangci/golangci-lint-action":
+            step_with = step.get("with") if isinstance(step.get("with"), dict) else {}
+            g_args = str(step_with.get("args") or "").strip()
+            g_wd = step.get("working-directory") or step_with.get("working-directory")
+            run_cmd_gl = f"golangci-lint run {g_args}".strip()
+            run_step_gl: dict[str, Any] = {
+                "name": step.get("name") or "[hermetic-golangci-lint] golangci/golangci-lint-action",
+                "shell": "bash",
+                "run": (
+                    "if command -v golangci-lint >/dev/null 2>&1; then\n"
+                    f"  {run_cmd_gl}\n"
+                    "else\n"
+                    f"  echo '[cwci offline normalizer R4] golangci-lint not pre-baked, skipping {uses}'\n"
+                    "fi"
+                ),
+            }
+            if g_wd:
+                run_step_gl["working-directory"] = g_wd
+            if step.get("env"):
+                run_step_gl["env"] = copy.deepcopy(step["env"])
+            if step.get("if"):
+                run_step_gl["if"] = step["if"]
+            rule_notes.append(f"R4: rewrote `{uses}` -> `{run_cmd_gl}` (using pre-baked golangci-lint when available)")
+            out_steps.append(run_step_gl)
             continue
 
         is_core_prebaked = (
@@ -1340,13 +1760,27 @@ def normalize_repo_workflows(
         _put_env("npm_config_manage_package_manager_versions", "false")
         _put_env("PNPM_MANAGE_PACKAGE_MANAGER_VERSIONS", "false")
         new_doc["env"] = raw_wf_env
+        # Expand local `uses: ./.github/workflows/*.yml` reusable workflow_call jobs in-memory
+        # (preserves repo_dir untouched; skips change-gate callers referenced via needs.*.outputs)
+        effective_allowed_map = allowed_jobs
+        if not online_record_mode:
+            jobs, caller_exp_map = _expand_local_reusable_jobs(jobs, repo_dir, effective_allowed_map, wf_name)
+            if effective_allowed_map and wf_name in effective_allowed_map and caller_exp_map:
+                ext_allowed = list(effective_allowed_map[wf_name])
+                for orig_id, exp_ids in caller_exp_map.items():
+                    if orig_id in ext_allowed:
+                        for eid in exp_ids:
+                            if eid not in ext_allowed:
+                                ext_allowed.append(eid)
+                effective_allowed_map = {**effective_allowed_map, wf_name: ext_allowed}
+
         new_jobs: dict[str, Any] = {}
         dropped_non_linux_jids: set[str] = set()
         skipped_scope_jids: set[str] = set()
 
         effective_allowed_jids: set[str] | None = None
-        if allowed_jobs and wf_name in allowed_jobs:
-            effective_allowed_jids = {str(x) for x in allowed_jobs[wf_name]}
+        if effective_allowed_map and wf_name in effective_allowed_map:
+            effective_allowed_jids = {str(x) for x in effective_allowed_map[wf_name]}
             # Include transitive Linux build/artifact `needs:` dependencies of real test/build jobs
             # (e.g. `test` needing `build-tests`), while NEVER reviving excluded change-gates
             # (handled by `_stub_skipped_change_gates`) or deps of pure result-aggregator gates.
@@ -1488,6 +1922,18 @@ def normalize_repo_workflows(
                 new_job["runs-on"] = runner_label
                 jrep["notes"].append(f"R4: mapped runs-on -> {runner_label}")
 
+            # When using a pre-baked hermetic runner_image offline, strip job-level `container:`
+            # so Official actions/runner runs directly inside the Warm-Snapshot image instead of
+            # trying `docker pull` of an upstream stock image.
+            if use_prebaked_toolchains and not online_record_mode and "container" in new_job:
+                cval = new_job.pop("container")
+                if isinstance(cval, dict) and isinstance(cval.get("env"), dict):
+                    jenv = dict(new_job.get("env") or {})
+                    for ek, ev in cval["env"].items():
+                        jenv.setdefault(ek, ev)
+                    new_job["env"] = jenv
+                jrep["notes"].append("R4: stripped job.container (using pre-baked hermetic runner_image)")
+
             services = new_job.get("services")
             service_port_forwards: list[tuple[str, int, int]] = []
             if isinstance(services, dict):
@@ -1584,6 +2030,8 @@ def normalize_repo_workflows(
                     rule_notes=jrep["notes"],
                     online_record_mode=online_record_mode,
                     has_artifact_consumer=any_download_artifact,
+                    repo_dir=repo_dir,
+                    inline_local_composites=(not normalize_local_actions_in_place and local_actions_out_dir is None),
                 )
                 if make_pin:
                     # Populate only the ignored tool path in the checked-out workspace.
@@ -1738,7 +2186,10 @@ def normalize_repo_workflows(
                         "true",
                         expr,
                     )
-                nj["if"] = expr
+                if any(f"needs.{dep}." in expr or f"needs['{dep}']" in expr for dep in dropped_deps):
+                    del nj["if"]
+                else:
+                    nj["if"] = expr
 
         if not new_jobs:
             wf_entry["status"] = "dropped"
@@ -1784,7 +2235,48 @@ def normalize_repo_workflows(
             if local_actions_out_dir.exists():
                 shutil.rmtree(local_actions_out_dir)
             shutil.copytree(local_actions_dir, local_actions_out_dir, symlinks=True)
+
+        def _collect_local_uses(steps_list: Any) -> set[Path]:
+            refs: set[Path] = set()
+            if not isinstance(steps_list, list):
+                return refs
+            for st in steps_list:
+                if not isinstance(st, dict):
+                    continue
+                u = st.get("uses")
+                if isinstance(u, str) and (u.startswith("./") or u.startswith("$/")):
+                    rel = u[2:].split("@", 1)[0].strip("/")
+                    if rel:
+                        refs.add((repo_dir / rel).resolve())
+            return refs
+
+        referenced_local_dirs: set[Path] = set()
+        for out_wf in sorted(out_wf_dir.glob("*.yml")) + sorted(out_wf_dir.glob("*.yaml")):
+            wdoc = _yaml_load(out_wf.read_text(encoding="utf-8", errors="replace"))
+            jobs_map_out = wdoc.get("jobs") if isinstance(wdoc, dict) else None
+            if isinstance(jobs_map_out, dict):
+                for jv in jobs_map_out.values():
+                    if isinstance(jv, dict):
+                        referenced_local_dirs |= _collect_local_uses(jv.get("steps"))
+
+        expanded_refs = True
+        while expanded_refs:
+            expanded_refs = False
+            for d in list(referenced_local_dirs):
+                for fname in ("action.yml", "action.yaml"):
+                    af = d / fname
+                    if af.exists():
+                        adoc_r = _yaml_load(af.read_text(encoding="utf-8", errors="replace"))
+                        runs_r = adoc_r.get("runs") if isinstance(adoc_r, dict) else None
+                        if isinstance(runs_r, dict):
+                            sub = _collect_local_uses(runs_r.get("steps"))
+                            if not sub.issubset(referenced_local_dirs):
+                                referenced_local_dirs |= sub
+                                expanded_refs = True
+
         for act_file in sorted(list(local_actions_dir.rglob("action.yml")) + list(local_actions_dir.rglob("action.yaml"))):
+            if act_file.parent.resolve() not in referenced_local_dirs:
+                continue
             adoc = _yaml_load(act_file.read_text(encoding="utf-8", errors="replace"))
             runs = adoc.get("runs")
             if isinstance(runs, dict) and isinstance(runs.get("steps"), list):
@@ -1798,22 +2290,24 @@ def normalize_repo_workflows(
                     rule_notes=anotes,
                     online_record_mode=online_record_mode,
                     has_artifact_consumer=any_download_artifact,
+                    is_composite_action=True,
                 )
                 for _st in runs["steps"]:
                     if isinstance(_st, dict) and "run" in _st and not _st.get("shell"):
                         _st["shell"] = "bash"
-                rel_act = act_file.relative_to(local_actions_dir)
-                dumped_act = _yaml_dump(adoc)
-                if normalize_local_actions_in_place:
-                    act_file.write_text(dumped_act, encoding="utf-8")
-                if local_actions_out_dir is not None:
-                    dst_act = local_actions_out_dir / rel_act
-                    dst_act.parent.mkdir(parents=True, exist_ok=True)
-                    dst_act.write_text(dumped_act, encoding="utf-8")
-                report.setdefault("local_composite_actions", []).append({
-                    "file": str(act_file.relative_to(repo_dir)),
-                    "notes": anotes,
-                })
+                if anotes:
+                    rel_act = act_file.relative_to(local_actions_dir)
+                    dumped_act = _yaml_dump(adoc)
+                    if normalize_local_actions_in_place:
+                        act_file.write_text(dumped_act, encoding="utf-8")
+                    if local_actions_out_dir is not None:
+                        dst_act = local_actions_out_dir / rel_act
+                        dst_act.parent.mkdir(parents=True, exist_ok=True)
+                        dst_act.write_text(dumped_act, encoding="utf-8")
+                    report.setdefault("local_composite_actions", []).append({
+                        "file": str(act_file.relative_to(repo_dir)),
+                        "notes": anotes,
+                    })
 
     report["discovered_external_actions"] = sorted(discovered_actions)
     report["discovered_service_images"] = sorted(discovered_services)

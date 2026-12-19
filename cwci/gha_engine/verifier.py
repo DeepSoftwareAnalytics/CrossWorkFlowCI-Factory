@@ -267,29 +267,30 @@ def _apply_patch(repo_dir: Path, patch_text: str) -> tuple[bool, str]:
     patch_text = _strip_unapplicable_binary_sections(patch_text)
     if not patch_text.strip():
         return True, "empty patch (nop)"
+    patch_bytes = patch_text.encode("utf-8")
     proc = subprocess.run(
         ["git", "-c", "core.autocrlf=false", "apply", "--whitespace=nowarn", "-"],
         cwd=repo_dir,
-        input=patch_text,
+        input=patch_bytes,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        text=True,
     )
+    out = (proc.stdout or b"").decode("utf-8", errors="replace")
     if proc.returncode != 0:
         # Fallback for CRLF/line-ending drift on Windows-authored files (e.g. .sql fixtures)
         proc2 = subprocess.run(
             ["git", "-c", "core.autocrlf=false", "apply", "--ignore-space-change", "--ignore-whitespace", "-"],
             cwd=repo_dir,
-            input=patch_text,
+            input=patch_bytes,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
         )
+        out2 = (proc2.stdout or b"").decode("utf-8", errors="replace")
         if proc2.returncode != 0:
-            return False, proc.stdout or proc2.stdout or ""
-        proc = proc2
+            return False, out or out2
+        out = out2
     _commit_if_dirty(repo_dir, "agent-patch")
-    return True, proc.stdout or ""
+    return True, out
 
 
 def _changed_files_from_patch(patch_text: str) -> list[str]:
@@ -557,7 +558,7 @@ def main() -> None:
 
     spec = TaskVerifySpec.from_json(Path(args.spec))
     fail_repo = Path(args.fail_repo) if args.fail_repo else None
-    patch_text = Path(args.patch).read_text(encoding="utf-8") if Path(args.patch).exists() else ""
+    patch_text = Path(args.patch).read_bytes().decode("utf-8", errors="replace") if Path(args.patch).exists() else ""
     log_dir = Path(args.log_dir) if args.log_dir else (Path(args.reward_dir) / "gha_logs" if args.reward_dir else None)
     ot_path = Path(args.official_tests) if args.official_tests else None
 
