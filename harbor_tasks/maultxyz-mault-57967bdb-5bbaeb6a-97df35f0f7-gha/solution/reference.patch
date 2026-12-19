@@ -1,0 +1,233 @@
+diff --git a/packages/server/tests/powertools-cardmarket-export.test.ts b/packages/server/tests/powertools-cardmarket-export.test.ts
+new file mode 100644
+index 00000000..0126ab4b
+--- /dev/null
++++ b/packages/server/tests/powertools-cardmarket-export.test.ts
+@@ -0,0 +1,73 @@
++import assert from "node:assert/strict";
++import { test } from "node:test";
++import {
++  buildExportCsv,
++  powertoolsCardmarketAdapter,
++  supportsGame,
++  type ExportContext,
++  type PlayingCardWithDistance,
++} from "@magic-vault/shared";
++
++const context: ExportContext = { isMtg: true, fieldDefinitions: [], gameKey: "mtg" };
++
++const totallyLost = {
++  id: "totally-lost-gtc",
++  name: "Totally Lost",
++  set: "gtc",
++  setName: "Gatecrash",
++  collectorNumber: "54",
++  rarity: "common",
++  price: 0.1,
++  priceFoil: 0.5,
++  priceEur: 0.12,
++  priceEurFoil: 0.48,
++  raw: { cardmarket_id: 260009 },
++} as unknown as PlayingCardWithDistance;
++
++function exportRows(cards: Parameters<typeof buildExportCsv>[1]): string[][] {
++  return buildExportCsv(powertoolsCardmarketAdapter, cards, context, true)
++    .split("\n")
++    .map((line) => line.split(","));
++}
++
++test("tcg powertools export: writes the documented header", () => {
++  const [header] = exportRows([]);
++  assert.deepEqual(header, [
++    "cardmarketId",
++    "quantity",
++    "name",
++    "set",
++    "condition",
++    "language",
++    "isSigned",
++    "price",
++    "comment",
++    "finishType",
++    "buyPrice",
++  ]);
++});
++
++test("tcg powertools export: groups copies by finish and condition with Cardmarket codes", () => {
++  const [, foilRow, regularRow] = exportRows([
++    { card: totallyLost, isFoil: true, condition: "MP", language: "en" },
++    { card: totallyLost, isFoil: false, condition: "NM", language: "en" },
++    { card: totallyLost, isFoil: false, condition: "NM", language: "en" },
++  ]);
++  assert.deepEqual(foilRow, ["260009", "1", "Totally Lost", "Gatecrash", "GD", "English", "false", "0.48", "", "Foil", ""]);
++  assert.deepEqual(regularRow, ["260009", "2", "Totally Lost", "Gatecrash", "NM", "English", "false", "0.12", "", "Regular", ""]);
++});
++
++test("tcg powertools export: prefers the priced Cardmarket product id", () => {
++  const card = {
++    ...totallyLost,
++    cardmarketPrice: { productId: 111, low: null, trend: 0.1, avg: null, avg7: null, avg30: null },
++  } as PlayingCardWithDistance;
++  const [, row] = exportRows([{ card, isFoil: false, condition: "NM", language: "de" }]);
++  assert.equal(row[0], "111");
++  assert.equal(row[5], "German");
++});
++
++test("tcg powertools export: offered for Magic but not for Pokemon, which keeps its own Powertools export", () => {
++  assert.equal(supportsGame(powertoolsCardmarketAdapter, "mtg"), true);
++  assert.equal(supportsGame(powertoolsCardmarketAdapter, "pokemon"), false);
++});
+diff --git a/packages/shared/src/card-export/index.ts b/packages/shared/src/card-export/index.ts
+index 7567f6ed..96399f43 100644
+--- a/packages/shared/src/card-export/index.ts
++++ b/packages/shared/src/card-export/index.ts
+@@ -3,6 +3,7 @@ import { csvAdapter } from "./csv";
+ import { manaboxAdapter } from "./manabox";
+ import { moxfieldAdapter } from "./moxfield";
+ import { powertoolsAdapter } from "./powertools";
++import { powertoolsCardmarketAdapter } from "./powertools-cardmarket";
+ import { sortswiftAdapter } from "./sortswift";
+ import { tcgQuickShipAdapter } from "./tcg-quick-ship";
+ import { tcgplayerAdapter } from "./tcgplayer";
+@@ -14,6 +15,7 @@ export {
+   manaboxAdapter,
+   moxfieldAdapter,
+   powertoolsAdapter,
++  powertoolsCardmarketAdapter,
+   sortswiftAdapter,
+   tcgQuickShipAdapter,
+   tcgplayerAdapter,
+@@ -27,5 +29,6 @@ export const allExportAdapters = [
+   tcgQuickShipAdapter,
+   cardKingdomAdapter,
+   powertoolsAdapter,
++  powertoolsCardmarketAdapter,
+   csvAdapter,
+ ];
+diff --git a/packages/shared/src/card-export/powertools-cardmarket.ts b/packages/shared/src/card-export/powertools-cardmarket.ts
+new file mode 100644
+index 00000000..57d688d7
+--- /dev/null
++++ b/packages/shared/src/card-export/powertools-cardmarket.ts
+@@ -0,0 +1,67 @@
++import {
++  CARD_LANGUAGE_NAMES,
++  POWERTOOLS_CARDMARKET_GAME_KEYS,
++  POWERTOOLS_CONDITION_CODES,
++} from "../constants/card-export.constant";
++import type { ExportAdapter, GroupedEntry } from "../interfaces/card-export.interface";
++import { cardPriceFor } from "../price-source";
++import { csvEscape } from "./base";
++
++const FOIL_FINISH_TYPE = "Foil";
++const REGULAR_FINISH_TYPE = "Regular";
++
++interface CardWithRawCardmarketId {
++  cardmarket_id?: number | null;
++  englishPrintingCardmarketId?: number | null;
++}
++
++function cardmarketId({ card, isFoil }: GroupedEntry): string {
++  const finishPrice = isFoil ? card.cardmarketPriceFoil : card.cardmarketPrice;
++  const otherFinishPrice = isFoil ? card.cardmarketPrice : card.cardmarketPriceFoil;
++  const raw = card.raw as CardWithRawCardmarketId | undefined;
++  const id =
++    finishPrice?.productId ??
++    otherFinishPrice?.productId ??
++    raw?.cardmarket_id ??
++    raw?.englishPrintingCardmarketId;
++  return id != null ? String(id) : "";
++}
++
++function cardmarketPrice({ card, isFoil, foilType }: GroupedEntry): string {
++  const price = cardPriceFor(card, { isFoil, foilType }, "cardmarket");
++  return price != null ? price.toFixed(2) : "";
++}
++
++export const powertoolsCardmarketAdapter: ExportAdapter = {
++  key: "powertools-cardmarket",
++  label: "TCG Powertools",
++  filenameSlug: "tcg-powertools",
++  groupBy: "card-foil",
++  games: POWERTOOLS_CARDMARKET_GAME_KEYS,
++  headers: () => [
++    "cardmarketId",
++    "quantity",
++    "name",
++    "set",
++    "condition",
++    "language",
++    "isSigned",
++    "price",
++    "comment",
++    "finishType",
++    "buyPrice",
++  ],
++  row: (entry) => [
++    cardmarketId(entry),
++    String(entry.quantity),
++    csvEscape(entry.card.name),
++    csvEscape(entry.card.setName),
++    POWERTOOLS_CONDITION_CODES[entry.condition],
++    CARD_LANGUAGE_NAMES[entry.language] ?? entry.language,
++    "false",
++    cardmarketPrice(entry),
++    "",
++    entry.isFoil ? FOIL_FINISH_TYPE : REGULAR_FINISH_TYPE,
++    "",
++  ],
++};
+diff --git a/packages/shared/src/constants/card-export.constant.ts b/packages/shared/src/constants/card-export.constant.ts
+index 44866fc7..727ec613 100644
+--- a/packages/shared/src/constants/card-export.constant.ts
++++ b/packages/shared/src/constants/card-export.constant.ts
+@@ -55,6 +55,27 @@ export const POWERTOOLS_FINISH_PATTERN_TOKENS: Record<string, string> = {
+   "Professor Program Stamp": "ProfessorProgram",
+ };
+ 
++export const POWERTOOLS_CONDITION_CODES: Record<CardCondition, string> = {
++  NM: "NM",
++  LP: "EX",
++  MP: "GD",
++  HP: "PL",
++  DMG: "PO",
++};
++
++export const POWERTOOLS_CARDMARKET_GAME_KEYS = [
++  "mtg",
++  "yugioh",
++  "onepiece",
++  "lorcana",
++  "fab",
++  "swu",
++  "digimon",
++  "gundam",
++  "riftbound",
++  "pokemonjp",
++];
++
+ export const NONFOIL_FINISH_LABEL = "Normal";
+ 
+ export const FOIL_FINISH_LABEL = "Foil";
+diff --git a/packages/web/src/features/scanner/components/mobile-session-scans-sheet.tsx b/packages/web/src/features/scanner/components/mobile-session-scans-sheet.tsx
+index 01803fec..6e419a04 100644
+--- a/packages/web/src/features/scanner/components/mobile-session-scans-sheet.tsx
++++ b/packages/web/src/features/scanner/components/mobile-session-scans-sheet.tsx
+@@ -6,7 +6,7 @@ import { MobileListSkeleton } from "@/components/mobile-list-skeleton";
+ import { collectionCardsPageQueryOptions } from "@/features/collections/api/collection-cards";
+ import { usePriceSource } from "@/hooks/use-price-source";
+ import { ALL_CARDS_QUERY } from "@/lib/constants/card-filters";
+-import { monitorCollectionPath } from "@/lib/constants/collections";
++import { collectionViewPath } from "@/lib/constants/collections";
+ import {
+   MOBILE_LIST_CLASS,
+   MOBILE_LIST_ROW_CLASS,
+@@ -111,7 +111,7 @@ export function MobileSessionScansSheet({
+               variant="outline"
+               className="shrink-0"
+               nativeButton={false}
+-              render={<Link to={monitorCollectionPath(collectionGuid)} />}
++              render={<Link to={collectionViewPath(collectionGuid)} />}
+             >
+               <IconAlbum />
+               {t("mobileScan.session.openCollection")}
