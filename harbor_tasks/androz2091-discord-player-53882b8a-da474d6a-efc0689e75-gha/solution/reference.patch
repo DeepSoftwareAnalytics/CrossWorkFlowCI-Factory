@@ -1,0 +1,1931 @@
+diff --git a/.github/scripts/release.mjs b/.github/scripts/release.mjs
+index 4cd5108..0b99826 100644
+--- a/.github/scripts/release.mjs
++++ b/.github/scripts/release.mjs
+@@ -341,6 +341,12 @@ export function validateTarball(tarball, { name, version, root = projectRoot, ex
+     const packagePath = entry.slice('package/'.length);
+     if (packagePath === 'package.json' || packagePath === 'README.md' || /^LICENSE(?:\..*)?$/.test(packagePath))
+       continue;
++    if (
++      name === '@discord-player/plugin-host' &&
++      (packagePath === 'docs' || packagePath === 'docs/remedia-contract.md')
++    )
++      continue;
++
+     if (packagePath !== 'dist' && !packagePath.startsWith('dist/'))
+       throw new ReleaseError(`Tarball ${name}@${version} contains unexpected file ${packagePath}.`);
+   }
+diff --git a/.github/scripts/release.test.mjs b/.github/scripts/release.test.mjs
+index ccaa879..16e976e 100644
+--- a/.github/scripts/release.test.mjs
++++ b/.github/scripts/release.test.mjs
+@@ -761,3 +761,22 @@ test('scoped plugin host tarballs use pnpm filenames and publish before their de
+   });
+   assert.deepEqual(calls, ['@discord-player/plugin-host', 'discord-player']);
+ });
++
++test('allows only the source host contract documentation outside dist', () => {
++  const root = tempDir();
++  const name = '@discord-player/plugin-host';
++  const tarball = makeTarball(root, { name, version: '8.0.0' });
++  execFileSync('tar', ['-xzf', tarball, '-C', root]);
++
++  const docs = join(root, 'package/docs');
++  mkdirSync(docs);
++  writeFileSync(join(docs, 'remedia-contract.md'), '# Source protocol\n');
++  execFileSync('tar', ['-czf', tarball, 'package'], { cwd: root });
++
++  assert.equal(validateTarball(tarball, { name, version: '8.0.0', expectedPackages: [] }).name, name);
++
++  writeFileSync(join(docs, 'unreviewed.txt'), 'unexpected');
++  execFileSync('tar', ['-czf', tarball, 'package'], { cwd: root });
++
++  assert.throws(() => validateTarball(tarball, { name, version: '8.0.0', expectedPackages: [] }), /unexpected file/);
++});
+diff --git a/AGENTS.md b/AGENTS.md
+index def3205..4165642 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -9,3 +9,7 @@ When committing changes to the repository, co-author the commit as the coding ag
+ - Add clear JSDoc to every exported class, interface, type, property, and method in `packages/discord-player`.
+ - Document every public method parameter with an `@param` entry and describe return values when the behavior is not obvious.
+ - Keep the JSDoc aligned with actual Remedia capabilities and call out unsupported or deferred behavior.
++
++## Code spacing
++
++Give code breathing room: use blank lines between declarations, methods, test cases, and logical steps within functions. Keep closely related statements grouped, and keep documentation comments attached to the declarations they describe. Avoid dense blocks of code with no visual separation; preserve this spacing when formatting.
+diff --git a/apps/website/content/docs/plugins/meta.json b/apps/website/content/docs/plugins/meta.json
+index 5526de2..764e86a 100644
+--- a/apps/website/content/docs/plugins/meta.json
++++ b/apps/website/content/docs/plugins/meta.json
+@@ -1,4 +1,13 @@
+ {
+   "title": "Plugins",
+-  "pages": ["index", "build-source", "operations", "lifecycle", "streams", "legacy-extractors", "advanced"]
++  "pages": [
++    "index",
++    "build-source",
++    "operations",
++    "lifecycle",
++    "streams",
++    "legacy-extractors",
++    "advanced",
++    "remote-hosts"
++  ]
+ }
+diff --git a/apps/website/content/docs/plugins/remote-hosts.mdx b/apps/website/content/docs/plugins/remote-hosts.mdx
+new file mode 100644
+index 0000000..0794743
+--- /dev/null
++++ b/apps/website/content/docs/plugins/remote-hosts.mdx
+@@ -0,0 +1,150 @@
++---
++title: Standalone source hosts
++description: Search on an independent source host and stream directly to a remote Remedia node.
++---
++
++`@discord-player/plugin-host` runs source plugins and legacy extractors without a Player, Discord gateway, voice connection, or queue. A normal application registers local sources on `player.plugins` or `player.extractors`; it only needs an HTTP host when it wants standalone execution.
++
++Remote operation playback requires the published `@remedia/client@0.1.0-dev.5`, `@remedia/plugin-host@0.1.0-dev.5`, and a matching Remedia server. The bot needs no Rust toolchain or local native audio binding for remote playback.
++
++## Run the source service
++
++Install `@discord-player/plugin-host` and `@remedia/plugin-host`. This complete local example serves an encoded fixture; replace `MyExtractor` with your provider for production. Set `AUDIO_FILE` to an absolute MP3 or Ogg/Opus filename and `SOURCE_TOKEN` to a secret of at least 16 characters.
++
++```ts
++// source-host.ts (Node.js)
++import { createServer } from 'node:http';
++import { createReadStream } from 'node:fs';
++import { BaseExtractor, Track, createSourcePluginHost } from '@discord-player/plugin-host';
++import { createNodeMiddleware } from '@remedia/plugin-host/node';
++
++class MyExtractor extends BaseExtractor {
++  static identifier = 'example.audio';
++
++  async validate() {
++    return true;
++  }
++
++  async handle(query: string) {
++    return this.createResponse(null, [
++      new Track(this.context.player, {
++        title: query,
++        url: 'https://example.com/audio',
++        duration: '0:10',
++      }),
++    ]);
++  }
++
++  async stream() {
++    return createReadStream(process.env.AUDIO_FILE!);
++  }
++}
++
++const host = createSourcePluginHost({
++  name: 'My Sources',
++  hostId: 'sources-1',
++  publicUrl: 'http://127.0.0.1:8080',
++  token: process.env.SOURCE_TOKEN!,
++});
++
++await host.extractors.register(MyExtractor);
++
++const middleware = createNodeMiddleware(host);
++const server = createServer((req, res) => {
++  void middleware(req, res, () => {
++    res.writeHead(404).end();
++  });
++});
++
++server.listen(8080, '127.0.0.1');
++```
++
++Use an HTTPS public URL reachable from both bot and audio node for separate machines. The host owns provider credentials and encoded streams; credentials never belong in Track metadata.
++
++## Configure the audio node
++
++Generate a normal authenticated `remedia.config.json` using `remedia-server --generate-config-file`. Add this top-level entry to that configuration:
++
++```json
++{
++  "pluginHosts": [
++    {
++      "id": "sources-1",
++      "endpoint": "http://127.0.0.1:8080",
++      "auth": { "type": "bearer", "token": "env(SOURCE_TOKEN)" },
++      "allowInsecureHttp": true,
++      "allowPrivateNetwork": true,
++      "operations": [
++        {
++          "pluginId": "discord-player.source",
++          "operation": "source.stream",
++          "replaySafe": true
++        }
++      ]
++    }
++  ]
++}
++```
++
++The two allow flags are for this loopback example. With public HTTPS endpoints use the defaults. `replaySafe` permits fresh execution when Remedia needs a new single-use grant; only enable it for sources safe to reopen. Start the server with the same `SOURCE_TOKEN` available to its configuration environment. The server discovers the generic manifest and advertises `pluginOperations.hosts`.
++
++## Configure the bot
++
++```ts
++import { Player } from 'discord-player';
++import { Client, GatewayIntentBits } from 'discord.js';
++
++const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates] });
++const player = new Player({
++  nodes: [
++    {
++      id: 'audio-1',
++      type: 'remote',
++      url: 'remedia://127.0.0.1:2333',
++      auth: { username: 'bot', password: process.env.REMEDIA_PASSWORD! },
++    },
++  ],
++  sourceHosts: [
++    {
++      hostId: 'sources-1',
++      url: 'http://127.0.0.1:8080',
++      token: process.env.SOURCE_TOKEN!,
++      timeoutMs: 15000,
++    },
++  ],
++  crossfade: { enabled: true },
++  send(guildId, packet) {
++    client.guilds.cache.get(guildId)?.shard.send(packet);
++  },
++});
++
++client.on('raw', (packet) => player.receive(packet));
++client.once('clientReady', async () => {
++  await player.initialize(client.user!.id);
++
++  const result = await player.search('fixture', { hostId: 'sources-1', pluginId: 'example.audio' });
++  await player.play({ guildId: process.env.GUILD_ID!, channelId: process.env.CHANNEL_ID! }, result);
++});
++
++await client.login(process.env.DISCORD_TOKEN);
++```
++
++Configure the audio node's username/password and WebSocket port to match the bot. Crossfade also requires `audio.crossfade.enabled: true` on that node and enough audio duration for the configured overlap.
++
++## Routing and lifecycle
++
++- `sourceHosts` is the deployment configuration; local `plugins` and `extractors` retain their existing meaning. Independent hosts can register identical provider IDs.
++- Search tries local sources first, then hosts in declaration order, stopping at the first nonempty result. Each host retains its provider matching, priorities, protocols, and search hints. There is no global comparison of scores across deployments.
++- `search(query, { hostId })` targets one deployment. Add `pluginId` (or legacy `searchEngine: 'ext:provider'`) to target a provider there. Targeted providers use `source.resolve`; ordinary searches use `source.search`. Blocking applies locally and remotely.
++- Only portable hints and requester IDs cross HTTP. Local `requestOptions`, functions, Discord objects, and transport credentials are excluded from operation input. Search cancellation, timeout, and Player destruction abort HTTP requests. Authentication, identity, provider, and transport errors reject immediately without trying another deployment. Empty results may continue routing.
++- HTTP discovery runs for each search, so a restarted host does not leave a stale manifest. Discovery's name is a display label; the configured deployment ID is validated against returned Track references.
++- Tracks retain `sourceReference.hostId`, provider ID, and transient `sourceState` in queues and history. Persistent `serialize()` omits state hints while retaining host affinity. The host reconstructs expired legacy state from the original URL and provider when possible; otherwise search again. Never persist grant URLs.
++- Initial queue connection sends the known incoming/current/upcoming host IDs to Remedia's existing session selection. Custom selectors receive eligible nodes; their returned choice is still validated. Explicit and sticky assignments must satisfy host requirements. Connecting an empty queue first fixes its node before the Track is known.
++- Before each play or stage, discord-player checks the assigned node's operation capability and host list. Embedded nodes, missing bot registrations, and unsupported hosts fail explicitly. Queuing another deployment does not move an existing guild to another node. Configure a node with every host that guild needs.
++- Playback and crossfade staging send `{ hostId, pluginId: 'discord-player.source', operation: 'source.stream', input: { track } }`. Remedia executes it and receives encoded media directly from the host. The bot never asks `source.stream` for a temporary URL or opens that stream.
++- Crossfade uses the existing occurrence, generation, and revision fences. Queue mutations clear native staged work; skip, stop, replacement, and disposal use Remedia's native lifecycle cancellation. Failed preparation cannot promote a Track. Embedded crossfade continues using local sources.
++- Host outages fail preparation on that host; retry explicitly after service recovery. Repeated playback creates another operation, allowing fresh grants and state reconstruction. Node disconnect/recovery remains owned by Remedia, with the same assignment and host identity; discord-player adds no migration or host fallback policy.
++
++## Validation boundary
++
++The deterministic suite tests real source-host HTTP search, cancellation and model reconstruction, plus queue/session operation descriptors, host affinity and crossfade promotion using the existing client test backend. Source-host media tests decode MP3, Ogg/Opus and M4A over HTTP with FFmpeg. These checks do not prove native remote-node decoding or Discord voice delivery. No Rust test harness is required in discord-player.
+diff --git a/apps/website/content/docs/remedia/remote.mdx b/apps/website/content/docs/remedia/remote.mdx
+index d1a577f..f248b46 100644
+--- a/apps/website/content/docs/remedia/remote.mdx
++++ b/apps/website/content/docs/remedia/remote.mdx
+@@ -59,7 +59,7 @@ For a public network, put TLS in front of the service, restrict source access, a
+ 
+ ## What can be streamed remotely?
+ 
+-Return a server-accessible URL or an allowed file path. A local Node.js `Readable`, private buffer, or local-only path cannot be transported through this source API. [Source plugins](/docs/plugins/streams) should resolve a URL the remote server can open.
++For local source registrations, return a server-accessible URL or an allowed file path. For standalone execution, configure [remote source hosts](/docs/plugins/remote-hosts); their Tracks become generic Remedia operation sources and encoded media flows directly from the host to the audio node. A local Node.js `Readable`, private buffer, or local-only path cannot be transported through this source API. [Source plugins](/docs/plugins/streams) should resolve a URL the remote server can open.
+ 
+ ## Recovery and affinity
+ 
+diff --git a/packages/discord-player/package.json b/packages/discord-player/package.json
+index 05a111f..9d0ee16 100644
+--- a/packages/discord-player/package.json
++++ b/packages/discord-player/package.json
+@@ -43,7 +43,7 @@
+   "dependencies": {
+     "@discord-player/plugin-host": "workspace:*",
+     "@discordjs/collection": "^2.1.1",
+-    "@remedia/client": "0.1.0-dev.4",
++    "@remedia/client": "0.1.0-dev.5",
+     "zod": "^4.6.7"
+   },
+   "devDependencies": {
+diff --git a/packages/discord-player/src/index.ts b/packages/discord-player/src/index.ts
+index f973803..98478f7 100644
+--- a/packages/discord-player/src/index.ts
++++ b/packages/discord-player/src/index.ts
+@@ -33,3 +33,5 @@ export * from './structures/audio-filter-presets.js';
+ 
+ export { SourcePluginRuntime } from '@discord-player/plugin-host';
+ export type { LegacyPlayerContext, SourceRuntimeEvents, SourcePluginRuntimeOptions } from '@discord-player/plugin-host';
++
++export type { RemoteSourceHostOptions } from './remote-source-hosts.js';
+diff --git a/packages/discord-player/src/player.ts b/packages/discord-player/src/player.ts
+index 3714c34..1986142 100644
+--- a/packages/discord-player/src/player.ts
++++ b/packages/discord-player/src/player.ts
+@@ -1,13 +1,15 @@
+-import { SourcePluginRuntime } from '@discord-player/plugin-host';
++import { RemoteSourceHosts, type RemoteSourceHostOptions } from './remote-source-hosts.js';
++import { SourcePluginRuntime, SOURCE_PLUGIN_ID, serializeSourceTrack } from '@discord-player/plugin-host';
+ import type { PluginRegistry } from './plugins/registry.js';
+ import type { PluginRegistration } from './plugins/types.js';
+ import type { ExtractorExecutionContext } from './compat/extractors.js';
+ import { randomInt, randomUUID } from 'node:crypto';
+ import { createRequire } from 'node:module';
+-import { RemediaClient, type RemediaClientOptions } from '@remedia/client';
++import { RemediaClient, type MediaSource, type OperationMediaSource, type RemediaClientOptions } from '@remedia/client';
+ import { GuildQueueManager } from './managers/guild-queue.manager.js';
+ import type { CrossfadeOptions, GuildQueueOptions } from './structures/guild-queue.js';
+ import type { GuildQueueEventsMap } from './structures/common/guild-queue-events.js';
++import type { Track } from './structures/track.js';
+ import type { SearchResult } from './structures/search-result.js';
+ import type {
+   MediaResource,
+@@ -27,6 +29,9 @@ export type DiscordPlayerOptions = Omit<RemediaClientOptions, 'selectNode' | 'bo
+   /** Automatic queue crossfading; disabled by default. Uses PCM decoding and additional processing. */
+   crossfade?: CrossfadeOptions;
+ 
++  /** Standalone HTTP source deployments, searched in order after local sources decline. */
++  sourceHosts?: readonly RemoteSourceHostOptions[];
++
+   /** Source registrations initialized with this Player. */
+   plugins?: readonly PluginRegistration<any>[];
+ 
+@@ -92,6 +97,8 @@ export class DiscordPlayer extends SafeEventEmitter<DiscordPlayerEvents> {
+   /** Source execution independent of queue and voice orchestration. */
+   public readonly sources: SourcePluginRuntime;
+ 
++  private readonly remoteSources: RemoteSourceHosts;
++
+   private initialPlugins: Promise<void>;
+ 
+   #clientId: string | null = null;
+@@ -125,6 +132,7 @@ export class DiscordPlayer extends SafeEventEmitter<DiscordPlayerEvents> {
+   ) {
+     super();
+ 
++    this.remoteSources = new RemoteSourceHosts(options.sourceHosts ?? []);
+     this.sources = new SourcePluginRuntime({ player: this });
+     this.plugins = this.sources.plugins;
+     this.extractors = this.sources.extractors;
+@@ -207,6 +215,7 @@ export class DiscordPlayer extends SafeEventEmitter<DiscordPlayerEvents> {
+ 
+     const {
+       crossfade: _crossfade,
++      sourceHosts: _sourceHosts,
+       plugins: _plugins,
+       blockExtractors: _blocked,
+       probeTimeout: _probeTimeout,
+@@ -294,7 +303,63 @@ export class DiscordPlayer extends SafeEventEmitter<DiscordPlayerEvents> {
+   ): Promise<SearchResult> {
+     options.signal?.throwIfAborted();
+     if (typeof query === 'string') await this.initialPlugins;
+-    return this.sources.search(query, options);
++
++    if (typeof query !== 'string') return this.sources.search(query, options);
++
++    if (!options.hostId) {
++      const local = await this.sources.search(query, options);
++
++      if (!local.isEmpty()) return local;
++    }
++
++    return (
++      (await this.remoteSources.search(query, options, this.options.blockExtractors ?? [])) ??
++      this.sources.search([], options)
++    );
++  }
++
++  /** Select a source for the assigned audio node without opening remote media in the bot.
++   * @internal
++   * @param track Queued canonical Track.
++   * @param nodeId Assigned Remedia node ID.
++   * @param signal Playback preparation lifetime.
++   * @returns Native operation descriptor for remote hosts, otherwise the local resolver result.
++   */
++  public async resolvePlaybackSource(track: Track, nodeId: string | null, signal: AbortSignal): Promise<MediaSource> {
++    signal.throwIfAborted();
++
++    const node = this.getRemedia().nodes.find((item) => item.id === nodeId);
++    const hostId = track.sourceReference?.hostId;
++
++    if (hostId) {
++      this.remoteSources.assert(hostId);
++
++      if (!track.sourceReference?.pluginId) throw new Error('Remote Track has no provider identity');
++
++      if (this.options.blockExtractors?.includes(track.sourceReference.pluginId))
++        throw new Error('Track provider is blocked');
++
++      if (
++        node?.type !== 'remote' ||
++        !node.capabilities?.pluginOperations?.available ||
++        !node.capabilities.pluginOperations.hosts.includes(hostId)
++      )
++        throw new Error(`Remedia node ${nodeId} cannot access source host ${hostId}`);
++
++      const source: OperationMediaSource = {
++        hostId,
++        pluginId: SOURCE_PLUGIN_ID,
++        operation: 'source.stream',
++        input: { track: serializeSourceTrack(track) },
++      };
++      return source;
++    }
++
++    return this.plugins.resolveStream(track, {
++      signal,
++      remote: node?.type === 'remote',
++      blocked: this.options.blockExtractors,
++    });
+   }
+ 
+   /** Resolve a structural channel, create its guild queue, and delegate playback to `queue.play()`.
+@@ -385,6 +450,8 @@ export class DiscordPlayer extends SafeEventEmitter<DiscordPlayerEvents> {
+ 
+   /** Destroy all managed queues owned by this Player. */
+   public async destroy(): Promise<void> {
++    this.remoteSources.destroy();
++
+     try {
+       await this.queues.clear();
+     } finally {
+diff --git a/packages/discord-player/src/remote-source-hosts.ts b/packages/discord-player/src/remote-source-hosts.ts
+new file mode 100644
+index 0000000..95260b9
+--- /dev/null
++++ b/packages/discord-player/src/remote-source-hosts.ts
+@@ -0,0 +1,174 @@
++import {
++  deserializeSourceResult,
++  SOURCE_PLUGIN_ID,
++  type PortableSourceResult,
++  type SearchOptions,
++  type SearchResult,
++} from '@discord-player/plugin-host';
++
++/** A standalone source deployment, distinct from a local provider registration or audio node. */
++export interface RemoteSourceHostOptions {
++  /** Stable deployment ID matching Remedia's pluginHosts configuration. */
++  hostId: string;
++
++  /** HTTP(S) origin of the standalone host. Credentials and query strings are rejected. */
++  url: string;
++
++  /** Optional bearer token, retained only in the transport configuration. */
++  token?: string;
++
++  /** Deadline for discovery and execution together; defaults to 15000 milliseconds. */
++  timeoutMs?: number;
++}
++
++/** Player-owned HTTP metadata transport. @internal */
++export class RemoteSourceHosts {
++  private readonly hosts = new Map<string, RemoteSourceHostOptions>();
++
++  private readonly lifetime = new AbortController();
++
++  /** Validate and snapshot deployment settings.
++   * @param hosts Deployments in deterministic fallback order, after local sources.
++   */
++  constructor(hosts: readonly RemoteSourceHostOptions[]) {
++    for (const host of hosts) {
++      const url = new URL(host.url);
++
++      if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(host.hostId) || this.hosts.has(host.hostId))
++        throw new TypeError('Source host IDs must be valid and unique');
++
++      if (
++        !['http:', 'https:'].includes(url.protocol) ||
++        url.username ||
++        url.password ||
++        url.search ||
++        url.hash ||
++        url.pathname !== '/'
++      )
++        throw new TypeError('Source host URL must be an HTTP(S) origin without credentials');
++
++      if (!Number.isSafeInteger(host.timeoutMs ?? 15000) || (host.timeoutMs ?? 15000) < 1)
++        throw new RangeError('Source host timeout must be a positive safe integer');
++
++      this.hosts.set(host.hostId, { ...host, url: url.origin });
++    }
++  }
++
++  /** Verify a queued deployment is still configured.
++   * @param hostId Stable deployment identity.
++   */
++  assert(hostId: string): void {
++    if (!this.hosts.has(hostId)) throw new Error(`Source host ${hostId} is not configured`);
++
++    this.lifetime.signal.throwIfAborted();
++  }
++
++  /** Abort all outstanding metadata requests. */
++  destroy(): void {
++    this.lifetime.abort();
++  }
++
++  /** Search registered deployments without retrying failed requests.
++   * @param query Portable search string.
++   * @param options Search hints and cancellation; local request options are excluded.
++   * @param blocked Player-level provider exclusions.
++   * @returns First nonempty result, or null when every deployment declines.
++   */
++  async search(query: string, options: SearchOptions, blocked: readonly string[]): Promise<SearchResult | null> {
++    if (options.hostId) this.assert(options.hostId);
++
++    for (const host of this.hosts.values()) {
++      if (options.hostId && options.hostId !== host.hostId) continue;
++
++      const signal = AbortSignal.any([
++        this.lifetime.signal,
++        AbortSignal.timeout(host.timeoutMs ?? 15000),
++        ...(options.signal ? [options.signal] : []),
++      ]);
++
++      const request = async (path: string, body?: unknown): Promise<any> => {
++        let response: Response | undefined;
++
++        try {
++          response = await fetch(`${host.url}${path}`, {
++            method: body === undefined ? 'GET' : 'POST',
++            redirect: 'error',
++            signal,
++            headers: {
++              'content-type': 'application/json',
++              ...(host.token ? { authorization: `Bearer ${host.token}` } : {}),
++            },
++            ...(body === undefined ? {} : { body: JSON.stringify(body) }),
++          });
++
++          if (!response.ok) throw new Error(`HTTP ${response.status}`);
++
++          return await response.json();
++        } catch {
++          signal.throwIfAborted();
++
++          throw new Error(
++            `Source host ${host.hostId}: ${path === '/.well-known/remedia' ? 'discovery' : 'search'} request failed${response ? ` (HTTP ${response.status})` : ''}`,
++          );
++        }
++      };
++
++      // Discover on every call so restarts and changed registrations do not leave stale manifests.
++      const manifest = await request('/.well-known/remedia');
++      if (
++        manifest?.protocolVersion !== 1 ||
++        !Array.isArray(manifest.plugins) ||
++        !manifest.plugins.some((p: any) => p.id === SOURCE_PLUGIN_ID && p.operations?.includes('source.search'))
++      )
++        throw new Error(`Source host ${host.hostId}: incompatible source manifest`);
++
++      const hints: Record<string, unknown> = { blockExtractors: [...blocked, ...(options.blockExtractors ?? [])] };
++
++      for (const key of ['pluginId', 'searchEngine', 'source', 'limit'] as const)
++        if (options[key] !== undefined) hints[key] = options[key];
++
++      const requester = typeof options.requestedBy === 'object' ? options.requestedBy?.id : options.requestedBy;
++      if (requester !== undefined) hints.requestedBy = requester;
++
++      const provider =
++        options.pluginId ?? (options.searchEngine?.startsWith('ext:') ? options.searchEngine.slice(4) : undefined);
++      const envelope = await request('/remedia/v1/execute', {
++        pluginId: SOURCE_PLUGIN_ID,
++        operation: provider ? 'source.resolve' : 'source.search',
++        input: { query, ...(provider ? { pluginId: provider } : {}), options: hints },
++      });
++      if (envelope?.handled === false) continue;
++
++      let result: SearchResult;
++
++      try {
++        if (envelope?.handled !== true) throw new Error();
++        result = deserializeSourceResult(envelope.result as PortableSourceResult);
++
++        const target =
++          options.pluginId ?? (options.searchEngine?.startsWith('ext:') ? options.searchEngine.slice(4) : undefined);
++
++        for (const track of result.tracks) {
++          const ref = track.sourceReference;
++
++          if (
++            !ref?.pluginId ||
++            ref.hostId !== host.hostId ||
++            (hints.blockExtractors instanceof Array && hints.blockExtractors.includes(ref.pluginId)) ||
++            (target && target !== ref.pluginId)
++          )
++            throw new Error();
++
++          if (options.requestedBy !== undefined) track.requestedBy = options.requestedBy;
++        }
++      } catch {
++        throw new Error(`Source host ${host.hostId}: invalid Track identity or metadata`);
++      }
++
++      signal.throwIfAborted();
++      if (!result.isEmpty()) return result;
++    }
++
++    return null;
++  }
++}
+diff --git a/packages/discord-player/src/structures/guild-queue-player-node.ts b/packages/discord-player/src/structures/guild-queue-player-node.ts
+index 0755259..8b603c0 100644
+--- a/packages/discord-player/src/structures/guild-queue-player-node.ts
++++ b/packages/discord-player/src/structures/guild-queue-player-node.ts
+@@ -134,6 +134,7 @@ export class GuildQueuePlayerNode<Metadata = unknown> {
+     this.assertQueueAlive();
+     const existing = this.session;
+     if (existing) {
++      this.assertHosts(existing.nodeId, options.pluginHosts ?? []);
+       if (options.nodeId && options.nodeId !== existing.nodeId) {
+         throw new Error('Changing a Remedia node while preserving this session is not supported.');
+       }
+@@ -200,7 +201,12 @@ export class GuildQueuePlayerNode<Metadata = unknown> {
+     options: GuildQueuePlayerNodeSessionCreateOptions,
+   ): Promise<GuildQueuePlayerNodeSessionCreateOptions> {
+     const requested = this.queue.options.crossfade ?? this.player.options.crossfade;
+-    if (!requested) return options;
++    if (!requested) {
++      const assigned = this.player.getRemedia().getAssignment(this.queue.guildId);
++      const nodeId = options.nodeId ?? assigned?.nodeId;
++      if (nodeId) this.assertHosts(nodeId, options.pluginHosts ?? []);
++      return options;
++    }
+     const client = this.player.getRemedia();
+     const assigned = client.getAssignment(this.queue.guildId);
+     const nodes = client.nodes;
+@@ -209,6 +215,10 @@ export class GuildQueuePlayerNode<Metadata = unknown> {
+       const candidates = nodes.filter(
+         (node) =>
+           node.status === 'healthy' &&
++          (!options.pluginHosts?.length ||
++            (node.type === 'remote' &&
++              node.capabilities?.pluginOperations?.available &&
++              options.pluginHosts.every((host) => node.capabilities?.pluginOperations?.hosts.includes(host)))) &&
+           node.capacity > 0 &&
+           Math.max(node.statistics?.playersActive ?? 0, node.assignedGuilds.length) < node.capacity &&
+           node.statistics?.transportHealth !== 'degraded' &&
+@@ -220,6 +230,7 @@ export class GuildQueuePlayerNode<Metadata = unknown> {
+           ? candidates[randomInt(candidates.length)]!.id
+           : undefined;
+     }
++    if (nodeId) this.assertHosts(nodeId, options.pluginHosts ?? []);
+     const selected = nodes.find((node) => node.id === nodeId);
+     const available = selected?.type === 'embedded' || selected?.capabilities?.crossfade.available === true;
+     if (!available)
+@@ -234,6 +245,17 @@ export class GuildQueuePlayerNode<Metadata = unknown> {
+     };
+   }
+ 
++  private assertHosts(nodeId: string | null, hosts: readonly string[]): void {
++    if (!hosts.length) return;
++    const node = this.player.getRemedia().nodes.find((item) => item.id === nodeId);
++    if (
++      node?.type !== 'remote' ||
++      !node.capabilities?.pluginOperations?.available ||
++      !hosts.every((host) => node.capabilities?.pluginOperations?.hosts.includes(host))
++    )
++      throw new Error(`Remedia node ${nodeId} cannot access required source hosts (${hosts.join(', ')})`);
++  }
++
+   private attachSessionListeners(session: DiscordSession): void {
+     session.on('prepareRequested', (event) => this.queue.handlePrepareRequested(session, event));
+     for (const name of ['stageReady', 'stageFailed', 'stageInvalidated', 'transitionCancelled'] as const) {
+diff --git a/packages/discord-player/src/structures/guild-queue.ts b/packages/discord-player/src/structures/guild-queue.ts
+index 78c048f..98186ff 100644
+--- a/packages/discord-player/src/structures/guild-queue.ts
++++ b/packages/discord-player/src/structures/guild-queue.ts
+@@ -591,7 +591,7 @@ export class GuildQueue<Metadata = unknown> {
+               : resource;
+       if (!incoming?.length) return { track: null, playerResult: null };
+       if (options.channelId) {
+-        await this.connectLocked({ ...options, channelId: options.channelId });
++        await this.connectLocked({ ...options, channelId: options.channelId }, incoming);
+       } else if (!this.node.getSession(false)) {
+         throw new Error('This queue has no voice session. Pass channelId or call queue.connect() first.');
+       } else if (
+@@ -657,7 +657,7 @@ export class GuildQueue<Metadata = unknown> {
+       const operation = this.#operation;
+       if (operation) {
+         operation.requestedReason = 'skip';
+-        if (operation.phase === 'preparing') operation.controller.abort(new Error('Playback skipped.'));
++        if (operation.phase !== 'playing') operation.controller.abort(new Error('Playback skipped.'));
+         else await this.node.stopSession();
+         const pending = operation.pendingTerminal;
+         work = this.finalizeLocked(
+@@ -714,7 +714,7 @@ export class GuildQueue<Metadata = unknown> {
+     if (!operation) return;
+     await this.cancelPreparation();
+     operation.requestedReason = 'stop';
+-    if (operation.phase === 'preparing') operation.controller.abort(new Error('Playback stopped.'));
++    if (operation.phase !== 'playing') operation.controller.abort(new Error('Playback stopped.'));
+     else await this.node.stopSession();
+     const pending = operation.pendingTerminal;
+     this.finalizeLocked(operation, pending?.kind === 'natural' ? 'natural' : 'stopped', pending?.event);
+@@ -774,7 +774,7 @@ export class GuildQueue<Metadata = unknown> {
+       if (current && preserveCurrent && current !== track) this.tracks.insert(current, 0);
+       if (operation) {
+         operation.requestedReason = 'history';
+-        if (operation.phase === 'preparing')
++        if (operation.phase !== 'playing')
+           operation.controller.abort(new Error('History navigation replaced the current track.'));
+         else await this.node.stopSession();
+         operation.terminal = true;
+@@ -856,6 +856,13 @@ export class GuildQueue<Metadata = unknown> {
+     this.#reservation = null;
+     if (reservation.operation.phase === 'preparing')
+       reservation.operation.controller.abort(new Error('Crossfade reservation invalidated.'));
++    // A native stage request may still be resolving source.stream. Clear it before
++    // waiting on its lock, then fence completion with the normal serialized clear.
++    if (reservation.operation.phase === 'starting')
++      await reservation.operation.session
++        .clearStage()
++        .catch((error) => this.debugCrossfade(`clear failed: ${String(error)}`));
++
+     using _lock = await this.tasks.acquire('queue.crossfade-stage');
+     await reservation.operation.session
+       .clearStage()
+@@ -960,12 +967,11 @@ export class GuildQueue<Metadata = unknown> {
+ 
+   private async prepareStage(reservation: Reservation): Promise<void> {
+     const { operation } = reservation;
+-    const source = await this.manager.player.plugins.resolveStream(operation.track, {
+-      signal: operation.controller.signal,
+-      remote:
+-        this.manager.player.getRemedia().nodes.find((node) => node.id === operation.session.nodeId)?.type === 'remote',
+-      blocked: this.manager.player.options.blockExtractors,
+-    });
++    const source = await this.manager.player.resolvePlaybackSource(
++      operation.track,
++      operation.session.nodeId,
++      operation.controller.signal,
++    );
+     using _lock = await this.tasks.acquire('queue.crossfade-stage');
+     if (this.#reservation !== reservation || !this.reservationValid(reservation) || operation.controller.signal.aborted)
+       return;
+@@ -1236,7 +1242,7 @@ export class GuildQueue<Metadata = unknown> {
+     if (!requestedOperation || this.#destroyed) return null;
+     await this.cancelPreparation();
+     requestedOperation.requestedReason = kind;
+-    if (requestedOperation.phase === 'preparing') {
++    if (requestedOperation.phase !== 'playing') {
+       requestedOperation.controller.abort(new Error(kind === 'skip' ? 'Playback skipped.' : 'Playback stopped.'));
+     }
+     {
+@@ -1244,7 +1250,7 @@ export class GuildQueue<Metadata = unknown> {
+       if (this.#destroyed) return null;
+       const operation = this.#operation;
+       if (!operation || operation !== requestedOperation) return requestedOperation.track;
+-      if (operation.phase === 'preparing')
++      if (operation.phase !== 'playing')
+         operation.controller.abort(new Error(kind === 'skip' ? 'Playback skipped.' : 'Playback stopped.'));
+       else await this.node.stopSession();
+       const pending = operation.pendingTerminal;
+@@ -1286,31 +1292,37 @@ export class GuildQueue<Metadata = unknown> {
+     signal: AbortSignal,
+   ): Promise<PlayRawResult<GuildQueuePlaybackMetadata<PlaybackMetadata>> | null> {
+     try {
+-      const source = await this.manager.player.plugins.resolveStream(operation.track, {
+-        signal,
+-        remote:
+-          this.manager.player.getRemedia().nodes.find((node) => node.id === operation.session.nodeId)?.type ===
+-          'remote',
+-        blocked: this.manager.player.options.blockExtractors,
+-      });
+-      using _lock = await this.tasks.acquire('queue.playback-transition', {
+-        signal: this.#destroyed ? AbortSignal.abort() : undefined,
+-      });
+-      if (this.#destroyed || this.#operation !== operation || operation.terminal || signal.aborted) return null;
+-      operation.phase = 'starting';
+-      const customMetadata: GuildQueuePlaybackMetadata<PlaybackMetadata> = {
+-        __discordPlayer: {
+-          queueToken: this.#queueToken,
+-          operationId: operation.id,
+-        },
+-        userMetadata: options.customMetadata,
+-      };
+-      const result = await this.node.play<GuildQueuePlaybackMetadata<PlaybackMetadata>>(source, {
+-        customMetadata,
+-        signal,
+-      });
++      const source = await this.manager.player.resolvePlaybackSource(operation.track, operation.session.nodeId, signal);
++
++      let pending: Promise<PlayRawResult<GuildQueuePlaybackMetadata<PlaybackMetadata>>>;
++
++      {
++        using _lock = await this.tasks.acquire('queue.playback-transition', {
++          signal: this.#destroyed ? AbortSignal.abort() : undefined,
++        });
++        if (this.#destroyed || this.#operation !== operation || operation.terminal || signal.aborted) return null;
++
++        operation.phase = 'starting';
++        const customMetadata: GuildQueuePlaybackMetadata<PlaybackMetadata> = {
++          __discordPlayer: {
++            queueToken: this.#queueToken,
++            operationId: operation.id,
++          },
++          userMetadata: options.customMetadata,
++        };
++
++        pending = this.node.play<GuildQueuePlaybackMetadata<PlaybackMetadata>>(source, {
++          customMetadata,
++          signal,
++        });
++      }
++
++      // Native operation preparation may wait on a remote host. Controls must be able
++      // to acquire the transition lock and abort the Remedia playback signal meanwhile.
++      const result = await pending;
+       if (this.#operation === operation && !operation.terminal && operation.phase === 'starting')
+         operation.phase = 'playing';
++
+       return result;
+     } catch (error) {
+       if (this.#destroyed || operation.controller.signal.aborted || options.signal?.aborted) {
+@@ -1368,7 +1380,10 @@ export class GuildQueue<Metadata = unknown> {
+     return operation;
+   }
+ 
+-  private async connectLocked(options: GuildQueueConnectOptions): Promise<DiscordSession> {
++  private async connectLocked(
++    options: GuildQueueConnectOptions,
++    incoming: readonly Track[] = [],
++  ): Promise<DiscordSession> {
+     if (
+       options.volume !== undefined &&
+       (!Number.isFinite(options.volume) || options.volume < 0 || options.volume > 100)
+@@ -1389,6 +1404,13 @@ export class GuildQueue<Metadata = unknown> {
+ 
+     const session = await this.node.connect({
+       channelId: options.channelId,
++      pluginHosts: [
++        ...new Set(
++          [...(this.currentTrack ? [this.currentTrack] : []), ...this.tracks.toArray(), ...incoming].flatMap((track) =>
++            track.sourceReference?.hostId ? [track.sourceReference.hostId] : [],
++          ),
++        ),
++      ],
+       ...(options.nodeId ? { nodeId: options.nodeId } : {}),
+       ...(options.connectTimeoutMs === undefined ? {} : { connectTimeoutMs: options.connectTimeoutMs }),
+       ...(selfDeaf !== undefined ? { selfDeaf } : {}),
+diff --git a/packages/discord-player/tests/mocks/remedia.ts b/packages/discord-player/tests/mocks/remedia.ts
+index 7e725f0..a8ec345 100644
+--- a/packages/discord-player/tests/mocks/remedia.ts
++++ b/packages/discord-player/tests/mocks/remedia.ts
+@@ -21,6 +21,7 @@ export function createRemediaMock(nodeType: 'embedded' | 'remote' = 'embedded',
+       assignedGuilds: [],
+       lastError: null,
+       capabilities: {
++        pluginOperations: { available: false as boolean, hosts: [] as string[] },
+         crossfade: {
+           available: crossfadeAvailable,
+           configured: crossfadeAvailable,
+diff --git a/packages/discord-player/tests/plugin-host.spec.ts b/packages/discord-player/tests/plugin-host.spec.ts
+index 7c2db8f..568a7ac 100644
+--- a/packages/discord-player/tests/plugin-host.spec.ts
++++ b/packages/discord-player/tests/plugin-host.spec.ts
+@@ -26,7 +26,8 @@ it('shares every runtime class across package paths and retains actual Player co
+   expect(RemediaClient.create).not.toHaveBeenCalled();
+   await player.destroy();
+ });
+-it('keeps remote state and affinity through queue and history and fails explicitly until server forwarding exists', async () => {
++
++it('keeps remote state and affinity through queue and history while rejecting local execution', async () => {
+   const source = host.createSourcePluginHost({ name: 'Remote', hostId: 'remote-a', publicUrl: 'https://host.test' });
+   const player = new DiscordPlayer({ nodes: [], send() {} });
+   try {
+@@ -51,7 +52,7 @@ it('keeps remote state and affinity through queue and history and fails explicit
+     expect(queue.history.previousTrack?.sourceState).toBe(track.sourceState);
+     expect(queue.history.previousTrack?.sourceReference?.hostId).toBe('remote-a');
+     await expect(player.plugins.resolveStream(queue.tracks.peek()!)).rejects.toThrow(
+-      'remote host forwarding is not supported',
++      'execute this Track on its owning source host',
+     );
+     const media = await source.handle({
+       pluginId: host.SOURCE_PLUGIN_ID,
+diff --git a/packages/discord-player/tests/remote-sources.spec.ts b/packages/discord-player/tests/remote-sources.spec.ts
+new file mode 100644
+index 0000000..518e49f
+--- /dev/null
++++ b/packages/discord-player/tests/remote-sources.spec.ts
+@@ -0,0 +1,412 @@
++import { createServer } from 'node:http';
++import { Readable } from 'node:stream';
++import { once } from 'node:events';
++import { afterEach, beforeEach, expect, it, vi } from 'vitest';
++import { createSourcePluginHost, SOURCE_PLUGIN_ID, serializeSourceTrack } from '@discord-player/plugin-host';
++import { BaseExtractor, DiscordPlayer, Track, definePlugin, deserialize } from '../src/index.js';
++import { setup } from './mocks/queue.js';
++import { settle } from './mocks/async.js';
++
++const nativeFetch = globalThis.fetch;
++const cleanup: (() => Promise<unknown>)[] = [];
++
++beforeEach(() => vi.stubGlobal('fetch', nativeFetch));
++
++afterEach(async () => {
++  for (const close of cleanup.splice(0).reverse()) await close();
++});
++
++class RemoteExtractor extends BaseExtractor {
++  static override identifier = 'overlapping-provider';
++
++  override async validate() {
++    return true;
++  }
++
++  override async handle(query: string) {
++    if (query === 'provider-failure') throw new Error('Provider failed with private credentials');
++
++    return this.createResponse(null, [
++      new Track(this.context.player, {
++        title: query,
++        url: 'https://fixture.test/audio',
++        raw: { engine: { private: true } },
++      }),
++    ]);
++  }
++
++  override async stream(track: Track) {
++    if (!(track.raw.engine as { private?: boolean })?.private) throw new Error('Missing host state');
++    return Readable.from(['encoded bytes']);
++  }
++}
++
++async function deployment(hostId = 'sources-1', token?: string) {
++  let host: ReturnType<typeof createSourcePluginHost>;
++  const requests: { path: string; body: any }[] = [];
++  const server = createServer(async (req, res) => {
++    const controller = new AbortController();
++    res.on('close', () => {
++      if (!res.writableEnded) controller.abort();
++    });
++    const chunks: Buffer[] = [];
++    for await (const chunk of req) chunks.push(chunk);
++    const body = Buffer.concat(chunks).toString();
++    requests.push({ path: req.url!, body: body ? JSON.parse(body) : undefined });
++    const response = await host.fetch(
++      new Request(`${url}${req.url}`, {
++        method: req.method,
++        headers: req.headers as Record<string, string>,
++        signal: controller.signal,
++        ...(body ? { body } : {}),
++      }),
++    );
++    res.writeHead(response.status, Object.fromEntries(response.headers));
++    res.end(Buffer.from(await response.arrayBuffer()));
++  });
++
++  server.listen(0, '127.0.0.1');
++  await once(server, 'listening');
++
++  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
++
++  host = createSourcePluginHost({
++    name: 'Sources',
++    hostId,
++    publicUrl: url,
++    token,
++    maxTrackStates: 1,
++    onError: () => {},
++  });
++
++  await host.extractors.register(RemoteExtractor);
++
++  cleanup.push(async () => {
++    server.closeAllConnections();
++    await new Promise<void>((resolve) => server.close(() => resolve()));
++    await host.close();
++  });
++
++  return {
++    host,
++    url,
++    requests,
++    hostId,
++    token,
++    async restart() {
++      await host.close();
++
++      host = createSourcePluginHost({ name: 'Sources', hostId, publicUrl: url, token });
++
++      await host.extractors.register(RemoteExtractor);
++    },
++  };
++}
++
++function player(sourceHosts: { hostId: string; url: string; token?: string; timeoutMs?: number }[]) {
++  const instance = new DiscordPlayer({ nodes: [], send() {}, sourceHosts });
++
++  cleanup.push(() => instance.destroy());
++  return instance;
++}
++
++it('searches real HTTP, reconstructs canonical models and retains only durable identity on persistence', async () => {
++  const host = await deployment('sources-1', 'secret-token-at-least-16');
++  const bot = player([host]);
++  const requester = { id: '123', private: 'Discord object' };
++  const result = await bot.search('music', {
++    requestedBy: requester,
++    requestOptions: { headers: { authorization: 'local credential' } },
++  });
++
++  const track = result.tracks[0]!;
++
++  expect(track).toBeInstanceOf(Track);
++  expect(track.requestedBy).toBe(requester);
++  expect(track.sourceReference).toMatchObject({ hostId: host.hostId, pluginId: RemoteExtractor.identifier });
++  expect(track.sourceState).toBeTypeOf('string');
++
++  const restored = deserialize(track.serialize()) as Track;
++  expect(restored.sourceReference).toEqual(track.sourceReference);
++  expect(restored.sourceState).toBeUndefined();
++  expect(JSON.stringify(host.requests)).not.toMatch(/local credential|Discord object|secret/);
++  expect(host.requests.map((r) => r.path)).toEqual(['/.well-known/remedia', '/remedia/v1/execute']);
++});
++
++it('routes overlapping provider IDs by deployment, local first and remote in declared order', async () => {
++  const a = await deployment('a');
++  const b = await deployment('b');
++  const bot = player([a, b]);
++
++  expect((await bot.search('one')).tracks[0]?.sourceReference?.hostId).toBe('a');
++  expect(
++    (await bot.search('two', { hostId: 'b', pluginId: RemoteExtractor.identifier })).tracks[0]?.sourceReference?.hostId,
++  ).toBe('b');
++
++  await bot.extractors.register(RemoteExtractor);
++  expect((await bot.search('local')).tracks[0]?.sourceReference?.hostId).toBeUndefined();
++  expect((await bot.search('blocked', { blockExtractors: [RemoteExtractor.identifier] })).isEmpty()).toBe(true);
++  await expect(bot.search('missing', { hostId: 'missing' })).rejects.toThrow('not configured');
++});
++
++it('never retries authentication failures on another host', async () => {
++  const a = await deployment('a', 'correct-token-at-least-16');
++  const b = await deployment('b');
++
++  const bot = player([{ ...a, token: 'incorrect' }, b]);
++
++  await expect(bot.search('music')).rejects.toThrow('HTTP 401');
++  expect(b.requests).toHaveLength(0);
++  expect(a.requests).toHaveLength(2);
++});
++
++it.each(['caller', 'timeout', 'destroy'] as const)('aborts real HTTP metadata requests on %s', async (mode) => {
++  const host = await deployment();
++  let enter!: () => void;
++  const entered = new Promise<void>((r) => {
++    enter = r;
++  });
++  let abort!: () => void;
++  const aborted = new Promise<void>((r) => {
++    abort = r;
++  });
++
++  await host.host.plugins.unregister(RemoteExtractor.identifier);
++  await host.host.plugins.register(
++    definePlugin({
++      id: 'slow',
++      kind: 'source',
++      setup(ctx) {
++        ctx.on('search.query.match', () => ({ score: 1 }));
++        ctx.on('search.query.resolve', async (_, { signal }) => {
++          enter();
++          await new Promise<void>((r) =>
++            signal.addEventListener(
++              'abort',
++              () => {
++                abort();
++                r();
++              },
++              { once: true },
++            ),
++          );
++          signal.throwIfAborted();
++          return undefined;
++        });
++      },
++    })(),
++  );
++
++  const bot = player([{ ...host, timeoutMs: mode === 'timeout' ? 500 : 5000 }]);
++  const controller = new AbortController();
++  const pending = bot.search('slow', { signal: controller.signal });
++  const rejected = expect(pending).rejects.toThrow();
++
++  await entered;
++  if (mode === 'caller') controller.abort();
++  if (mode === 'destroy') await bot.destroy();
++
++  await rejected;
++  await aborted;
++});
++
++it('queues and stages operation descriptors without local extraction or a bot media request', async () => {
++  const host = await deployment();
++  const {
++    player: bot,
++    queue,
++    session,
++    backend,
++  } = await setup({
++    nodeType: 'remote',
++    crossfadeAvailable: true,
++    queueOptions: { crossfade: { enabled: true } },
++    playerOptions: { sourceHosts: [host] },
++  });
++
++  cleanup.push(() => bot.destroy());
++  backend.client.nodes[0]!.capabilities.pluginOperations = { available: true, hosts: [host.hostId] };
++  const a = (await bot.search('a')).tracks[0]!;
++  const b = (await bot.search('b')).tracks[0]!;
++  const local = vi.spyOn(bot.plugins, 'resolveStream');
++  const play = vi.spyOn(session, 'play');
++  const stage = vi.spyOn(session, 'stageNext');
++
++  await queue.play([a, b]);
++
++  expect(play.mock.calls[0]?.[0]).toEqual({
++    hostId: host.hostId,
++    pluginId: SOURCE_PLUGIN_ID,
++    operation: 'source.stream',
++    input: { track: serializeSourceTrack(a) },
++  });
++
++  session.requestPreparation();
++  await settle();
++  expect(stage.mock.calls[0]?.[0]).toMatchObject({ hostId: host.hostId, operation: 'source.stream' });
++  expect(local).not.toHaveBeenCalled();
++  expect(host.requests.every((r) => r.body?.operation !== 'source.stream')).toBe(true);
++
++  session.promote()();
++  await settle();
++  expect(queue.currentTrack).toBe(b);
++  expect(queue.history.tracks.toArray()[0]?.sourceState).toBe(a.sourceState);
++  expect(session.playCalls).toBe(1);
++
++  await queue.stop();
++  expect(session.stage).toBeNull();
++});
++
++it.each(['embedded', 'remote'] as const)(
++  'rejects a %s node lacking host access without local fallback',
++  async (nodeType) => {
++    const host = await deployment();
++    const { player: bot, queue } = await setup({ nodeType, playerOptions: { sourceHosts: [host] } });
++
++    cleanup.push(() => bot.destroy());
++    const track = (await bot.search('audio')).tracks[0]!;
++    const local = vi.spyOn(bot.plugins, 'resolveStream');
++    await expect(queue.play(track)).rejects.toThrow('cannot access source host');
++    expect(local).not.toHaveBeenCalled();
++  },
++);
++
++it('carries all queued host requirements into session creation and fences custom selectors', async () => {
++  const a = await deployment('a');
++  const b = await deployment('b');
++  const selectNode = vi.fn((_nodes: readonly unknown[]) => 'fake-node');
++  const {
++    player: bot,
++    queue,
++    backend,
++  } = await setup({
++    nodeType: 'remote',
++    crossfadeAvailable: true,
++    queueOptions: { crossfade: { enabled: true }, selectNode },
++    playerOptions: { sourceHosts: [a, b] },
++  });
++
++  cleanup.push(() => bot.destroy());
++  const first = (await bot.search('a', { hostId: 'a' })).tracks[0]!;
++  const second = (await bot.search('b', { hostId: 'b' })).tracks[0]!;
++  await queue.node.destroySession();
++  backend.client.nodes[0]!.capabilities.pluginOperations = { available: true, hosts: ['a', 'b'] };
++
++  await queue.play([first, second], { channelId: 'voice' });
++  expect(backend.client.createDiscordSession.mock.lastCall?.[0].pluginHosts).toEqual(['a', 'b']);
++  expect(selectNode.mock.lastCall?.[0]).toHaveLength(1);
++
++  await queue.stop();
++  await queue.node.destroySession();
++  backend.client.nodes[0]!.capabilities.pluginOperations.hosts = ['a'];
++  await expect(queue.play([first, second], { channelId: 'voice' })).rejects.toThrow('required source hosts');
++  expect(selectNode.mock.lastCall?.[0]).toHaveLength(0);
++});
++
++it('rejects an unavailable host without retaining a URL and accepts recovery at the configured endpoint', async () => {
++  const host = await deployment();
++  const bot = player([host]);
++  await host.host.close();
++  await expect(bot.search('unavailable')).rejects.toThrow('Source host sources-1');
++
++  await host.restart();
++  expect((await bot.search('recovered')).tracks[0]?.sourceReference?.hostId).toBe(host.hostId);
++});
++
++it.each(['skip', 'stop', 'delete'] as const)('cancels pending native operation playback on %s', async (control) => {
++  const host = await deployment();
++  const {
++    player: bot,
++    queue,
++    session,
++    backend,
++  } = await setup({ nodeType: 'remote', playerOptions: { sourceHosts: [host] } });
++
++  cleanup.push(() => bot.destroy());
++  backend.client.nodes[0]!.capabilities.pluginOperations = { available: true, hosts: [host.hostId] };
++  const track = (await bot.search('pending')).tracks[0]!;
++  let entered!: () => void;
++  const started = new Promise<void>((resolve) => {
++    entered = resolve;
++  });
++  let signal: AbortSignal | undefined;
++
++  vi.spyOn(session, 'play').mockImplementationOnce(async (_, options) => {
++    signal = options?.signal;
++    entered();
++    await new Promise<void>((resolve) => signal?.addEventListener('abort', () => resolve(), { once: true }));
++    signal?.throwIfAborted();
++    throw new Error('Expected native operation cancellation');
++  });
++
++  const pending = queue.play(track);
++  await started;
++  await queue[control]();
++
++  expect(signal?.aborted).toBe(true);
++  expect((await pending).playerResult).toBeNull();
++  expect(queue.currentTrack).toBeNull();
++  expect(queue.stats.tracksFailed).toBe(0);
++});
++
++it('clears a pending native stage before waiting for its preparation lock', async () => {
++  const host = await deployment();
++  const {
++    player: bot,
++    queue,
++    session,
++    backend,
++  } = await setup({
++    nodeType: 'remote',
++    crossfadeAvailable: true,
++    queueOptions: { crossfade: { enabled: true } },
++    playerOptions: { sourceHosts: [host] },
++  });
++
++  cleanup.push(() => bot.destroy());
++  backend.client.nodes[0]!.capabilities.pluginOperations = { available: true, hosts: [host.hostId] };
++  const a = (await bot.search('a')).tracks[0]!;
++  const b = (await bot.search('b')).tracks[0]!;
++  await queue.play([a, b]);
++
++  let entered!: () => void;
++  const started = new Promise<void>((resolve) => {
++    entered = resolve;
++  });
++  let cleared!: () => void;
++  const cancelled = new Promise<void>((resolve) => {
++    cleared = resolve;
++  });
++  vi.spyOn(session, 'stageNext').mockImplementationOnce(async () => {
++    entered();
++    await cancelled;
++    throw new Error('Native stage cancelled');
++  });
++  const clear = vi.spyOn(session, 'clearStage').mockImplementation(async () => {
++    cleared();
++    session.stage = null;
++  });
++
++  session.requestPreparation();
++  await started;
++  await queue.stop();
++  await settle();
++
++  expect(clear).toHaveBeenCalled();
++  expect(queue.currentTrack).toBeNull();
++  expect(queue.tracks.toArray()).toEqual([b]);
++  expect(queue.history.tracks.toArray()).not.toContain(b);
++});
++
++it('rejects provider failures and mismatched deployment identity without retrying', async () => {
++  const a = await deployment('a');
++  const b = await deployment('b');
++  const bot = player([a, b]);
++
++  await expect(bot.search('provider-failure')).rejects.toThrow('HTTP 502');
++  expect(b.requests).toHaveLength(0);
++
++  const incorrect = player([{ ...a, hostId: 'wrong-deployment' }, b]);
++  await expect(incorrect.search('music')).rejects.toThrow('invalid Track identity');
++  expect(b.requests).toHaveLength(0);
++});
+diff --git a/packages/plugin-host/README.md b/packages/plugin-host/README.md
+index 4c538a3..b1a5d29 100644
+--- a/packages/plugin-host/README.md
++++ b/packages/plugin-host/README.md
+@@ -17,6 +17,39 @@ The `@remedia/client` dependency supplies source descriptor types only.
+ The official `@discord-player/extractor` collection is an optional, separate package.
+ It is neither bundled nor automatically registered.
+ 
++## Using a host from a bot
++
++Normal applications do not need to create an HTTP host. Register sources locally
++as before, or configure standalone deployments once in Player options:
++
++```ts
++const player = new Player({
++  // Existing Remedia nodes and gateway send callback:
++  ...audioOptions,
++  sourceHosts: [
++    {
++      hostId: 'sources-1',
++      url: 'https://plugins.example.com',
++      token: process.env.SOURCE_TOKEN,
++      timeoutMs: 15000,
++    },
++  ],
++});
++
++const result = await player.search('some song', { hostId: 'sources-1' });
++await player.play(channel, result);
++```
++
++This requires `@remedia/client@0.1.0-dev.5` and a matching remote server configured
++with the same `pluginHosts` ID and the `discord-player.source` / `source.stream`
++operation. The bot searches over HTTP and sends an operation descriptor for play
++and automatic crossfade staging. Encoded bytes flow directly from host to audio
++node. Local sources run locally. Embedded nodes cannot play hosted Tracks.
++
++See the [complete deployment example](https://discord-player.js.org/docs/plugins/remote-hosts).
++The direct HTTP examples below describe protocol consumers; a bot should use
++`player.search()` and queue playback, without fetching media grants itself.
++
+ ## Registration and direct execution
+ 
+ ```ts
+@@ -175,7 +208,8 @@ that do not configure `publicUrl`. Construction with `publicUrl` requires it, an
+ `fetch()` rejects HTTP use without it. Local-only `handle()` hosts may omit it and
+ receive a generated process identifier that intentionally does not survive restarts. Two hosts
+ can use the same provider IDs, but cannot redeem one another's Tracks. The embedded
+-registry explicitly rejects hosted Tracks until generic server forwarding exists.
++registry rejects hosted Tracks when used as local sources. DiscordPlayer routes them
++through configured remote hosts and compatible Remedia nodes instead.
+ Do not put endpoints, bearer tokens or credentials in sourceReference.
+ 
+ The per-host FIFO cache defaults to 1000 Track states for ten minutes. Previous
+@@ -224,14 +258,16 @@ compatibility surface does not emulate the whole Player API.
+ 
+ ## Remedia server integration boundary
+ 
+-The inspected Remedia Rust sources do not implement plugin-host discovery or
+-source operation routing. Creating a remote Remedia client does not register this
+-host with an audio server. A bot can call this HTTP protocol explicitly and redeem
+-the media descriptor, or pass a reachable descriptor URL to supported playback
+-APIs before the grant expires. Automatic Rust-side routing still requires host
+-configuration/discovery, authenticated operation execution, sourceReference
+-round-tripping, cancellation, and timely media-grant redemption. No new Rust API,
+-custom IPC transport or automatic remote registry is claimed by this package.
++Remedia dev.5 supports generic host discovery, authenticated operation execution,
++native decoding of single-use grants, and cancellation. Configure the deployment
++in the server's `pluginHosts` list and in the bot's `sourceHosts` list. Installing
++`@remedia/plugin-host@0.1.0-dev.5` alone does not register a host with an audio node.
++
++DiscordPlayer sends operation descriptors for playback and staged-next preparation;
++the audio node invokes `source.stream` and consumes encoded bytes directly. The
++bot uses HTTP only for metadata and never redeems a playback grant. Host affinity
++is checked during session selection and before playback/staging. Embedded playback
++continues to execute local registrations and rejects remote-host Tracks.
+ 
+ ## Validation
+ 
+@@ -304,8 +340,9 @@ registration. Provider URL expiration remains intact. The consuming node must st
+ independently enforce its DNS/redirect policy for direct URLs. Authentication or
+ byte transformations requiring the host must use proxy delivery.
+ 
+-**Remote execution is not end-to-end ready.** Published single-use media grants
+-reject FFmpeg's default Range probing. See [the implementable Remedia contract and
+-acceptance tests](docs/remedia-contract.md) for routing, sequential playback,
+-seeking, probing, reopening and recovery requirements. No Range support is
+-claimed here.
++Single-use media grants reject Range requests. Remedia dev.5 opens these operation
++results as sequential, non-seekable FFmpeg inputs, avoiding default Range probing.
++This does not add random access or turn grant URLs into durable source references.
++See [the Remedia integration contract](docs/remedia-contract.md) for the current
++protocol and validation limits. Native Remedia playback and Discord voice delivery
++remain outside this repository's HTTP/client integration tests.
+diff --git a/packages/plugin-host/docs/remedia-contract.md b/packages/plugin-host/docs/remedia-contract.md
+index 7862178..05b5f76 100644
+--- a/packages/plugin-host/docs/remedia-contract.md
++++ b/packages/plugin-host/docs/remedia-contract.md
+@@ -1,65 +1,41 @@
+-# Remedia integration requirements
+-
+-This is a proposed implementation contract, not an existing server API. No Remedia
+-source was modified. Inspection baseline: published `@remedia/plugin-host`
+-0.1.0-dev.0 (also npm's current version during this review), `@remedia/client`
+-0.1.0-dev.4, and the local Remedia Rust checkout on 2026-11-09.
+-
+-## Available today
+-
+-The generic TypeScript host has a protocolVersion 1 manifest, plugin IDs and
+-operation names, direct `handle`/`execute`, authenticated JSON HTTP execution,
+-deferred encoded-byte factories, and expiring single-use HTTP media grants.
+-Manifest `name` is a display name, not a stable deployment ID. Its configuration
+-has no deployment identifier. The source adapter requires a configured
+-opaque `hostId` for HTTP execution and carries it in its application's portable
+-source reference. A network endpoint and its credentials belong in operator configuration, never Track metadata.
+-
+-Rust `crates/remedia-server/src/rpc/params.rs::PlaySource` currently accepts only
+-`file {path}` and `url {url}`. Neither that enum nor server configuration exposes
+-plugin-host discovery, authenticated operation forwarding, or source reopening.
+-`play` and `stageNext` resolve client-selected locations; stage expiration is not
+-an operation-based refresh mechanism. Do not treat this adapter as automatic
+-remote source playback support. Hosted Tracks fail explicitly in the bot's local
+-registry, even if an unrelated local provider has the same ID.
+-
+-## Generic host routing (server and client changes)
+-
+-1. Add operator-owned host registrations keyed by a stable, unique host identifier.
+-   Each maps to an allowed HTTPS endpoint, secret reference, protocol version,
+-   timeouts, response size limits and operation allowlist. Duplicate IDs fail startup.
+-   Endpoint discovery must use the server's DNS/redirect policy and authenticate the
+-   endpoint; a public manifest alone is insufficient proof of identity. A manifest
+-   host identifier can be an optional v1 extension, but must match configuration.
+-2. Negotiate an advertised `pluginOperations` capability. Older nodes continue
+-   accepting file/URL sources and reject operation sources explicitly. No bot-side
+-   fallback should silently execute a different deployment/provider.
+-3. Add a generic source variant, for example
+-   `{type:"operation", hostId, pluginId, operation, input}`. `input` is bounded JSON
+-   opaque to Remedia. Host ID addresses a deployment; plugin ID addresses a
+-   registration within it. Allow only configured operations to produce playback
+-   descriptors. Rust must not parse application provider references or Track models.
+-4. Execute only when preparing playback on the selected node, including stage-next.
+-   Return a validated location descriptor `{url, expiresAtMs?}` or a negotiated
+-   media grant. Preserve expiration through transformations/staging. Refuse stale
+-   results; invoke the same operation again when fresh resolution is permitted.
+-   Never persist the bearer grant as the source identity.
+-5. Own an operation cancellation scope per preparation/generation. Stop, skip,
+-   replacement, stage discard, transport loss and shutdown cancel both pending
+-   operations and active media. Stale completions cannot replace a newer generation.
+-   Enforce separate pending-operation and active-stream limits.
+-6. Reconnect by stable host ID. Retry only replay-safe metadata/source operations,
+-   with bounded attempts and an operation ID; never automatically redeem a used
+-   grant. Unavailable hosts and provider reconstruction failures remain explicit.
+-   Credentials are sent only to the configured execution origin, never redirected
+-   or forwarded to a media URL. Logs redact secrets and signed URLs.
+-
+-Server acceptance tests: two hosts with identical plugin IDs route independently;
+-unknown/removed host rejects; host restarts with the same ID reconstruct; changed
+-host ID rejects old sources; expired credentials trigger fresh resolution; absent
+-capability rejects without local fallback; stage/skip races cancel old operations;
+-authorization failure does not retry another host; restart never restores grant
+-URLs as durable source identity; operations cannot redirect to internal networks.
++# Remedia source-host integration
++
++Supported with published `@remedia/client@0.1.0-dev.5`, `@remedia/plugin-host@0.1.0-dev.5`,
++and the matching Remedia server (generic operations merged in twlite/remedia PR #13).
++
++The standalone adapter exposes `GET /.well-known/remedia` and
++`POST /remedia/v1/execute`. Its aggregate plugin ID is `discord-player.source`;
++operations are `source.search`, `source.resolve`, `source.related`, and `source.stream`.
++Discovery names are display labels. Stable deployment `hostId` values belong in
++operator configuration and in each Track's portable source reference.
++
++Configure the bot with `Player({ sourceHosts: [{ hostId, url, token?, timeoutMs? }], ... })`.
++The bot performs metadata operations, reconstructing canonical Tracks with
++`deserializeSourceResult()`. It sends remote playback and staged-next sources as:
++
++```ts
++const source: OperationMediaSource = {
++  hostId: track.sourceReference!.hostId!,
++  pluginId: SOURCE_PLUGIN_ID,
++  operation: 'source.stream',
++  input: { track: serializeSourceTrack(track) },
++};
++```
++
++`OperationMediaSource` is exported by `@remedia/client`. Configure the same host ID,
++endpoint, authentication and allowed operation on the server's `pluginHosts` list.
++The server advertises `capabilities.pluginOperations`; session creation accepts
++`pluginHosts` requirements. Both play and stage reject incompatible assignments.
++No local provider fallback or automatic guild movement is performed.
++
++Remedia executes source operations during native preparation, fetches and decodes
++single-use encoded media grants, and owns playback/stage cancellation and grant
++reopening. Credentials are origin-bound configuration, never Track data.
++`serializeSourceTrack()` carries transient state for operations; persistent
++`Track.serialize()` omits it and preserves durable provider/deployment identity.
++Expired state is reconstructed on the standalone host when possible.
++
++See the [complete deployment example](https://discord-player.js.org/docs/plugins/remote-hosts).
+ 
+ ## Media probing, Range and reopening
+ 
+@@ -71,37 +47,8 @@ Discord voice playback, Rust playback, seeking, reconnects or recovery. Small
+ MP4/M4A files with a trailing moov atom may happen to fit FFmpeg's internal buffers;
+ large or interleaved files can require seeking and must not be advertised as safe.
+ 
+-An immediate server mitigation can select sequential/non-seekable FFmpeg input
+-only for a descriptor explicitly advertising this capability. It must not force
+-that option globally onto ordinary seekable URLs. Single-use grants still cannot
+-support FFmpeg reconnects, separate probe/play opens, or seeking that reopens input.
+-
+-A proper extension needs capability negotiation before implementation:
+-
+-- A source factory describes stable content identity, MIME, byte length when
+-  known, validator/ETag, expiration, sequential versus random access, and whether
+-  independent opens/reopens are supported. Unknown length is not random access.
+-- An open input contains cancellation and an optional single validated byte range
+-  `{start,endInclusive?}`. The output contains owned encoded bytes, actual byte
+-  offset/length and the same content validator. The host validates these before
+-  emitting 206/Content-Range. It returns 416 for unsatisfiable ranges. Do not merely
+-  slice a stream or ignore Range while pretending the source is seekable.
+-- The host owns grant/session authentication, maximum opens, concurrent requests,
+-  expiry and final disposal. Each open owns its upstream request/file handle;
+-  abort or client disconnect releases only that open. Revocation closes all opens.
+-  End-of-open is distinct from end-of-source-session. An unused session expires
+-  and disposes without opening media.
+-- A reopen operation refreshes expiring signed URLs through the original generic
+-  operation reference. Byte-range continuation requires unchanged content identity
+-  and validator. Otherwise restart playback with an explicit discontinuity/error;
+-  never append bytes from a different encoding.
+-- v1 sources remain single-use and non-seekable. The extension must not make old
+-  clients interpret multi-open sessions as old grants or leak reusable credentials.
+-
+-Remedia tests must use real FFmpeg and HTTP: default initial bytes=0 probe, MP3 and
+-Ogg continuous playback, large tail-moov M4A seek, faststart M4A sequential decode,
+-separate probe then play, two concurrent ranges, unsatisfiable ranges, HEAD without
+-redemption, disconnect mid-range, reconnect before/after expiry, changed ETag on
+-reopen, server shutdown, and bounded buffering with slow consumers. Include old
+-client/new host and new client/old host capability rejection tests. Until those
+-contracts exist, remote execution is not end-to-end ready.
++Remedia dev.5's generic operation path treats host grants as single-use encoded
++inputs and owns native decoding and operation re-execution. A grant is not a
++seekable durable URL. Source providers must support reconstruction/reopening for
++recovery; do not advertise arbitrary random-access or tail-moov M4A support from
++the sequential fixture test alone.
+diff --git a/packages/plugin-host/src/media.ts b/packages/plugin-host/src/media.ts
+index 49eb09e..6b68b4d 100644
+--- a/packages/plugin-host/src/media.ts
++++ b/packages/plugin-host/src/media.ts
+@@ -177,7 +177,8 @@ export async function openMedia(
+         await file.close();
+         throw error;
+       }
+-    } else input = await remote(new URL(source.url), policy, lifetime);
++    } else if ('url' in source) input = await remote(new URL(source.url), policy, lifetime);
++    else throw new Error('A source host cannot materialize another operation source');
+     lifetime.throwIfAborted();
+     let bytes = 0;
+     const output = new Transform({
+diff --git a/packages/plugin-host/src/plugins/registry.ts b/packages/plugin-host/src/plugins/registry.ts
+index b54dc9a..f0904d3 100644
+--- a/packages/plugin-host/src/plugins/registry.ts
++++ b/packages/plugin-host/src/plugins/registry.ts
+@@ -280,7 +280,7 @@ export class PluginRegistry {
+     const track = input && typeof input === 'object' && 'track' in input ? input.track : undefined;
+     if (track?.sourceReference?.hostId && track.sourceReference.hostId !== this.hostId) {
+       throw new Error(
+-        `Source host ${track.sourceReference.hostId} is unavailable in this runtime; remote host forwarding is not supported by the selected Remedia integration`,
++        `Source host ${track.sourceReference.hostId} is unavailable in this runtime; execute this Track on its owning source host`,
+       );
+     }
+     options.signal?.throwIfAborted();
+diff --git a/packages/plugin-host/src/types.ts b/packages/plugin-host/src/types.ts
+index e85c8fd..89c0e5f 100644
+--- a/packages/plugin-host/src/types.ts
++++ b/packages/plugin-host/src/types.ts
+@@ -8,6 +8,9 @@ export type MediaResource = string | Track | Track[] | Playlist | SearchResult;
+ 
+ /** Source search and compatibility options. */
+ export interface SearchOptions {
++  /** Explicit standalone deployment ID; interpreted by DiscordPlayer, never a local provider ID. */
++  hostId?: string;
++
+   /** Optional explicit plugin ID. */
+   pluginId?: string;
+ 
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 9b0f7d0..88ec599 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -165,8 +165,8 @@ settings:
+ catalogs:
+   default:
+     '@remedia/plugin-host':
+-      specifier: 0.1.0-dev.0
+-      version: 0.1.0-dev.0
++      specifier: 0.1.0-dev.5
++      version: 0.1.0-dev.5
+     '@types/node':
+       specifier: ^26.6.5
+       version: 26.6.6
+@@ -310,8 +310,8 @@ importers:
+         specifier: ^2.1.1
+         version: 2.1.1
+       '@remedia/client':
+-        specifier: 0.1.0-dev.4
+-        version: 0.1.0-dev.4(@remedia/node@0.1.0-dev.4)
++        specifier: 0.1.0-dev.5
++        version: 0.1.0-dev.5(@remedia/node@0.1.0-dev.5)
+       zod:
+         specifier: ^4.6.7
+         version: 4.6.7
+@@ -342,7 +342,7 @@ importers:
+         version: 0.1.0-dev.5(@remedia/node@0.1.0-dev.5)
+       '@remedia/plugin-host':
+         specifier: 'catalog:'
+-        version: 0.1.0-dev.0
++        version: 0.1.0-dev.5
+       zod:
+         specifier: ^4.6.7
+         version: 4.6.7
+@@ -1264,15 +1264,6 @@ packages:
+   '@quansync/fs@1.1.0':
+     resolution: {integrity: sha512-qAPG/t3HqML1TlN7sY/pTbEjzFVAKsMjNNMGheyDosro+kT4iw2KCUoHcVdmliwWjorm4elZbgNQyU2eD97eDg==}
+ 
+-  '@remedia/client@0.1.0-dev.4':
+-    resolution: {integrity: sha512-P11ZEzHxt4KtxNmZMIEL6di8ek9K2eNhtAg6crQTwEgxEJkyFVJDCGC2pjyj7+JWVLknTIwDWdQatK0Xke834A==}
+-    engines: {node: '>=22.18.0'}
+-    peerDependencies:
+-      '@remedia/node': 0.1.0-dev.4
+-    peerDependenciesMeta:
+-      '@remedia/node':
+-        optional: true
+-
+   '@remedia/client@0.1.0-dev.5':
+     resolution: {integrity: sha512-pYFX05/oW0XJoKMCt0sa4Jd4KtowRJn/CvI1JClUyovFq4ni9/pbxZ18YfEWCEfQdFKiAuaf7Ut6xSkXt1gaZA==}
+     engines: {node: '>=22.18.0'}
+@@ -1282,85 +1273,42 @@ packages:
+       '@remedia/node':
+         optional: true
+ 
+-  '@remedia/node-android-arm-eabi@0.1.0-dev.4':
+-    resolution: {integrity: sha512-DphaKo+Yf7tvPQS5+eR06NqrvihAO6fHY1GuL0IhFWCQuVcPyVv7UHLbuyA3GrWOW7JdgRF3LztJ/3Y9d2UnTg==}
+-    engines: {node: '>=22.18.0'}
+-    cpu: [arm]
+-    os: [android]
+-
+   '@remedia/node-android-arm-eabi@0.1.0-dev.5':
+     resolution: {integrity: sha512-T8ISzcifdvYUyzFrvstTJPSbyfus0WR6jE2xSaM4GOxXisJozsBf5UV2n+7VvB9E68krWKbfXRK/FM2X+H0lQQ==}
+     engines: {node: '>=22.18.0'}
+     cpu: [arm]
+     os: [android]
+ 
+-  '@remedia/node-android-arm64@0.1.0-dev.4':
+-    resolution: {integrity: sha512-9cKgiy2i2HYA1GcZxBXKcXbmWhdtH4vFWMKl6cqNXrJKnFpqY9+Mlgl4XehjofcZ2W7bdzaFuzVGNmzIYWuOvA==}
+-    engines: {node: '>=22.18.0'}
+-    cpu: [arm64]
+-    os: [android]
+-
+   '@remedia/node-android-arm64@0.1.0-dev.5':
+     resolution: {integrity: sha512-wtfv7IrASm4rQs/NQHqqs4xEhpXMcuBf1D5iVZ5tweHuCIHnVWLN79wV533kZOWMKytXJGhoSfXeY2wdZW6l3w==}
+     engines: {node: '>=22.18.0'}
+     cpu: [arm64]
+     os: [android]
+ 
+-  '@remedia/node-darwin-arm64@0.1.0-dev.4':
+-    resolution: {integrity: sha512-3B9DZ7x6xSnNg5SpFqETopbxhM+e9MzOE9IcAlzQ+fO5V7nQ2V2/VZLkQcotPwRCvOSa9IRmLPESKMNTjRotmw==}
+-    engines: {node: '>=22.18.0'}
+-    cpu: [arm64]
+-    os: [darwin]
+-
+   '@remedia/node-darwin-arm64@0.1.0-dev.5':
+     resolution: {integrity: sha512-tgiyd4K/sfIHVypYhdkyZBBgB1c7HST37wgL5w4f0XHmG+1W6/b9PMeU82Bk7on0i07rw8pCd3yQx56vp+ODDA==}
+     engines: {node: '>=22.18.0'}
+     cpu: [arm64]
+     os: [darwin]
+ 
+-  '@remedia/node-darwin-x64@0.1.0-dev.4':
+-    resolution: {integrity: sha512-/A7Isza33IPSiPzdNS7Qf3ZOVH9+bR9jVbJorQVWqwb7INx/IJbMHbHbwgvSQaXSTDuKufevie2UaUnqJoCvtg==}
+-    engines: {node: '>=22.18.0'}
+-    cpu: [x64]
+-    os: [darwin]
+-
+   '@remedia/node-darwin-x64@0.1.0-dev.5':
+     resolution: {integrity: sha512-ASby/c80UCsijg67nC+STN2Po2c5/Ea0ZVImV0Zwez9a337yuQ8afLwIyao+11oRkQH7f6o7GB0E7SiCexKtpw==}
+     engines: {node: '>=22.18.0'}
+     cpu: [x64]
+     os: [darwin]
+ 
+-  '@remedia/node-freebsd-x64@0.1.0-dev.4':
+-    resolution: {integrity: sha512-3PPdSy0VZc60yheMeRbk+sPByrlIwmRHikBxEYrWcs9++L5Y9hJ+ofLTlI7VvwoRxMI2liNunhobyXGB2eXAtg==}
+-    engines: {node: '>=22.18.0'}
+-    cpu: [x64]
+-    os: [freebsd]
+-
+   '@remedia/node-freebsd-x64@0.1.0-dev.5':
+     resolution: {integrity: sha512-fIfbKMk15oi7S0bOUBLgegtIGmHf7wDNKt9NsUJgW2C7YDJknqZuiVqafCA8OLTRRqpOexQ5rdR59Qjdpd7x+g==}
+     engines: {node: '>=22.18.0'}
+     cpu: [x64]
+     os: [freebsd]
+ 
+-  '@remedia/node-linux-arm-gnueabihf@0.1.0-dev.4':
+-    resolution: {integrity: sha512-XsG0resZvjd2nodauvEGjg9v3xIPmba0hwChs7p8Munox1P3FJ/7RzS/Jqe7Lls4Qp3KpK+RVU1sSYJwWtYisA==}
+-    engines: {node: '>=22.18.0'}
+-    cpu: [arm]
+-    os: [linux]
+-
+   '@remedia/node-linux-arm-gnueabihf@0.1.0-dev.5':
+     resolution: {integrity: sha512-rpJO7y1veBHHB/PNdesPjGeAsSLAuTl8rVO7dUDixQ6jQZLfSR9uDahgIV1LqPJkdAbOhR4xife8oGnPCPqYdw==}
+     engines: {node: '>=22.18.0'}
+     cpu: [arm]
+     os: [linux]
+ 
+-  '@remedia/node-linux-arm64-gnu@0.1.0-dev.4':
+-    resolution: {integrity: sha512-rpWtO9VP+1+CdvSYb/8mzi3viXDtb8Vec6o/SPtA3bv89e7YCKtiTAn/WHOgqPW7ANBxwcTD/EyE+QB/ij4vKw==}
+-    engines: {node: '>=22.18.0'}
+-    cpu: [arm64]
+-    os: [linux]
+-    libc: [glibc]
+-
+   '@remedia/node-linux-arm64-gnu@0.1.0-dev.5':
+     resolution: {integrity: sha512-weisbH5xgIIe6ONXz26LdyX1D+q0pvRyC+nFkjQJ6EzM5HHjV54mdu38WrF0kRSPdOWoZcgq3dZG61yb2732Ww==}
+     engines: {node: '>=22.18.0'}
+@@ -1368,13 +1316,6 @@ packages:
+     os: [linux]
+     libc: [glibc]
+ 
+-  '@remedia/node-linux-arm64-musl@0.1.0-dev.4':
+-    resolution: {integrity: sha512-s2eajxqDDdKOxllfmrPRqSniMh//TGlVuljRDr6hNYWrKtscWy4+sC29XYqzM3bjUroi3f+3NqKP6kL3zfePGw==}
+-    engines: {node: '>=22.18.0'}
+-    cpu: [arm64]
+-    os: [linux]
+-    libc: [musl]
+-
+   '@remedia/node-linux-arm64-musl@0.1.0-dev.5':
+     resolution: {integrity: sha512-y1VDehorZgOXsmgBSgGJhvxoYv5USTMK4sZx9HAhbLM+hmhOYAeQSlmvWFBvzkAbV5UwCXVkMRPHMJzOEGrSMA==}
+     engines: {node: '>=22.18.0'}
+@@ -1382,13 +1323,6 @@ packages:
+     os: [linux]
+     libc: [musl]
+ 
+-  '@remedia/node-linux-x64-gnu@0.1.0-dev.4':
+-    resolution: {integrity: sha512-g5bo3R7pRr9Kfz2dN0OmY4MK/toX4/g46hJcXJekUfTNCoAsRuFylHHnDw6Vlj+R+h1vxlypn/u8SBcAAPvpfg==}
+-    engines: {node: '>=22.18.0'}
+-    cpu: [x64]
+-    os: [linux]
+-    libc: [glibc]
+-
+   '@remedia/node-linux-x64-gnu@0.1.0-dev.5':
+     resolution: {integrity: sha512-bLiSBFyaVnzEKn7hSOtGp4dTzZN7TTbbh2bTmaM4+kI53oJ728+YePrchU3A5HftuG0rtW2z5BPVnftmo1/nKg==}
+     engines: {node: '>=22.18.0'}
+@@ -1396,13 +1330,6 @@ packages:
+     os: [linux]
+     libc: [glibc]
+ 
+-  '@remedia/node-linux-x64-musl@0.1.0-dev.4':
+-    resolution: {integrity: sha512-EUWwV4/vVAWLbRN/mmVsRh1LERHJmLeIGAszm+Yl8rq4rUhkdiPg6CsqiWEXS4qA0DR1YBHGQnb3lktHHyDcnw==}
+-    engines: {node: '>=22.18.0'}
+-    cpu: [x64]
+-    os: [linux]
+-    libc: [musl]
+-
+   '@remedia/node-linux-x64-musl@0.1.0-dev.5':
+     resolution: {integrity: sha512-59dox0o7ZpZ2G+/UYAR4tXOj/Xrw1VubzDYc3VvcWjVR1psldx24GeRlyCVPlroy+/zV/66S8EeymsXH1ANRew==}
+     engines: {node: '>=22.18.0'}
+@@ -1410,52 +1337,30 @@ packages:
+     os: [linux]
+     libc: [musl]
+ 
+-  '@remedia/node-win32-arm64-msvc@0.1.0-dev.4':
+-    resolution: {integrity: sha512-alcOCLqz+R4benQdzShyxAC38q5PDjmEw13ryhFSvzK/dUZ1/94k4WF5C8eDe47mw7Q2PtR2jYnNWwYjyHLERA==}
+-    engines: {node: '>=22.18.0'}
+-    cpu: [arm64]
+-    os: [win32]
+-
+   '@remedia/node-win32-arm64-msvc@0.1.0-dev.5':
+     resolution: {integrity: sha512-y2f3bBIXrj9xSTDfPAvQ4JmpXNS83xdyn2edcfHJHIJxDWqd+rP4nWie11cWarT0Z4G94LAVQL2Nl5TytVkCSw==}
+     engines: {node: '>=22.18.0'}
+     cpu: [arm64]
+     os: [win32]
+ 
+-  '@remedia/node-win32-ia32-msvc@0.1.0-dev.4':
+-    resolution: {integrity: sha512-5i05zOapc4fBC3GwGasjDA/aHhXuMWDi3v53fIp+jsgVCHcdIZFEWQiV8UzoAmUxfxC9zzokDg0Ug1ZQOE56zQ==}
+-    engines: {node: '>=22.18.0'}
+-    cpu: [ia32]
+-    os: [win32]
+-
+   '@remedia/node-win32-ia32-msvc@0.1.0-dev.5':
+     resolution: {integrity: sha512-MYpHrWH2T0bvHPGadaE8JPbqmXpKqQmhYFQRbrZ3aFoz2Xaw4wTXViFXHirjV+C0pET4V8s2jTjxbB3fYbQFew==}
+     engines: {node: '>=22.18.0'}
+     cpu: [ia32]
+     os: [win32]
+ 
+-  '@remedia/node-win32-x64-msvc@0.1.0-dev.4':
+-    resolution: {integrity: sha512-52qUDRmyh1A+/GsW/FZK/byygZITrQdH/FHpKDCPqC2B9TRZwgwMnRsCYiQboSWdGhD5XQIA4UHZ0UiVyg3o8Q==}
+-    engines: {node: '>=22.18.0'}
+-    cpu: [x64]
+-    os: [win32]
+-
+   '@remedia/node-win32-x64-msvc@0.1.0-dev.5':
+     resolution: {integrity: sha512-MxSIjddIHwtTaiTDxZ9fXFQH6nIDkIndiMGva/CIgA18apU89Hjjn1O6k26++afNZv1r3nHf9xeDZdH6r7A/cA==}
+     engines: {node: '>=22.18.0'}
+     cpu: [x64]
+     os: [win32]
+ 
+-  '@remedia/node@0.1.0-dev.4':
+-    resolution: {integrity: sha512-oGf5JCAEvDW0M7Q2EUdhsSefckRBFIqJwh5oeJdtRGLcvCYe0D2DS2pGvm924LOPFzemcAFmm1w6IQR9fR9QOQ==}
+-    engines: {node: '>=22.18.0'}
+-
+   '@remedia/node@0.1.0-dev.5':
+     resolution: {integrity: sha512-2d31TfdkJ958k+HnsdzJqFz1fxA8tBbLyCGh13/arcsy9JV/XarA+rPa6zOCOZw8VPNgCi/pnibgknzp+x+S0w==}
+     engines: {node: '>=22.18.0'}
+ 
+-  '@remedia/plugin-host@0.1.0-dev.0':
+-    resolution: {integrity: sha512-+WmQ0KErS/hZ+sgW555156MB52McxTEz94j5f1MaPCJg9nwEIXfU1P+eVhp3JgCIAfEQX/eTsfQZgIpZlKYSiw==}
++  '@remedia/plugin-host@0.1.0-dev.5':
++    resolution: {integrity: sha512-Xjw00om3r/fs8gxC4v7Rmm1wXFjLv9BD5qPEMfXG2nF1RfnhGnH7qbFNX9ezI+B6TeC7M65Y6drUfrsUqqbV+g==}
+     engines: {node: '>=22.18.0'}
+ 
+   '@rolldown/binding-android-arm-eabi@1.2.16':
+@@ -4737,15 +4642,6 @@ snapshots:
+     dependencies:
+       quansync: 1.0.0
+ 
+-  '@remedia/client@0.1.0-dev.4(@remedia/node@0.1.0-dev.4)':
+-    dependencies:
+-      ws: 8.22.1
+-    optionalDependencies:
+-      '@remedia/node': 0.1.0-dev.4
+-    transitivePeerDependencies:
+-      - bufferutil
+-      - utf-8-validate
+-
+   '@remedia/client@0.1.0-dev.5(@remedia/node@0.1.0-dev.5)':
+     dependencies:
+       ws: 8.22.1
+@@ -4755,101 +4651,45 @@ snapshots:
+       - bufferutil
+       - utf-8-validate
+ 
+-  '@remedia/node-android-arm-eabi@0.1.0-dev.4':
+-    optional: true
+-
+   '@remedia/node-android-arm-eabi@0.1.0-dev.5':
+     optional: true
+ 
+-  '@remedia/node-android-arm64@0.1.0-dev.4':
+-    optional: true
+-
+   '@remedia/node-android-arm64@0.1.0-dev.5':
+     optional: true
+ 
+-  '@remedia/node-darwin-arm64@0.1.0-dev.4':
+-    optional: true
+-
+   '@remedia/node-darwin-arm64@0.1.0-dev.5':
+     optional: true
+ 
+-  '@remedia/node-darwin-x64@0.1.0-dev.4':
+-    optional: true
+-
+   '@remedia/node-darwin-x64@0.1.0-dev.5':
+     optional: true
+ 
+-  '@remedia/node-freebsd-x64@0.1.0-dev.4':
+-    optional: true
+-
+   '@remedia/node-freebsd-x64@0.1.0-dev.5':
+     optional: true
+ 
+-  '@remedia/node-linux-arm-gnueabihf@0.1.0-dev.4':
+-    optional: true
+-
+   '@remedia/node-linux-arm-gnueabihf@0.1.0-dev.5':
+     optional: true
+ 
+-  '@remedia/node-linux-arm64-gnu@0.1.0-dev.4':
+-    optional: true
+-
+   '@remedia/node-linux-arm64-gnu@0.1.0-dev.5':
+     optional: true
+ 
+-  '@remedia/node-linux-arm64-musl@0.1.0-dev.4':
+-    optional: true
+-
+   '@remedia/node-linux-arm64-musl@0.1.0-dev.5':
+     optional: true
+ 
+-  '@remedia/node-linux-x64-gnu@0.1.0-dev.4':
+-    optional: true
+-
+   '@remedia/node-linux-x64-gnu@0.1.0-dev.5':
+     optional: true
+ 
+-  '@remedia/node-linux-x64-musl@0.1.0-dev.4':
+-    optional: true
+-
+   '@remedia/node-linux-x64-musl@0.1.0-dev.5':
+     optional: true
+ 
+-  '@remedia/node-win32-arm64-msvc@0.1.0-dev.4':
+-    optional: true
+-
+   '@remedia/node-win32-arm64-msvc@0.1.0-dev.5':
+     optional: true
+ 
+-  '@remedia/node-win32-ia32-msvc@0.1.0-dev.4':
+-    optional: true
+-
+   '@remedia/node-win32-ia32-msvc@0.1.0-dev.5':
+     optional: true
+ 
+-  '@remedia/node-win32-x64-msvc@0.1.0-dev.4':
+-    optional: true
+-
+   '@remedia/node-win32-x64-msvc@0.1.0-dev.5':
+     optional: true
+ 
+-  '@remedia/node@0.1.0-dev.4':
+-    optionalDependencies:
+-      '@remedia/node-android-arm-eabi': 0.1.0-dev.4
+-      '@remedia/node-android-arm64': 0.1.0-dev.4
+-      '@remedia/node-darwin-arm64': 0.1.0-dev.4
+-      '@remedia/node-darwin-x64': 0.1.0-dev.4
+-      '@remedia/node-freebsd-x64': 0.1.0-dev.4
+-      '@remedia/node-linux-arm-gnueabihf': 0.1.0-dev.4
+-      '@remedia/node-linux-arm64-gnu': 0.1.0-dev.4
+-      '@remedia/node-linux-arm64-musl': 0.1.0-dev.4
+-      '@remedia/node-linux-x64-gnu': 0.1.0-dev.4
+-      '@remedia/node-linux-x64-musl': 0.1.0-dev.4
+-      '@remedia/node-win32-arm64-msvc': 0.1.0-dev.4
+-      '@remedia/node-win32-ia32-msvc': 0.1.0-dev.4
+-      '@remedia/node-win32-x64-msvc': 0.1.0-dev.4
+-    optional: true
+-
+   '@remedia/node@0.1.0-dev.5':
+     optionalDependencies:
+       '@remedia/node-android-arm-eabi': 0.1.0-dev.5
+@@ -4866,7 +4706,7 @@ snapshots:
+       '@remedia/node-win32-ia32-msvc': 0.1.0-dev.5
+       '@remedia/node-win32-x64-msvc': 0.1.0-dev.5
+ 
+-  '@remedia/plugin-host@0.1.0-dev.0': {}
++  '@remedia/plugin-host@0.1.0-dev.5': {}
+ 
+   '@rolldown/binding-android-arm-eabi@1.2.16':
+     optional: true
+diff --git a/pnpm-workspace.yaml b/pnpm-workspace.yaml
+index 1b75246..f8538a1 100644
+--- a/pnpm-workspace.yaml
++++ b/pnpm-workspace.yaml
+@@ -3,7 +3,7 @@ packages:
+   - 'apps/*'
+ 
+ catalog:
+-  '@remedia/plugin-host': 0.1.0-dev.0
++  '@remedia/plugin-host': 0.1.0-dev.5
+   '@types/node': ^26.6.5
+   '@types/react': ^19.3.0
+   '@types/react-dom': ^19.3.0
