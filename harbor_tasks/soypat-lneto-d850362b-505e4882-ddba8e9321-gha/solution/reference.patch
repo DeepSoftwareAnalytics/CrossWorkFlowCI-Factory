@@ -1,0 +1,588 @@
+diff --git a/crypto/tlsauto/definitions.go b/crypto/tlsauto/definitions.go
+index 8b60fde..de76cb2 100644
+--- a/crypto/tlsauto/definitions.go
++++ b/crypto/tlsauto/definitions.go
+@@ -145,10 +145,11 @@ type ConnResources struct {
+ 	// Required [1..4] with distinct IDs and Exchanger instances, since all are keyed at once.
+ 	// Each share is a key generation per handshake, slow for P-256 on MCUs: offer one group when the server's is known.
+ 	KeyExchanges []KeyExchange
+-	// HandshakeBuf is split in two halves: the first reassembles handshake messages, then the
+-	// server's post-handshake ones; the second keeps the peer Certificate until CertificateVerify
+-	// and is wiped after the handshake. Required [>= 1024]; each half must fit the whole
+-	// Certificate message, so public server chains of 2.5-4 KB need 8192-10240.
++	// HandshakeBuf reassembles received handshake messages, then the server's post-handshake ones.
++	// It keeps a ClientHello copy until the ServerHello and the peer Certificate in place until
++	// CertificateVerify. Required [>= 1024]; must fit the ClientHello and the largest ServerHello
++	// together, then the Certificate message and up to 520 bytes of CertificateVerify, so public
++	// server chains of 2.5-4 KB need 3072-4608.
+ 	HandshakeBuf []byte
+ 
+ 	// suite and kex are 1+index of the negotiated Suite and KeyExchange, 0 before negotiation.
+@@ -312,7 +313,7 @@ func (res *ConnResources) zeroizeExchangers() {
+ }
+ 
+ // zeroize wipes every instance, not only the negotiated ones, and forgets the negotiation.
+-// HandshakeBuf is left to the handshake, which wipes it by halves.
++// HandshakeBuf is left to the handshake and the handler, which wipe what each wrote.
+ func (res *ConnResources) zeroize() {
+ 	res.zeroizeExchangers()
+ 	for i := range res.Suites {
+@@ -325,12 +326,6 @@ func (res *ConnResources) zeroize() {
+ 	res.suite, res.kex = 0, 0
+ }
+ 
+-// certBuf is the half of HandshakeBuf that keeps the peer's Certificate until CertificateVerify.
+-func (res *ConnResources) certBuf() []byte { return res.HandshakeBuf[len(res.HandshakeBuf)/2:] }
+-
+-// reassemblyBuf is the half of HandshakeBuf that reassembles received handshake messages.
+-func (res *ConnResources) reassemblyBuf() []byte { return res.HandshakeBuf[:len(res.HandshakeBuf)/2] }
+-
+ // recordKeys is the record protection of both directions. The AEADs belong to the negotiated Suite.
+ type recordKeys struct {
+ 	in, out tlsraw.HalfConn
+diff --git a/crypto/tlsauto/handler_client.go b/crypto/tlsauto/handler_client.go
+index f0e8500..4eb8b62 100644
+--- a/crypto/tlsauto/handler_client.go
++++ b/crypto/tlsauto/handler_client.go
+@@ -23,7 +23,7 @@ const (
+ type HandlerClient struct {
+ 	hs   clientHandshake        // Handshake, ConnResources' instances and HandshakeBuf.
+ 	keys recordKeys             // Record protection, both directions. A wiped half is a closed one.
+-	hr   tlsraw.HandshakeReader // HandshakeBuf's first half: handshake messages, then post-handshake ones.
++	hr   tlsraw.HandshakeReader // hs.recvBuf: handshake messages, then post-handshake ones.
+ 	// The first failure, until Reset. nil when h ended without failure.
+ 	err   error
+ 	alert tlsraw.AlertDescription // Alert behind err, sent or received per side.
+@@ -40,7 +40,7 @@ type HandlerClient struct {
+ // ready to Open when configured. Valid in any state.
+ func (h *HandlerClient) Reset() {
+ 	h.hs.reset(&h.keys)
+-	buf := h.hs.common.res.reassemblyBuf()
++	buf := h.hs.recvBuf()
+ 	clear(buf)
+ 	h.hr.Reset(buf)
+ 	h.err, h.alert, h.side, h.oweKeyUpdate = nil, 0, SideOK, false
+@@ -53,7 +53,7 @@ func (h *HandlerClient) Configure(cfg *Config, res ConnResources) error {
+ 	if err := h.hs.configure(cfg, res); err != nil {
+ 		return err
+ 	}
+-	h.hr.Reset(h.hs.common.res.reassemblyBuf())
++	h.hr.Reset(h.hs.recvBuf())
+ 	return nil
+ }
+ 
+@@ -71,6 +71,7 @@ func (h *HandlerClient) Open(dst []byte) (n int, err error) {
+ 		clear(dst)
+ 		return 0, h.fail(alert, SideUnsent, side.error(alert, h.hs.localErr())) // Nothing reached the peer.
+ 	}
++	h.hr.Reset(h.hs.recvBuf()) // Behind the ClientHello copy until the ServerHello.
+ 	return e.Len(), nil
+ }
+ 
+@@ -181,11 +182,16 @@ func (h *HandlerClient) recvHandshake(content []byte) error {
+ 					return h.failStep(alert, side)
+ 				}
+ 				h.oweKeyUpdate = h.oweKeyUpdate || requested
+-			} else if alert, side := h.hs.handle(&h.keys, msg, pending); side != SideOK {
++				continue
++			} else if tlsraw.HandshakeType(msg[0]) == tlsraw.HandshakeTypeCertificate {
++				msg = h.hr.Hold() // Its chain is read in place until CertificateVerify.
++			}
++			if alert, side := h.hs.handle(&h.keys, msg, pending); side != SideOK {
+ 				return h.failStep(alert, side)
+-			} else if h.hs.wantFlight() {
+-				// Server Finished, ending its record: post-handshake messages follow in a clear buffer.
+-				buf := h.hs.common.res.reassemblyBuf()
++			} else if h.hs.keyChanged() {
++				// ServerHello or server Finished, ending its record: what follows goes to a clear
++				// buffer, all of HandshakeBuf.
++				buf := h.hs.recvBuf()
+ 				clear(buf)
+ 				h.hr.Reset(buf)
+ 			}
+@@ -383,10 +389,10 @@ func (h *HandlerClient) fail(alert tlsraw.AlertDescription, side AlertSide, err
+ 	return h.err
+ }
+ 
+-// release wipes the reassembly half of HandshakeBuf once h ended.
++// release wipes HandshakeBuf once h ended.
+ func (h *HandlerClient) release() {
+ 	if h.hs.ended() {
+-		buf := h.hs.common.res.reassemblyBuf()
++		buf := h.hs.recvBuf()
+ 		clear(buf)
+ 		h.hr.Reset(buf)
+ 	}
+diff --git a/crypto/tlsauto/handler_client_stdlib_test.go b/crypto/tlsauto/handler_client_stdlib_test.go
+index fb47324..7cbba71 100644
+--- a/crypto/tlsauto/handler_client_stdlib_test.go
++++ b/crypto/tlsauto/handler_client_stdlib_test.go
+@@ -163,7 +163,7 @@ func errReason(client *HandlerClient) string {
+ // x509Verifier trusts one pinned self-signed Ed25519 leaf for the name it holds.
+ type x509Verifier struct{ leaf []byte }
+ 
+-func (v x509Verifier) VerifyPeer(chain CertChain, scheme uint16, peerIsServer bool, expectName, msg, sig []byte) error {
++func (v x509Verifier) VerifyPeer(chain CertChain, scheme uint16, peerIsServer bool, expectName string, msg, sig []byte) error {
+ 	der, err := chain.CertView(0)
+ 	if err != nil || !peerIsServer || scheme != schemeEd25519 || !bytes.Equal(der, v.leaf) {
+ 		return errBadSig
+diff --git a/crypto/tlsauto/handler_client_test.go b/crypto/tlsauto/handler_client_test.go
+index 32a5c62..bc7660b 100644
+--- a/crypto/tlsauto/handler_client_test.go
++++ b/crypto/tlsauto/handler_client_test.go
+@@ -78,7 +78,18 @@ func TestHandlerClient(t *testing.T) {
+ 	bigLeaf := func(cfg *Config) { // A server flight past 512 bytes.
+ 		cfg.Credential = &testCred{cert: append(bytes.Clone(scred.cert), make([]byte, 600)...), key: scred.key}
+ 	}
+-	bigTicket := rawMsg(nst, make([]byte, 5000)...) // Past the reassembly half of HandshakeBuf.
++	bigTicket := rawMsg(nst, make([]byte, 5000)...) // Past HandshakeBuf.
++	// padLeaf has the server send its leaf padded by pad bytes.
++	padLeaf := func(pad int) func(*Config) {
++		return func(cfg *Config) {
++			cfg.Credential = &testCred{cert: append(bytes.Clone(scred.cert), make([]byte, pad)...), key: scred.key}
++		}
++	}
++	// fillPad pads the leaf so the Certificate message, held until CertificateVerify, and the
++	// CertificateVerify fill HandshakeBuf: header, context, list length, one entry of length, leaf
++	// and empty extensions, then header, scheme and an Ed25519 signature.
++	fillPad := len(testResources().HandshakeBuf) - (tlsraw.SizeHeaderHandshake + 1 + 3 + 3 + len(scred.cert) + 2) -
++		(tlsraw.SizeHeaderHandshake + 2 + 2 + 64)
+ 	tests := []handlerTest{
+ 		{split: 7},
+ 		{split: 300},
+@@ -146,13 +157,20 @@ func TestHandlerClient(t *testing.T) {
+ 			inject: []testRecord{{at: beforeHello, ct: alert, content: []byte{2, 40, 0}}}},
+ 		{clientTest: clientTest{name: "alert short", wantErr: tlsraw.AlertDecodeError},
+ 			inject: []testRecord{{at: beforeHello, ct: alert, content: []byte{2}}}},
+-		// Post-handshake messages past the reassembly buffer, RFC 8446 4.6.
++		// Post-handshake messages past HandshakeBuf, RFC 8446 4.6.
+ 		{clientTest: clientTest{name: "big NewSessionTicket", post: bigTicket}},
+ 		{clientTest: clientTest{name: "big NewSessionTicket before client Finished", post: bigTicket, postEarly: true}},
+ 		{clientTest: clientTest{name: "big NewSessionTicket then KeyUpdate", post: slices.Concat(bigTicket, rawMsg(ku, 1))}, split: 1000},
+ 		{clientTest: clientTest{name: "post-handshake byte at a time", post: slices.Concat(rawMsg(nst, 9), bigTicket, rawMsg(ku, 1))}, split: 1},
+ 		{clientTest: clientTest{name: "KeyUpdate split 3+2", post: rawMsg(ku, 1)}, split: 3},
+-		{clientTest: clientTest{name: "big KeyUpdate", post: rawMsg(ku, make([]byte, 3000)...), wantErr: tlsraw.AlertUnexpectedMessage}},
++		{clientTest: clientTest{name: "big KeyUpdate", post: rawMsg(ku, make([]byte, 5000)...), wantErr: tlsraw.AlertUnexpectedMessage}},
++		// The Certificate is read in place, held while the CertificateVerify fills the buffer behind it.
++		{clientTest: clientTest{name: "Certificate and CertificateVerify fill HandshakeBuf", server: padLeaf(fillPad)}},
++		{clientTest: clientTest{name: "Certificate and CertificateVerify fill HandshakeBuf split", server: padLeaf(fillPad)}, split: 7},
++		{clientTest: clientTest{name: "Certificate past HandshakeBuf", server: padLeaf(fillPad + 1),
++			wantErr: errMessageTooLarge, wantAlert: tlsraw.AlertInternalError}},
++		{clientTest: clientTest{name: "Certificate past HandshakeBuf split", server: padLeaf(fillPad + 1),
++			wantErr: errMessageTooLarge, wantAlert: tlsraw.AlertInternalError}, split: 7},
+ 	}
+ 	scfg := testServerConfig(scred)
+ 	for _, test := range tests {
+diff --git a/crypto/tlsauto/handshake.go b/crypto/tlsauto/handshake.go
+index fd7791d..1c4f50d 100644
+--- a/crypto/tlsauto/handshake.go
++++ b/crypto/tlsauto/handshake.go
+@@ -46,8 +46,7 @@ type handshakeCommon struct {
+ 	// peerSchemes is the peer's signature_algorithms: what it accepts in our CertificateVerify.
+ 	peerSchemes [maxOfferedScheme]uint16
+ 	nPeerScheme uint8
+-	// chain views the peer's Certificate kept in res.certBuf, since the
+-	// HandshakeReader moves its bytes before CertificateVerify arrives.
++	// chain views the peer's Certificate message in place, which the handler holds until CertificateVerify.
+ 	chain peerChain
+ 
+ 	cv            [tlsraw.SizeCVContentPrefix + maxHashSize]byte
+@@ -72,6 +71,7 @@ func (common *handshakeCommon) reset(rk *recordKeys) {
+ 
+ // wipeHandshake wipes what only the handshake needs: key schedule, secrets, key shares and
+ // the peer chain. Record keys and application secrets stay live, and so do the negotiated Suite's AEADs.
++// HandshakeBuf is not touched: the handler may hold post-handshake messages in it.
+ func (common *handshakeCommon) wipeHandshake() {
+ 	common.ks.Zeroize()
+ 	common.res.zeroizeExchangers()
+@@ -79,7 +79,6 @@ func (common *handshakeCommon) wipeHandshake() {
+ 	clear(common.shared[:])
+ 	clear(common.ownHS[:])
+ 	clear(common.peerHS[:])
+-	clear(common.res.certBuf())
+ 	common.chain = peerChain{}
+ }
+ 
+@@ -311,19 +310,11 @@ var (
+ 	errChainTooLong    = errors.New("tlsauto: cert chain too long")
+ )
+ 
+-// readCertificate copies the peer's Certificate message, RFC 8446 4.4.2, into
+-// certBuf and views its chain. Its certificate_request_context must be empty,
+-// as RFC 8446 4.3.2 requires outside post-handshake authentication.
++// readCertificate views the chain of the peer's Certificate message, RFC 8446 4.4.2, in place:
++// msg must stay valid until readCertificateVerify. Its certificate_request_context must be
++// empty, as RFC 8446 4.3.2 requires outside post-handshake authentication.
+ func (common *handshakeCommon) readCertificate(msg []byte) (tlsraw.AlertDescription, AlertSide) {
+-	body := msg[tlsraw.SizeHeaderHandshake:]
+-	certBuf := common.res.certBuf()
+-	if len(msg) > len(certBuf) {
+-		// The whole message, as the reassembly half bounds it: both halves take the same Certificates.
+-		return common.fault(errMessageTooLarge, tlsraw.AlertInternalError)
+-	}
+-	// Copied out because HandshakeReader.Next moves its buffer before CertificateVerify arrives.
+-	body = certBuf[:copy(certBuf, body)]
+-	reqCtx, list, err := tlsraw.DecodeCertificate(body)
++	reqCtx, list, err := tlsraw.DecodeCertificate(msg[tlsraw.SizeHeaderHandshake:])
+ 	if err != nil || len(reqCtx) != 0 {
+ 		return tlsraw.AlertDecodeError, SideSent
+ 	}
+diff --git a/crypto/tlsauto/handshake_client.go b/crypto/tlsauto/handshake_client.go
+index 48179d1..6c16c23 100644
+--- a/crypto/tlsauto/handshake_client.go
++++ b/crypto/tlsauto/handshake_client.go
+@@ -49,8 +49,8 @@ const (
+ type clientHandshake struct {
+ 	common handshakeCommon // Named, not embedded: common steps are reachable only through the state machine.
+ 	state  clientState
+-	// helloLen is the length of the ClientHello copied to the start of common.res.certBuf()
+-	// until ServerHello picks the transcript hash. The server Certificate later overwrites it.
++	// helloLen is the length of the ClientHello copied to the start of HandshakeBuf until
++	// ServerHello picks the transcript hash. Received messages go behind it, see recvBuf.
+ 	helloLen uint16
+ }
+ 
+@@ -74,7 +74,7 @@ func (hs *clientHandshake) configure(cfg *Config, res ConnResources) error {
+ // reset wipes record keys, every instance and the handshake, leaving a configured hs ready. Valid in any state.
+ func (hs *clientHandshake) reset(rk *recordKeys) {
+ 	hs.common.reset(rk)
+-	hs.helloLen = 0
++	hs.dropHello()
+ 	if hs.state != clientUnconfigured {
+ 		hs.state = clientReady
+ 	}
+@@ -92,7 +92,7 @@ func (hs *clientHandshake) mustState(lo, hi clientState) {
+ func (hs *clientHandshake) fail() {
+ 	hs.common.wipeHandshake()
+ 	hs.common.wipeApp()
+-	hs.helloLen = 0
++	hs.dropHello()
+ 	hs.state = clientFailed
+ }
+ 
+@@ -104,12 +104,22 @@ func (hs *clientHandshake) end(rk *recordKeys) {
+ 		panic("tlsauto: client end unconfigured")
+ 	}
+ 	hs.common.reset(rk)
+-	hs.helloLen = 0
++	hs.dropHello()
+ 	if hs.state != clientFailed {
+ 		hs.state = clientClosed
+ 	}
+ }
+ 
++// dropHello wipes the ClientHello copy, freeing all of HandshakeBuf for received messages.
++func (hs *clientHandshake) dropHello() {
++	clear(hs.common.res.HandshakeBuf[:hs.helloLen])
++	hs.helloLen = 0
++}
++
++// recvBuf is the part of HandshakeBuf received messages may use: behind the ClientHello copy
++// until the ServerHello, then all of it.
++func (hs *clientHandshake) recvBuf() []byte { return hs.common.res.HandshakeBuf[hs.helloLen:] }
++
+ func (hs *clientHandshake) failed() bool { return hs.state == clientFailed }
+ 
+ // ended reports hs failed or closed: only reset leaves.
+@@ -298,6 +308,12 @@ func (hs *clientHandshake) closeRead(rk *recordKeys) {
+ }
+ 
+ func (hs *clientHandshake) wantFlight() bool { return hs.state == clientWantFlight }
++
++// keyChanged reports the message handled last changed the read key: the ServerHello or the
++// server Finished. RFC 8446 5.1 leaves no handshake bytes behind either.
++func (hs *clientHandshake) keyChanged() bool {
++	return hs.state == clientWaitEncryptedExtensions || hs.state == clientWantFlight
++}
+ func (hs *clientHandshake) done() bool       { return hs.state == clientDone }
+ func (hs *clientHandshake) configured() bool { return hs.state != clientUnconfigured }
+ 
+@@ -344,7 +360,7 @@ func (hs *clientHandshake) alpn() bool { return hs.common.alpnOK }
+ // with at least one scheme.
+ func (hs *clientHandshake) certRequested() bool { return hs.common.nPeerScheme > 0 }
+ 
+-// encodeHello writes the ClientHello record and keeps a copy of the message in certBuf.
++// encodeHello writes the ClientHello record and keeps a copy of the message at the start of HandshakeBuf.
+ // Extensions are written in the order clientHelloLen counts them.
+ func (hs *clientHandshake) encodeHello(e *tlsraw.Encoder) (tlsraw.AlertDescription, AlertSide) {
+ 	c := &hs.common
+@@ -403,19 +419,18 @@ func (hs *clientHandshake) encodeHello(e *tlsraw.Encoder) (tlsraw.AlertDescripti
+ 	if alert, side := c.encoded(e); side != SideOK {
+ 		return alert, side
+ 	}
+-	certBuf := c.res.certBuf()
+-	if len(hello) > len(certBuf) {
++	if len(hello) > len(c.res.HandshakeBuf) {
+ 		// configure checked this; refuse rather than keep a partial transcript.
+ 		return c.fault(lneto.ErrInvalidConfig, tlsraw.AlertInternalError)
+ 	}
+-	hs.helloLen = uint16(copy(certBuf, hello))
++	hs.helloLen = uint16(copy(c.res.HandshakeBuf, hello))
+ 	return 0, SideOK
+ }
+ 
+ // readServerHello checks the ServerHello selects TLS 1.3 with a suite and group this client
+ // offered, RFC 8446 4.1.3, and installs the handshake traffic keys of both directions.
+ // The version is decided first: an older hello is protocol_version, whatever else it holds.
+-// The ClientHello copy in certBuf goes to the transcript first; certBuf is free after.
++// The ClientHello copy goes to the transcript first and is wiped after.
+ func (hs *clientHandshake) readServerHello(rk *recordKeys, msg []byte) (tlsraw.AlertDescription, AlertSide) {
+ 	c := &hs.common
+ 	body := msg[tlsraw.SizeHeaderHandshake:]
+@@ -474,8 +489,8 @@ func (hs *clientHandshake) readServerHello(rk *recordKeys, msg []byte) (tlsraw.A
+ 	} else if alert, side = c.clientShared(group, share); side != SideOK {
+ 		return alert, side
+ 	}
+-	alert, side := c.handshakeKeys(rk, c.res.certBuf()[:hs.helloLen], msg)
+-	hs.helloLen = 0
++	alert, side := c.handshakeKeys(rk, c.res.HandshakeBuf[:hs.helloLen], msg)
++	hs.dropHello()
+ 	return alert, side
+ }
+ 
+@@ -581,19 +596,34 @@ func (hs *clientHandshake) sendsSNI() bool {
+ 	return hs.common.cfg.SendServerName != ""
+ }
+ 
+-// checkClientBounds checks the ClientHello cfg and res make fits one record and certBuf, where it
+-// is kept for the transcript, and the largest client flight fits one record.
++// checkClientBounds checks the ClientHello cfg and res make fits one record and, with the
++// largest ServerHello behind it, HandshakeBuf, where it is kept for the transcript. The largest
++// client flight must fit one record.
+ func checkClientBounds(cfg *Config, res *ConnResources) error {
+ 	hello := clientHelloLen(cfg, res)
+ 	flight, err := clientFlightLen(cfg)
+ 	if err != nil {
+ 		return err
+-	} else if hello > tlsraw.MaxPlaintext || hello > len(res.certBuf()) || flight > tlsraw.MaxPlaintext {
++	} else if hello > tlsraw.MaxPlaintext || hello+serverHelloLen(res) > len(res.HandshakeBuf) || flight > tlsraw.MaxPlaintext {
+ 		return lneto.ErrInvalidConfig
+ 	}
+ 	return nil
+ }
+ 
++// serverHelloLen is the length of the largest ServerHello message accepted for res: an empty
++// legacy_session_id echo, supported_versions and the largest server key share.
++func serverHelloLen(res *ConnResources) int {
++	share := 0
++	for i := range res.KeyExchanges {
++		share = max(share, res.KeyExchanges[i].ServerShareLen)
++	}
++	// Header, legacy_version, random, legacy_session_id_echo, cipher_suite, legacy_compression_method, extensions length.
++	n := tlsraw.SizeHeaderHandshake + 2 + tlsraw.SizeHelloRandom + 1 + 2 + 1 + 2
++	n += 4 + 2             // supported_versions.
++	n += 4 + 2 + 2 + share // key_share.
++	return n
++}
++
+ // clientHelloLen is the exact length of the ClientHello message writeHello encodes for cfg and res.
+ func clientHelloLen(cfg *Config, res *ConnResources) int {
+ 	// Header, legacy_version, random, legacy_session_id, cipher_suites, legacy_compression_methods, extensions length.
+diff --git a/crypto/tlsauto/handshake_client_test.go b/crypto/tlsauto/handshake_client_test.go
+index 2f21025..5819f57 100644
+--- a/crypto/tlsauto/handshake_client_test.go
++++ b/crypto/tlsauto/handshake_client_test.go
+@@ -86,10 +86,6 @@ func clientTests(t *testing.T) ([]clientTest, Config) {
+ 			cfg.Credential = &testCred{cert: append(bytes.Clone(scred.cert), make([]byte, pad)...), key: scred.key, n: n}
+ 		}
+ 	}
+-	// certBufPad pads a one certificate chain so the Certificate message fills the client's certBuf,
+-	// as it does the reassembly half: header, context, list length, then one entry of length, leaf
+-	// and empty extensions.
+-	certBufPad := len(testResources().HandshakeBuf)/2 - (tlsraw.SizeHeaderHandshake + 1 + 3 + 3 + len(scred.cert) + 2)
+ 	// noSNI sends no server_name. The Verifier still checks ExpectName.
+ 	noSNI := func(cfg *Config, _ *ConnResources) { cfg.SendServerName = "" }
+ 	share := []byte{0, 0x1d, 0, 1, 9} // A well formed server KeyShareEntry, for where none belongs.
+@@ -100,6 +96,11 @@ func clientTests(t *testing.T) ([]clientTest, Config) {
+ 		{name: "second group", group: hybrid.ID, client: func(_ *Config, res *ConnResources) {
+ 			res.KeyExchanges = append(res.KeyExchanges, testHybrid())
+ 		}},
++		// The ServerHello is received behind the ClientHello copy kept for the transcript.
++		{name: "hello and ServerHello fill HandshakeBuf", group: hybrid.ID, client: func(cfg *Config, res *ConnResources) {
++			res.KeyExchanges = append(res.KeyExchanges, testHybrid())
++			res.HandshakeBuf = make([]byte, clientHelloLen(cfg, res)+serverHelloLen(res))
++		}},
+ 		// ServerHello.
+ 		{name: "suite not offered", saySuite: uint16(tlsraw.SuiteChaCha20Poly1305SHA256), wantErr: tlsraw.AlertIllegalParameter},
+ 		{name: "suite switched", saySuite: suiteAES256, wantErr: tlsraw.AlertBadRecordMAC},
+@@ -166,8 +167,6 @@ func clientTests(t *testing.T) ([]clientTest, Config) {
+ 			wantErr: tlsraw.AlertUnsupportedExtension},
+ 		{name: "chain at limit", server: chain(maxPeerCerts, 0)},
+ 		{name: "chain too long", server: chain(maxPeerCerts+1, 0), wantErr: errChainTooLong, wantAlert: tlsraw.AlertInternalError},
+-		{name: "Certificate fills certBuf", server: chain(1, certBufPad)},
+-		{name: "Certificate past certBuf", server: chain(1, certBufPad+1), wantErr: errMessageTooLarge, wantAlert: tlsraw.AlertInternalError},
+ 		{name: "Certificate skipped", skip: cert, wantErr: tlsraw.AlertUnexpectedMessage},
+ 		// Server CertificateVerify.
+ 		{name: "server scheme", tamper: cv, tamperAt: 0, wantErr: tlsraw.AlertIllegalParameter},
+@@ -747,7 +746,7 @@ func (h *x25519MLKEM768) Zeroize() {
+ 
+ // TestClientHello configures a client from a mutated valid baseline and checks the ClientHello
+ // it writes offers exactly what its Config and ConnResources describe, or that configure refuses
+-// a hello certBuf or a record could not fit, or a client flight a record could not fit.
++// a hello HandshakeBuf or a record could not fit, or a client flight a record could not fit.
+ func TestClientHello(t *testing.T) {
+ 	errEntropy := errors.New("test: no entropy")
+ 	// big makes a hello of about 700 bytes.
+@@ -775,14 +774,16 @@ func TestClientHello(t *testing.T) {
+ 			big(cfg)
+ 			cfg.SendServerName, cfg.ALPN = "", ""
+ 		}},
+-		// The hello is kept in certBuf for the transcript until ServerHello.
+-		{name: "hello fills certBuf", mutate: func(cfg *Config, res *ConnResources) {
++		// The hello is kept in HandshakeBuf for the transcript, the largest ServerHello received behind it.
++		{name: "hello and ServerHello fill HandshakeBuf", mutate: func(cfg *Config, res *ConnResources) {
+ 			big(cfg)
+-			res.HandshakeBuf = make([]byte, 2*clientHelloLen(cfg, res))
++			res.KeyExchanges = append(res.KeyExchanges, testHybrid())
++			res.HandshakeBuf = make([]byte, clientHelloLen(cfg, res)+serverHelloLen(res))
+ 		}},
+-		{name: "hello past certBuf", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, res *ConnResources) {
++		{name: "hello and ServerHello past HandshakeBuf", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, res *ConnResources) {
+ 			big(cfg)
+-			res.HandshakeBuf = make([]byte, 2*clientHelloLen(cfg, res)-2)
++			res.KeyExchanges = append(res.KeyExchanges, testHybrid())
++			res.HandshakeBuf = make([]byte, clientHelloLen(cfg, res)+serverHelloLen(res)-1)
+ 		}},
+ 		// The client flight is one record: Certificate with the chain, a CertificateVerify and Finished.
+ 		{name: "flight past record", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *ConnResources) {
+diff --git a/crypto/tlsraw/record.go b/crypto/tlsraw/record.go
+index 1fb89ab..ac24986 100644
+--- a/crypto/tlsraw/record.go
++++ b/crypto/tlsraw/record.go
+@@ -152,11 +152,13 @@ func NextRecord(b []byte) (ct ContentType, content []byte, n int, err error) {
+ // HandshakeReader reassembles handshake messages from record content, RFC 8446 5.1: a message
+ // may span records and a record may carry several. Fill and Next return whole messages; only a
+ // message, not a record's content, must fit the buffer. Skip drops one that does not, as a
+-// client does with a large NewSessionTicket after the handshake.
++// client does with a large NewSessionTicket after the handshake. Hold keeps one, as a
++// Certificate until CertificateVerify: each later message must fit behind it.
+ type HandshakeReader struct {
+ 	buf      []byte
+ 	off, end int // buf[off:end] is filled and not yet released.
+ 	held     int // Length of the message the last Next returned, still valid; 0 if none.
++	kept     int // buf[:kept] holds messages Hold keeps until Reset; Fill and Next use buf[kept:].
+ 	skip     int // Body bytes of a skipped message Fill still drops.
+ }
+ 
+@@ -172,7 +174,7 @@ func (hr *HandshakeReader) Fill(content []byte) (n int) {
+ 		hr.skip -= n
+ 		content = content[n:]
+ 	}
+-	if hr.held == 0 && hr.off > 0 {
++	if hr.held == 0 && hr.off > hr.kept {
+ 		hr.compact() // Bytes move only while no message is held.
+ 	}
+ 	copied := copy(hr.buf[hr.end:], content)
+@@ -189,7 +191,7 @@ func (hr *HandshakeReader) Next() (msg []byte, err error) {
+ 	filled := hr.buf[hr.off:hr.end]
+ 	if len(filled) >= SizeHeaderHandshake {
+ 		n := SizeHeaderHandshake + uint24(filled[1:])
+-		if n > len(hr.buf) {
++		if n > len(hr.buf)-hr.kept {
+ 			return nil, lneto.ErrBufferFull
+ 		} else if n <= len(filled) {
+ 			hr.held = n
+@@ -223,9 +225,23 @@ func (hr *HandshakeReader) Skip(allow HandshakeType) bool {
+ 	return true
+ }
+ 
++// Hold moves the message Next returned last to the front of the free buffer and keeps it there
++// until Reset; later messages fill the buffer behind it. It returns the message's new view, nil if none.
++func (hr *HandshakeReader) Hold() []byte {
++	if hr.held == 0 {
++		return nil
++	}
++	hr.compact()
++	end := hr.kept + hr.held
++	msg := hr.buf[hr.kept:end:end]
++	hr.kept, hr.off, hr.held = end, end, 0
++	return msg
++}
++
++// compact moves the bytes not yet released to the front of the free buffer.
+ func (hr *HandshakeReader) compact() {
+-	hr.end = copy(hr.buf, hr.buf[hr.off:hr.end])
+-	hr.off = 0
++	hr.end = hr.kept + copy(hr.buf[hr.kept:], hr.buf[hr.off:hr.end])
++	hr.off = hr.kept
+ }
+ 
+ func uint24(b []byte) int { return int(b[0])<<16 | int(b[1])<<8 | int(b[2]) }
+diff --git a/crypto/tlsraw/record_test.go b/crypto/tlsraw/record_test.go
+index 9b3245f..2ab4202 100644
+--- a/crypto/tlsraw/record_test.go
++++ b/crypto/tlsraw/record_test.go
+@@ -98,6 +98,7 @@ func TestHandshakeReader(t *testing.T) {
+ 		bodies  []int // Body lengths of the messages written back to back.
+ 		chunk   int   // Bytes per Fill call, one record's content; 0 for the whole stream at once.
+ 		buf     int   // HandshakeReader buffer length.
++		hold    int   // 1-based message Held until the stream ends; 0 for none.
+ 		wantErr error
+ 	}{
+ 		{name: "one message", bodies: []int{10}, buf: 64},
+@@ -110,6 +111,14 @@ func TestHandshakeReader(t *testing.T) {
+ 		{name: "message fills buffer", bodies: []int{60, 60}, chunk: 13, buf: 64},
+ 		{name: "message past buffer", bodies: []int{61}, buf: 64, wantErr: lneto.ErrBufferFull},
+ 		{name: "message past buffer after others", bodies: []int{3, 200}, chunk: 5, buf: 64, wantErr: lneto.ErrBufferFull},
++		// Hold keeps a message, as a Certificate until CertificateVerify: each later one fits behind it.
++		{name: "hold with messages behind", bodies: []int{7, 30, 2, 11}, chunk: 9, buf: 64, hold: 2},
++		{name: "hold byte at a time", bodies: []int{5, 20, 3, 9}, chunk: 1, buf: 64, hold: 2},
++		{name: "hold record past buffer", bodies: []int{3, 40, 16}, buf: 64, hold: 2},
++		{name: "hold and next fill buffer", bodies: []int{3, 40, 16}, chunk: 5, buf: 64, hold: 2},
++		{name: "hold last", bodies: []int{3, 56}, chunk: 5, buf: 64, hold: 2},
++		{name: "hold and next past buffer", bodies: []int{3, 40, 17}, chunk: 5, buf: 64, hold: 2, wantErr: lneto.ErrBufferFull},
++		{name: "hold and next past buffer at once", bodies: []int{40, 17}, buf: 64, hold: 1, wantErr: lneto.ErrBufferFull},
+ 	}
+ 	for _, tt := range tests {
+ 		t.Run(tt.name, func(t *testing.T) {
+@@ -120,7 +129,7 @@ func TestHandshakeReader(t *testing.T) {
+ 				ends = append(ends, len(stream))
+ 			}
+ 			chunk := cmp.Or(tt.chunk, len(stream))
+-			if err := runHandshakeReader(make([]byte, tt.buf), stream, ends, chunk); err != tt.wantErr {
++			if err := runHandshakeReader(make([]byte, tt.buf), stream, ends, chunk, tt.hold); err != tt.wantErr {
+ 				t.Errorf("want error %v, got %v", tt.wantErr, err)
+ 			}
+ 		})
+@@ -128,11 +137,15 @@ func TestHandshakeReader(t *testing.T) {
+ }
+ 
+ // runHandshakeReader fills a HandshakeReader over buf with stream, chunk bytes per record, and
+-// drains messages after every Fill. stream's messages end at ends. It returns Next's error or
+-// what the reader got wrong.
+-func runHandshakeReader(buf, stream []byte, ends []int, chunk int) error {
++// drains messages after every Fill, holding the 1-based message hold. stream's messages end at
++// ends. It returns Next's error or what the reader got wrong.
++func runHandshakeReader(buf, stream []byte, ends []int, chunk, hold int) error {
+ 	var hr HandshakeReader
+ 	hr.Reset(buf)
++	if hr.Hold() != nil {
++		return errors.New("Hold with no message")
++	}
++	var held []byte
+ 	fed, got := 0, 0
+ 	for rec := range slices.Chunk(stream, chunk) {
+ 		for len(rec) > 0 {
+@@ -150,6 +163,13 @@ func runHandshakeReader(buf, stream []byte, ends []int, chunk int) error {
+ 				if got > 0 {
+ 					start = ends[got-1]
+ 				}
++				if got+1 == hold {
++					pending := hr.Pending()
++					if msg = hr.Hold(); hr.Pending() != pending {
++						return fmt.Errorf("message %d: Hold changed Pending to %v", got, !pending)
++					}
++					held = msg
++				}
+ 				hr.Fill(nil) // msg stays valid until the next Next, whatever Fill does.
+ 				if !bytes.Equal(msg, stream[start:ends[got]]) || cap(msg) != len(msg) {
+ 					return fmt.Errorf("message %d: got % x", got, msg)
+@@ -165,6 +185,8 @@ func runHandshakeReader(buf, stream []byte, ends []int, chunk int) error {
+ 	}
+ 	if got != len(ends) {
+ 		return fmt.Errorf("got %d messages, want %d", got, len(ends))
++	} else if hold > 0 && !bytes.Equal(held, stream[ends[hold-1]-len(held):ends[hold-1]]) {
++		return fmt.Errorf("held message %d overwritten: % x", hold-1, held)
+ 	}
+ 	return nil
+ }

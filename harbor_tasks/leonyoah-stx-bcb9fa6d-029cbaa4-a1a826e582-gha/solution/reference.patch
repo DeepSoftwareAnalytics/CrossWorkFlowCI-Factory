@@ -1,0 +1,601 @@
+diff --git a/AGENTS.md b/AGENTS.md
+index 174d1d4..1ba4843 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -13,6 +13,10 @@
+ - **自己新增或修改的前后端代码注释，要求中英双语。**
+ - **默认顺序为“中文在前，英文在后”。** 两种语言应表达同一语义，不要写成两套不一致的说明。
+ 
++## CLI约定
++- 每次新增接口要补充 cli能力
++- 每次修复或者优化功能需要检查 对应cli是否受影响
++
+ 
+ ## Protobuf 变更说明
+ 
+diff --git a/frontend/components/common/cluster/ClusterDetail.tsx b/frontend/components/common/cluster/ClusterDetail.tsx
+index 50a021e..5ba7478 100644
+--- a/frontend/components/common/cluster/ClusterDetail.tsx
++++ b/frontend/components/common/cluster/ClusterDetail.tsx
+@@ -115,6 +115,7 @@ import {
+   TableLoadingBar,
+   TableSkeletonRows,
+ } from '@/components/common/layout';
++import {CheckpointInspectDialog} from '@/components/common/sync/CheckpointPanels';
+ import {Skeleton} from '@/components/ui/skeleton';
+ import {
+   DropdownMenu,
+@@ -327,6 +328,8 @@ function pickWebUINode(
+  */
+ export function ClusterDetail({clusterId}: ClusterDetailProps) {
+   const t = useTranslations();
++  // 复用工作台 Checkpoint 详情弹窗文案 / Reuse workbench Checkpoint dialog copy
++  const tCheckpoint = useTranslations('workbenchStudio');
+   const router = useRouter();
+ 
+   // Data state / 数据状态
+@@ -3825,73 +3828,14 @@ export function ClusterDetail({clusterId}: ClusterDetailProps) {
+         </DialogContent>
+       </Dialog>
+ 
+-      <Dialog
++      {/* 与工作台共用 Checkpoint 双看板；存储侧不传 job_config，位点区无数据时自动隐藏。
++          Reuse workbench Checkpoint dual-pane dialog; without job_config, source highlights stay hidden. */}
++      <CheckpointInspectDialog
+         open={checkpointInspectOpen}
+         onOpenChange={setCheckpointInspectOpen}
+-      >
+-        <DialogContent className='max-w-5xl'>
+-          <DialogHeader>
+-            <DialogTitle>
+-              {t('cluster.runtimeStorage.deserializeCheckpoint')}
+-            </DialogTitle>
+-            <DialogDescription className='break-all'>
+-              {checkpointInspectResult?.path || '-'}
+-            </DialogDescription>
+-          </DialogHeader>
+-          <div className='grid gap-3 text-sm md:grid-cols-4'>
+-            <div>
+-              <div className='text-muted-foreground'>
+-                {t('cluster.runtimeStorage.fileName')}
+-              </div>
+-              <div className='font-medium break-all'>
+-                {checkpointInspectResult?.file_name || '-'}
+-              </div>
+-            </div>
+-            <div>
+-              <div className='text-muted-foreground'>
+-                {t('cluster.runtimeStorage.size')}
+-              </div>
+-              <div className='font-medium'>
+-                {formatBytes(checkpointInspectResult?.size_bytes)}
+-              </div>
+-            </div>
+-            <div>
+-              <div className='text-muted-foreground'>
+-                {t('cluster.runtimeStorage.encoding')}
+-              </div>
+-              <div className='font-medium'>
+-                {checkpointInspectResult?.encoding || '-'}
+-              </div>
+-            </div>
+-            <div>
+-              <div className='text-muted-foreground'>
+-                {t('cluster.runtimeStorage.storageType')}
+-              </div>
+-              <div className='font-medium'>
+-                {checkpointInspectResult?.storage_type || '-'}
+-              </div>
+-            </div>
+-          </div>
+-          <ExpandableTextPanel
+-            title={t('cluster.runtimeStorage.deserializeCheckpoint')}
+-            subtitle={checkpointInspectResult?.path || '-'}
+-            content={JSON.stringify(
+-              {
+-                pipeline_state: checkpointInspectResult?.pipeline_state,
+-                completed_checkpoint:
+-                  checkpointInspectResult?.completed_checkpoint,
+-                action_states: checkpointInspectResult?.action_states,
+-                task_statistics: checkpointInspectResult?.task_statistics,
+-              },
+-              null,
+-              2,
+-            )}
+-            height='55vh'
+-            tone='plain'
+-            wrap
+-          />
+-        </DialogContent>
+-      </Dialog>
++        result={checkpointInspectResult}
++        t={tCheckpoint}
++      />
+ 
+       <Dialog open={imapInspectOpen} onOpenChange={setImapInspectOpen}>
+         <DialogContent className='max-w-5xl'>
+diff --git a/frontend/components/common/cluster/CreateClusterDialog.tsx b/frontend/components/common/cluster/CreateClusterDialog.tsx
+index fef442f..3330311 100644
+--- a/frontend/components/common/cluster/CreateClusterDialog.tsx
++++ b/frontend/components/common/cluster/CreateClusterDialog.tsx
+@@ -884,7 +884,7 @@ export function CreateClusterDialog({open, onOpenChange, onSuccess}: CreateClust
+                       </Label>
+                       <span className='inline-flex items-center gap-0.5 rounded-full bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary'>
+                         <Sparkles className='h-2.5 w-2.5' />
+-                        {t('cluster.modeBadgeProduction') || '推荐'}
++                        {t('cluster.wizard.modeBadgeProduction')}
+                       </span>
+                     </div>
+                   </div>
+diff --git a/frontend/components/common/sync/DataSyncStudio.tsx b/frontend/components/common/sync/DataSyncStudio.tsx
+index 4f1c85f..efb63da 100644
+--- a/frontend/components/common/sync/DataSyncStudio.tsx
++++ b/frontend/components/common/sync/DataSyncStudio.tsx
+@@ -360,6 +360,7 @@ import {
+   resolveEnumSuggestionItems,
+   resolveEnumValueBounds,
+   resolveFolderParent,
++  isCursorAtFinishedEnumValue,
+   resolveOptionAssignmentContext,
+   resolveOptionKeyFromLine,
+   resolveVariableCompletionContext,
+@@ -2329,6 +2330,17 @@ export function DataSyncStudio() {
+         if (!enumValues?.length) {
+           return {suggestions: []};
+         }
++        // 已写完枚举且光标在值末尾时不再弹出补全，避免 Enter 再次填充当前值。
++        // Skip suggestions when sitting on a finished enum so Enter inserts a newline.
++        if (
++          isCursorAtFinishedEnumValue(
++            assignmentCtx.bounds,
++            position.column,
++            enumValues,
++          )
++        ) {
++          return {suggestions: []};
++        }
+         const currentWord = model.getWordUntilPosition(position)?.word || '';
+         const currentValue = assignmentCtx.bounds?.value || '';
+         const isSittingOnEnumValue = enumValues.some(
+diff --git a/frontend/components/common/sync/StudioDialogs.tsx b/frontend/components/common/sync/StudioDialogs.tsx
+index 6431586..fc57bc5 100644
+--- a/frontend/components/common/sync/StudioDialogs.tsx
++++ b/frontend/components/common/sync/StudioDialogs.tsx
+@@ -60,6 +60,7 @@ import {
+   buildMetricHighlights,
+   buildPairedMetricRows,
+   buildPerTableMetricRows,
++  countLogicalTables,
+   formatJobDuration,
+   formatMetricCompactValue,
+   formatMetricDisplayValue,
+@@ -370,6 +371,10 @@ export function MetricsDialogContent({job}: {job: SyncJobInstance | null}) {
+   const metricHighlights = buildMetricHighlights(rawMetrics, t);
+   const perTableRows = buildPerTableMetricRows(rawMetrics);
+   const pairedMetricRows = buildPairedMetricRows(rawMetrics);
++  const logicalTableCount = useMemo(
++    () => countLogicalTables(perTableRows.map((row) => row.rawTable)),
++    [perTableRows],
++  );
+   const shouldExpandPerTableByDefault = pairedMetricRows.length === 0;
+   const [perTableExpanded, setPerTableExpanded] = useState(
+     shouldExpandPerTableByDefault,
+@@ -1007,7 +1012,11 @@ export function MetricsDialogContent({job}: {job: SyncJobInstance | null}) {
+             <div className='flex items-center gap-2'>
+               <span className='text-xs font-semibold text-foreground'>{t('metricPerTable')}</span>
+               <Badge variant='outline' className='text-[10px] font-mono px-1.5 py-0'>
+-                {filteredPerTableRows.length} / {perTableRows.length} 表
++                {t('metricPerTableCount', {
++                  endpoints: filteredPerTableRows.length,
++                  totalEndpoints: perTableRows.length,
++                  tables: logicalTableCount,
++                })}
+               </Badge>
+             </div>
+             {pairedMetricRows.length > 0 ? (
+diff --git a/frontend/components/common/sync/__tests__/sync-studio-utils.test.ts b/frontend/components/common/sync/__tests__/sync-studio-utils.test.ts
+index d839bef..6e08a8d 100644
+--- a/frontend/components/common/sync/__tests__/sync-studio-utils.test.ts
++++ b/frontend/components/common/sync/__tests__/sync-studio-utils.test.ts
+@@ -21,9 +21,12 @@ import {
+   detectVariables,
+   filterTree,
+   extractJobMetricSummary,
++  countLogicalTables,
++  formatMetricDisplayValue,
+   isCursorInsideValueRegion,
+   isNodeMatchingScope,
+   formatValueConstraintHints,
++  isCursorAtFinishedEnumValue,
+   resolveEnumSuggestionItems,
+   resolveEnumValueBounds,
+   resolveOptionAssignmentContext,
+@@ -107,6 +110,50 @@ describe('sync-studio-utils Monaco completion & assignment tests', () => {
+     expect(ctx.bounds?.value).toBe('INITIAL');
+   });
+ 
++  it('treats cursor at end of finished quoted enum as complete (Enter should newline)', () => {
++    const line = '  job.mode = "BATCH"';
++    const ctx = resolveOptionAssignmentContext(line, line.length + 1);
++    expect(ctx.bounds?.value).toBe('BATCH');
++    expect(
++      isCursorAtFinishedEnumValue(ctx.bounds, line.length + 1, [
++        'BATCH',
++        'STREAMING',
++      ]),
++    ).toBe(true);
++    // 光标仍在值中间时可切换枚举 / still switchable when cursor is inside the value
++    const inside = resolveOptionAssignmentContext(line, ctx.bounds!.startColumn + 1);
++    expect(
++      isCursorAtFinishedEnumValue(inside.bounds, ctx.bounds!.startColumn + 1, [
++        'BATCH',
++        'STREAMING',
++      ]),
++    ).toBe(false);
++  });
++
++  it('treats cursor at end of finished unquoted enum as complete', () => {
++    const line = 'job_schedule_strategy = CLUSTER';
++    const ctx = resolveOptionAssignmentContext(line, line.length + 1);
++    expect(ctx.bounds?.value).toBe('CLUSTER');
++    expect(
++      isCursorAtFinishedEnumValue(ctx.bounds, line.length + 1, [
++        'CLUSTER',
++        'ENGINE',
++      ]),
++    ).toBe(true);
++  });
++
++  it('still offers enum completion for partial values at end of line', () => {
++    const line = '  job.mode = "BAT"';
++    const ctx = resolveOptionAssignmentContext(line, line.length + 1);
++    expect(ctx.bounds?.value).toBe('BAT');
++    expect(
++      isCursorAtFinishedEnumValue(ctx.bounds, line.length + 1, [
++        'BATCH',
++        'STREAMING',
++      ]),
++    ).toBe(false);
++  });
++
+   it('returns inValueRegion=false if cursor is in trailing comment', () => {
+     const line = 'auto_commit = true # this is a comment';
+     const commentStartCol = line.indexOf('#') + 1; // 1-based
+@@ -382,7 +429,7 @@ describe('sync-studio-utils Monaco completion & assignment tests', () => {
+   });
+ 
+   // 测试作业指标摘要提取与 SeaTunnel 3.0 多表聚合逻辑
+-  // Test job metric summary extraction and SeaTunnel 3.0 multi-table aggregation logic
++  // Test job metric summary extraction and SeaTunnel 3.0 table-level aggregation logic
+   describe('extractJobMetricSummary tests', () => {
+     it('correctly extracts single-table standard metrics', () => {
+       const job: any = {
+@@ -405,6 +452,25 @@ describe('sync-studio-utils Monaco completion & assignment tests', () => {
+       expect(summary.isMultiTable).toBe(false);
+     });
+ 
++    it('treats Source/Sink endpoints of one table as single-table', () => {
++      const job: any = {
++        id: 1015,
++        result_preview: {
++          metrics: {
++            TableSourceReceivedCount: {'Source[0].fake': 10},
++            TableSinkWriteCount: {'Sink[0].fake': 10},
++            TableSinkCommittedCount: {'Sink[0].fake': 10},
++          },
++        },
++      };
++
++      const summary = extractJobMetricSummary(job);
++      expect(summary.readCount).toBe(10);
++      expect(summary.writeCount).toBe(10);
++      expect(summary.tableCount).toBe(1);
++      expect(summary.isMultiTable).toBe(false);
++    });
++
+     it('correctly aggregates SeaTunnel 3.0 per-table metrics and identifies multi-table jobs', () => {
+       const job: any = {
+         id: 102,
+@@ -413,20 +479,20 @@ describe('sync-studio-utils Monaco completion & assignment tests', () => {
+             // 全局读写未直接提供数字，而是细化到具体表
+             // Global counts not provided directly, fine-grained to specific tables
+             TableSourceReceivedCount: {
+-              'db.users': 1500,
+-              'db.orders': 3500,
++              'Source[0].db.users': 1500,
++              'Source[0].db.orders': 3500,
+             },
+             TableSinkWriteCount: {
+-              'sink_db.users': 1500,
+-              'sink_db.orders': 3498,
++              'Sink[0].sink_db.users': 1500,
++              'Sink[0].sink_db.orders': 3498,
+             },
+             TableSourceReceivedQPS: {
+-              'db.users': 150,
+-              'db.orders': 350,
++              'Source[0].db.users': 150,
++              'Source[0].db.orders': 350,
+             },
+             TableSinkWriteQPS: {
+-              'sink_db.users': 150,
+-              'sink_db.orders': 348,
++              'Sink[0].sink_db.users': 150,
++              'Sink[0].sink_db.orders': 348,
+             },
+           },
+         },
+@@ -436,9 +502,25 @@ describe('sync-studio-utils Monaco completion & assignment tests', () => {
+       expect(summary.readCount).toBe(5000);
+       expect(summary.writeCount).toBe(4998);
+       expect(summary.averageSpeed).toBe(499); // (500 + 498) / 2
+-      expect(summary.tableCount).toBe(4);
++      // users / orders 两张逻辑表，Source+Sink 端点不再计成 4
++      // Two logical tables (users/orders); Source+Sink endpoints no longer count as 4
++      expect(summary.tableCount).toBe(2);
+       expect(summary.isMultiTable).toBe(true);
+     });
++
++    it('countLogicalTables ignores Source/Sink prefixes', () => {
++      expect(
++        countLogicalTables(['Source[0].fake', 'Sink[0].fake']),
++      ).toBe(1);
++      expect(
++        countLogicalTables([
++          'Source[0].db.users',
++          'Source[0].db.orders',
++          'Sink[0].archive_users',
++          'Sink[0].orders',
++        ]),
++      ).toBe(2);
++    });
+   });
+ });
+ 
+@@ -510,3 +592,25 @@ env {
+   });
+ });
+ 
++describe('formatMetricDisplayValue', () => {
++  it('keeps scalars readable', () => {
++    expect(formatMetricDisplayValue(null)).toBe('-');
++    expect(formatMetricDisplayValue(12345)).toBe((12345).toLocaleString());
++    expect(formatMetricDisplayValue('ok')).toBe('ok');
++  });
++
++  it('formats *PerVertex style maps instead of [object Object]', () => {
++    expect(
++      formatMetricDisplayValue({
++        '0': 1.5,
++        '1': 0,
++      }),
++    ).toBe(`0: ${(1.5).toLocaleString()}, 1: 0`);
++    expect(formatMetricDisplayValue({})).toBe('{}');
++  });
++
++  it('formats nested objects via JSON', () => {
++    expect(formatMetricDisplayValue({a: {b: 1}})).toBe('{"a":{"b":1}}');
++  });
++});
++
+diff --git a/frontend/components/common/sync/sync-studio-utils.ts b/frontend/components/common/sync/sync-studio-utils.ts
+index bd2a08b..caf64f1 100644
+--- a/frontend/components/common/sync/sync-studio-utils.ts
++++ b/frontend/components/common/sync/sync-studio-utils.ts
+@@ -902,6 +902,38 @@ export function resolveEnumSuggestRange(position: {
+   };
+ }
+ 
++/**
++ * 光标是否落在已写完的枚举值末尾（含引号外），此时 Enter 应换行而非再次采纳补全。
++ * Whether the cursor sits at/after a finished enum value so Enter should insert a newline.
++ */
++export function isCursorAtFinishedEnumValue(
++  bounds: OptionAssignmentContext['bounds'],
++  column: number,
++  enumValues: string[],
++): boolean {
++  if (!bounds || !enumValues.length) {
++    return false;
++  }
++  const current = (bounds.value || '').trim();
++  if (!current) {
++    return false;
++  }
++  const matchesEnum = enumValues.some(
++    (val) => val.toLowerCase() === current.toLowerCase(),
++  );
++  if (!matchesEnum) {
++    return false;
++  }
++  // 带引号：落在闭合引号上或之后视为写完。
++  // Quoted: finished when cursor is on/after the closing quote.
++  if (bounds.quoted) {
++    return column >= bounds.endColumn;
++  }
++  // 无引号：光标在值末尾或之后视为写完（行尾按 Enter 换行）。
++  // Unquoted: finished when cursor is at/after the value token end.
++  return column >= bounds.endColumn;
++}
++
+ export function ensureSyncHoconLanguage(monaco: any) {
+   const languageId = 'sync-hocon';
+   const languages = monaco.languages.getLanguages?.() || [];
+@@ -2613,6 +2645,35 @@ export function toNumericMetricMap(value: unknown): Record<string, number> {
+   return result;
+ }
+ 
++// 从 SeaTunnel 表级指标 key 去掉 Source[n]. / Sink[n]. 前缀，得到表路径。
++// Strip Source[n]. / Sink[n]. prefix from SeaTunnel table metric keys.
++export function extractMetricTablePath(metricKey: string): string {
++  const match = String(metricKey || '').match(/^(Source|Sink)\[\d+\]\.(.+)$/i);
++  return (match?.[2] || String(metricKey || '')).trim();
++}
++
++// 配对与多表判定用的逻辑表键（取末段表名，忽略 archive_ 前缀）。
++// Logical table key for pairing / multi-table checks (leaf name, ignore archive_ prefix).
++export function normalizePairingTableKey(tablePath: string): string {
++  const path = extractMetricTablePath(tablePath);
++  const leaf =
++    path.split('.').pop()?.trim().toLowerCase() || path.trim().toLowerCase();
++  return leaf.replace(/^archive_/, '');
++}
++
++// 按逻辑表去重计数：Source/Sink 两端同一表只算 1，不再把端点当多表。
++// Count unique logical tables; Source/Sink endpoints of the same table count as one.
++export function countLogicalTables(metricKeys: Iterable<string>): number {
++  const keys = new Set<string>();
++  for (const raw of metricKeys) {
++    const logical = normalizePairingTableKey(String(raw));
++    if (logical) {
++      keys.add(logical);
++    }
++  }
++  return keys.size;
++}
++
+ // 提取作业运行指标摘要，兼容单表全局指标与 SeaTunnel 3.0 表级细粒度聚合指标
+ // Extract job execution metric summary, compatible with single-table global metrics and SeaTunnel 3.0 table-level metrics
+ export function extractJobMetricSummary(job: SyncJobInstance): {
+@@ -2641,12 +2702,14 @@ export function extractJobMetricSummary(job: SyncJobInstance): {
+   const tableSourceQpsMap = toNumericMetricMap(metrics.TableSourceReceivedQPS);
+   const tableSinkQpsMap = toNumericMetricMap(metrics.TableSinkWriteQPS);
+ 
+-  const uniqueTables = new Set([
++  const uniqueMetricKeys = new Set([
+     ...Object.keys(tableSourceCountMap),
+     ...Object.keys(tableSinkCountMap),
+     ...Object.keys(tableSinkCommittedMap),
+   ]);
+-  const tableCount = uniqueTables.size;
++  // 多表以逻辑表为准，避免 Source[0].t / Sink[0].t 被计成 2 张表。
++  // Multi-table uses logical tables so Source[0].t / Sink[0].t count as one.
++  const tableCount = countLogicalTables(uniqueMetricKeys);
+ 
+   // 当全局读指标为空但存在表级指标时，汇总表级读取行数
+   // When global read metrics are absent but table-level metrics exist, aggregate table read counts
+@@ -2713,12 +2776,68 @@ export function formatMetricValue(value: number | null, digits = 0): string {
+   return digits > 0 ? value.toFixed(digits) : String(Math.round(value));
+ }
+ 
++/**
++ * 将指标值格式化为可读字符串；对象/数组（如 *PerVertex map）不再落到 [object Object]。
++ * Format metric values for display; maps/arrays (e.g. *PerVertex) stay readable.
++ */
+ export function formatMetricDisplayValue(value: unknown): string {
+   if (value === null || value === undefined) {
+     return '-';
+   }
+   if (typeof value === 'number') {
+-    return value.toLocaleString();
++    return Number.isFinite(value) ? value.toLocaleString() : String(value);
++  }
++  if (typeof value === 'boolean') {
++    return value ? 'true' : 'false';
++  }
++  if (typeof value === 'string') {
++    return value;
++  }
++  if (Array.isArray(value)) {
++    if (value.length === 0) {
++      return '[]';
++    }
++    const allPrimitive = value.every(
++      (item) =>
++        item === null ||
++        item === undefined ||
++        typeof item === 'string' ||
++        typeof item === 'number' ||
++        typeof item === 'boolean',
++    );
++    if (allPrimitive) {
++      return value.map((item) => formatMetricDisplayValue(item)).join(', ');
++    }
++    try {
++      return JSON.stringify(value);
++    } catch {
++      return '[array]';
++    }
++  }
++  if (typeof value === 'object') {
++    const entries = Object.entries(value as Record<string, unknown>);
++    if (entries.length === 0) {
++      return '{}';
++    }
++    // *PerVertex 等扁平 map：vertexId → 标量 / Flat maps like *PerVertex: vertexId → scalar
++    const allPrimitive = entries.every(
++      ([, item]) =>
++        item === null ||
++        item === undefined ||
++        typeof item === 'string' ||
++        typeof item === 'number' ||
++        typeof item === 'boolean',
++    );
++    if (allPrimitive) {
++      return entries
++        .map(([key, item]) => `${key}: ${formatMetricDisplayValue(item)}`)
++        .join(', ');
++    }
++    try {
++      return JSON.stringify(value);
++    } catch {
++      return '[object]';
++    }
+   }
+   return String(value);
+ }
+@@ -3040,10 +3159,13 @@ export function buildPerTableMetricRows(metrics: Record<string, unknown>) {
+   ).sort();
+ 
+   return allTables.map((table) => {
+-    const match = table.match(/^(Source|Sink)\[(\d+)\]\.(.+)$/);
+-    const nodeType = match?.[1] || 'Table';
++    const path = extractMetricTablePath(table);
++    const match = table.match(/^(Source|Sink)\[(\d+)\]\.(.+)$/i);
++    const nodeType = match?.[1]
++      ? match[1][0].toUpperCase() + match[1].slice(1).toLowerCase()
++      : 'Table';
+     const nodeIndex = match?.[2] ? Number(match[2]) + 1 : null;
+-    const tablePath = match?.[3] || table;
++    const tablePath = path || table;
+     return {
+       rawTable: table,
+       nodeLabel: nodeIndex !== null ? `${nodeType} #${nodeIndex}` : nodeType,
+@@ -3066,13 +3188,6 @@ export function buildPerTableMetricRows(metrics: Record<string, unknown>) {
+   });
+ }
+ 
+-export function normalizePairingTableKey(tablePath: string): string {
+-  const leaf =
+-    tablePath.split('.').pop()?.trim().toLowerCase() ||
+-    tablePath.trim().toLowerCase();
+-  return leaf.replace(/^archive_/, '');
+-}
+-
+ export function buildPairedMetricRows(metrics: Record<string, unknown>) {
+   const perTableRows = buildPerTableMetricRows(metrics);
+   const sourceBuckets = new Map<string, typeof perTableRows>();
+diff --git a/frontend/lib/i18n/locales/en.json b/frontend/lib/i18n/locales/en.json
+index 49f39f5..908bd5e 100644
+--- a/frontend/lib/i18n/locales/en.json
++++ b/frontend/lib/i18n/locales/en.json
+@@ -4170,6 +4170,7 @@
+     "pipelineSpeedDraining": "Draining Buffer",
+     "pipelineSpeedNoFlow": "No Flow",
+     "metricPerTable": "Per-table Metrics",
++    "metricPerTableCount": "{endpoints} / {totalEndpoints} endpoints · {tables} tables",
+     "metricPairView": "Pair View",
+     "metricMappedView": "Mapped View",
+     "collapsePerTableMetrics": "Collapse per-table metrics",
+diff --git a/frontend/lib/i18n/locales/zh.json b/frontend/lib/i18n/locales/zh.json
+index 8a32181..47f9e4f 100644
+--- a/frontend/lib/i18n/locales/zh.json
++++ b/frontend/lib/i18n/locales/zh.json
+@@ -4170,6 +4170,7 @@
+     "pipelineSpeedDraining": "缓冲落盘中",
+     "pipelineSpeedNoFlow": "暂无流速",
+     "metricPerTable": "分表指标",
++    "metricPerTableCount": "{endpoints} / {totalEndpoints} 端点 · {tables} 表",
+     "metricPairView": "配对视图",
+     "metricMappedView": "映射视图",
+     "collapsePerTableMetrics": "折叠分表指标",
