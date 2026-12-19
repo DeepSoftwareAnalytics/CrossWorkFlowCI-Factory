@@ -1,0 +1,383 @@
+diff --git a/packages/trueforge-core/src/core/index.ts b/packages/trueforge-core/src/core/index.ts
+index 725aafd..6cda1ad 100644
+--- a/packages/trueforge-core/src/core/index.ts
++++ b/packages/trueforge-core/src/core/index.ts
+@@ -185,9 +185,12 @@ export type {
+   SandboxBuild,
+   SandboxBuildMetadata,
+   SandboxBuildStatus,
++  SandboxCreateSecretParams,
++  SandboxDeleteSecretParams,
+   SandboxExecParams,
+   SandboxInit,
+   SandboxProvider,
++  SandboxUpdateSecretParams,
+ } from './sandbox/provider/Provider';
+ export { TFYSandboxProvider } from './sandbox/provider/TFYSandboxProvider';
+ export { SKILL_DOWNLOAD_TIMEOUT_SECONDS, Sandbox, buildWriteAndRunScriptCommand } from './sandbox/Sandbox';
+diff --git a/packages/trueforge-core/src/core/sandbox/provider/DaytonaProvider.ts b/packages/trueforge-core/src/core/sandbox/provider/DaytonaProvider.ts
+index cd1ec1e..ab1bb2b 100644
+--- a/packages/trueforge-core/src/core/sandbox/provider/DaytonaProvider.ts
++++ b/packages/trueforge-core/src/core/sandbox/provider/DaytonaProvider.ts
+@@ -18,7 +18,16 @@ import type { CodeModeTransport } from '../codeMode/CodeModeTransport';
+ import { CodeModeNatsTransport } from '../codeMode/nats/CodeModeNatsTransport';
+ import { DEFAULT_PREVIEW_URL_EXPIRY_SECONDS, DEFAULT_SANDBOX_NATS_WS_PORT } from '../constants';
+ import { DAYTONA_SNAPSHOT_NOT_STARTED_REASON, type DaytonaSandboxEnvironment } from './DaytonaSandboxEnvironment';
+-import type { ExecResult, SandboxBuild, SandboxExecParams, SandboxFileInfo, SandboxProvider } from './Provider';
++import type {
++  ExecResult,
++  SandboxBuild,
++  SandboxCreateSecretParams,
++  SandboxDeleteSecretParams,
++  SandboxExecParams,
++  SandboxFileInfo,
++  SandboxProvider,
++  SandboxUpdateSecretParams,
++} from './Provider';
+ 
+ const SANDBOX_NOT_FOUND_STATUS = 404;
+ const SANDBOX_STATE_STARTED = 'started';
+@@ -132,13 +141,8 @@ export class DaytonaSandboxProvider implements SandboxProvider<DaytonaSandboxEnv
+     };
+   }
+ 
+-  /** Create a Daytona organization secret (value write-only). */
+-  async createOrgSecret(params: {
+-    name: string;
+-    value: string;
+-    description: string;
+-    hosts: string[];
+-  }): Promise<{ id: string; name: string }> {
++  /** Create a Daytona secret (value write-only). */
++  async createSecret(params: SandboxCreateSecretParams): Promise<{ id: string; name: string }> {
+     const secret = await this.daytona.secret.create({
+       name: params.name,
+       value: params.value,
+@@ -148,16 +152,16 @@ export class DaytonaSandboxProvider implements SandboxProvider<DaytonaSandboxEnv
+     return { id: secret.id, name: secret.name };
+   }
+ 
+-  /** Update a Daytona organization secret (hosts and optional value). */
+-  async updateOrgSecret(params: { secretId: string; hosts: string[]; value?: string }): Promise<void> {
++  /** Update a Daytona secret (hosts and optional value). */
++  async updateSecret(params: SandboxUpdateSecretParams): Promise<void> {
+     await this.daytona.secret.update(params.secretId, {
+       hosts: params.hosts,
+       ...(params.value ? { value: params.value } : {}),
+     });
+   }
+ 
+-  /** Delete a Daytona organization secret by id. */
+-  async deleteOrgSecret(params: { secretId: string }): Promise<void> {
++  /** Delete a Daytona secret by id. */
++  async deleteSecret(params: SandboxDeleteSecretParams): Promise<void> {
+     await this.daytona.secret.delete(params.secretId);
+   }
+ 
+diff --git a/packages/trueforge-core/src/core/sandbox/provider/Provider.ts b/packages/trueforge-core/src/core/sandbox/provider/Provider.ts
+index c0c5411..5943e05 100644
+--- a/packages/trueforge-core/src/core/sandbox/provider/Provider.ts
++++ b/packages/trueforge-core/src/core/sandbox/provider/Provider.ts
+@@ -80,6 +80,26 @@ export interface SandboxBuild {
+   metadata: SandboxBuildMetadata | null;
+ }
+ 
++/** Create a provider-managed secret for env networking mounts. */
++export interface SandboxCreateSecretParams {
++  name: string;
++  value: string;
++  description: string;
++  hosts: string[];
++}
++
++/** Update a provider-managed secret (hosts and optional value). */
++export interface SandboxUpdateSecretParams {
++  secretId: string;
++  hosts: string[];
++  value?: string | undefined;
++}
++
++/** Delete a provider-managed secret by id. */
++export interface SandboxDeleteSecretParams {
++  secretId: string;
++}
++
+ /**
+  * Sandbox backend. `TEnvironment` is provider-specific create/build input
+  * (`DaytonaSandboxEnvironment` for Daytona; `undefined` when the provider has none).
+@@ -101,6 +121,10 @@ export interface SandboxProvider<TEnvironment = undefined> {
+   /** Env snapshot/image build. Only providers that have environments implement these. */
+   build?(environment: TEnvironment): Promise<SandboxBuild>;
+   getBuildStatus?(environment: TEnvironment): Promise<SandboxBuild>;
++  /** Provider-managed secrets for env networking mounts. Unsupported providers throw. */
++  createSecret(params: SandboxCreateSecretParams): Promise<{ id: string; name: string }>;
++  updateSecret(params: SandboxUpdateSecretParams): Promise<void>;
++  deleteSecret(params: SandboxDeleteSecretParams): Promise<void>;
+   exec(params: SandboxExecParams): Promise<ExecResult>;
+   /** Provider-specific instructions appended to the agent system prompt. */
+   getAdditionalInstructions(): string | undefined;
+diff --git a/packages/trueforge-core/src/core/sandbox/provider/TFYSandboxProvider.ts b/packages/trueforge-core/src/core/sandbox/provider/TFYSandboxProvider.ts
+index 8fe228e..bddb77b 100644
+--- a/packages/trueforge-core/src/core/sandbox/provider/TFYSandboxProvider.ts
++++ b/packages/trueforge-core/src/core/sandbox/provider/TFYSandboxProvider.ts
+@@ -92,6 +92,18 @@ export class TFYSandboxProvider implements SandboxProvider {
+     return Promise.resolve({ sandboxId });
+   }
+ 
++  createSecret(): Promise<{ id: string; name: string }> {
++    return Promise.reject(new Error('TrueFoundry sandbox provider does not support org secrets'));
++  }
++
++  updateSecret(): Promise<void> {
++    return Promise.reject(new Error('TrueFoundry sandbox provider does not support org secrets'));
++  }
++
++  deleteSecret(): Promise<void> {
++    return Promise.reject(new Error('TrueFoundry sandbox provider does not support org secrets'));
++  }
++
+   /**
+    * No extra FS jail: exec cwd is the logical sandbox root. Layout getters are cwd-relative
+    * so writes cannot escape it. `GIT_CONFIG` / PATH / PYTHONPATH must still be absolute so
+diff --git a/packages/trueforge-core/tests/core/harnessMocks.ts b/packages/trueforge-core/tests/core/harnessMocks.ts
+index 81f6a86..ddc1cd8 100644
+--- a/packages/trueforge-core/tests/core/harnessMocks.ts
++++ b/packages/trueforge-core/tests/core/harnessMocks.ts
+@@ -58,10 +58,14 @@ export function makeMockIMCPServer(params: {
+ }
+ 
+ export function makeStubPublicSandbox(): Sandbox {
++  const unsupportedOrgSecret = () => Promise.reject(new Error('test provider does not support org secrets'));
+   const provider: SandboxProvider = {
+     type: 'test',
+     envSupported: false,
+     createSandbox: jest.fn(),
++    createSecret: unsupportedOrgSecret,
++    updateSecret: unsupportedOrgSecret,
++    deleteSecret: unsupportedOrgSecret,
+     exec: jest.fn(),
+     getAdditionalInstructions: () => undefined,
+     getToolResultDumpDir: () => '/tmp/tool-results',
+diff --git a/packages/trueforge-core/tests/core/sandbox/Sandbox.ids.test.ts b/packages/trueforge-core/tests/core/sandbox/Sandbox.ids.test.ts
+index 417ff6e..8d79b55 100644
+--- a/packages/trueforge-core/tests/core/sandbox/Sandbox.ids.test.ts
++++ b/packages/trueforge-core/tests/core/sandbox/Sandbox.ids.test.ts
+@@ -12,9 +12,13 @@ function readyExec(): Promise<ExecResult> {
+ function makeProvider(
+   overrides: Partial<SandboxProvider> & Pick<SandboxProvider, 'createSandbox' | 'exec'>,
+ ): SandboxProvider {
++  const unsupportedOrgSecret = () => Promise.reject(new Error('test provider does not support org secrets'));
+   return {
+     type: 'local',
+     envSupported: false,
++    createSecret: unsupportedOrgSecret,
++    updateSecret: unsupportedOrgSecret,
++    deleteSecret: unsupportedOrgSecret,
+     getAdditionalInstructions: () => undefined,
+     getToolResultDumpDir: sandboxId => `${sandboxId}/tool-results`,
+     getGitCredentialsPath: sandboxId => `${sandboxId}/.git-credentials`,
+diff --git a/packages/trueforge-core/tests/core/sandbox/Sandbox.paths.test.ts b/packages/trueforge-core/tests/core/sandbox/Sandbox.paths.test.ts
+index 874b34d..49b0042 100644
+--- a/packages/trueforge-core/tests/core/sandbox/Sandbox.paths.test.ts
++++ b/packages/trueforge-core/tests/core/sandbox/Sandbox.paths.test.ts
+@@ -11,10 +11,14 @@ function readyExec(): Promise<ExecResult> {
+ }
+ 
+ function makeProvider(overrides: Partial<SandboxProvider> = {}): SandboxProvider {
++  const unsupportedOrgSecret = () => Promise.reject(new Error('test provider does not support org secrets'));
+   return {
+     type: 'test',
+     envSupported: false,
+     createSandbox: () => Promise.resolve({ sandboxId: 'raw-1' }),
++    createSecret: unsupportedOrgSecret,
++    updateSecret: unsupportedOrgSecret,
++    deleteSecret: unsupportedOrgSecret,
+     exec: () => readyExec(),
+     getAdditionalInstructions: () => undefined,
+     getToolResultDumpDir: () => '/prov/tool-results',
+diff --git a/packages/trueforge-core/tests/core/sandbox/sandboxBridgeTimeout.test.ts b/packages/trueforge-core/tests/core/sandbox/sandboxBridgeTimeout.test.ts
+index aee71db..5e16ed0 100644
+--- a/packages/trueforge-core/tests/core/sandbox/sandboxBridgeTimeout.test.ts
++++ b/packages/trueforge-core/tests/core/sandbox/sandboxBridgeTimeout.test.ts
+@@ -16,10 +16,14 @@ function makeSandbox(options: {
+ } {
+   const execCalls: SandboxExecParams[] = [];
+   const transport = options.transport;
++  const unsupportedOrgSecret = () => Promise.reject(new Error('test provider does not support org secrets'));
+   const provider: SandboxProvider = {
+     type: 'test',
+     envSupported: false,
+     createSandbox: () => Promise.resolve({ sandboxId: 'test-tenant.sandbox-1' }),
++    createSecret: unsupportedOrgSecret,
++    updateSecret: unsupportedOrgSecret,
++    deleteSecret: unsupportedOrgSecret,
+     exec: (params): Promise<ExecResult> => {
+       execCalls.push(params);
+       return Promise.resolve({ success: true, response: { exitCode: 0, result: '' } });
+diff --git a/packages/trueforge/src/sandbox/local/provider/LocalSandboxProvider.ts b/packages/trueforge/src/sandbox/local/provider/LocalSandboxProvider.ts
+index e04c3ed..5532532 100644
+--- a/packages/trueforge/src/sandbox/local/provider/LocalSandboxProvider.ts
++++ b/packages/trueforge/src/sandbox/local/provider/LocalSandboxProvider.ts
+@@ -235,6 +235,18 @@ export class LocalSandboxProvider implements SandboxProvider {
+     return Promise.resolve();
+   }
+ 
++  createSecret(): Promise<{ id: string; name: string }> {
++    return Promise.reject(new Error('Local sandbox provider does not support org secrets'));
++  }
++
++  updateSecret(): Promise<void> {
++    return Promise.reject(new Error('Local sandbox provider does not support org secrets'));
++  }
++
++  deleteSecret(): Promise<void> {
++    return Promise.reject(new Error('Local sandbox provider does not support org secrets'));
++  }
++
+   /**
+    * Probe whether this host can run LocalSandboxProvider
+    * (OS + Code Mode UDS listen + SRT host binaries + in-sandbox shell + Python 3).
+diff --git a/packages/trueforge/src/sandbox/syncSandboxEnvironmentSecrets.ts b/packages/trueforge/src/sandbox/syncSandboxEnvironmentSecrets.ts
+index 3f25a23..308d126 100644
+--- a/packages/trueforge/src/sandbox/syncSandboxEnvironmentSecrets.ts
++++ b/packages/trueforge/src/sandbox/syncSandboxEnvironmentSecrets.ts
+@@ -1,6 +1,6 @@
+-import { DaytonaSandboxProvider, withTimeout } from '@truefoundry/trueforge-core/core';
++import type { SandboxProvider } from '@truefoundry/trueforge-core/core';
++import { withTimeout } from '@truefoundry/trueforge-core/core';
+ import type { ISandboxEnvironmentStore, SandboxEnvironmentVersionForProgress } from '../db/sandboxEnvironmentStore';
+-import type { ResolvedSandboxProvider } from '../sandbox/providerUtils';
+ import type {
+   SandboxEnvironmentVersionInternalMetadata,
+   StoredSandboxEnvironmentManifest,
+@@ -16,34 +16,14 @@ export interface SyncSandboxEnvironmentSecretsResult {
+   internal_metadata: SandboxEnvironmentVersionInternalMetadata;
+ }
+ 
+-/** Sync org secrets for the version's provider, then redact the stored manifest. */
++/** Sync provider org secrets for the version, then redact the stored manifest. */
+ export async function syncSandboxEnvironmentSecrets({
+   pending,
+   provider,
+   store,
+ }: {
+   pending: SandboxEnvironmentVersionForProgress;
+-  provider: ResolvedSandboxProvider;
+-  store: ISandboxEnvironmentStore;
+-}): Promise<SyncSandboxEnvironmentSecretsResult> {
+-  switch (pending.manifest.type) {
+-    case 'daytona':
+-      if (!(provider instanceof DaytonaSandboxProvider)) {
+-        throw new Error('Daytona sandbox provider required for secret sync');
+-      }
+-      return syncDaytonaSandboxEnvironmentSecrets({ pending, provider, store });
+-    case 'truefoundry':
+-      throw new Error('Sandbox environment secret sync is not supported for truefoundry providers');
+-  }
+-}
+-
+-async function syncDaytonaSandboxEnvironmentSecrets({
+-  pending,
+-  provider,
+-  store,
+-}: {
+-  pending: SandboxEnvironmentVersionForProgress;
+-  provider: DaytonaSandboxProvider;
++  provider: SandboxProvider<unknown>;
+   store: ISandboxEnvironmentStore;
+ }): Promise<SyncSandboxEnvironmentSecretsResult> {
+   const desired = pending.manifest.networking?.secrets ?? [];
+@@ -63,7 +43,7 @@ async function syncDaytonaSandboxEnvironmentSecrets({
+         throw new Error(`Cannot create Daytona secret ${secret.env}: value is redacted`);
+       }
+       const created = await withTimeout(
+-        provider.createOrgSecret({
++        provider.createSecret({
+           name: row.external_secret_name,
+           value: secret.value,
+           description: row.description,
+@@ -82,7 +62,7 @@ async function syncDaytonaSandboxEnvironmentSecrets({
+       });
+     } else {
+       await withTimeout(
+-        provider.updateOrgSecret({
++        provider.updateSecret({
+           secretId: row.external_secret_id,
+           hosts: secret.hosts,
+           ...(!isRedactedSecretValue(secret.value) ? { value: secret.value } : {}),
+@@ -98,7 +78,7 @@ async function syncDaytonaSandboxEnvironmentSecrets({
+   for (const row of removed) {
+     if (row.external_secret_id !== null) {
+       await withTimeout(
+-        provider.deleteOrgSecret({ secretId: row.external_secret_id }),
++        provider.deleteSecret({ secretId: row.external_secret_id }),
+         DAYTONA_RPC_TIMEOUT_MS,
+         'sandbox environment secret delete',
+       );
+diff --git a/packages/trueforge/tests/unit/sandbox/ensureDefaultSandboxEnvironment.test.ts b/packages/trueforge/tests/unit/sandbox/ensureDefaultSandboxEnvironment.test.ts
+index d877edf..8d1b784 100644
+--- a/packages/trueforge/tests/unit/sandbox/ensureDefaultSandboxEnvironment.test.ts
++++ b/packages/trueforge/tests/unit/sandbox/ensureDefaultSandboxEnvironment.test.ts
+@@ -61,12 +61,12 @@ describe('ensureDefaultSandboxEnvironment', () => {
+     );
+     const buildVersion = store.upsertEnvironment.mock.calls[0]?.[0].buildVersion as (input: {
+       existing_version?: number;
+-    }) => Promise<{ status: string; version: number }>;
+-    await expect(buildVersion({})).resolves.toMatchObject({
++    }) => { status: string; version: number };
++    expect(buildVersion({})).toMatchObject({
+       status: 'pending',
+       version: 1,
+     });
+-    await expect(buildVersion({ existing_version: 3 })).resolves.toMatchObject({
++    expect(buildVersion({ existing_version: 3 })).toMatchObject({
+       status: 'pending',
+       version: 4,
+     });
+diff --git a/packages/trueforge/tests/unit/sandbox/sandboxEnvironmentSecrets.test.ts b/packages/trueforge/tests/unit/sandbox/sandboxEnvironmentSecrets.test.ts
+index c82367c..b1d8168 100644
+--- a/packages/trueforge/tests/unit/sandbox/sandboxEnvironmentSecrets.test.ts
++++ b/packages/trueforge/tests/unit/sandbox/sandboxEnvironmentSecrets.test.ts
+@@ -92,16 +92,16 @@ describe('sandbox environment secrets', () => {
+     const versionId = pending.data[0]?.environment_version_id;
+     expect(versionId).toBeDefined();
+ 
+-    const createOrgSecret = jest.fn().mockResolvedValue({
++    const createSecret = jest.fn().mockResolvedValue({
+       id: 'daytona-sec-1',
+       name: rows[0]?.external_secret_name,
+     });
+     jest.mocked(providerUtils.toDaytonaSandboxProvider).mockReturnValue({
+       getBuildStatus: jest.fn().mockResolvedValue({ status: 'ready', reason: null, metadata: null }),
+       build: jest.fn(),
+-      createOrgSecret,
+-      updateOrgSecret: jest.fn(),
+-      deleteOrgSecret: jest.fn(),
++      createSecret,
++      updateSecret: jest.fn(),
++      deleteSecret: jest.fn(),
+     } as never);
+ 
+     expect(
+@@ -114,7 +114,7 @@ describe('sandbox environment secrets', () => {
+       ).status,
+     ).toBe(204);
+ 
+-    expect(createOrgSecret).toHaveBeenCalledWith(
++    expect(createSecret).toHaveBeenCalledWith(
+       expect.objectContaining({
+         name: rows[0]?.external_secret_name,
+         value: 'ghp_plain',
+@@ -165,9 +165,9 @@ describe('sandbox environment secrets', () => {
+     jest.mocked(providerUtils.toDaytonaSandboxProvider).mockReturnValue({
+       getBuildStatus: jest.fn().mockResolvedValue({ status: 'ready', reason: null, metadata: null }),
+       build: jest.fn(),
+-      createOrgSecret: jest.fn().mockRejectedValue(new Error('Daytona secret create failed')),
+-      updateOrgSecret: jest.fn(),
+-      deleteOrgSecret: jest.fn(),
++      createSecret: jest.fn().mockRejectedValue(new Error('Daytona secret create failed')),
++      updateSecret: jest.fn(),
++      deleteSecret: jest.fn(),
+     } as never);
+ 
+     expect(
