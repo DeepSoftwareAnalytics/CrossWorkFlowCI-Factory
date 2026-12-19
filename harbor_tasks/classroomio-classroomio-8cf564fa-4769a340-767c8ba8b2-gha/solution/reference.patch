@@ -1,0 +1,815 @@
+diff --git a/apps/api/src/__tests__/lesson-video-asset-usage.test.ts b/apps/api/src/__tests__/lesson-video-asset-usage.test.ts
+new file mode 100644
+index 0000000..1b143a3
+--- /dev/null
++++ b/apps/api/src/__tests__/lesson-video-asset-usage.test.ts
+@@ -0,0 +1,190 @@
++import { beforeEach, describe, expect, it, vi } from 'vitest';
++
++const mocks = vi.hoisted(() => ({
++  createLesson: vi.fn(),
++  updateLessonService: vi.fn(),
++  resolveLessonVideos: vi.fn(),
++  createAssetUsage: vi.fn(),
++  deleteAssetUsagesByTargetSlots: vi.fn(),
++  transaction: vi.fn(),
++  getLessonById: vi.fn(),
++  getCourseOrganizationId: vi.fn()
++}));
++
++vi.mock('@cio/core/services/lesson/lesson', () => ({
++  createLesson: mocks.createLesson,
++  updateLessonService: mocks.updateLessonService
++}));
++
++vi.mock('@cio/db/queries/assets', () => ({
++  createAssetUsage: mocks.createAssetUsage,
++  deleteAssetUsagesByTargetSlots: mocks.deleteAssetUsagesByTargetSlots
++}));
++
++vi.mock('@cio/db/drizzle', () => ({ db: { transaction: mocks.transaction } }));
++vi.mock('@cio/db/queries/lesson', () => ({ getLessonById: mocks.getLessonById }));
++vi.mock('@cio/db/queries/tag', () => ({ getCourseOrganizationId: mocks.getCourseOrganizationId }));
++vi.mock('@api/services/v1/lessons/videos', () => ({ resolveLessonVideos: mocks.resolveLessonVideos }));
++
++import { createPublicApiLessonService, updatePublicApiLessonService } from '@api/services/v1/lessons/lesson';
++
++const ORG_ID = '3f2504e0-4f89-11d3-9a0c-0305e82c3301';
++const ACTOR_ID = 'b2f0a5d4-8c1e-4a6b-9d3f-2e7c8a1b4d5e';
++const COURSE_ID = 'a79703b5-b47b-46af-a1c4-ed591893d7a7';
++const LESSON_ID = 'ca51eeb5-3e1c-4370-9ecb-76f1f09e3988';
++const ASSET_A = '414807ff-909b-47a3-ad82-48233a501fc3';
++const ASSET_B = '5d570433-a343-4481-8d80-51abca2f944e';
++const txClient = { id: 'transaction-client' };
++
++describe('public API lesson videos record asset usage', () => {
++  beforeEach(() => {
++    vi.clearAllMocks();
++    mocks.getCourseOrganizationId.mockResolvedValue(ORG_ID);
++    mocks.getLessonById.mockResolvedValue({ id: LESSON_ID, courseId: COURSE_ID });
++    mocks.createLesson.mockResolvedValue({ id: LESSON_ID });
++    mocks.updateLessonService.mockResolvedValue({ id: LESSON_ID });
++    mocks.createAssetUsage.mockResolvedValue({ id: 'usage-1' });
++    mocks.deleteAssetUsagesByTargetSlots.mockResolvedValue(0);
++    mocks.transaction.mockImplementation(async (run) => run(txClient));
++    mocks.resolveLessonVideos.mockResolvedValue([{ type: 'upload', link: '', key: 'k', assetId: ASSET_A }]);
++  });
++
++  it('attaches the asset to the lesson it was created on', async () => {
++    await createPublicApiLessonService(
++      ORG_ID,
++      ACTOR_ID,
++      { courseId: COURSE_ID } as never,
++      {
++        title: 'Intro',
++        videos: [{ type: 'upload', assetId: ASSET_A }]
++      } as never
++    );
++
++    expect(mocks.createAssetUsage).toHaveBeenCalledWith(
++      expect.objectContaining({
++        organizationId: ORG_ID,
++        assetId: ASSET_A,
++        targetType: 'lesson',
++        targetId: LESSON_ID,
++        slotType: 'lesson_video',
++        position: 0
++      }),
++      txClient
++    );
++  });
++
++  it('records one usage per video, in order', async () => {
++    mocks.resolveLessonVideos.mockResolvedValue([
++      { type: 'upload', link: '', assetId: ASSET_A },
++      { type: 'upload', link: '', assetId: ASSET_B }
++    ]);
++
++    await createPublicApiLessonService(
++      ORG_ID,
++      ACTOR_ID,
++      { courseId: COURSE_ID } as never,
++      {
++        title: 'Intro',
++        videos: [
++          { type: 'upload', assetId: ASSET_A },
++          { type: 'upload', assetId: ASSET_B }
++        ]
++      } as never
++    );
++
++    const positions = mocks.createAssetUsage.mock.calls.map(([usage]) => [usage.assetId, usage.position]);
++    expect(positions).toEqual([
++      [ASSET_A, 0],
++      [ASSET_B, 1]
++    ]);
++  });
++
++  it('replaces the lesson video slots on update, so a removed video stops counting as used', async () => {
++    await updatePublicApiLessonService(
++      ORG_ID,
++      ACTOR_ID,
++      { courseId: COURSE_ID, lessonId: LESSON_ID } as never,
++      {
++        videos: [{ type: 'upload', assetId: ASSET_A }]
++      } as never
++    );
++
++    expect(mocks.deleteAssetUsagesByTargetSlots).toHaveBeenCalledWith('lesson', LESSON_ID, ['lesson_video'], txClient);
++    expect(mocks.createAssetUsage).toHaveBeenCalledOnce();
++  });
++
++  it('replaces the slots on one transaction client, so a failed insert cannot half-apply', async () => {
++    mocks.resolveLessonVideos.mockResolvedValue([
++      { type: 'upload', link: '', assetId: ASSET_A },
++      { type: 'upload', link: '', assetId: ASSET_B }
++    ]);
++
++    await createPublicApiLessonService(
++      ORG_ID,
++      ACTOR_ID,
++      { courseId: COURSE_ID } as never,
++      {
++        title: 'Intro',
++        videos: [
++          { type: 'upload', assetId: ASSET_A },
++          { type: 'upload', assetId: ASSET_B }
++        ]
++      } as never
++    );
++
++    expect(mocks.transaction).toHaveBeenCalledOnce();
++    expect(mocks.deleteAssetUsagesByTargetSlots).toHaveBeenCalledWith('lesson', LESSON_ID, ['lesson_video'], txClient);
++    for (const [, client] of mocks.createAssetUsage.mock.calls) {
++      expect(client).toBe(txClient);
++    }
++  });
++
++  it('propagates a usage failure so the transaction rolls the delete back', async () => {
++    const usageError = new Error('usage insert failed');
++    mocks.createAssetUsage.mockRejectedValue(usageError);
++    mocks.transaction.mockImplementation(async (run) => run(txClient));
++
++    await expect(
++      createPublicApiLessonService(
++        ORG_ID,
++        ACTOR_ID,
++        { courseId: COURSE_ID } as never,
++        {
++          title: 'Intro',
++          videos: [{ type: 'upload', assetId: ASSET_A }]
++        } as never
++      )
++    ).rejects.toBe(usageError);
++  });
++
++  it('skips link-based videos, which have no asset to attach', async () => {
++    mocks.resolveLessonVideos.mockResolvedValue([{ type: 'youtube', link: 'https://youtube.com/watch?v=a' }]);
++
++    await createPublicApiLessonService(
++      ORG_ID,
++      ACTOR_ID,
++      { courseId: COURSE_ID } as never,
++      {
++        title: 'Intro',
++        videos: [{ type: 'youtube', link: 'https://youtube.com/watch?v=a' }]
++      } as never
++    );
++
++    expect(mocks.resolveLessonVideos).toHaveBeenCalled();
++    expect(mocks.createAssetUsage).not.toHaveBeenCalled();
++  });
++
++  it('leaves usage untouched when the update does not mention videos', async () => {
++    await updatePublicApiLessonService(
++      ORG_ID,
++      ACTOR_ID,
++      { courseId: COURSE_ID, lessonId: LESSON_ID } as never,
++      {
++        title: 'Renamed'
++      } as never
++    );
++
++    expect(mocks.deleteAssetUsagesByTargetSlots).not.toHaveBeenCalled();
++    expect(mocks.createAssetUsage).not.toHaveBeenCalled();
++  });
++});
+diff --git a/apps/api/src/__tests__/public-course-video-poster.test.ts b/apps/api/src/__tests__/public-course-video-poster.test.ts
+index 8e09247..f657693 100644
+--- a/apps/api/src/__tests__/public-course-video-poster.test.ts
++++ b/apps/api/src/__tests__/public-course-video-poster.test.ts
+@@ -7,26 +7,31 @@ const mocks = vi.hoisted(() => ({
+   getMediaTranscriptByAsset: vi.fn()
+ }));
+ 
+-vi.mock('@cio/db/queries/course', async (importOriginal) => ({
+-  ...(await importOriginal<Record<string, unknown>>()),
+-  getPublicCourseItem: mocks.getPublicCourseItem
+-}));
++vi.mock('@cio/db/queries', async (importOriginal) => {
++  const actual = await importOriginal<Record<string, unknown>>();
+ 
+-vi.mock('@cio/db/queries/assets', async (importOriginal) => ({
+-  ...(await importOriginal<Record<string, unknown>>()),
+-  getAssetsByIds: mocks.getAssetsByIds
+-}));
++  return { ...actual, getMediaTranscriptByAsset: mocks.getMediaTranscriptByAsset };
++});
+ 
+-vi.mock('@cio/core/utils/s3', async (importOriginal) => ({
+-  ...(await importOriginal<Record<string, unknown>>()),
+-  generateVideoDownloadPresignedUrls: mocks.generateVideoDownloadPresignedUrls
+-}));
++vi.mock('@cio/db/queries/course', async (importOriginal) => {
++  const actual = await importOriginal<Record<string, unknown>>();
+ 
+-vi.mock('@cio/db/queries', async (importOriginal) => ({
+-  ...(await importOriginal<Record<string, unknown>>()),
+-  getMediaTranscriptByAsset: mocks.getMediaTranscriptByAsset
+-}));
++  return { ...actual, getPublicCourseItem: mocks.getPublicCourseItem };
++});
++
++vi.mock('@cio/db/queries/assets', async (importOriginal) => {
++  const actual = await importOriginal<Record<string, unknown>>();
++
++  return { ...actual, getAssetsByIds: mocks.getAssetsByIds };
++});
++
++vi.mock('@cio/core/utils/s3', async (importOriginal) => {
++  const actual = await importOriginal<Record<string, unknown>>();
++
++  return { ...actual, generateVideoDownloadPresignedUrls: mocks.generateVideoDownloadPresignedUrls };
++});
+ 
++import { toPublicLessonVideo } from '@cio/db/queries/course';
+ import { getPublicCourseItemService } from '@api/services/course/public-course';
+ 
+ const ORG_ID = '3f2504e0-4f89-11d3-9a0c-0305e82c3301';
+@@ -52,6 +57,56 @@ function asset(overrides: Record<string, unknown> = {}) {
+   return { id: ASSET_ID, storageKey: SOURCE_KEY, hlsManifestKey: null, thumbnailUrl: null, ...overrides };
+ }
+ 
++/** The service returns a lesson or an exercise; every case here is a lesson. */
++async function lessonVideo() {
++  const item = await getPublicCourseItemService('course', 'lesson');
++  if (!item || item.kind !== 'lesson') throw new Error('expected a lesson');
++
++  return item.video;
++}
++
++describe('toPublicLessonVideo', () => {
++  it('carries the poster out of the stored metadata', () => {
++    const video = toPublicLessonVideo({
++      type: 'upload',
++      link: '',
++      key: SOURCE_KEY,
++      assetId: ASSET_ID,
++      metadata: { thumbnailUrl: STORED_POSTER }
++    } as never);
++
++    expect(video.metadata?.thumbnailUrl).toBe(STORED_POSTER);
++  });
++
++  it('keeps the rest of the stored metadata server-side', () => {
++    const video = toPublicLessonVideo({
++      type: 'upload',
++      link: '',
++      assetId: ASSET_ID,
++      metadata: { thumbnailUrl: STORED_POSTER, svid: 'internal', hash: 'secret', duration: 49 }
++    } as never);
++
++    expect(video.metadata).toEqual({ thumbnailUrl: STORED_POSTER });
++  });
++
++  it('omits metadata entirely when there is no poster', () => {
++    const video = toPublicLessonVideo({
++      type: 'upload',
++      link: '',
++      assetId: ASSET_ID,
++      metadata: { svid: 'x' }
++    } as never);
++
++    expect(video).not.toHaveProperty('metadata');
++  });
++
++  it('omits the key when the stored entry has none', () => {
++    const video = toPublicLessonVideo({ type: 'youtube', link: 'https://youtu.be/a' } as never);
++
++    expect(video).not.toHaveProperty('key');
++  });
++});
++
+ describe('public course lesson video poster', () => {
+   beforeEach(() => {
+     vi.clearAllMocks();
+@@ -71,9 +126,7 @@ describe('public course lesson video poster', () => {
+       })
+     );
+ 
+-    const item = await getPublicCourseItemService('course', 'lesson');
+-
+-    expect(item?.video?.metadata?.thumbnailUrl).toBe(STORED_POSTER);
++    expect((await lessonVideo())?.metadata?.thumbnailUrl).toBe(STORED_POSTER);
+   });
+ 
+   it('falls back to the asset poster when the lesson entry has none', async () => {
+@@ -82,9 +135,7 @@ describe('public course lesson video poster', () => {
+     );
+     mocks.getAssetsByIds.mockResolvedValue([asset({ thumbnailUrl: ASSET_POSTER })]);
+ 
+-    const item = await getPublicCourseItemService('course', 'lesson');
+-
+-    expect(item?.video?.metadata?.thumbnailUrl).toBe(ASSET_POSTER);
++    expect((await lessonVideo())?.metadata?.thumbnailUrl).toBe(ASSET_POSTER);
+   });
+ 
+   it('prefers the stored poster over the asset, so a chosen thumbnail is not overwritten', async () => {
+@@ -99,9 +150,7 @@ describe('public course lesson video poster', () => {
+     );
+     mocks.getAssetsByIds.mockResolvedValue([asset({ thumbnailUrl: ASSET_POSTER })]);
+ 
+-    const item = await getPublicCourseItemService('course', 'lesson');
+-
+-    expect(item?.video?.metadata?.thumbnailUrl).toBe(STORED_POSTER);
++    expect((await lessonVideo())?.metadata?.thumbnailUrl).toBe(STORED_POSTER);
+   });
+ 
+   it('still carries the poster when the video plays from its HLS ladder', async () => {
+@@ -112,10 +161,9 @@ describe('public course lesson video poster', () => {
+       asset({ storageKey: null, hlsManifestKey: `${ASSET_ID}/master.m3u8`, thumbnailUrl: ASSET_POSTER })
+     ]);
+ 
+-    const item = await getPublicCourseItemService('course', 'lesson');
+-
+-    expect(item?.video?.link).toBe(`/hls/${ASSET_ID}/master.m3u8`);
+-    expect(item?.video?.metadata?.thumbnailUrl).toBe(ASSET_POSTER);
++    const video = await lessonVideo();
++    expect(video?.link).toBe(`/hls/${ASSET_ID}/master.m3u8`);
++    expect(video?.metadata?.thumbnailUrl).toBe(ASSET_POSTER);
+   });
+ 
+   it('leaves a video with no poster anywhere without one', async () => {
+@@ -123,8 +171,6 @@ describe('public course lesson video poster', () => {
+       lessonItem({ type: 'upload', link: '', key: SOURCE_KEY, assetId: ASSET_ID })
+     );
+ 
+-    const item = await getPublicCourseItemService('course', 'lesson');
+-
+-    expect(item?.video?.metadata?.thumbnailUrl).toBeUndefined();
++    expect((await lessonVideo())?.metadata?.thumbnailUrl).toBeUndefined();
+   });
+ });
+diff --git a/apps/api/src/services/v1/lessons/lesson.ts b/apps/api/src/services/v1/lessons/lesson.ts
+index 0cc7e04..3b6872a 100644
+--- a/apps/api/src/services/v1/lessons/lesson.ts
++++ b/apps/api/src/services/v1/lessons/lesson.ts
+@@ -6,11 +6,13 @@ import type {
+ } from '@cio/utils/validation/public-api';
+ 
+ import { createLesson, updateLessonService } from '@cio/core/services/lesson/lesson';
++import { createAssetUsage, deleteAssetUsagesByTargetSlots } from '@cio/db/queries/assets';
++import { db } from '@cio/db/drizzle';
+ import { getLessonById } from '@cio/db/queries/lesson';
+ import { getCourseOrganizationId } from '@cio/db/queries/tag';
+ import { assertAutomationActor } from '@api/services/v1/shared';
+ import { AppError, ErrorCodes } from '@api/utils/errors';
+-import { resolveLessonVideos } from './videos';
++import { resolveLessonVideos, type ResolvedLessonVideo } from './videos';
+ 
+ async function assertCourseBelongsToOrganization(orgId: string, courseId: string): Promise<void> {
+   const courseOrganizationId = await getCourseOrganizationId(courseId);
+@@ -27,6 +29,47 @@ async function assertLessonBelongsToCourse(courseId: string, lessonId: string):
+   }
+ }
+ 
++const LESSON_VIDEO_SLOT = 'lesson_video';
++
++/**
++ * Record which assets a lesson's videos use, the way the dashboard's attach
++ * does. Without this the media library reports an uploaded video as attached
++ * nowhere, and nothing can tell that deleting the asset would break a lesson.
++ *
++ * Replaces the lesson's video slots wholesale, so a video dropped from the
++ * payload stops being counted as used. The replacement runs in one
++ * transaction: a failed insert after the delete would otherwise leave the
++ * lesson tracked as using nothing at all.
++ */
++async function recordLessonVideoUsage(
++  orgId: string,
++  actorId: string,
++  lessonId: string,
++  videos: ResolvedLessonVideo[]
++): Promise<void> {
++  await db.transaction(async (tx) => {
++    await deleteAssetUsagesByTargetSlots('lesson', lessonId, [LESSON_VIDEO_SLOT], tx);
++
++    for (const [position, video] of videos.entries()) {
++      if (!video.assetId) continue;
++
++      await createAssetUsage(
++        {
++          organizationId: orgId,
++          assetId: video.assetId,
++          targetType: 'lesson',
++          targetId: lessonId,
++          slotType: LESSON_VIDEO_SLOT,
++          slotKey: null,
++          position,
++          createdByProfileId: actorId
++        },
++        tx
++      );
++    }
++  });
++}
++
+ export async function createPublicApiLessonService(
+   orgId: string,
+   actorId: string | null,
+@@ -38,7 +81,7 @@ export async function createPublicApiLessonService(
+ 
+   const videos = payload.videos?.length ? await resolveLessonVideos(orgId, actorId, payload.videos) : undefined;
+ 
+-  return createLesson(params.courseId, {
++  const lesson = await createLesson(params.courseId, {
+     title: payload.title,
+     courseId: params.courseId,
+     order: payload.order,
+@@ -47,6 +90,12 @@ export async function createPublicApiLessonService(
+     public: payload.public,
+     ...(videos ? { videos } : {})
+   });
++
++  if (videos) {
++    await recordLessonVideoUsage(orgId, actorId, lesson.id, videos);
++  }
++
++  return lesson;
+ }
+ 
+ export async function updatePublicApiLessonService(
+@@ -61,11 +110,17 @@ export async function updatePublicApiLessonService(
+ 
+   const videos = payload.videos ? await resolveLessonVideos(orgId, actorId, payload.videos) : undefined;
+ 
+-  return updateLessonService(params.lessonId, {
++  const lesson = await updateLessonService(params.lessonId, {
+     title: payload.title,
+     order: payload.order,
+     isUnlocked: payload.isUnlocked,
+     public: payload.public,
+     ...(videos ? { videos } : {})
+   });
++
++  if (videos) {
++    await recordLessonVideoUsage(orgId, actorId, params.lessonId, videos);
++  }
++
++  return lesson;
+ }
+diff --git a/apps/dashboard/src/lib/utils/translations/da.json b/apps/dashboard/src/lib/utils/translations/da.json
+index eb29558..4ba4ff4 100644
+--- a/apps/dashboard/src/lib/utils/translations/da.json
++++ b/apps/dashboard/src/lib/utils/translations/da.json
+@@ -359,7 +359,8 @@
+       },
+       "info": {
+         "conversion_blocked": "Ret spørgsmålene nedenfor for at fuldføre konverteringen til Offentlig."
+-      }
++      },
++      "sections_reorder_failed": "Kunne ikke omarrangere sektioner"
+     },
+     "people": {
+       "success": {
+@@ -3641,7 +3642,8 @@
+     },
+     "status": {
+       "active": "Aktiv",
+-      "archived": "Arkiveret"
++      "archived": "Arkiveret",
++      "processing": "Behandler"
+     },
+     "provider": {
+       "upload": "Upload",
+diff --git a/apps/dashboard/src/lib/utils/translations/de.json b/apps/dashboard/src/lib/utils/translations/de.json
+index 45ebbf8..678121d 100644
+--- a/apps/dashboard/src/lib/utils/translations/de.json
++++ b/apps/dashboard/src/lib/utils/translations/de.json
+@@ -359,7 +359,8 @@
+       },
+       "info": {
+         "conversion_blocked": "Beantworten Sie die folgenden Fragen, um die Umstellung auf öffentlich abzuschließen."
+-      }
++      },
++      "sections_reorder_failed": "Abschnitte konnten nicht neu angeordnet werden"
+     },
+     "people": {
+       "success": {
+@@ -3641,7 +3642,8 @@
+     },
+     "status": {
+       "active": "Aktiv",
+-      "archived": "Archiviert"
++      "archived": "Archiviert",
++      "processing": "Wird verarbeitet"
+     },
+     "provider": {
+       "upload": "Hochladen",
+diff --git a/apps/dashboard/src/lib/utils/translations/en.json b/apps/dashboard/src/lib/utils/translations/en.json
+index eaeb2ce..8116546 100644
+--- a/apps/dashboard/src/lib/utils/translations/en.json
++++ b/apps/dashboard/src/lib/utils/translations/en.json
+@@ -1460,7 +1460,8 @@
+     },
+     "status": {
+       "active": "Active",
+-      "archived": "Archived"
++      "archived": "Archived",
++      "processing": "Processing"
+     },
+     "table": {
+       "title": "Title",
+@@ -5320,7 +5321,8 @@
+       },
+       "info": {
+         "conversion_blocked": "Fix the questions below to complete conversion to Public."
+-      }
++      },
++      "sections_reorder_failed": "Could not reorder sections"
+     },
+     "course": {
+       "success": {
+diff --git a/apps/dashboard/src/lib/utils/translations/es.json b/apps/dashboard/src/lib/utils/translations/es.json
+index ca817eb..a9f41dd 100644
+--- a/apps/dashboard/src/lib/utils/translations/es.json
++++ b/apps/dashboard/src/lib/utils/translations/es.json
+@@ -359,7 +359,8 @@
+       },
+       "info": {
+         "conversion_blocked": "Corrige las preguntas a continuación para completar la conversión a público."
+-      }
++      },
++      "sections_reorder_failed": "No se pudieron reordenar las secciones"
+     },
+     "people": {
+       "success": {
+@@ -3641,7 +3642,8 @@
+     },
+     "status": {
+       "active": "Activo",
+-      "archived": "Archivado"
++      "archived": "Archivado",
++      "processing": "Procesando"
+     },
+     "provider": {
+       "upload": "Subir",
+diff --git a/apps/dashboard/src/lib/utils/translations/fr.json b/apps/dashboard/src/lib/utils/translations/fr.json
+index b64efeb..646c7be 100644
+--- a/apps/dashboard/src/lib/utils/translations/fr.json
++++ b/apps/dashboard/src/lib/utils/translations/fr.json
+@@ -359,7 +359,8 @@
+       },
+       "info": {
+         "conversion_blocked": "Corrigez les questions ci-dessous pour terminer la conversion en public."
+-      }
++      },
++      "sections_reorder_failed": "Impossible de réorganiser les sections"
+     },
+     "people": {
+       "success": {
+@@ -3641,7 +3642,8 @@
+     },
+     "status": {
+       "active": "Actif",
+-      "archived": "Archivé"
++      "archived": "Archivé",
++      "processing": "Traitement en cours"
+     },
+     "provider": {
+       "upload": "Téléverser",
+diff --git a/apps/dashboard/src/lib/utils/translations/hi.json b/apps/dashboard/src/lib/utils/translations/hi.json
+index 5aedb41..c55558c 100644
+--- a/apps/dashboard/src/lib/utils/translations/hi.json
++++ b/apps/dashboard/src/lib/utils/translations/hi.json
+@@ -359,7 +359,8 @@
+       },
+       "info": {
+         "conversion_blocked": "सार्वजनिक करने की प्रक्रिया पूरी करने के लिए नीचे दिए गए प्रश्नों के उत्तर दें।"
+-      }
++      },
++      "sections_reorder_failed": "सेक्शन पुनः क्रमित नहीं किए जा सके"
+     },
+     "people": {
+       "success": {
+@@ -3641,7 +3642,8 @@
+     },
+     "status": {
+       "active": "सक्रिय",
+-      "archived": "संग्रहीत"
++      "archived": "संग्रहीत",
++      "processing": "प्रोसेस हो रहा है"
+     },
+     "provider": {
+       "upload": "अपलोड करें",
+diff --git a/apps/dashboard/src/lib/utils/translations/it.json b/apps/dashboard/src/lib/utils/translations/it.json
+index 6bd1e58..14254c5 100644
+--- a/apps/dashboard/src/lib/utils/translations/it.json
++++ b/apps/dashboard/src/lib/utils/translations/it.json
+@@ -1460,7 +1460,8 @@
+     },
+     "status": {
+       "active": "Attivo",
+-      "archived": "Archiviato"
++      "archived": "Archiviato",
++      "processing": "In elaborazione"
+     },
+     "table": {
+       "title": "Titolo",
+@@ -5295,7 +5296,8 @@
+       },
+       "info": {
+         "conversion_blocked": "Risolvi le domande seguenti per completare la conversione in Pubblico."
+-      }
++      },
++      "sections_reorder_failed": "Impossibile riordinare le sezioni"
+     },
+     "course": {
+       "success": {
+diff --git a/apps/dashboard/src/lib/utils/translations/pl.json b/apps/dashboard/src/lib/utils/translations/pl.json
+index 71f198a..951ede6 100644
+--- a/apps/dashboard/src/lib/utils/translations/pl.json
++++ b/apps/dashboard/src/lib/utils/translations/pl.json
+@@ -359,7 +359,8 @@
+       },
+       "info": {
+         "conversion_blocked": "Popraw poniższe pytania, aby zakończyć konwersję do wersji publicznej."
+-      }
++      },
++      "sections_reorder_failed": "Nie udało się zmienić kolejności sekcji"
+     },
+     "people": {
+       "success": {
+@@ -3641,7 +3642,8 @@
+     },
+     "status": {
+       "active": "Aktywny",
+-      "archived": "Zarchiwizowane"
++      "archived": "Zarchiwizowane",
++      "processing": "Przetwarzanie"
+     },
+     "provider": {
+       "upload": "Prześlij",
+diff --git a/apps/dashboard/src/lib/utils/translations/pt.json b/apps/dashboard/src/lib/utils/translations/pt.json
+index 5405131..9e51f43 100644
+--- a/apps/dashboard/src/lib/utils/translations/pt.json
++++ b/apps/dashboard/src/lib/utils/translations/pt.json
+@@ -359,7 +359,8 @@
+       },
+       "info": {
+         "conversion_blocked": "Corrija as perguntas abaixo para concluir a conversão para Público."
+-      }
++      },
++      "sections_reorder_failed": "Não foi possível reordenar as seções"
+     },
+     "people": {
+       "success": {
+@@ -3641,7 +3642,8 @@
+     },
+     "status": {
+       "active": "Ativo",
+-      "archived": "Arquivado"
++      "archived": "Arquivado",
++      "processing": "Processando"
+     },
+     "provider": {
+       "upload": "Enviar",
+diff --git a/apps/dashboard/src/lib/utils/translations/ru.json b/apps/dashboard/src/lib/utils/translations/ru.json
+index e2f2d5e..61d191e 100644
+--- a/apps/dashboard/src/lib/utils/translations/ru.json
++++ b/apps/dashboard/src/lib/utils/translations/ru.json
+@@ -359,7 +359,8 @@
+       },
+       "info": {
+         "conversion_blocked": "Исправьте вопросы ниже, чтобы завершить преобразование в публичный доступ."
+-      }
++      },
++      "sections_reorder_failed": "Не удалось изменить порядок разделов"
+     },
+     "people": {
+       "success": {
+@@ -3641,7 +3642,8 @@
+     },
+     "status": {
+       "active": "Активный",
+-      "archived": "В архиве"
++      "archived": "В архиве",
++      "processing": "Обработка"
+     },
+     "provider": {
+       "upload": "Загрузить",
+diff --git a/apps/dashboard/src/lib/utils/translations/tr.json b/apps/dashboard/src/lib/utils/translations/tr.json
+index 56b6a64..398a758 100644
+--- a/apps/dashboard/src/lib/utils/translations/tr.json
++++ b/apps/dashboard/src/lib/utils/translations/tr.json
+@@ -1470,7 +1470,8 @@
+     },
+     "status": {
+       "active": "Active",
+-      "archived": "Archived"
++      "archived": "Archived",
++      "processing": "İşleniyor"
+     },
+     "table": {
+       "title": "Title",
+@@ -5305,7 +5306,8 @@
+       },
+       "info": {
+         "conversion_blocked": "Herkese açık hale getirme işlemini tamamlamak için aşağıdaki soruları düzeltin."
+-      }
++      },
++      "sections_reorder_failed": "Bölümler yeniden sıralanamadı"
+     },
+     "course": {
+       "success": {
+diff --git a/apps/dashboard/src/lib/utils/translations/vi.json b/apps/dashboard/src/lib/utils/translations/vi.json
+index 4b654de..867b54c 100644
+--- a/apps/dashboard/src/lib/utils/translations/vi.json
++++ b/apps/dashboard/src/lib/utils/translations/vi.json
+@@ -359,7 +359,8 @@
+       },
+       "info": {
+         "conversion_blocked": "Vui lòng sửa các câu hỏi bên dưới để hoàn tất chuyển đổi sang chế độ Công khai."
+-      }
++      },
++      "sections_reorder_failed": "Không thể sắp xếp lại các phần"
+     },
+     "people": {
+       "success": {
+@@ -3641,7 +3642,8 @@
+     },
+     "status": {
+       "active": "Đang hoạt động",
+-      "archived": "Đã lưu trữ"
++      "archived": "Đã lưu trữ",
++      "processing": "Đang xử lý"
+     },
+     "provider": {
+       "upload": "Tải lên",
+diff --git a/packages/db/src/queries/course/public-course.ts b/packages/db/src/queries/course/public-course.ts
+index 1c95b39..ef826e1 100644
+--- a/packages/db/src/queries/course/public-course.ts
++++ b/packages/db/src/queries/course/public-course.ts
+@@ -2,6 +2,7 @@ import { and, asc, eq, or, sql } from 'drizzle-orm';
+ 
+ import * as schema from '@db/schema';
+ import { db, type DbOrTxClient } from '@db/drizzle';
++import type { TLesson } from '@db/types';
+ import { pickLessonLanguageBody } from './lesson-language-body';
+ import { resolveCourseBannerImage } from '@cio/utils/functions';
+ 
+@@ -334,6 +335,27 @@ export type PublicCourseItemContent = PublicLessonContent | PublicExerciseConten
+  * callers should pair this with `getExerciseQuestions` (which already ships with
+  * answer keys) to render the client-side-graded exercise UI.
+  */
++/**
++ * The public shape of a stored lesson video.
++ *
++ * Built field by field rather than spread: the stored entry's `metadata` is a
++ * catchall, so only the poster is carried over and everything else stays
++ * server-side.
++ */
++export function toPublicLessonVideo(
++  video: NonNullable<TLesson['videos']>[number]
++): NonNullable<Extract<PublicCourseItemContent, { kind: 'lesson' }>['video']> {
++  const thumbnailUrl = video.metadata?.thumbnailUrl;
++
++  return {
++    type: video.type,
++    link: video.link,
++    assetId: video.assetId,
++    ...(video.key ? { key: video.key } : {}),
++    ...(thumbnailUrl ? { metadata: { thumbnailUrl } } : {})
++  };
++}
++
+ export async function getPublicCourseItem(
+   courseSlug: string,
+   itemSlug: string
+@@ -393,15 +415,7 @@ export async function getPublicCourseItem(
+ 
+       const firstVideo =
+         Array.isArray(lessonRow.videos) && lessonRow.videos.length > 0
+-          ? {
+-              type: lessonRow.videos[0].type,
+-              link: lessonRow.videos[0].link,
+-              assetId: lessonRow.videos[0].assetId,
+-              ...(lessonRow.videos[0].key ? { key: lessonRow.videos[0].key } : {}),
+-              ...(lessonRow.videos[0].metadata?.thumbnailUrl
+-                ? { metadata: { thumbnailUrl: lessonRow.videos[0].metadata.thumbnailUrl } }
+-                : {})
+-            }
++          ? toPublicLessonVideo(lessonRow.videos[0])
+           : lessonRow.videoUrl
+             ? { type: 'generic' as const, link: lessonRow.videoUrl }
+             : null;
